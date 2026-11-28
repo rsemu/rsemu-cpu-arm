@@ -43,7 +43,7 @@
 //! (`ROADMAP.md` §1).
 
 use crate::core::sched::TickCursor;
-use crate::core::space::{AccessPurpose, AddressSpace, MemAttrs};
+use crate::core::space::{AccessPurpose, AddressSpace, MemAttrs, RequesterId};
 use crate::core::spin::Watch;
 use crate::core::trace::Exceptions;
 use crate::core::value::{Endian, Width};
@@ -433,6 +433,12 @@ impl<'a> Exec<'a> {
             #[cfg(feature = "cpu-arm-v8m")]
             stack_floor: 0,
         }
+    }
+
+    /// Carry `id` in every access this step makes (`MemAttrs::requester`).
+    pub(super) fn with_requester(mut self, id: RequesterId) -> Exec<'a> {
+        self.attrs = self.attrs.with_requester(id);
+        self
     }
 
     /// Lend this step the scheduler's cursor, so the accesses it makes are

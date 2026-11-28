@@ -1283,6 +1283,10 @@ struct Session {
     /// or a snapshot load replaces `State` and with it the count, and the
     /// scheduler's anchor is the one number nothing in the guest can move.
     live_offset: Option<u64>,
+    /// The identity every access carries in `MemAttrs::requester`:
+    /// [`Config::requester`], or — when that is anonymous — the id the machine
+    /// layer assigned this core at realize. Wiring, like `cursor`.
+    requester: RequesterId,
 }
 
 impl fmt::Debug for Session {
@@ -1383,6 +1387,7 @@ impl ArmV7m {
                     reset_vtor: cfg.reset_vtor,
                     cursor: None,
                     live_offset: None,
+                    requester: cfg.requester,
                 },
             ),
         }
@@ -1870,6 +1875,7 @@ impl ArmV7m {
             reset_vtor,
             cursor,
             live_offset,
+            requester,
         } = &mut *session;
         if reset {
             state.reset_pending = true;
@@ -1888,6 +1894,7 @@ impl ArmV7m {
         };
         let live = cursor.as_ref().zip(*live_offset);
         Exec::new(state, space, &self.cfg, spin, exc)
+            .with_requester(*requester)
             .with_live(live)
             .step(&external, nmi)
     }
@@ -2164,11 +2171,20 @@ impl Device for ArmV7m {
         ArmV7m::attach_cursor(self, &cursor);
     }
 
-    fn realize(&self, _ctx: &mut RealizeCtx<'_>) -> Result<()> {
+    fn realize(&self, ctx: &mut RealizeCtx<'_>) -> Result<()> {
         // Nothing outward. A core with no address space cannot fetch, but
         // realize runs *before* the machine binds one, so checking here would
         // refuse every machine — that check is `Instance::bind`'s, which is
         // where the space arrives.
+        //
+        // The core takes the identity the machine gives it, as every other
+        // core here does, unless its configuration named one: that is what
+        // lets a lazily advanced device place an access where this core
+        // stands (`LazyHandle::reader_tick`, `writer_tick`) on a crystal the
+        // core shares with a DMA engine.
+        if self.cfg.requester == RequesterId::ANONYMOUS {
+            self.session.lock().requester = ctx.requester();
+        }
         Ok(())
     }
 
@@ -2473,7 +2489,7 @@ fn load_sys(sys: &mut Sys, r: &mut ChunkReader<'_>) -> Result<()> {
 
 impl Initiator for ArmV7m {
     fn requester(&self) -> RequesterId {
-        self.cfg.requester
+        self.session.lock().requester
     }
 }
 
