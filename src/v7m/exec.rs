@@ -53,8 +53,8 @@ use super::isa::{
     Operand, SatQOp, Shift, ShiftType, Size, decode_for, is_32bit,
 };
 use super::sys::{
-    Access, BitBand, DWT_PCSR, Exception, MPU_REGIONS, Sys, bit_band_target, ccr, control,
-    exc_return, fsr, in_ppb, in_vendor_ppb,
+    Access, BitBand, DWT_PCSR, Exception, Sys, bit_band_target, ccr, control, exc_return, fsr,
+    in_ppb, in_vendor_ppb,
 };
 use super::{Config, xpsr};
 
@@ -186,7 +186,7 @@ impl State {
         let sys = Sys::new(
             cfg.cpuid,
             cfg.priority_bits,
-            if cfg.ext.mpu { MPU_REGIONS as u8 } else { 0 },
+            if cfg.ext.mpu { cfg.mpu_regions } else { 0 },
         );
         #[cfg(feature = "cpu-arm-v7m-fp")]
         let sys = if cfg.ext.fp.present() {

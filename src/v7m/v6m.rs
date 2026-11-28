@@ -291,11 +291,11 @@ impl Sys {
                 // — except that `ADDR` is bits [31:8]: the smallest PMSAv6
                 // region is 256 bytes (DDI 0419E B3.5.6, B3.5.7).
                 let n = if value & (1 << 4) != 0 {
-                    let n = (value & 0xf) as usize & (super::sys::MPU_REGIONS - 1);
+                    let n = self.mpu_slot((value & 0xf) as usize);
                     self.mpu_rnr = n as u32;
                     n
                 } else {
-                    (self.mpu_rnr as usize) & (super::sys::MPU_REGIONS - 1)
+                    self.mpu_slot(self.mpu_rnr as usize)
                 };
                 self.mpu_rbar[n] = (value & 0xffff_ff00) | (n as u32);
             }

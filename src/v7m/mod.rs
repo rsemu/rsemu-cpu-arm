@@ -607,6 +607,10 @@ pub struct Config {
     /// zero). Every preset uses [`SYST_CALIB_UNKNOWN`]; a board sets its
     /// own with the `syst-calib` property.
     pub syst_calib: u32,
+    /// How many MPU regions the part has, when [`Extensions::mpu`] says it
+    /// has an MPU: eight in every preset, up to sixteen on an Armv8-M part
+    /// (see [`Config::with_mpu_regions`]).
+    pub mpu_regions: u8,
 }
 
 impl Config {
@@ -623,6 +627,7 @@ impl Config {
         reset_vtor: 0,
         vtor_mask: 0xffff_ff80,
         syst_calib: SYST_CALIB_UNKNOWN,
+        mpu_regions: sys::MPU_REGIONS as u8,
     };
 
     /// A Cortex-M7: the same architecture, a different `CPUID`, and four
@@ -729,6 +734,7 @@ impl Config {
         reset_vtor: 0,
         vtor_mask: 0,
         syst_calib: SYST_CALIB_UNKNOWN,
+        mpu_regions: sys::MPU_REGIONS as u8,
     };
 
     /// A Cortex-M0+ r0p1 with every option a part usually ships: `VTOR`
@@ -895,6 +901,21 @@ impl Config {
     #[must_use]
     pub const fn with_security(mut self, security: Security) -> Config {
         self.ext.security = security;
+        self
+    }
+
+    /// Same configuration, with `regions` MPU regions (when the part has an
+    /// MPU at all). Eight unless a part says otherwise; an Armv8-M MPU is
+    /// built with up to sixteen ([`sys::MPU_SLOTS`]), which this clamps to.
+    /// `MPU_TYPE.DREGION` reads it, and region numbers decode only the bits
+    /// it needs.
+    #[must_use]
+    pub const fn with_mpu_regions(mut self, regions: u8) -> Config {
+        self.mpu_regions = if regions as usize > sys::MPU_SLOTS {
+            sys::MPU_SLOTS as u8
+        } else {
+            regions
+        };
         self
     }
 
@@ -2374,11 +2395,14 @@ fn save_sys(sys: &Sys, w: &mut ChunkWriter<'_>) -> Result<()> {
     w.write_u32(sys.mpu_ctrl)?;
     w.write_u32(sys.mpu_rnr)?;
     w.write_u8(sys.mpu_regions)?;
-    for value in sys.mpu_rbar {
-        w.write_u32(value)?;
+    // Eight slots whatever the part (the shape every snapshot has had), more
+    // only for a part with more regions.
+    let slots = usize::from(sys.mpu_regions).clamp(sys::MPU_REGIONS, sys::MPU_SLOTS);
+    for value in &sys.mpu_rbar[..slots] {
+        w.write_u32(*value)?;
     }
-    for value in sys.mpu_rasr {
-        w.write_u32(value)?;
+    for value in &sys.mpu_rasr[..slots] {
+        w.write_u32(*value)?;
     }
     // PMSAv8's attribute indirection, only on a part that has it.
     #[cfg(feature = "cpu-arm-v8m")]
@@ -2432,10 +2456,11 @@ fn load_sys(sys: &mut Sys, r: &mut ChunkReader<'_>) -> Result<()> {
     sys.mpu_ctrl = r.read_u32()?;
     sys.mpu_rnr = r.read_u32()?;
     sys.mpu_regions = r.read_u8()?;
-    for value in &mut sys.mpu_rbar {
+    let slots = usize::from(sys.mpu_regions).clamp(sys::MPU_REGIONS, sys::MPU_SLOTS);
+    for value in &mut sys.mpu_rbar[..slots] {
         *value = r.read_u32()?;
     }
-    for value in &mut sys.mpu_rasr {
+    for value in &mut sys.mpu_rasr[..slots] {
         *value = r.read_u32()?;
     }
     #[cfg(feature = "cpu-arm-v8m")]

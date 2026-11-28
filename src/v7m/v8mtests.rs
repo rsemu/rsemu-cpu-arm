@@ -720,6 +720,43 @@ fn the_pmsav8_registers_and_their_aliases() {
 }
 
 #[test]
+fn a_sixteen_region_mpu_keeps_regions_8_to_15_apart() {
+    // A Cortex-M35P built with sixteen regions (an ST33K1M5's OS programs
+    // regions 8-11 next to 0-7): DREGION says so, RNR reaches every region
+    // and none of 8..15 aliases 0..7.
+    let h = Harness::new(Config::CORTEX_M35P.with_mpu_regions(16), &[PARK]);
+    assert_eq!(h.ppb_read(0xe000_ed90), 16 << 8, "MPU_TYPE.DREGION");
+    h.ppb_write(0xe000_ed98, 3);
+    h.ppb_write(0xe000_ed9c, 0x2000_0412); // RBAR 3: SRAM, AP 01
+    h.ppb_write(0xe000_eda0, 0x2000_ffe1);
+    h.ppb_write(0xe000_ed98, 11);
+    h.ppb_write(0xe000_ed9c, 0x0000_0012); // RBAR 11
+    h.ppb_write(0xe000_eda0, 0x0000_c7e1);
+    h.ppb_write(0xe000_ed98, 12); // RBAR_A1..A3 reach 13..15
+    h.ppb_write(0xe000_edac, 0x3000_0000);
+    h.cpu.with_sys(|s| {
+        assert_eq!((s.mpu_rbar[3], s.mpu_rasr[3]), (0x2000_0412, 0x2000_ffe1));
+        assert_eq!((s.mpu_rbar[11], s.mpu_rasr[11]), (0x0000_0012, 0x0000_c7e1));
+        assert_eq!(s.mpu_rbar[14], 0x3000_0000);
+        s.mpu_ctrl = 0b101;
+        assert!(
+            s.mpu_permits(0x2000_ffe0, Access::Read, false, 0),
+            "region 3"
+        );
+        assert!(
+            s.mpu_permits(0x0000_1000, Access::Read, false, 0),
+            "region 11"
+        );
+    });
+    // An eight-region part decodes three bits of RNR, as it always has.
+    let h = Harness::m33(&[PARK]);
+    assert_eq!(h.ppb_read(0xe000_ed90), 8 << 8);
+    h.ppb_write(0xe000_ed98, 11);
+    h.ppb_write(0xe000_ed9c, 0x0000_0012);
+    h.cpu.with_sys(|s| assert_eq!(s.mpu_rbar[3], 0x0000_0012));
+}
+
+#[test]
 fn the_pmsav8_permission_matrix() {
     let h = Harness::m33(&[PARK]);
     h.cpu.with_sys(|s| {

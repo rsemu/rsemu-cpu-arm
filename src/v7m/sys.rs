@@ -525,12 +525,14 @@ pub struct Sys {
     pub mpu_ctrl: u32,
     /// `MPU_RNR`.
     pub mpu_rnr: u32,
-    /// `MPU_RBAR` for each of the eight regions.
-    pub mpu_rbar: [u32; MPU_REGIONS],
-    /// `MPU_RASR` for each of the eight regions.
-    pub mpu_rasr: [u32; MPU_REGIONS],
-    /// How many MPU regions this instance has: [`MPU_REGIONS`], or zero for
-    /// a part built without the option.
+    /// `MPU_RBAR` for each region (the first [`mpu_regions`](Sys::mpu_regions)
+    /// slots are the part's).
+    pub mpu_rbar: [u32; MPU_SLOTS],
+    /// `MPU_RASR` (PMSAv8: `MPU_RLAR`) for each region.
+    pub mpu_rasr: [u32; MPU_SLOTS],
+    /// How many MPU regions this instance has — [`MPU_REGIONS`] unless the
+    /// part says otherwise (`Config::with_mpu_regions`), at most
+    /// [`MPU_SLOTS`] — or zero for a part built without the option.
     ///
     /// `MPU_TYPE.DREGION` reads this, which is how firmware discovers there
     /// is no MPU; with it zero the registers are read-as-zero, write-ignored
@@ -563,12 +565,30 @@ pub struct Sys {
     pub v6m: bool,
 }
 
-/// How many MPU regions this core has. Eight is the Cortex-M4 and M7 default.
+/// How many MPU regions a core has unless its configuration says otherwise.
+/// Eight is the Cortex-M4 and M7 default.
 pub const MPU_REGIONS: usize = 8;
+
+/// The most MPU regions a core can have: an Armv8-M MPU implements up to 16
+/// per security state (DDI 0553, `MPU_TYPE.DREGION`; the Cortex-M33 and
+/// Cortex-M35P are configured with 0, 4, 8, 12 or 16).
+pub const MPU_SLOTS: usize = 16;
 
 impl Default for Sys {
     fn default() -> Sys {
         Sys::new(CPUID_CORTEX_M4, 8, MPU_REGIONS as u8)
+    }
+}
+
+impl Sys {
+    /// The register slot a region number `n` (from `RNR`, `RBAR.REGION` or
+    /// an alias) selects: only the bits a part with
+    /// [`mpu_regions`](Sys::mpu_regions) regions implements are decoded. A
+    /// slot at or past the region count (a 12-region part's 12..15) is never
+    /// matched.
+    #[must_use]
+    pub fn mpu_slot(&self, n: usize) -> usize {
+        n & (usize::from(self.mpu_regions).next_power_of_two() - 1) & (MPU_SLOTS - 1)
     }
 }
 
@@ -614,9 +634,9 @@ impl Sys {
             dwt_cyccnt: 0,
             mpu_ctrl: 0,
             mpu_rnr: 0,
-            mpu_rbar: [0; MPU_REGIONS],
-            mpu_rasr: [0; MPU_REGIONS],
-            mpu_regions: mpu_regions.min(MPU_REGIONS as u8),
+            mpu_rbar: [0; MPU_SLOTS],
+            mpu_rasr: [0; MPU_SLOTS],
+            mpu_regions: mpu_regions.min(MPU_SLOTS as u8),
             #[cfg(feature = "cpu-arm-v8m")]
             v8m: false,
             #[cfg(feature = "cpu-arm-v8m")]
@@ -1091,11 +1111,11 @@ impl Sys {
             0xe000_ed94 => self.mpu_ctrl,
             0xe000_ed98 => self.mpu_rnr,
             0xe000_ed9c | 0xe000_eda4 | 0xe000_edac | 0xe000_edb4 => {
-                let n = (self.mpu_rnr as usize) & (MPU_REGIONS - 1);
+                let n = self.mpu_slot(self.mpu_rnr as usize);
                 self.mpu_rbar[n]
             }
             0xe000_eda0 | 0xe000_eda8 | 0xe000_edb0 | 0xe000_edb8 => {
-                let n = (self.mpu_rnr as usize) & (MPU_REGIONS - 1);
+                let n = self.mpu_slot(self.mpu_rnr as usize);
                 self.mpu_rasr[n]
             }
 
@@ -1257,16 +1277,16 @@ impl Sys {
                 // which is what lets firmware program eight regions without
                 // touching RNR between them.
                 let n = if value & (1 << 4) != 0 {
-                    let n = (value & 0xf) as usize & (MPU_REGIONS - 1);
+                    let n = self.mpu_slot((value & 0xf) as usize);
                     self.mpu_rnr = n as u32;
                     n
                 } else {
-                    (self.mpu_rnr as usize) & (MPU_REGIONS - 1)
+                    self.mpu_slot(self.mpu_rnr as usize)
                 };
                 self.mpu_rbar[n] = (value & !0x1f) | (n as u32);
             }
             0xe000_eda0 | 0xe000_eda8 | 0xe000_edb0 | 0xe000_edb8 => {
-                let n = (self.mpu_rnr as usize) & (MPU_REGIONS - 1);
+                let n = self.mpu_slot(self.mpu_rnr as usize);
                 self.mpu_rasr[n] = value;
             }
 
@@ -1496,7 +1516,7 @@ impl Sys {
             return true;
         }
         let mut decision = None;
-        for n in 0..MPU_REGIONS {
+        for n in 0..usize::from(self.mpu_regions).min(MPU_SLOTS) {
             let rasr = self.mpu_rasr[n];
             if rasr & 1 == 0 {
                 continue;

@@ -116,7 +116,7 @@
 //! of `CCR`. No emulator source of any licence was consulted (`ROADMAP.md`
 //! §1).
 
-use super::sys::{Access, MPU_REGIONS, Sys, ccr, exc_return, fpccr};
+use super::sys::{Access, MPU_SLOTS, Sys, ccr, exc_return, fpccr};
 
 /// `CPUID` for a Arm Cortex-M33 r0p4: implementer `0x41`, variant 0,
 /// architecture `0xF`, part number `0xD21`, revision 4.
@@ -331,14 +331,14 @@ impl Sys {
         } else {
             (self.mpu_rnr & !3) | alias
         };
-        ((region as usize) & (MPU_REGIONS - 1), offset % 8 == 4)
+        (self.mpu_slot(region as usize), offset % 8 == 4)
     }
 
     /// The enabled PMSAv8 regions `addr` falls in.
     #[must_use]
     pub fn mpu_match_v8(&self, addr: u32) -> MpuMatch {
         let mut found = MpuMatch::None;
-        for n in 0..usize::from(self.mpu_regions).min(MPU_REGIONS) {
+        for n in 0..usize::from(self.mpu_regions).min(MPU_SLOTS) {
             let rlar = self.mpu_rasr[n];
             if rlar & 1 == 0 {
                 continue;
