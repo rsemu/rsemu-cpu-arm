@@ -377,8 +377,19 @@ pub(super) struct IdleSnap {
     control: u32,
     event: bool,
     exclusive: Option<u32>,
+    last_svc: u8,
+    /// The exception state a system call inside the loop moves and puts
+    /// back — which exceptions are pending and active — and what decides
+    /// how it is taken: the vector table, the priorities.
+    pending: [u32; Exception::COUNT / 32],
+    active: [u32; Exception::COUNT / 32],
+    vtor: u32,
+    prigroup: u8,
+    priority: [u8; Exception::COUNT],
     #[cfg(feature = "cpu-arm-v7m-fp")]
     fp: fp::Fpu,
+    #[cfg(feature = "cpu-arm-v7m-fp")]
+    fpccr: (u32, u32),
     #[cfg(feature = "cpu-arm-v8m")]
     limits: (u32, u32),
 }
@@ -425,8 +436,16 @@ impl State {
             control: self.control,
             event: self.event,
             exclusive: self.exclusive,
+            last_svc: self.last_svc,
+            pending: self.sys.pending,
+            active: self.sys.active,
+            vtor: self.sys.vtor,
+            prigroup: self.sys.prigroup,
+            priority: self.sys.priority,
             #[cfg(feature = "cpu-arm-v7m-fp")]
             fp: self.fp.clone(),
+            #[cfg(feature = "cpu-arm-v7m-fp")]
+            fpccr: (self.sys.fpccr, self.sys.fpcar),
             #[cfg(feature = "cpu-arm-v8m")]
             limits: (self.msplim, self.psplim),
         }
@@ -446,6 +465,10 @@ pub(super) struct Exec<'a> {
     /// The idle-loop tracker (`core::idle`), borrowed beside `spin` and for
     /// the same reason: derived, not architectural.
     idle: &'a mut idle::Tracker<IdleSnap>,
+    /// The exception entry about to be made is the `SVC` this instruction
+    /// executes — synchronous, so part of whatever loop is being recorded
+    /// (`core::idle`), not an outside event.
+    svc_entry: bool,
     /// The `exc` trace channel's counters (`core::trace::Exceptions`),
     /// borrowed from the session beside `spin` and for the same reason: they
     /// are wiring, not guest state, so they must outlive a reset and a
@@ -498,6 +521,7 @@ impl<'a> Exec<'a> {
             cfg,
             spin,
             idle,
+            svc_entry: false,
             exc,
             live: None,
             levels: &[],
@@ -717,6 +741,12 @@ impl<'a> Exec<'a> {
 
     /// Read one vector table entry, without the MPU or the fault machinery.
     fn read_vector(&mut self, addr: u32) -> Option<u32> {
+        if self.idle.recording() {
+            // A system call inside a loop reads its vector every iteration.
+            let steady = self.space.steady_read(u64::from(addr), Width::U32);
+            self.idle.load(u64::from(addr), steady);
+            self.idle.loaded(u64::from(addr), 4, self.space);
+        }
         self.space
             .read(u64::from(addr), Width::U32, self.attrs)
             .ok()
@@ -921,15 +951,35 @@ impl<'a> Exec<'a> {
     /// hooks. A fault reports nothing: the guest did not get a value, so there
     /// is no value for a streak to be made of.
     fn read_mem(&mut self, addr: u32, bytes: u32, privileged: bool) -> Ex<u32> {
-        if self.idle.recording() {
-            // Asked before the read, which is when a side effect would happen.
+        let tracked = self.idle.recording();
+        if tracked {
+            // Asked before the read, which is when a side effect would
+            // happen. An unaligned access is made a byte at a time (below),
+            // so it is steady when each of its bytes is.
             let steady = !in_ppb(addr)
                 && self.bit_band(addr).is_none()
-                && addr.is_multiple_of(bytes)
-                && self.space.steady_read(u64::from(addr), width_of(bytes));
+                && if addr.is_multiple_of(bytes) {
+                    self.space.steady_read(u64::from(addr), width_of(bytes))
+                } else {
+                    (0..bytes).all(|k| {
+                        self.space
+                            .steady_read(u64::from(addr.wrapping_add(k)), Width::U8)
+                    })
+                };
             self.idle.load(u64::from(addr), steady);
         }
         let value = self.read_data(addr, bytes, privileged)?;
+        if tracked {
+            // And what it read, after the read: a device is caught up by it.
+            if addr.is_multiple_of(bytes) {
+                self.idle.loaded(u64::from(addr), bytes as u8, self.space);
+            } else {
+                for k in 0..bytes {
+                    self.idle
+                        .loaded(u64::from(addr.wrapping_add(k)), 1, self.space);
+                }
+            }
+        }
         // `insn_addr`, not `r[15]`: the PC reads as the instruction's address
         // plus four while it executes, and a report naming an address four
         // bytes past the poll would send a reader to the wrong line.
@@ -997,15 +1047,26 @@ impl<'a> Exec<'a> {
         // completes: a loop that got as far as issuing one is a loop that is
         // doing something (`core::spin`).
         self.spin.store();
-        if self.idle.recording() {
-            let idempotent =
-                !in_ppb(addr) && self.bit_band(addr).is_none() && addr.is_multiple_of(bytes) && {
-                    let width = width_of(bytes);
-                    let v = self.to_cpu_order(addr, width, value);
-                    self.space
-                        .steady_store(u64::from(addr), width, u64::from(v))
-                };
-            self.idle.store(idempotent);
+        if self.idle.watching_stores() {
+            // Asked before the write, so the tracker can keep what the
+            // location held (`core::idle`: an iteration must put back what
+            // it wrote).
+            let kind = if in_ppb(addr) || self.bit_band(addr).is_some() {
+                idle::StoreKind::Other
+            } else if addr.is_multiple_of(bytes) {
+                self.space.store_kind(u64::from(addr), width_of(bytes))
+            } else if (0..bytes).all(|k| {
+                self.space
+                    .store_kind(u64::from(addr.wrapping_add(k)), Width::U8)
+                    == idle::StoreKind::Ram
+            }) {
+                // Unaligned, so written a byte at a time (below): RAM bytes.
+                idle::StoreKind::Ram
+            } else {
+                idle::StoreKind::Other
+            };
+            self.idle
+                .store(u64::from(addr), bytes as u8, kind, self.space);
         }
         self.cycle(1);
         if in_ppb(addr) {
@@ -1311,7 +1372,15 @@ impl<'a> Exec<'a> {
         // And it ends any load streak: a loop waiting on a handler that is
         // legitimately slow is not stuck (`core::spin`).
         self.spin.interrupt();
-        self.idle.taint();
+        // An `SVC` is the loop's own doing: the same call every iteration,
+        // stacked to the same place, its handler recorded like the rest
+        // (its stores, its loads, its return). Anything else — an
+        // interrupt, a fault — came from outside, or will not repeat.
+        if core::mem::take(&mut self.svc_entry) {
+            self.idle.call();
+        } else {
+            self.idle.taint();
+        }
         // The priority being preempted, which decides what a fault on the
         // stacking writes becomes on ARMv6-M (below).
         let preempted = self.state.execution_priority();
@@ -1744,6 +1813,8 @@ impl<'a> Exec<'a> {
         // tail-chained exception is taken — it gets `IPSR`, its vector and
         // its handler run — it only skips the stacking.
         self.exc.count(u32::from(exc.0));
+        // A tail-chained exception was pending from outside the loop.
+        self.idle.taint();
         self.state.sys.set_pending(exc, false);
         // The handler that just returned consumed its `EXC_RETURN` (`BX LR`,
         // `POP {PC}`), and `LR` now holds whatever it last left there.
@@ -2435,6 +2506,7 @@ impl<'a> Exec<'a> {
                     }
                     self.exception_entry(Exception::HARD_FAULT, ret);
                 } else {
+                    self.svc_entry = true;
                     self.exception_entry(Exception::SVCALL, ret);
                 }
                 Ok(())

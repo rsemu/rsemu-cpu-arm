@@ -1918,9 +1918,13 @@ impl ArmV7m {
         if !idle.enabled() {
             return (n, false);
         }
-        let at_head = idle.step(u64::from(before), u64::from(state.r[15]), n, || {
-            state.idle_snap()
-        });
+        let at_head = idle.step(
+            u64::from(before),
+            u64::from(state.r[15]),
+            n,
+            || state.idle_snap(),
+            space,
+        );
         let sleeping = state.asleep && !state.locked_up && state.sys.highest_pending().is_none();
         (n, at_head || sleeping)
     }
@@ -1954,6 +1958,19 @@ impl ArmV7m {
         self.session.lock().idle.rejections()
     }
 
+    /// Diagnostics: how many idle skips covered loops of each kind (RAM or
+    /// register writes put back, system calls, confirmations resumed).
+    #[must_use]
+    pub fn idle_kinds(&self) -> idle::Kinds {
+        self.session.lock().idle.kinds()
+    }
+
+    /// Diagnostics: how often each candidate idle loop head failed, by cause.
+    #[must_use]
+    pub fn idle_failures(&self) -> Vec<(u64, idle::Failure, u64)> {
+        self.session.lock().idle.failures()
+    }
+
     /// Diagnostics: the last idle skip — head, period, cycles, loads.
     #[must_use]
     pub fn idle_last_skip(&self) -> Option<(u64, u64, u64, Vec<u64>)> {
@@ -1966,6 +1983,17 @@ impl ArmV7m {
     /// writes itself).
     pub fn idle_restart(&self) {
         self.session.lock().idle.restart();
+    }
+
+    /// Locations in `changed` were changed from outside the core by its
+    /// owner (a timer it advances between steps): forget an idle-loop
+    /// candidate or confirmation that loaded from them, and keep any other
+    /// ([`idle::Tracker::invalidate`]).
+    pub fn idle_invalidate(&self, changed: &[core::ops::Range<u64>]) {
+        self.session
+            .lock()
+            .idle
+            .invalidate(|a| changed.iter().any(|r| r.contains(&a)));
     }
 
     /// The confirmed idle loop the core sits at the head of, if any: its

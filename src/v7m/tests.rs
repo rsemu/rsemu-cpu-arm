@@ -3081,6 +3081,66 @@ fn an_idle_skip_stops_short_of_a_systick_wrap_and_the_interrupt_is_taken_on_time
     }
 }
 
+/// `loop: ldr r0,[r1]; push {r0,lr}; pop {r0,r2}; svc #0; b loop` — a poll
+/// that scribbles on its stack and makes a system call (to a handler that
+/// only returns, [`with_svc_handler`]) every iteration: memory and the
+/// exception state are as they were at the head each time round.
+fn calling_loop() -> [u16; 5] {
+    [0x6808, 0xb501, 0xbc05, 0xdf00, 0xe7fa]
+}
+
+/// Point SVCall's vector at a `bx lr` at 0x180.
+fn with_svc_handler(h: &Harness) {
+    h.set_word(0x180, 0x4770);
+    h.set_word(11 * 4, 0x181);
+}
+
+#[test]
+fn a_loop_that_puts_back_what_it_writes_and_calls_the_kernel_is_skipped_exactly() {
+    for budget in [999, 10_000, 1_000_003] {
+        let (a, ua) = run_idle(&calling_loop(), POLLED, budget, true, with_svc_handler);
+        let (b, ub) = run_idle(&calling_loop(), POLLED, budget, false, with_svc_handler);
+        assert_eq!(ua, ub, "budget {budget}");
+        assert_eq!(idle_state(&a), idle_state(&b), "budget {budget}");
+        // The stack below the frame, where the pushes and the exception
+        // frame went, too.
+        for at in (STACK - 64..STACK).step_by(4) {
+            assert_eq!(a.word(at), b.word(at), "budget {budget}, {at:#x}");
+        }
+        assert_eq!(a.cpu.current_exception(), b.cpu.current_exception());
+    }
+    let (a, _) = run_idle(&calling_loop(), POLLED, 1_000_003, true, with_svc_handler);
+    let kinds = a.cpu.idle_kinds();
+    assert!(kinds.ram > 0 && kinds.call > 0, "{kinds:?}");
+    assert!(a.cpu.idle_stats().1 > 900_000, "{:?}", a.cpu.idle_stats());
+}
+
+#[test]
+fn a_confirmation_is_resumed_across_budgets_and_dropped_when_its_input_moves() {
+    // A thousand short budgets: each restarts the tracker, and the loop is
+    // confirmed again at its head without being recorded.
+    let spin = |on: bool, poke: bool| {
+        let h = Harness::m4(&poll_loop());
+        h.cpu.set_idle_skip(on);
+        h.cpu.set_reg(1, POLLED);
+        h.cpu.set_pc(ENTRY);
+        for k in 0..1000u32 {
+            h.cpu.run(997);
+            if poke && k % 100 == 99 {
+                // What the loop reads moves between budgets.
+                h.set_word(POLLED, k);
+            }
+        }
+        h
+    };
+    for poke in [false, true] {
+        let (a, b) = (spin(true, poke), spin(false, poke));
+        assert_eq!(idle_state(&a), idle_state(&b), "poke {poke}");
+        let kinds = a.cpu.idle_kinds();
+        assert!(kinds.resumed > 900, "poke {poke}: {kinds:?}");
+    }
+}
+
 #[test]
 fn a_loop_that_makes_progress_is_never_skipped() {
     let (a, _) = run_idle(&counting_loop(), POLLED, 100_000, true, |_| {});
