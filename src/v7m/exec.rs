@@ -42,6 +42,7 @@
 //! timing tables. No emulator source of any licence was consulted
 //! (`ROADMAP.md` §1).
 
+use crate::core::idle;
 use crate::core::sched::TickCursor;
 use crate::core::space::{AccessPurpose, AddressSpace, MemAttrs, RequesterId};
 use crate::core::spin::Watch;
@@ -360,6 +361,78 @@ impl State {
     }
 }
 
+/// The register state an idle loop must leave as it found it
+/// ([`core::idle`](crate::core::idle)): everything an instruction can read,
+/// less the cycle counter and the System Control Space (which a loop can only
+/// change through the PPB, and which disqualifies it).
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct IdleSnap {
+    r: [u32; 16],
+    sp_other: u32,
+    sp_is_psp: bool,
+    xpsr: u32,
+    primask: bool,
+    faultmask: bool,
+    basepri: u8,
+    control: u32,
+    event: bool,
+    exclusive: Option<u32>,
+    #[cfg(feature = "cpu-arm-v7m-fp")]
+    fp: fp::Fpu,
+    #[cfg(feature = "cpu-arm-v8m")]
+    limits: (u32, u32),
+}
+
+impl State {
+    /// Whether the next step would take an exception rather than run an
+    /// instruction (or keep sleeping): fold the external levels in as that
+    /// step will (`Exec::merge_external`, which it then finds already done),
+    /// and arbitrate. An idle loop with an exception about to be taken is not
+    /// idle — skipping its iterations would take the exception late.
+    pub(super) fn exception_due(&mut self, external: &[u32], nmi: bool) -> bool {
+        if nmi {
+            self.sys.set_pending(Exception::NMI, true);
+        }
+        for (i, word) in external.iter().enumerate() {
+            let mut bits = *word;
+            while bits != 0 {
+                let bit = bits.trailing_zeros();
+                bits &= bits - 1;
+                let n = i * 32 + bit as usize + 16;
+                if n < Exception::COUNT && !self.sys.is_active(Exception(n as u16)) {
+                    self.sys.set_pending(Exception(n as u16), true);
+                }
+            }
+        }
+        match self.sys.highest_pending() {
+            Some((_, prio)) if prio < self.execution_priority() => true,
+            // Asleep, any enabled pending exception wakes the core.
+            Some(_) => self.asleep,
+            None => false,
+        }
+    }
+
+    /// The [`IdleSnap`] of this state.
+    pub(super) fn idle_snap(&self) -> IdleSnap {
+        IdleSnap {
+            r: self.r,
+            sp_other: self.sp_other,
+            sp_is_psp: self.sp_is_psp,
+            xpsr: self.xpsr,
+            primask: self.primask,
+            faultmask: self.faultmask,
+            basepri: self.basepri,
+            control: self.control,
+            event: self.event,
+            exclusive: self.exclusive,
+            #[cfg(feature = "cpu-arm-v7m-fp")]
+            fp: self.fp.clone(),
+            #[cfg(feature = "cpu-arm-v8m")]
+            limits: (self.msplim, self.psplim),
+        }
+    }
+}
+
 /// One step's worth of execution, borrowing everything it needs.
 pub(super) struct Exec<'a> {
     state: &'a mut State,
@@ -370,6 +443,9 @@ pub(super) struct Exec<'a> {
     /// and not architectural state: a snapshot restore replaces the whole
     /// `State` and must not take the detector with it.
     spin: &'a mut Watch,
+    /// The idle-loop tracker (`core::idle`), borrowed beside `spin` and for
+    /// the same reason: derived, not architectural.
+    idle: &'a mut idle::Tracker<IdleSnap>,
     /// The `exc` trace channel's counters (`core::trace::Exceptions`),
     /// borrowed from the session beside `spin` and for the same reason: they
     /// are wiring, not guest state, so they must outlive a reset and a
@@ -412,6 +488,7 @@ impl<'a> Exec<'a> {
         space: &'a AddressSpace,
         cfg: &'a Config,
         spin: &'a mut Watch,
+        idle: &'a mut idle::Tracker<IdleSnap>,
         exc: &'a Exceptions,
     ) -> Exec<'a> {
         let attrs = MemAttrs::DEFAULT.with_requester(cfg.requester);
@@ -420,6 +497,7 @@ impl<'a> Exec<'a> {
             space,
             cfg,
             spin,
+            idle,
             exc,
             live: None,
             levels: &[],
@@ -590,6 +668,7 @@ impl<'a> Exec<'a> {
     /// The reset sequence: `SP` from vector zero, `PC` from vector one
     /// (DDI 0403 B1.5.5).
     fn reset_sequence(&mut self) {
+        self.idle.taint();
         self.state.reset_pending = false;
         self.state.asleep = false;
         self.state.locked_up = false;
@@ -842,6 +921,14 @@ impl<'a> Exec<'a> {
     /// hooks. A fault reports nothing: the guest did not get a value, so there
     /// is no value for a streak to be made of.
     fn read_mem(&mut self, addr: u32, bytes: u32, privileged: bool) -> Ex<u32> {
+        if self.idle.recording() {
+            // Asked before the read, which is when a side effect would happen.
+            let steady = !in_ppb(addr)
+                && self.bit_band(addr).is_none()
+                && addr.is_multiple_of(bytes)
+                && self.space.steady_read(u64::from(addr), width_of(bytes));
+            self.idle.load(u64::from(addr), steady);
+        }
         let value = self.read_data(addr, bytes, privileged)?;
         // `insn_addr`, not `r[15]`: the PC reads as the instruction's address
         // plus four while it executes, and a report naming an address four
@@ -910,6 +997,16 @@ impl<'a> Exec<'a> {
         // completes: a loop that got as far as issuing one is a loop that is
         // doing something (`core::spin`).
         self.spin.store();
+        if self.idle.recording() {
+            let idempotent =
+                !in_ppb(addr) && self.bit_band(addr).is_none() && addr.is_multiple_of(bytes) && {
+                    let width = width_of(bytes);
+                    let v = self.to_cpu_order(addr, width, value);
+                    self.space
+                        .steady_store(u64::from(addr), width, u64::from(v))
+                };
+            self.idle.store(idempotent);
+        }
         self.cycle(1);
         if in_ppb(addr) {
             // Before the vendor split: the v6-M rule covers the whole PPB,
@@ -1183,6 +1280,7 @@ impl<'a> Exec<'a> {
         }
         if target == Exception::HARD_FAULT && prio <= -1 {
             // A HardFault at a priority HardFault cannot preempt is a lockup.
+            self.idle.taint();
             self.state.locked_up = true;
             self.state.r[15] = 0xffff_fffe;
             self.branched = true;
@@ -1213,6 +1311,7 @@ impl<'a> Exec<'a> {
         // And it ends any load streak: a loop waiting on a handler that is
         // legitimately slow is not stuck (`core::spin`).
         self.spin.interrupt();
+        self.idle.taint();
         // The priority being preempted, which decides what a fault on the
         // stacking writes becomes on ARMv6-M (below).
         let preempted = self.state.execution_priority();
@@ -2280,9 +2379,11 @@ impl<'a> Exec<'a> {
             Insn::Hint { op } => {
                 match op {
                     HintOp::Wfi => {
+                        self.idle.taint();
                         self.state.asleep = true;
                     }
                     HintOp::Wfe => {
+                        self.idle.taint();
                         if self.state.event {
                             self.state.event = false;
                         } else {

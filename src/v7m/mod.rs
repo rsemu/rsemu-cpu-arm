@@ -205,6 +205,7 @@ use crate::core::device::{
     Device, DeviceClass, Initiator, PropertySpec, RealizeCtx, ResetKind, SinkPin,
 };
 use crate::core::error::{Error, Result};
+use crate::core::idle;
 use crate::core::props::{Props, ValueKind};
 use crate::core::registry::Registry;
 use crate::core::sched::{Budget, Consumed, TickCursor};
@@ -1255,6 +1256,9 @@ struct Session {
     /// machine attached would be a diagnostic that quietly stops working after
     /// the first snapshot.
     spin: spin::Watch,
+    /// The idle-loop tracker (`core::idle`): derived wiring like `spin`, so a
+    /// restore restarts it rather than carrying it.
+    idle: idle::Tracker<exec::IdleSnap>,
     /// Exceptions taken, for the `exc` trace channel
     /// ([`core::trace::Exceptions`](crate::core::trace::Exceptions)), indexed
     /// by exception number.
@@ -1383,6 +1387,7 @@ impl ArmV7m {
                     state: State::new(&cfg),
                     space: None,
                     spin: spin::Watch::new(cfg.requester),
+                    idle: idle::Tracker::new(),
                     exc: crate::core::trace::Exceptions::new(EXCEPTION_CODES),
                     reset_vtor: cfg.reset_vtor,
                     cursor: None,
@@ -1863,6 +1868,17 @@ impl ArmV7m {
     /// the caller must treat as "stop", not "retry". A sleeping core returns
     /// one cycle per call and keeps sleeping.
     pub fn step(&self) -> u64 {
+        self.step_tracked().0
+    }
+
+    /// [`step`](ArmV7m::step), and whether the core now sits where an idle
+    /// skip can start ([`ArmV7m::idle_skip`]): at the head of a confirmed
+    /// idle loop, or asleep with nothing pending.
+    pub fn step_idle(&self) -> (u64, bool) {
+        self.step_tracked()
+    }
+
+    fn step_tracked(&self) -> (u64, bool) {
         let external = self.lines.snapshot();
         let nmi = self.lines.nmi();
         let reset = self.lines.take_reset();
@@ -1871,6 +1887,7 @@ impl ArmV7m {
             state,
             space,
             spin,
+            idle,
             exc,
             reset_vtor,
             cursor,
@@ -1890,13 +1907,161 @@ impl ArmV7m {
         // step returns, so the `Arc` cannot go away, and a clone is two
         // locked operations per instruction.
         let Some(space) = space.as_deref() else {
-            return 0;
+            return (0, false);
         };
         let live = cursor.as_ref().zip(*live_offset);
-        Exec::new(state, space, &self.cfg, spin, exc)
+        let before = state.r[15];
+        let n = Exec::new(state, space, &self.cfg, spin, idle, exc)
             .with_requester(*requester)
             .with_live(live)
-            .step(&external, nmi)
+            .step(&external, nmi);
+        if !idle.enabled() {
+            return (n, false);
+        }
+        let at_head = idle.step(u64::from(before), u64::from(state.r[15]), n, || {
+            state.idle_snap()
+        });
+        let sleeping = state.asleep && !state.locked_up && state.sys.highest_pending().is_none();
+        (n, at_head || sleeping)
+    }
+
+    /// Turn idle skipping ([`core::idle`](crate::core::idle)) on or off.
+    ///
+    /// On, [`run`](ArmV7m::run) and [`run_budget`](ArmV7m::run_budget) —
+    /// so a machine's scheduler — skip the iterations of a confirmed idle
+    /// loop, and the time asleep in `WFI`/`WFE`, up to the first of: the end
+    /// of the budget, the next tick at which a lazily-advanced device has an
+    /// event of its own (the cursor's deadline), and the next SysTick wrap.
+    /// Those are the only things that can change what such a loop reads, so
+    /// the core ends exactly where spinning would have left it, with the
+    /// cycle counter, SysTick and `DWT_CYCCNT` advanced by the cycles the
+    /// iterations would have charged. Off by default.
+    pub fn set_idle_skip(&self, on: bool) {
+        self.session.lock().idle.set_enabled(on);
+    }
+
+    /// Diagnostics for idle skipping: `(skips, cycles skipped, the last load
+    /// address that kept a candidate loop from being confirmed)`.
+    #[must_use]
+    pub fn idle_stats(&self) -> (u64, u64, Option<u64>) {
+        self.session.lock().idle.stats()
+    }
+
+    /// Diagnostics: the load addresses that kept candidate idle loops from
+    /// being confirmed, and the heads of candidates that failed, with counts.
+    #[must_use]
+    pub fn idle_rejections(&self) -> (Vec<(u64, u64)>, Vec<(u64, u64)>) {
+        self.session.lock().idle.rejections()
+    }
+
+    /// Diagnostics: the last idle skip — head, period, cycles, loads.
+    #[must_use]
+    pub fn idle_last_skip(&self) -> Option<(u64, u64, u64, Vec<u64>)> {
+        self.session.lock().idle.last_skip()
+    }
+
+    /// Forget any idle-loop candidate: the owner of a core it steps itself
+    /// calls this when the world outside the core may have changed in a way
+    /// the core did not see (a device it advances between steps, memory it
+    /// writes itself).
+    pub fn idle_restart(&self) {
+        self.session.lock().idle.restart();
+    }
+
+    /// The confirmed idle loop the core sits at the head of, if any: its
+    /// cost per iteration, the cycles of each step and the addresses it
+    /// loads — for an owner that steps the core itself to decide how far it
+    /// may skip ([`ArmV7m::idle_skip`]).
+    #[must_use]
+    pub fn idle_loop(&self) -> Option<idle::IdleLoop> {
+        let session = self.session.lock();
+        let at = u64::from(session.state.r[15]);
+        session
+            .idle
+            .holds(at, &session.state.idle_snap())
+            .then(|| session.idle.confirmed())
+            .flatten()
+    }
+
+    /// Skip whole iterations of the idle loop the core sits in — or time
+    /// asleep with nothing pending, one cycle an iteration — within
+    /// `max_cycles`, and short of the next SysTick wrap and the scheduler
+    /// cursor's deadline while a scheduled run is under way. Returns the
+    /// cycles skipped, a whole number of iterations; zero when the core is
+    /// not idle (it stepped, or something poked its registers, since the
+    /// loop was confirmed).
+    ///
+    /// The caller vouches that nothing outside the core changes what the
+    /// loop reads within `max_cycles`: within one scheduler budget that is
+    /// the scheduler's guarantee, which is why [`run_budget`](ArmV7m::run_budget)
+    /// may call it; a core stepped by hand must have its owner bound it.
+    pub fn idle_skip(&self, max_cycles: u64) -> u64 {
+        let external = self.lines.snapshot();
+        let nmi = self.lines.nmi();
+        let mut session = self.session.lock();
+        Self::idle_skip_locked(&mut session, &external, nmi, max_cycles)
+    }
+
+    fn idle_skip_locked(
+        session: &mut Session,
+        external: &[u32],
+        nmi: bool,
+        max_cycles: u64,
+    ) -> u64 {
+        if !session.idle.enabled() || session.state.locked_up || session.state.reset_pending {
+            return 0;
+        }
+        // An interrupt the next step would take — a line that rose, a
+        // SysTick that just wrapped — ends the loop now, not k iterations on.
+        if session.state.exception_due(external, nmi) {
+            return 0;
+        }
+        let state = &session.state;
+        let period = if state.asleep {
+            1
+        } else {
+            match session.idle.period() {
+                Some(p)
+                    if session
+                        .idle
+                        .holds(u64::from(state.r[15]), &state.idle_snap()) =>
+                {
+                    p
+                }
+                _ => return 0,
+            }
+        };
+        let mut room = max_cycles;
+        // SysTick counts the cycles skipped; stop short of its wrap, which
+        // pends its exception (and sets COUNTFLAG).
+        let sys = &state.sys;
+        if sys.syst_csr & 1 != 0 && sys.syst_rvr & 0x00ff_ffff != 0 {
+            room = room.min(u64::from(sys.syst_cvr & 0x00ff_ffff).saturating_sub(1));
+        }
+        // A lazily-advanced device's own next event is caught up when the
+        // core's published position crosses it: stop short.
+        if let (Some(cursor), Some(offset)) = (&session.cursor, session.live_offset) {
+            let at = offset.wrapping_add(state.cycles);
+            let deadline = cursor.next_device_event(at);
+            if deadline != u64::MAX {
+                room = room.min(deadline.saturating_sub(at).saturating_sub(1));
+            }
+        }
+        // The last iteration before the bound is always run, not skipped: a
+        // device that records when it was last looked at (a USART noting
+        // when it last found its host port empty) then ends the budget with
+        // the record spinning would have left it.
+        let n = (room / period).saturating_sub(1) * period;
+        if n == 0 {
+            return 0;
+        }
+        session.idle.note_skip(n);
+        let state = &mut session.state;
+        state.cycles = state.cycles.wrapping_add(n);
+        state.sys.tick_cyccnt(n);
+        let wrapped = state.sys.tick_systick(n);
+        debug_assert!(!wrapped, "an idle skip ran SysTick through its wrap");
+        n
     }
 
     /// Execute until at least `budget` cycles have been charged.
@@ -1906,14 +2071,21 @@ impl ArmV7m {
     /// otherwise is how a scheduler ends up with a CPU in an impossible
     /// state.
     pub fn run(&self, budget: u64) -> u64 {
-        self.session.lock().spin.refresh();
+        {
+            let mut session = self.session.lock();
+            session.spin.refresh();
+            session.idle.restart();
+        }
         let mut used = 0;
         while used < budget {
-            let n = self.step();
+            let (n, idle) = self.step_tracked();
             if n == 0 {
                 break;
             }
             used += n;
+            if idle && used < budget {
+                used += self.idle_skip(budget - used);
+            }
         }
         used
     }
@@ -1936,6 +2108,9 @@ impl ArmV7m {
             // arming takes effect at — the per-load path holds a copy and
             // touches no atomic (`core::spin`).
             session.spin.refresh();
+            // A new round: whatever was confirmed before it may have been
+            // ended by the events between.
+            session.idle.restart();
             let owed = session.state.debt;
             // Where this core stands in its own domain is where the forest
             // says the call began, plus the cycles it has already run that
@@ -1956,11 +2131,14 @@ impl ArmV7m {
         let allowance = ticks - owed;
         let mut used = 0u64;
         while used < allowance {
-            let n = self.step();
+            let (n, idle) = self.step_tracked();
             if n == 0 {
                 break;
             }
             used += n;
+            if idle && used < allowance {
+                used += self.idle_skip(allowance - used);
+            }
         }
         let mut session = self.session.lock();
         session.live_offset = None;
@@ -2229,6 +2407,7 @@ impl Device for ArmV7m {
     fn reset(&self, kind: ResetKind) {
         {
             let mut session = self.session.lock();
+            session.idle.restart();
             if kind == ResetKind::Cold {
                 session.state = State::new(&self.cfg);
             } else {
@@ -2341,7 +2520,9 @@ impl Device for ArmV7m {
             *word = r.read_u32()?;
         }
         let nmi = r.read_bool()?;
-        self.session.lock().state = state;
+        let mut session = self.session.lock();
+        session.state = state;
+        session.idle.restart();
         self.lines.restore(&lines);
         self.lines.set_nmi(nmi);
         Ok(())

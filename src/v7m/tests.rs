@@ -3010,3 +3010,109 @@ fn a_disarmed_core_watches_nothing_and_an_armed_one_can_be_disarmed() {
     spin_for(&h, POLLED, 100_000);
     assert_eq!(h.spin_events().len(), 1);
 }
+
+// ---------------------------------------------------------------------------
+// Idle skipping (`core::idle`)
+// ---------------------------------------------------------------------------
+
+/// Everything a skip must leave as spinning would: the registers, the cycle
+/// counter, SysTick and `DWT_CYCCNT`, and the word the loop reads.
+fn idle_state(h: &Harness) -> (Regs, u64, u32, u32, u32) {
+    (
+        h.cpu.regs(),
+        h.cpu.cycles(),
+        h.word(0xe000_e018),
+        h.word(0xe000_e010),
+        h.word(POLLED),
+    )
+}
+
+/// Run `code` from [`ENTRY`] with `r1` at `addr` for `budget` cycles, with
+/// idle skipping on or off, after `setup`.
+fn run_idle(
+    code: &[u16],
+    addr: u32,
+    budget: u64,
+    on: bool,
+    setup: impl Fn(&Harness),
+) -> (Harness, u64) {
+    let h = Harness::m4(code);
+    h.cpu.set_idle_skip(on);
+    setup(&h);
+    h.cpu.set_reg(1, addr);
+    h.cpu.set_pc(ENTRY);
+    let used = h.cpu.run(budget);
+    (h, used)
+}
+
+#[test]
+fn an_idle_skip_leaves_the_core_where_spinning_would() {
+    // A poll on a RAM word nobody writes: confirmed and skipped.
+    let (a, ua) = run_idle(&poll_loop(), POLLED, 1_000_003, true, |_| {});
+    let (b, ub) = run_idle(&poll_loop(), POLLED, 1_000_003, false, |_| {});
+    assert_eq!(ua, ub);
+    assert_eq!(idle_state(&a), idle_state(&b));
+    let (skips, skipped, _) = a.cpu.idle_stats();
+    assert!(
+        skips >= 1 && skipped > 900_000,
+        "{skips} skips, {skipped} cycles"
+    );
+    assert_eq!(b.cpu.idle_stats().1, 0);
+}
+
+#[test]
+fn an_idle_skip_stops_short_of_a_systick_wrap_and_the_interrupt_is_taken_on_time() {
+    // SysTick every 1000 cycles with its interrupt on: the handler (the
+    // harness's `B .` at 0x100) is entered at the same cycle either way.
+    let setup = |h: &Harness| {
+        h.set_word(0xe000_e014, 999); // SYST_RVR
+        h.set_word(0xe000_e018, 0); // SYST_CVR
+        h.set_word(0xe000_e010, 0b111); // ENABLE | TICKINT | CLKSOURCE
+    };
+    for budget in [500, 999, 1_000, 1_001, 2_500, 10_000] {
+        let (a, _) = run_idle(&poll_loop(), POLLED, budget, true, setup);
+        let (b, _) = run_idle(&poll_loop(), POLLED, budget, false, setup);
+        assert_eq!(idle_state(&a), idle_state(&b), "budget {budget}");
+        assert_eq!(
+            a.cpu.current_exception(),
+            b.cpu.current_exception(),
+            "budget {budget}"
+        );
+    }
+}
+
+#[test]
+fn a_loop_that_makes_progress_is_never_skipped() {
+    let (a, _) = run_idle(&counting_loop(), POLLED, 100_000, true, |_| {});
+    let (b, _) = run_idle(&counting_loop(), POLLED, 100_000, false, |_| {});
+    assert_eq!(idle_state(&a), idle_state(&b));
+    assert_eq!(
+        a.cpu.idle_stats().0,
+        0,
+        "a store that changes memory is work"
+    );
+}
+
+#[test]
+fn a_poll_on_an_unvouched_register_is_never_skipped() {
+    // The counting register says nothing about steadiness (the default), so
+    // a loop reading it is interpreted iteration by iteration.
+    let a = Harness::with_counter(Config::CORTEX_M4, &poll_loop());
+    a.cpu.set_idle_skip(true);
+    a.cpu.set_reg(1, COUNTER);
+    a.cpu.set_pc(ENTRY);
+    a.cpu.run(10_000);
+    assert_eq!(a.cpu.idle_stats().0, 0);
+    let reads = a.counter.as_ref().unwrap().reads.load(Ordering::Relaxed);
+    assert!(reads > 1_000, "every iteration read the register: {reads}");
+}
+
+#[test]
+fn a_skipped_loop_sees_a_word_changed_from_outside_on_the_next_run() {
+    // Between runs (the scheduler's rounds) the world may change: the next
+    // run re-proves the loop instead of trusting the last one.
+    let (a, _) = run_idle(&poll_loop(), POLLED, 50_000, true, |_| {});
+    a.set_word(POLLED, 0x5a);
+    a.cpu.run(10);
+    assert_eq!(a.cpu.reg(0), 0x5a);
+}
