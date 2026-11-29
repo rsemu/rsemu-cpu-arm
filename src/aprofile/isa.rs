@@ -149,8 +149,8 @@ impl Cond {
     /// A shift and a mask, not a sixteen-way branch: this is asked of every
     /// instruction executed, with a condition that changes from one
     /// instruction to the next, which is the worst case for a host's indirect
-    /// branch predictor. [`Cond::TRUTH`] is the table A3.2 prints, computed
-    /// from [`Cond::holds`] at compile time.
+    /// branch predictor. `Cond::TRUTH` is the table A3.2 prints, computed
+    /// from `Cond::holds` at compile time.
     #[inline]
     #[must_use]
     pub const fn passes(self, psr: u32) -> bool {
