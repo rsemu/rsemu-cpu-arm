@@ -1776,6 +1776,9 @@ impl ArmV7m {
     /// load happens on: without it, a quantum's every access sees the device
     /// as it was when the quantum began.
     pub fn attach_cursor(&self, cursor: &TickCursor) {
+        // This core ends a budget at an event a device takes on while it
+        // runs (`run_stretch`), so the scheduler builds it the means to ask.
+        cursor.stop_at_new_events();
         self.session.lock().cursor = Some(cursor.clone());
     }
 
@@ -2075,7 +2078,7 @@ impl ArmV7m {
     /// loop behind both doors, so they cannot come to disagree.
     fn step_tracked(&self) -> (u64, bool) {
         let mut used = 0;
-        let paused = self.run_stretch(&mut self.session.lock(), 1, &mut used);
+        let paused = self.run_stretch(&mut self.session.lock(), &mut 1, &mut used);
         if paused.flush {
             self.outs.flush();
         }
@@ -2083,7 +2086,9 @@ impl ArmV7m {
     }
 
     /// Step until `allowance` cycles have been charged, or the core has no
-    /// address space to run in; returns the cycles charged.
+    /// address space to run in; returns the cycles charged and the allowance
+    /// it ended with, which is lower than the one it was given when the
+    /// scheduler moved the end of the budget in ([`ArmV7m::run_stretch`]).
     ///
     /// What [`step_idle`](ArmV7m::step_idle) and
     /// [`idle_skip`](ArmV7m::idle_skip) called in a loop do, with one
@@ -2102,11 +2107,11 @@ impl ArmV7m {
     /// call back into this core (the reset controller `sysresetreq` reaches
     /// does exactly that), which is the re-entrancy contract and the reason
     /// the lock cannot simply be held across the flush.
-    fn run_steps(&self, allowance: u64) -> u64 {
+    fn run_steps(&self, mut allowance: u64) -> (u64, u64) {
         let mut used = 0u64;
         let mut session = self.session.lock();
         while used < allowance {
-            let paused = self.run_stretch(&mut session, allowance, &mut used);
+            let paused = self.run_stretch(&mut session, &mut allowance, &mut used);
             if paused.flush {
                 drop(session);
                 self.outs.flush();
@@ -2121,7 +2126,7 @@ impl ArmV7m {
                 used += Self::idle_skip_locked(&mut session, &external, nmi, allowance - used);
             }
         }
-        used
+        (used, allowance)
     }
 
     /// Step under the session lock, adding to `used`, until it reaches
@@ -2131,7 +2136,23 @@ impl ArmV7m {
     /// One [`Exec`] for the whole stretch. Building one borrows a dozen
     /// things out of the session and moves them into place, which is not
     /// much, but it was being done for every instruction.
-    fn run_stretch(&self, session: &mut Session, allowance: u64, used: &mut u64) -> Paused {
+    ///
+    /// # The allowance can move in
+    ///
+    /// A step that reached a lazily advanced device may have given it an
+    /// event inside this budget — the write that enables a timer — and the
+    /// scheduler delivers a device its own events at the end of a round, so
+    /// the round has to end there. `Exec::settle` asks after every such
+    /// access; when the answer is a position short of the budget's end,
+    /// `allowance` is lowered to it here, between steps, and everything
+    /// downstream is what already happens at a budget's end: the loop stops
+    /// at the first instruction boundary at or past it, an idle skip is
+    /// bounded by what is left, a held core counts its cycles up to it, and
+    /// [`run_budget`](ArmV7m::run_budget) reports the lowered allowance as
+    /// consumed and carries the overrun as debt. The test that stops the
+    /// core is the budget test, at an instruction boundary, which is what
+    /// would make any other engine of this core stop on the same instruction.
+    fn run_stretch(&self, session: &mut Session, allowance: &mut u64, used: &mut u64) -> Paused {
         if session.space.is_none() {
             // Nowhere to run, so the step is refused — but not before it
             // has taken the reset latch, the way every step that is not
@@ -2176,7 +2197,7 @@ impl ArmV7m {
         let mut levels = [0u32; IRQ_WORDS];
         let mut asserted = false;
         let mut nmi = false;
-        while *used < allowance {
+        while *used < *allowance {
             let version = self.lines.version();
             let mut reset = false;
             if seen != Some(version) {
@@ -2203,6 +2224,12 @@ impl ArmV7m {
             let external = asserted.then_some(&levels);
             let (n, idle, flush) = self.step_exec(&mut exec, reset_vtor, external, nmi, reset);
             *used += n;
+            if let (Some(at), Some((_, offset))) = (exec.take_stop(), live) {
+                // Where the core stands now, in the terms the stop is in:
+                // what is left to it is what is left of the budget.
+                let here = offset.wrapping_add(exec.state_mut().cycles);
+                *allowance = (*allowance).min(*used + at.saturating_sub(here));
+            }
             let stop = n == 0;
             if stop || flush || idle {
                 return Paused { stop, flush, idle };
@@ -2431,7 +2458,7 @@ impl ArmV7m {
             session.spin.refresh();
             session.idle.restart();
         }
-        self.run_steps(budget)
+        self.run_steps(budget).0
     }
 
     /// Run a scheduler budget, reporting exactly what was consumed — never
@@ -2472,13 +2499,16 @@ impl ArmV7m {
             session.live_offset = None;
             return ticks;
         }
-        let allowance = ticks - owed;
-        let used = self.run_steps(allowance);
+        // `allowance` comes back lower than `ticks - owed` when a device the
+        // core reached took on an event inside the budget: the core stopped
+        // there, and reports that much — never the whole budget — so the
+        // scheduler can end the round on the event (`run_stretch`).
+        let (used, allowance) = self.run_steps(ticks - owed);
         let mut session = self.session.lock();
         session.live_offset = None;
         if used >= allowance {
             session.state.debt = used - allowance;
-            ticks
+            owed + allowance
         } else {
             // The core stopped early — no address space, nothing more to run.
             // Nothing is owed, and the scheduler is told the truth.

@@ -640,6 +640,11 @@ pub(super) struct Exec<'a> {
     /// The scheduler's cursor and the offset that turns [`State::cycles`]
     /// into this core's live position, while a scheduled `run` is under way.
     live: Option<(&'a TickCursor, u64)>,
+    /// Where the scheduler has said this stretch must end, as a position in
+    /// this core's own domain — the count [`Exec::publish_position`]
+    /// publishes — or `u64::MAX` for nowhere short of the budget. Set by
+    /// [`Exec::settle`] and taken by the stretch loop between steps.
+    stop: u64,
     /// The external interrupt levels sampled for this step, one bit per
     /// input. Kept so an exception return can re-pend a level-sensitive
     /// input that is still asserted (see [`Exec::merge_external`]). A copy,
@@ -701,6 +706,7 @@ impl<'a> Exec<'a> {
             svc_entry: false,
             exc,
             live: None,
+            stop: u64::MAX,
             levels: [0; Exception::COUNT / 32],
             leveled: false,
             attrs,
@@ -779,6 +785,44 @@ impl<'a> Exec<'a> {
         if let Some((cursor, offset)) = self.live {
             cursor.set(offset.wrapping_add(self.state.cycles));
         }
+    }
+
+    /// Ask the scheduler whether the access just made moved where this
+    /// stretch has to end, immediately after a data access comes back from
+    /// the address space.
+    ///
+    /// A write that starts a timer gives that timer an event the round was
+    /// not bounded by, and a lazily advanced device is delivered its own
+    /// events at a round's end; left alone, a timer enabled in the middle of
+    /// a round is first looked at when the round ends and the periods that
+    /// elapsed arrive as one update (`TickCursor::settle`). So every access
+    /// that may have reached a device asks, and the answer — a position of
+    /// this core's — is where the stretch loop lowers its allowance to.
+    ///
+    /// Asked after the access rather than with the position published before
+    /// it: the write is what creates the event. One relaxed load when the
+    /// access was served by plain memory, which is nearly all of them; the
+    /// scheduler is told which devices were reached and looks at only those.
+    /// It takes two leaf locks one after the other and none of the
+    /// scheduler's own, so it nests under the session lock a stretch holds
+    /// and the bus lock a bit-band write holds (`core::sync`).
+    #[inline]
+    fn settle(&mut self) {
+        if let Some((cursor, offset)) = self.live
+            && let Some(stop) = cursor.settle(offset.wrapping_add(self.state.cycles))
+        {
+            self.stop = self.stop.min(stop);
+        }
+    }
+
+    /// The position [`Exec::settle`] was told to stop at since this was last
+    /// asked, if it was told one. One compare per step when it was not.
+    #[inline]
+    pub(super) fn take_stop(&mut self) -> Option<u64> {
+        if self.stop == u64::MAX {
+            return None;
+        }
+        Some(core::mem::replace(&mut self.stop, u64::MAX))
     }
 
     /// Run one reset sequence, one exception entry, or one instruction.
@@ -1266,7 +1310,9 @@ impl<'a> Exec<'a> {
         self.publish_position();
         if addr.is_multiple_of(bytes) {
             let width = width_of(bytes);
-            return match self.caches.reads.read(self.space, addr, width, attrs) {
+            let read = self.caches.reads.read(self.space, addr, width, attrs);
+            self.settle();
+            return match read {
                 Ok(v) => Ok(self.to_cpu_order(addr, width, v as u32)),
                 Err(_) => Err(self.bus_fault(addr, Access::Read)),
             };
@@ -1276,7 +1322,9 @@ impl<'a> Exec<'a> {
         let mut value = 0u32;
         for k in 0..bytes {
             let at = addr.wrapping_add(k);
-            let byte = match self.caches.reads.read(self.space, at, Width::U8, attrs) {
+            let read = self.caches.reads.read(self.space, at, Width::U8, attrs);
+            self.settle();
+            let byte = match read {
                 Ok(v) => v as u32,
                 Err(_) => return Err(self.bus_fault(addr, Access::Read)),
             };
@@ -1338,10 +1386,11 @@ impl<'a> Exec<'a> {
         if addr.is_multiple_of(bytes) {
             let width = width_of(bytes);
             let value = self.to_cpu_order(addr, width, value);
-            return match self
+            let wrote = self
                 .space
-                .write(u64::from(addr), width, u64::from(value), attrs)
-            {
+                .write(u64::from(addr), width, u64::from(value), attrs);
+            self.settle();
+            return match wrote {
                 Ok(()) => Ok(()),
                 Err(_) => Err(self.bus_fault(addr, Access::Write)),
             };
@@ -1354,11 +1403,9 @@ impl<'a> Exec<'a> {
                 bytes - 1 - k
             };
             let byte = u64::from((value >> (8 * lane)) & 0xff);
-            if self
-                .space
-                .write(u64::from(at), Width::U8, byte, attrs)
-                .is_err()
-            {
+            let wrote = self.space.write(u64::from(at), Width::U8, byte, attrs);
+            self.settle();
+            if wrote.is_err() {
                 return Err(self.bus_fault(addr, Access::Write));
             }
         }
@@ -1412,7 +1459,9 @@ impl<'a> Exec<'a> {
     fn bit_band_word(&mut self, alias: u32, word: u32, privileged: bool) -> Ex<u32> {
         let attrs = self.attrs.with_privileged(privileged);
         self.publish_position();
-        match self.caches.reads.read(self.space, word, Width::U32, attrs) {
+        let read = self.caches.reads.read(self.space, word, Width::U32, attrs);
+        self.settle();
+        match read {
             Ok(v) => Ok(self.to_cpu_order(word, Width::U32, v as u32)),
             Err(_) => Err(self.bus_fault(alias, Access::Read)),
         }
@@ -1468,10 +1517,11 @@ impl<'a> Exec<'a> {
         };
         let attrs = self.attrs.with_privileged(privileged);
         let new = self.to_cpu_order(word, Width::U32, new);
-        match self
+        let wrote = self
             .space
-            .write(u64::from(word), Width::U32, u64::from(new), attrs)
-        {
+            .write(u64::from(word), Width::U32, u64::from(new), attrs);
+        self.settle();
+        match wrote {
             Ok(()) => Ok(()),
             Err(_) => Err(self.bus_fault(alias, Access::Write)),
         }
