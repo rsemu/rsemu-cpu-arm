@@ -796,7 +796,58 @@ impl<'a> Exec<'a> {
     // -----------------------------------------------------------------
 
     /// Translate one virtual address, consulting and filling the TLB.
+    ///
+    /// Inline, and only as far as a TLB hit: the hit is a mask, three compares
+    /// and an OR, it is the answer for all but one access in several hundred,
+    /// and behind a call it cost a frame's worth of saved registers each time
+    /// to make room for a walk it was not going to do. Everything else — bare
+    /// mode's shadow fill, the walk, the insert — is [`Exec::translate_miss`].
+    #[inline]
     pub(super) fn translate(&mut self, va: u64, kind: Access) -> Result<u64, mmu::Fault> {
+        if self.st.sys.mmu_enabled() {
+            let (el, generation, asid) = self.tlb_tag();
+            if let Some(base) = self
+                .tlb
+                .lookup(kind, va >> mmu::PAGE_BITS, asid, el, generation)
+            {
+                return Ok(base | (va & mmu::PAGE_MASK));
+            }
+        } else if matches!(kind, Access::Fetch)
+            || !cfg!(all(feature = "cpu-arm-a64-lift", feature = "jit"))
+        {
+            // Bare mode is the identity. A load or a store may also owe the
+            // compiled path's shadow a fill, which is `translate_miss`'s; a
+            // fetch never does, and a build with no translating engine has no
+            // shadow to fill.
+            return Ok(va);
+        }
+        self.translate_miss(va, kind)
+    }
+
+    /// What a TLB entry made now is tagged with, besides its page: the
+    /// exception level whose permissions were checked, the translation
+    /// generation, and the ASID.
+    #[inline]
+    fn tlb_tag(&self) -> (El, u64, u64) {
+        // `LDTR`/`STTR` are translated with EL0's permissions whatever level
+        // is executing them (DDI 0487 C6.2: the unprivileged load/store
+        // family, absent `PSTATE.UAO`, which this core does not implement and
+        // reports absent in `ID_AA64MMFR2_EL1`). At EL0 this changes nothing,
+        // which is also what the architecture says.
+        let el = if self.unpriv { El::El0 } else { self.st.sys.el };
+        // The ASID a lookup is tagged with. A global mapping is cached under
+        // ASID 0 as well, which is why a `TLBI` bumps the generation rather
+        // than trying to evict selectively.
+        (el, self.st.sys.translation_gen, self.current_asid())
+    }
+
+    /// [`Exec::translate`] for an address the TLB did not answer: the
+    /// identity with the MMU off, a walk with it on.
+    ///
+    /// The lookup that missed has been made and counted by the caller, so
+    /// this goes straight to the walk.
+    #[inline(never)]
+    fn translate_miss(&mut self, va: u64, kind: Access) -> Result<u64, mmu::Fault> {
         if !self.st.sys.mmu_enabled() {
             // Bare mode reaches this on every access rather than on a miss, so
             // the shadow's flat-view probe is asked for only where there is
@@ -811,20 +862,7 @@ impl<'a> Exec<'a> {
             return Ok(va);
         }
         let vpn = va >> mmu::PAGE_BITS;
-        // `LDTR`/`STTR` are translated with EL0's permissions whatever level
-        // is executing them (DDI 0487 C6.2: the unprivileged load/store
-        // family, absent `PSTATE.UAO`, which this core does not implement and
-        // reports absent in `ID_AA64MMFR2_EL1`). At EL0 this changes nothing,
-        // which is also what the architecture says.
-        let el = if self.unpriv { El::El0 } else { self.st.sys.el };
-        let generation = self.st.sys.translation_gen;
-        // The ASID a lookup is tagged with. A global mapping is cached under
-        // ASID 0 as well, which is why a `TLBI` bumps the generation rather
-        // than trying to evict selectively.
-        let asid = self.current_asid();
-        if let Some(base) = self.tlb.lookup(kind, vpn, asid, el, generation) {
-            return Ok(base | (va & mmu::PAGE_MASK));
-        }
+        let (el, generation, asid) = self.tlb_tag();
         let mut walker = Walker {
             space: self.space,
             reads: Some(&mut *self.tlb),
