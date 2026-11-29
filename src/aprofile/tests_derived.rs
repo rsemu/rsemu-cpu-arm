@@ -1460,3 +1460,79 @@ fn a_peers_tlb_invalidation_inside_a_budget_is_seen_by_the_next_instruction() {
     // And a budget charges and counts exactly what stepping through it does.
     assert_eq!(run(true, true), run(true, false));
 }
+
+// ---------------------------------------------------------------------------
+// The abort snapshot
+// ---------------------------------------------------------------------------
+
+#[test]
+fn an_instruction_that_aborts_part_way_leaves_every_register_as_it_found_it() {
+    // The register file is copied in front of an instruction only if it is
+    // one that can abort, so each instruction set gets the instruction that
+    // needs the copy most: a load-multiple with writeback whose first word
+    // is the last in RAM. It loads one register, would have written the
+    // base, and aborts on the second word — and every register must come
+    // back, with the data-processing instructions round it (which take no
+    // copy) having run normally.
+    const LAST: u32 = RAM_SIZE as u32 - 4;
+    let arm_program = arm(&[
+        0xe281_1001, //    add   r1, r1, #1
+        0xe8b8_000f, //    ldmia r8!, {r0-r3}
+        SPIN,
+    ]);
+    let thumb_program = thumb(&[
+        0x3101, //    adds  r1, #1
+        0xcf0f, //    ldmia r7!, {r0-r3}
+        0xe7fe, //    b     .
+    ]);
+    let thumb2_program = thumb(&[
+        0xf101, 0x0101, //    add.w   r1, r1, #1
+        0xe8b8, 0x000f, //    ldmia.w r8!, {r0-r3}
+        0xe7fe, //            b       .
+    ]);
+    for (name, cfg, program, veneer) in [
+        ("arm", Config::ARM926EJS_MMU, &arm_program, 0),
+        ("arm on an a9", Config::CORTEX_A9, &arm_program, 0),
+        ("thumb", Config::ARM926EJS_MMU, &thumb_program, 2),
+        ("thumb-2", Config::CORTEX_A9, &thumb2_program, 2),
+    ] {
+        for plain in [false, true] {
+            let m = Machine::new(cfg, &image(program), plain);
+            // Reset, the vector's branch, and the veneer into Thumb.
+            for _ in 0..2 + veneer {
+                m.cpu.step();
+            }
+            let mut regs = m.cpu.regs();
+            for (n, r) in regs.r.iter_mut().enumerate().take(13) {
+                *r = 0x1000 + n as u32;
+            }
+            regs.r[7] = LAST;
+            regs.r[8] = LAST;
+            m.cpu.set_regs(regs);
+            let at = regs.r[15];
+
+            m.cpu.step();
+            let after_add = m.cpu.regs();
+            assert_eq!(after_add.r[1], 0x1002, "{name}, plain = {plain}");
+
+            m.cpu.step();
+            let after = m.cpu.regs();
+            assert_eq!(m.cpu.mode(), Mode::ABORT, "{name}, plain = {plain}");
+            assert_eq!(
+                after.r[..13],
+                after_add.r[..13],
+                "{name}, plain = {plain}: r0-r12 are as the instruction found them"
+            );
+            assert_eq!(after.r[15], Exception::DataAbort.vector());
+            // `R14_abt` is the aborting instruction plus eight, wherever the
+            // partly executed instruction had left `R15`.
+            let aborting = at + if veneer == 0 { 4 } else { program_len(name) };
+            assert_eq!(after.r[14], aborting + 8, "{name}, plain = {plain}");
+        }
+    }
+}
+
+/// How long the first instruction of each Thumb program above is.
+fn program_len(name: &str) -> u32 {
+    if name == "thumb-2" { 4 } else { 2 }
+}

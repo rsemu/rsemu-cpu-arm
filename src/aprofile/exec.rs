@@ -1634,25 +1634,67 @@ impl<'a> Exec<'a> {
             .derived
             .arm
             .get(word, || super::isa::decode_for(arch, word));
-        let saved = self.state.regs.r;
-        let outcome = if decoded.passes(self.state.regs.cpsr) {
-            self.execute_arm(decoded)
-        } else {
-            Ok(())
-        };
-        if let Err(abort) = outcome {
-            // The base restored abort model (ARM926EJ-S TRM 3.5): a data abort
-            // leaves the base register as it was. We restore the whole general
-            // file, which subsumes it — the registers an aborted instruction
-            // had already written are architecturally UNPREDICTABLE anyway,
-            // and "unchanged" is the reproducible answer.
-            self.state.regs.r = saved;
-            self.state.regs.r[15] = pc;
-            self.take_abort(abort);
+        if decoded.passes(self.state.regs.cpsr) && !self.execute_or_abort(decoded, pc) {
             return;
         }
         if !self.branched {
             self.state.regs.r[15] = pc.wrapping_add(4);
+        }
+    }
+
+    /// Execute an A32 or T32 instruction whose condition passed, taking the
+    /// Data Abort if it raised one. `false` is "it aborted": the registers
+    /// are back as they were with `R15` at `pc`, and the exception is taken.
+    ///
+    /// # The base restored abort model
+    ///
+    /// A data abort leaves the base register as it was (ARM926EJ-S TRM 3.5).
+    /// We restore the whole general file, which subsumes it — the registers
+    /// an aborted instruction had already written are architecturally
+    /// UNPREDICTABLE anyway, and "unchanged" is the reproducible answer.
+    ///
+    /// That takes a copy of the sixteen registers in front of the
+    /// instruction, and the two commonest kinds of instruction cannot use
+    /// it: a data-processing operation and a branch touch no memory, so
+    /// neither can abort — [`data_proc`](Exec::data_proc) and
+    /// [`branch`](Exec::branch) return nothing to say otherwise. They are
+    /// dispatched from here, before the copy; everything else is copied for
+    /// and goes through [`execute_arm`](Exec::execute_arm) as it always did.
+    /// Neither kind is ever an encoding the VFP executor claims first there
+    /// (those have bits 27..25 of `110` or 27..24 of `1110`, which decode to
+    /// the coprocessor instructions), so going round that test is not a
+    /// second answer to it.
+    ///
+    /// `inline(always)` for [`fetch`](Exec::fetch)'s reason: two callers.
+    #[inline(always)]
+    fn execute_or_abort(&mut self, decoded: Decoded, pc: u32) -> bool {
+        match decoded.insn {
+            Insn::DataProc {
+                op,
+                s,
+                rd,
+                rn,
+                operand,
+            } => {
+                self.data_proc(op, s, rd, rn, operand);
+                true
+            }
+            Insn::Branch { link, offset } => {
+                self.branch(link, offset);
+                true
+            }
+            _ => {
+                let saved = self.state.regs.r;
+                match self.execute_arm(decoded) {
+                    Ok(()) => true,
+                    Err(abort) => {
+                        self.state.regs.r = saved;
+                        self.state.regs.r[15] = pc;
+                        self.take_abort(abort);
+                        false
+                    }
+                }
+            }
         }
     }
 
@@ -2806,8 +2848,7 @@ impl<'a> Exec<'a> {
         // Empty on a part without Thumb-2, so everything below is the ARMv5T
         // path there.
         let it = self.itstate();
-        let saved = self.state.regs.r;
-        let (outcome, len) = if arch.ext.thumb2 && super::thumb2::is_32bit(half) {
+        let len = if arch.ext.thumb2 && super::thumb2::is_32bit(half) {
             // The second halfword is fetched as part of the same
             // instruction: a fault on it is a Prefetch Abort on this one,
             // with the faulting address in `IFAR` (DDI 0406C B3.12.3).
@@ -2829,12 +2870,10 @@ impl<'a> Exec<'a> {
             } else {
                 decoded.passes(self.state.regs.cpsr)
             };
-            let outcome = if passes {
-                self.execute_arm(decoded)
-            } else {
-                Ok(())
-            };
-            (outcome, 4)
+            if passes && !self.execute_or_abort(decoded, pc) {
+                return;
+            }
+            4
         } else {
             // Not memoized: a 16-bit Thumb decode is one small match, and
             // looking the halfword up cost more than doing it again
@@ -2844,19 +2883,19 @@ impl<'a> Exec<'a> {
             let passes = !it.in_block()
                 || matches!(insn, Thumb::Bkpt { .. })
                 || self.it_condition_passes(it.cond());
-            let outcome = if passes {
-                self.execute_thumb(insn, it.in_block())
-            } else {
-                Ok(())
-            };
-            (outcome, 2)
+            if passes {
+                // The copy `execute_or_abort` explains, for every 16-bit
+                // instruction: they share one executor.
+                let saved = self.state.regs.r;
+                if let Err(abort) = self.execute_thumb(insn, it.in_block()) {
+                    self.state.regs.r = saved;
+                    self.state.regs.r[15] = pc;
+                    self.take_abort(abort);
+                    return;
+                }
+            }
+            2
         };
-        if let Err(abort) = outcome {
-            self.state.regs.r = saved;
-            self.state.regs.r[15] = pc;
-            self.take_abort(abort);
-            return;
-        }
         // `ITAdvance()` after every instruction of a block, executed or
         // skipped, unless this one settled the state itself.
         if it.in_block() && !self.it_done {
