@@ -5948,6 +5948,172 @@ fn a_core_moved_to_another_space_reads_that_space() {
 }
 
 // ---------------------------------------------------------------------------
+// The walk's own read cache
+// ---------------------------------------------------------------------------
+//
+// A translation-table walk reads its descriptors through `Tlb::read_descriptor`
+// — the same remembered-store read the interpreter's loads make, with a cache
+// of its own. These are the three ways that cache could serve something stale,
+// and the one way it could change what a walk costs.
+
+/// Where the three tests below put their translation tables: level 1, with
+/// level 2 a page above it and level 3 a page above that.
+const WALK_TABLES: u64 = 0x1_0000;
+
+/// A three-level hierarchy as `(offset, descriptor)` pairs relative to the
+/// level-1 table at `base`: virtual 0..2 MiB identity-mapped as a block so the
+/// program keeps running, and virtual `0x20_0000` and `0x20_1000` mapped to
+/// physical `first` and `second` through level-3 pages.
+fn walk_tables(base: u64, first: u64, second: u64) -> [(u64, u64); 5] {
+    let (l2, l3) = (base + 0x1000, base + 0x2000);
+    let leaf = desc::VALID | desc::TABLE | desc::AF;
+    [
+        (0, l2 | desc::VALID | desc::TABLE),
+        (0x1000, desc::VALID | desc::AF),
+        (0x1008, l3 | desc::VALID | desc::TABLE),
+        (0x2000, first | leaf),
+        (0x2008, second | leaf),
+    ]
+}
+
+/// Turn the MMU on over a hierarchy whose level-1 table is at `base`.
+fn walk_from(cpu: &Cpu, base: u64) {
+    let mut regs = cpu.sysregs();
+    regs.ttbr0 = base;
+    // T0SZ = T1SZ = 25 (39-bit halves), TG1 = 0b10 (4 KiB).
+    regs.tcr = 25 | (25 << 16) | (0b10 << 30);
+    regs.sctlr |= sctlr::M;
+    cpu.set_sysregs(regs);
+}
+
+/// A walk whose descriptors come out of the cache charges, faults and answers
+/// exactly as one whose descriptors come from `AddressSpace::read`.
+///
+/// The same pairing `a_read_served_from_the_cache_is_the_read_the_space_makes`
+/// uses: one core's RAM is mapped plainly, which the cache serves, and the
+/// other's through an alias, which it must refuse. The loop invalidates every
+/// translation on every pass, so each pass walks three times — the fetch, the
+/// load and the store — over two leaf pages.
+#[test]
+fn a_walk_served_from_the_cache_is_the_walk_the_space_makes() {
+    let program = [
+        ldr_x(1, 0, 0),      // 00: a load through the level-3 page
+        add_imm(1, 1, 1, 1), // 04
+        str_x(1, 0, 8),      // 08: and a store through it
+        tlbi_vmalle1(),      // 0c: every translation is gone
+        0xca09_0000,         // 10: eor x0, x0, x9 — the other page
+        b(-0x14),            // 14
+    ];
+    let mut data = alloc::vec![(0x8000u64, 0x10u64), (0x9000, 0x20)];
+    data.extend(
+        walk_tables(WALK_TABLES, 0x8000, 0x9000).map(|(at, value)| (WALK_TABLES + at, value)),
+    );
+    let (fast, slow) = cached_and_uncached(&program, &data);
+    for cpu in [&fast, &slow] {
+        walk_from(cpu, WALK_TABLES);
+        cpu.set_x(0, 0x20_0000);
+        cpu.set_x(9, 0x1000);
+    }
+    for step in 0..96 {
+        assert_eq!(fast.step(), slow.step(), "accesses charged by step {step}");
+        assert_eq!(observed(&fast), observed(&slow), "after step {step}");
+    }
+    assert_eq!(fast.sysregs().esr_el1, 0, "nothing faulted");
+    // Sixteen passes, alternating pages; the last loaded the second page's
+    // doubleword and added one to it.
+    assert_eq!(fast.x(1), 0x21, "the last pass was on the second page");
+    assert!(
+        fast.tlb_stats().1 >= 3 * 16,
+        "every pass should have walked for its fetch, its load and its store"
+    );
+}
+
+/// A walk must read the tables that are mapped **now**.
+///
+/// The tables live in a region of their own, which is unmapped and replaced
+/// by another store between two walks. The address is the same and the bytes
+/// are not, so a walk that kept the store it found the first time would
+/// translate through tables the machine no longer has.
+#[test]
+fn a_walk_reads_tables_that_were_mapped_in_since_the_last_one() {
+    const TABLES: u64 = 0x10_0000;
+    let store = |first: u64| {
+        let store = Arc::new(RamStore::new(0x4000));
+        for (at, value) in walk_tables(TABLES, first, first) {
+            for (k, byte) in value.to_le_bytes().iter().enumerate() {
+                store.write_u8(at + k as u64, *byte).unwrap();
+            }
+        }
+        store
+    };
+    let h = Harness::a53(&[
+        movz(1, 0, 0x20, 16),
+        ldr_x(1, 0, 0),
+        tlbi_vmalle1(),
+        ldr_x(2, 0, 0),
+    ]);
+    h.write64(0x8000, 1);
+    h.write64(0x9000, 2);
+    let space = h.cpu.space().expect("the harness mapped RAM");
+    let old = space
+        .topology()
+        .map(Region::ram("tables", store(0x8000)), TABLES)
+        .unwrap();
+    walk_from(&h.cpu, TABLES);
+    h.steps(2);
+    assert_eq!(h.cpu.x(1), 1, "through the first tables");
+    {
+        let mut topology = space.topology();
+        topology.unmap(old).unwrap();
+        topology
+            .map(Region::ram("tables", store(0x9000)), TABLES)
+            .unwrap();
+    }
+    h.steps(2);
+    assert_eq!(h.cpu.sysregs().esr_el1, 0, "nothing faulted");
+    assert_eq!(h.cpu.x(2), 2, "through the tables that replaced them");
+}
+
+/// A core moved to another address space walks that space's tables.
+///
+/// Two spaces built the same way stand at the same topology generation, which
+/// is the only thing a remembered store is checked against — so moving the
+/// core has to drop what it remembered, for the walk's cache exactly as
+/// `a_core_moved_to_another_space_reads_that_space` shows for the loads'.
+#[test]
+fn a_core_moved_to_another_space_walks_that_spaces_tables() {
+    let build = |first: u64| {
+        let ram = Arc::new(RamStore::new(RAM));
+        let put = |at: u64, value: u64| {
+            for (k, byte) in value.to_le_bytes().iter().enumerate() {
+                ram.write_u8(at + k as u64, *byte).unwrap();
+            }
+        };
+        put(0, u64::from(ldr_x(1, 0, 0)));
+        put(0x8000, 1);
+        put(0x9000, 2);
+        for (at, value) in walk_tables(WALK_TABLES, first, first) {
+            put(WALK_TABLES + at, value);
+        }
+        let space = AddressSpace::new("mem", 64);
+        space.topology().map(Region::ram("ram", ram), 0).unwrap();
+        Arc::new(space)
+    };
+    let (first, second) = (build(0x8000), build(0x9000));
+    assert_eq!(first.generation(), second.generation());
+    let cpu = Cpu::new(Config::cortex_a53());
+    cpu.attach_space(first);
+    walk_from(&cpu, WALK_TABLES);
+    cpu.set_x(0, 0x20_0000);
+    cpu.step();
+    assert_eq!(cpu.x(1), 1);
+    cpu.attach_space(second);
+    cpu.set_pc(0);
+    cpu.step();
+    assert_eq!(cpu.x(1), 2);
+}
+
+// ---------------------------------------------------------------------------
 // The run loop: many steps under one lock
 // ---------------------------------------------------------------------------
 //

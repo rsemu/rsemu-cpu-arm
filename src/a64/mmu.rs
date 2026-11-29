@@ -537,6 +537,9 @@ pub struct Tlb {
     /// behind them — the interpreter's half of what the shadow below is for
     /// compiled code. See [`Tlb::read_phys`].
     reads: ReadCache,
+    /// The same, for the translation tables a walk reads — see
+    /// [`Tlb::read_descriptor`].
+    tables: ReadCache,
     /// A [`jit::Tlb`](crate::jit::Tlb) indexed exactly as this table is, so a
     /// compiled access can resolve a guest address to a host one without
     /// calling back. See [`Tlb::attach_shadow`].
@@ -559,6 +562,7 @@ impl Tlb {
             hits: 0,
             misses: 0,
             reads: ReadCache::new(),
+            tables: ReadCache::new(),
             #[cfg(feature = "jit")]
             shadow: None,
         }
@@ -589,6 +593,33 @@ impl Tlb {
         self.reads.read(space, phys, width, attrs)
     }
 
+    /// Read one translation-table descriptor at a **physical** address:
+    /// [`AddressSpace::read`] of a doubleword, served from a remembered store
+    /// where the table is plain memory.
+    ///
+    /// A walk reads three or four descriptors and each used to find its page
+    /// in the address space from scratch. The tables get a cache of their own
+    /// rather than a share of [`Tlb::read_phys`]'s because the two are
+    /// direct-mapped on the same bits of the physical page: a walk's four
+    /// table pages would each evict a page of code or data the interpreter is
+    /// about to read again, and the walk would find its own tables evicted by
+    /// the accesses in between.
+    ///
+    /// # Errors
+    ///
+    /// Exactly those of [`AddressSpace::read`]. A table that is not plain
+    /// memory — a device, or nothing at all — goes to the space as it always
+    /// did, side effects included.
+    #[inline]
+    pub fn read_descriptor(
+        &mut self,
+        space: &AddressSpace,
+        phys: u64,
+        attrs: MemAttrs,
+    ) -> MemResult<u64> {
+        self.tables.read(space, phys, Width::U64, attrs)
+    }
+
     /// Throw everything away.
     pub fn flush(&mut self) {
         self.slots = [[Entry::default(); TLB_ENTRIES]; 3];
@@ -596,6 +627,7 @@ impl Tlb {
         // restore do, and holding sixty-four stores alive across either would
         // be keeping derived state for no reason.
         self.reads.clear();
+        self.tables.clear();
         // The shadow is only ever as live as this table is, so it goes with
         // it: an entry that promised a hit here must not outlive the entry
         // that made the promise.

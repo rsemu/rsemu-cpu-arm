@@ -197,6 +197,21 @@ impl State {
 /// [`Exec`] holds its own `&mut` on the state and the two must not alias.
 struct Walker<'a> {
     space: &'a AddressSpace,
+    /// The core's remembered pages, for a walk the core itself is making.
+    ///
+    /// A descriptor read is a read of guest-physical memory like any load,
+    /// and it used to be the one read in this file that found its page in the
+    /// address space from scratch every time: 228 host instructions each, and
+    /// 8.4 million of them in the first 200 ms of an arm64 Linux boot — 7% of
+    /// everything the translated engine executed there.
+    /// [`Tlb::read_descriptor`] makes the same read with the same errors and
+    /// remembers where the page was; a table that is not plain memory falls
+    /// through to [`AddressSpace::read`] exactly as before, device side
+    /// effects and all.
+    ///
+    /// `None` for a debugger's walk, which must not disturb the cache any more
+    /// than it disturbs the TLB.
+    reads: Option<&'a mut Tlb>,
     attrs: MemAttrs,
     accesses: u64,
     refused: bool,
@@ -205,7 +220,11 @@ struct Walker<'a> {
 impl mmu::ReadDescriptor for Walker<'_> {
     fn read_descriptor(&mut self, addr: u64) -> Option<u64> {
         self.accesses += 1;
-        match self.space.read(addr, Width::U64, self.attrs) {
+        let read = match self.reads.as_deref_mut() {
+            Some(tlb) => tlb.read_descriptor(self.space, addr, self.attrs),
+            None => self.space.read(addr, Width::U64, self.attrs),
+        };
+        match read {
             Ok(v) => Some(v),
             Err(_) => {
                 self.refused = true;
@@ -229,6 +248,7 @@ pub(super) fn debug_translate(
 ) -> Option<u64> {
     let mut walker = Walker {
         space,
+        reads: None,
         attrs: MemAttrs::DEBUG.with_requester(cfg.requester),
         accesses: 0,
         refused: false,
@@ -820,15 +840,15 @@ impl<'a> Exec<'a> {
         }
         let mut walker = Walker {
             space: self.space,
+            reads: Some(&mut *self.tlb),
             attrs: self.attrs,
             accesses: 0,
             refused: false,
         };
         let result = mmu::translate(&self.st.sys, &mut walker, va, kind, el);
-        for _ in 0..walker.accesses {
-            self.charge();
-        }
-        if walker.refused {
+        let (accesses, refused) = (walker.accesses, walker.refused);
+        self.charge_n(accesses);
+        if refused {
             self.st.faults = self.st.faults.wrapping_add(1);
         }
         let t = result?;
