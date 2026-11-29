@@ -654,6 +654,24 @@ pub const fn timer_output(ctl: u64, cval: u64, count: u64) -> bool {
 }
 
 impl SysRegs {
+    /// Which of the two timers could be asserting at *some* count: enabled and
+    /// not masked. Bit 0 is the physical timer and bit 1 the virtual one, as
+    /// in [`timer_levels`](SysRegs::timer_levels).
+    ///
+    /// [`timer_output`] is `ENABLE && ISTATUS && !IMASK`, and only the middle
+    /// term needs the count. So an output outside this mask is low whatever
+    /// the count is, and a caller that needs only the outputs outside it — or
+    /// finds it empty — does not have to work the count out at all. On a core
+    /// whose count is a division away, that is most of the cost of asking.
+    #[inline]
+    #[must_use]
+    pub const fn timers_armed(&self) -> u64 {
+        const fn armed(ctl: u64) -> bool {
+            ctl & (cntctl::ENABLE | cntctl::IMASK) == cntctl::ENABLE
+        }
+        (armed(self.cntp_ctl) as u64) | ((armed(self.cntv_ctl) as u64) << 1)
+    }
+
     /// The cycle count at which either timer output would next change, or
     /// [`u64::MAX`] when nothing short of a register write will change them.
     ///
@@ -932,6 +950,45 @@ impl Default for SysRegs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An output outside [`SysRegs::timers_armed`] is low at every count —
+    /// which is the whole of what lets a caller skip computing the count.
+    #[test]
+    fn a_timer_that_is_not_armed_never_asserts() {
+        let mut noise = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            noise ^= noise << 13;
+            noise ^= noise >> 7;
+            noise ^= noise << 17;
+            noise
+        };
+        let mut sys = SysRegs::new();
+        let (mut asserted, mut idle) = (0u32, 0u32);
+        for _ in 0..100_000 {
+            let r = next();
+            // Every combination of the control bits, including the read-only
+            // `ISTATUS` a guest might have written back.
+            sys.cntp_ctl = r & 7;
+            sys.cntv_ctl = (r >> 3) & 7;
+            let count = next() >> ((r >> 6) % 64);
+            sys.cntp_cval = count.wrapping_add((next() % 64).wrapping_sub(32));
+            sys.cntv_cval = next();
+            let levels = sys.timer_levels(count);
+            let armed = sys.timers_armed();
+            assert_eq!(
+                levels & !armed,
+                0,
+                "ctl {:#x}/{:#x}: an output asserts that is not armed",
+                sys.cntp_ctl,
+                sys.cntv_ctl
+            );
+            asserted += u32::from(levels != 0);
+            idle += u32::from(armed != 0 && levels == 0);
+        }
+        // Both halves of the claim were exercised: armed timers that assert,
+        // and armed timers that do not yet.
+        assert!(asserted > 10_000 && idle > 10_000, "{asserted} {idle}");
+    }
 
     /// [`SysRegs::timer_edge`] is the first cycle at which an output differs
     /// from what it is now — checked by walking the cycle count up to it.

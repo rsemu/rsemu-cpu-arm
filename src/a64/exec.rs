@@ -571,9 +571,17 @@ impl<'a> Exec<'a> {
     /// controller never saw. That kernel reads `GICC_IAR`, is told 1023, and
     /// takes the interrupt again forever — a live-lock rather than a crash,
     /// and the reason this mask exists.
+    ///
+    /// Asked before every interpreted instruction and at every block
+    /// boundary, so it is worth not computing the count — a division by the
+    /// board's `cntdiv` — when the answer cannot depend on it: on a board
+    /// that routes both outputs to an interrupt controller there is nothing
+    /// left for the core to take, and a timer that is disabled or masked is
+    /// not asserting at any count ([`SysRegs::timers_armed`]).
     #[inline]
     fn timer_irq(&self) -> bool {
-        self.st.sys.timer_levels(self.counter()) & !self.lines.routed_timers() != 0
+        let mine = self.st.sys.timers_armed() & !self.lines.routed_timers();
+        mine != 0 && self.st.sys.timer_levels(self.counter()) & mine != 0
     }
 
     /// The address space's topology generation, read live.
@@ -637,8 +645,13 @@ impl<'a> Exec<'a> {
     #[inline]
     pub(super) fn publish_timer_levels(&self) {
         if self.lines.routed_timers() != 0 {
-            self.lines
-                .set_timer_level(self.st.sys.timer_levels(self.counter()));
+            // No timer armed, no output high, and no count needed to say so.
+            let levels = if self.st.sys.timers_armed() == 0 {
+                0
+            } else {
+                self.st.sys.timer_levels(self.counter())
+            };
+            self.lines.set_timer_level(levels);
         }
     }
 
