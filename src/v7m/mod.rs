@@ -1353,6 +1353,25 @@ fn exception_row(n: u32) -> (alloc::string::String, bool) {
     }
 }
 
+/// Why [`ArmV7m::run_stretch`] handed back to its caller.
+#[derive(Debug, Clone, Copy)]
+struct Paused {
+    /// The core cannot run: it has no address space.
+    stop: bool,
+    /// An output changed and must be driven, with the session lock released.
+    flush: bool,
+    /// The core sits where an idle skip can start.
+    idle: bool,
+}
+
+impl Paused {
+    const STOP: Paused = Paused {
+        stop: true,
+        flush: false,
+        idle: false,
+    };
+}
+
 /// Everything the interpreter mutates, behind one lock.
 struct Session {
     state: State,
@@ -2029,32 +2048,82 @@ impl ArmV7m {
         let mut used = 0u64;
         let mut session = self.session.lock();
         while used < allowance {
-            if self.lines.held() {
-                // `step_held`, under the lock already held.
-                if session.space.is_none() {
-                    break;
-                }
-                session.state.cycles = session.state.cycles.wrapping_add(1);
-                used += 1;
-                continue;
-            }
-            let (n, idle, flush) = self.step_locked(&mut session);
-            if flush {
+            let paused = self.run_stretch(&mut session, allowance, &mut used);
+            if paused.flush {
                 drop(session);
                 self.outs.flush();
                 session = self.session.lock();
             }
-            if n == 0 {
+            if paused.stop {
                 break;
             }
-            used += n;
-            if idle && used < allowance {
+            if paused.idle && used < allowance {
                 let external = self.lines.snapshot();
                 let nmi = self.lines.nmi();
                 used += Self::idle_skip_locked(&mut session, &external, nmi, allowance - used);
             }
         }
         used
+    }
+
+    /// Step under the session lock, adding to `used`, until it reaches
+    /// `allowance` or a step leaves something only the caller can do:
+    /// drive an output with the lock released, skip an idle loop, stop.
+    ///
+    /// One [`Exec`] for the whole stretch. Building one borrows a dozen
+    /// things out of the session and moves them into place, which is not
+    /// much, but it was being done for every instruction.
+    fn run_stretch(&self, session: &mut Session, allowance: u64, used: &mut u64) -> Paused {
+        if session.space.is_none() {
+            // Nowhere to run. A step that finds that out has still taken
+            // the reset latch, so let one; a held core does not step at all.
+            let flush = !self.lines.held() && self.step_locked(session).2;
+            return Paused {
+                stop: true,
+                flush,
+                idle: false,
+            };
+        }
+        let Session {
+            state,
+            space,
+            spin,
+            caches,
+            idle,
+            exc,
+            reset_vtor,
+            cursor,
+            live_offset,
+            requester,
+        } = session;
+        let Some(space) = space.as_deref() else {
+            return Paused::STOP;
+        };
+        let reset_vtor = *reset_vtor;
+        let live = cursor.as_ref().zip(*live_offset);
+        let mut exec = Exec::new(state, space, &self.cfg, spin, caches, idle, exc)
+            .with_requester(*requester)
+            .with_live(live);
+        while *used < allowance {
+            if self.lines.held() {
+                // `step_held`, under the lock already held.
+                let state = exec.state_mut();
+                state.cycles = state.cycles.wrapping_add(1);
+                *used += 1;
+                continue;
+            }
+            let (n, idle, flush) = self.step_exec(&mut exec, reset_vtor);
+            *used += n;
+            let stop = n == 0;
+            if stop || flush || (idle && *used < allowance) {
+                return Paused { stop, flush, idle };
+            }
+        }
+        Paused {
+            stop: false,
+            flush: false,
+            idle: false,
+        }
     }
 
     /// One cycle of a core whose supply is off (`hold`): time passes and
@@ -2073,9 +2142,6 @@ impl ArmV7m {
     /// core now sits where an idle skip can start, and whether the step left
     /// an output for [`Outputs::flush`] to drive once the lock is released.
     fn step_locked(&self, session: &mut Session) -> (u64, bool, bool) {
-        let external = self.lines.snapshot();
-        let nmi = self.lines.nmi();
-        let reset = self.lines.take_reset();
         let Session {
             state,
             space,
@@ -2088,6 +2154,36 @@ impl ArmV7m {
             live_offset,
             requester,
         } = session;
+        // Borrowed rather than cloned: the session lock is held until the
+        // step returns, so the `Arc` cannot go away, and a clone is two
+        // locked operations per instruction.
+        let Some(space) = space.as_deref() else {
+            // No address space: the step is refused, but not before it has
+            // taken the reset latch the way every step does.
+            if self.lines.take_reset() {
+                state.reset_pending = true;
+            }
+            if state.reset_pending {
+                state.sys.vtor = *reset_vtor;
+            }
+            return (0, false, false);
+        };
+        let live = cursor.as_ref().zip(*live_offset);
+        let mut exec = Exec::new(state, space, &self.cfg, spin, caches, idle, exc)
+            .with_requester(*requester)
+            .with_live(live);
+        self.step_exec(&mut exec, *reset_vtor)
+    }
+
+    /// One step of `exec`: sample the inputs, run it, note the outputs and
+    /// tell the idle tracker. Returns as [`step_locked`](ArmV7m::step_locked)
+    /// does.
+    #[inline]
+    fn step_exec(&self, exec: &mut Exec<'_>, reset_vtor: u32) -> (u64, bool, bool) {
+        let external = self.lines.snapshot();
+        let nmi = self.lines.nmi();
+        let reset = self.lines.take_reset();
+        let state = exec.state_mut();
         if reset {
             state.reset_pending = true;
         }
@@ -2095,33 +2191,15 @@ impl ArmV7m {
             // Every reset, warm or cold, boots from the SoC's vector table
             // and not from wherever software last pointed `VTOR`
             // (DDI 0403 B3.2.5; Armv8-M takes the value from the SoC).
-            state.sys.vtor = *reset_vtor;
+            state.sys.vtor = reset_vtor;
         }
-        // Borrowed rather than cloned: the session lock is held until the
-        // step returns, so the `Arc` cannot go away, and a clone is two
-        // locked operations per instruction.
-        let Some(space) = space.as_deref() else {
-            return (0, false, false);
-        };
-        let live = cursor.as_ref().zip(*live_offset);
         let before = state.r[15];
-        let n = Exec::new(state, space, &self.cfg, spin, caches, idle, exc)
-            .with_requester(*requester)
-            .with_live(live)
-            .step(&external, nmi);
-        let flush = self.outs.note(state);
-        if !idle.enabled() {
+        let n = exec.step(&external, nmi);
+        let flush = self.outs.note(exec.state_mut());
+        if !exec.idle_enabled() {
             return (n, false, flush);
         }
-        let at_head = idle.step(
-            u64::from(before),
-            u64::from(state.r[15]),
-            n,
-            || state.idle_snap(),
-            space,
-        );
-        let sleeping = state.asleep && !state.locked_up && state.sys.highest_pending().is_none();
-        (n, at_head || sleeping, flush)
+        (n, exec.idle_step(before, n), flush)
     }
 
     /// Turn idle skipping ([`core::idle`](crate::core::idle)) on or off.

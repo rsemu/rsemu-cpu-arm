@@ -611,7 +611,9 @@ impl Caches {
     }
 }
 
-/// One step's worth of execution, borrowing everything it needs.
+/// The interpreter at work: everything a step needs, borrowed from the
+/// session for as long as its lock is held — one step, or a whole budget's
+/// worth of them ([`Exec::step`] starts each one from scratch).
 pub(super) struct Exec<'a> {
     state: &'a mut State,
     space: &'a AddressSpace,
@@ -640,8 +642,12 @@ pub(super) struct Exec<'a> {
     live: Option<(&'a TickCursor, u64)>,
     /// The external interrupt levels sampled for this step, one bit per
     /// input. Kept so an exception return can re-pend a level-sensitive
-    /// input that is still asserted (see [`Exec::merge_external`]).
-    levels: &'a [u32],
+    /// input that is still asserted (see [`Exec::merge_external`]). A copy,
+    /// not a borrow: the caller samples afresh before every step, into a
+    /// buffer this struct would otherwise hold borrowed across the steps.
+    levels: [u32; Exception::COUNT / 32],
+    /// How many words of `levels` this step was given.
+    level_words: usize,
     attrs: MemAttrs,
     /// Address of the instruction being executed.
     insn_addr: u32,
@@ -687,7 +693,8 @@ impl<'a> Exec<'a> {
             svc_entry: false,
             exc,
             live: None,
-            levels: &[],
+            levels: [0; Exception::COUNT / 32],
+            level_words: 0,
             attrs,
             insn_addr: 0,
             branched: false,
@@ -698,6 +705,35 @@ impl<'a> Exec<'a> {
             #[cfg(feature = "cpu-arm-v8m")]
             stack_floor: 0,
         }
+    }
+
+    /// The architectural state this is running, to write between steps.
+    #[inline]
+    pub(super) fn state_mut(&mut self) -> &mut State {
+        self.state
+    }
+
+    /// Whether the idle-loop tracker is on (`core::idle`).
+    #[inline]
+    pub(super) fn idle_enabled(&self) -> bool {
+        self.idle.enabled()
+    }
+
+    /// Tell the idle-loop tracker about the step just made — it began at
+    /// `before` and charged `n` cycles — and return whether the core now
+    /// sits where an idle skip can start: at the head of a confirmed loop,
+    /// or asleep with nothing pending.
+    pub(super) fn idle_step(&mut self, before: u32, n: u64) -> bool {
+        let state = &*self.state;
+        let at_head = self.idle.step(
+            u64::from(before),
+            u64::from(state.r[15]),
+            n,
+            || state.idle_snap(),
+            self.space,
+        );
+        let sleeping = state.asleep && !state.locked_up && state.sys.highest_pending().is_none();
+        at_head || sleeping
     }
 
     /// Carry `id` in every access this step makes (`MemAttrs::requester`).
@@ -740,8 +776,25 @@ impl<'a> Exec<'a> {
     /// Level-sensitive inputs re-pend for as long as they are asserted, which
     /// is what a peripheral that has not been serviced does; an edge-triggered
     /// source pends itself through `NVIC_ISPR` or `STIR` instead.
-    pub(super) fn step(&mut self, external: &'a [u32], nmi: bool) -> u64 {
-        self.levels = external;
+    ///
+    /// A step owes nothing to the one before it: everything this struct
+    /// keeps for the length of a step is put back to what [`Exec::new`] sets
+    /// before anything else happens, so stepping one `Exec` many times is
+    /// stepping many of them once each.
+    pub(super) fn step(&mut self, external: &[u32], nmi: bool) -> u64 {
+        self.used = 0;
+        self.svc_entry = false;
+        self.insn_addr = 0;
+        self.branched = false;
+        self.it_settled = false;
+        #[cfg(feature = "cpu-arm-v8m")]
+        {
+            self.stkof = false;
+            self.stack_floor = 0;
+        }
+        let words = external.len().min(self.levels.len());
+        self.levels[..words].copy_from_slice(&external[..words]);
+        self.level_words = words;
         if self.state.reset_pending {
             self.reset_sequence();
             return self.used;
@@ -1797,8 +1850,7 @@ impl<'a> Exec<'a> {
         // An external input still asserted as its handler returns pends again
         // now — in time to be tail-chained, which is what the hardware does.
         if let Some(n) = (returning.0 as usize).checked_sub(16)
-            && self
-                .levels
+            && self.levels[..self.level_words]
                 .get(n / 32)
                 .is_some_and(|w| w & (1 << (n % 32)) != 0)
         {
