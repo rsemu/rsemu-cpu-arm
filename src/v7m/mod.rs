@@ -2069,13 +2069,17 @@ impl ArmV7m {
         self.step_tracked()
     }
 
+    /// One step, which is a stretch of one cycle's allowance: every step
+    /// charges at least one, so the stretch ends after exactly one — an
+    /// instruction, an exception entry, a cycle asleep or a cycle held. One
+    /// loop behind both doors, so they cannot come to disagree.
     fn step_tracked(&self) -> (u64, bool) {
-        if self.lines.held() {
-            return (self.step_held(), false);
+        let mut used = 0;
+        let paused = self.run_stretch(&mut self.session.lock(), 1, &mut used);
+        if paused.flush {
+            self.outs.flush();
         }
-        let (n, idle, _) = self.step_locked(&mut self.session.lock());
-        self.outs.flush();
-        (n, idle)
+        (used, paused.idle)
     }
 
     /// Step until `allowance` cycles have been charged, or the core has no
@@ -2129,14 +2133,19 @@ impl ArmV7m {
     /// much, but it was being done for every instruction.
     fn run_stretch(&self, session: &mut Session, allowance: u64, used: &mut u64) -> Paused {
         if session.space.is_none() {
-            // Nowhere to run. A step that finds that out has still taken
-            // the reset latch, so let one; a held core does not step at all.
-            let flush = !self.lines.held() && self.step_locked(session).2;
-            return Paused {
-                stop: true,
-                flush,
-                idle: false,
-            };
+            // Nowhere to run, so the step is refused — but not before it
+            // has taken the reset latch, the way every step that is not
+            // held does.
+            if !self.lines.held() {
+                let state = &mut session.state;
+                if self.lines.take_reset() {
+                    state.reset_pending = true;
+                }
+                if state.reset_pending {
+                    state.sys.vtor = session.reset_vtor;
+                }
+            }
+            return Paused::STOP;
         }
         let Session {
             state,
@@ -2180,7 +2189,10 @@ impl ArmV7m {
                 }
             }
             if held {
-                // `step_held`, under the lock already held.
+                // One cycle of a core whose supply is off: time passes and
+                // nothing else does — no fetch, no SysTick, no wake-up. What
+                // ends it is the reset the power controller raises on the
+                // way back up.
                 let state = exec.state_mut();
                 state.cycles = state.cycles.wrapping_add(1);
                 *used += 1;
@@ -2192,7 +2204,7 @@ impl ArmV7m {
             let (n, idle, flush) = self.step_exec(&mut exec, reset_vtor, external, nmi, reset);
             *used += n;
             let stop = n == 0;
-            if stop || flush || (idle && *used < allowance) {
+            if stop || flush || idle {
                 return Paused { stop, flush, idle };
             }
         }
@@ -2203,62 +2215,12 @@ impl ArmV7m {
         }
     }
 
-    /// One cycle of a core whose supply is off (`hold`): time passes and
-    /// nothing else does — no fetch, no SysTick, no wake-up. What ends it is
-    /// the reset the power controller raises on the way back up.
-    fn step_held(&self) -> u64 {
-        let mut session = self.session.lock();
-        if session.space.is_none() {
-            return 0;
-        }
-        session.state.cycles = session.state.cycles.wrapping_add(1);
-        1
-    }
-
-    /// One step under the session lock: the cycles it charged, whether the
-    /// core now sits where an idle skip can start, and whether the step left
-    /// an output for [`Outputs::flush`] to drive once the lock is released.
-    fn step_locked(&self, session: &mut Session) -> (u64, bool, bool) {
-        let Session {
-            state,
-            space,
-            spin,
-            caches,
-            idle,
-            exc,
-            reset_vtor,
-            cursor,
-            live_offset,
-            requester,
-        } = session;
-        // Borrowed rather than cloned: the session lock is held until the
-        // step returns, so the `Arc` cannot go away, and a clone is two
-        // locked operations per instruction.
-        let Some(space) = space.as_deref() else {
-            // No address space: the step is refused, but not before it has
-            // taken the reset latch the way every step does.
-            if self.lines.take_reset() {
-                state.reset_pending = true;
-            }
-            if state.reset_pending {
-                state.sys.vtor = *reset_vtor;
-            }
-            return (0, false, false);
-        };
-        let live = cursor.as_ref().zip(*live_offset);
-        let mut exec = Exec::new(state, space, &self.cfg, spin, caches, idle, exc)
-            .with_requester(*requester)
-            .with_live(live);
-        let external = self.lines.snapshot();
-        let nmi = self.lines.nmi();
-        let reset = self.lines.take_reset();
-        self.step_exec(&mut exec, *reset_vtor, Some(&external), nmi, reset)
-    }
-
     /// One step of `exec` with the inputs as sampled — the interrupt levels,
     /// NMI, and whether a reset request was taken: run it, note the outputs
-    /// and tell the idle tracker. Returns as
-    /// [`step_locked`](ArmV7m::step_locked) does.
+    /// and tell the idle tracker. Returns the cycles the step charged,
+    /// whether the core now sits where an idle skip can start, and whether
+    /// the step left an output for [`Outputs::flush`] to drive once the lock
+    /// is released.
     #[inline]
     fn step_exec(
         &self,
@@ -2950,7 +2912,7 @@ impl Device for ArmV7m {
         if self.lines.held() {
             // Powered off for the whole budget: the time passes in one piece
             // rather than a cycle a call. A hold that begins part-way through
-            // a budget takes the slow way to its end (`step_held`).
+            // a budget takes the slow way to its end (`run_stretch`).
             let mut session = self.session.lock();
             session.state.cycles = session.state.cycles.wrapping_add(budget.ticks);
             return Consumed::new(budget.ticks);
