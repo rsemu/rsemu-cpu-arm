@@ -1492,6 +1492,16 @@ pub enum Access {
 }
 
 impl Sys {
+    /// Whether the MPU can refuse anything at all: the part has one and
+    /// `MPU_CTRL.ENABLE` is set. With this false [`Sys::mpu_permits`] is
+    /// `true` whatever it is asked — the first test both PMSAv7 and PMSAv8
+    /// make — so a caller may skip working out its other arguments.
+    #[inline]
+    #[must_use]
+    pub const fn mpu_enabled(&self) -> bool {
+        self.mpu_regions != 0 && self.mpu_ctrl & 1 != 0
+    }
+
     /// Whether the MPU permits `access` at `addr`.
     ///
     /// The rules, in the order the architecture applies them

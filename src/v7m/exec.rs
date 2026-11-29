@@ -913,7 +913,20 @@ impl<'a> Exec<'a> {
     ///
     /// Both ends are checked, because an unaligned access can straddle a
     /// region boundary and the architecture faults if either half is refused.
+    #[inline]
     fn check_mpu(&mut self, addr: u32, bytes: u32, access: Access, privileged: bool) -> Ex {
+        // Asked for every fetch and every data access, and on nearly all of
+        // them the MPU is off or absent: say so before working out the
+        // execution priority, which walks the active exceptions and which
+        // only an enabled MPU's `HFNMIENA` rule reads.
+        if !self.state.sys.mpu_enabled() {
+            return Ok(());
+        }
+        self.check_mpu_enabled(addr, bytes, access, privileged)
+    }
+
+    /// [`Exec::check_mpu`] with the MPU on.
+    fn check_mpu_enabled(&mut self, addr: u32, bytes: u32, access: Access, privileged: bool) -> Ex {
         let prio = self.state.execution_priority();
         let last = addr.wrapping_add(bytes - 1);
         if self.state.sys.mpu_permits(addr, access, privileged, prio)
