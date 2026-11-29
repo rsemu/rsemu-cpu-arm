@@ -54,6 +54,7 @@
 //! emulator source of any licence was consulted (`ROADMAP.md` §1).
 
 use core::fmt;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 /// Extract bits `hi..=lo` of `word`.
 ///
@@ -365,6 +366,15 @@ impl Features {
         fp: true,
         advsimd: true,
     };
+
+    /// The four flags as four bits, for [`decode`]'s memo to key on.
+    #[inline]
+    const fn bits(self) -> u64 {
+        (self.lse as u64)
+            | ((self.crc32 as u64) << 1)
+            | ((self.fp as u64) << 2)
+            | ((self.advsimd as u64) << 3)
+    }
 
     /// Whether an encoding requiring `feat` may decode here.
     #[inline]
@@ -1941,18 +1951,105 @@ const fn build_index(table: &[Insn]) -> [Bucket; 1 << INDEX_BITS] {
 /// one whose feature `features` lacks — a guest cannot tell the two apart, and
 /// neither may we: `ROADMAP.md` §6.1.1 makes probing by `UNDEF` the way a
 /// guest discovers what it is running on.
+///
+/// # The memo
+///
+/// [`scan`] is the definition: the first row of [`TABLE`], in table order,
+/// whose fixed bits match and whose feature is present. It is a linear search
+/// of a bucket, and the buckets are not small — an Advanced SIMD word looks at
+/// over a hundred rows before it finds its own, which was 258 host
+/// instructions per guest instruction on a floating-point loop and a fifth of
+/// everything the interpreter did there.
+///
+/// So the answer is remembered, in [`MEMO`], keyed on the whole word and the
+/// whole feature set. That is every input [`scan`] has and [`TABLE`] is a
+/// `static`, so an entry can never be stale: there is nothing to invalidate
+/// and nothing a snapshot, a reset or self-modifying code could make wrong. A
+/// program rewriting itself changes which *word* is asked about, and the word
+/// is the key.
+#[inline]
 #[must_use]
 pub fn decode(word: u32, features: Features) -> Option<&'static Insn> {
+    let key = u64::from(word) | (features.bits() << MEMO_FEATURES);
+    let slot = &MEMO[memo_index(word)];
+    let entry = slot.load(Ordering::Relaxed);
+    if entry & MEMO_KEY == key {
+        match entry >> MEMO_ROW {
+            // An empty slot is all zeroes, which is also the key for word
+            // zero on a core with no optional feature. The row field is what
+            // tells them apart.
+            0 => {}
+            MEMO_UNDEFINED => return None,
+            row => return TABLE.get(row as usize - MEMO_FIRST_ROW as usize),
+        }
+    }
+    let found = scan(word, features);
+    let row = match found {
+        Some(index) => index as u64 + MEMO_FIRST_ROW,
+        None => MEMO_UNDEFINED,
+    };
+    slot.store(key | (row << MEMO_ROW), Ordering::Relaxed);
+    found.map(|index| &TABLE[index])
+}
+
+/// The index into [`TABLE`] of the row `word` decodes to: [`decode`] without
+/// its memo, and the definition the memo is checked against.
+fn scan(word: u32, features: Features) -> Option<usize> {
     let bucket = &INDEX[field(word, 28, 24) as usize];
     let mut i = 0usize;
     while i < bucket.len as usize {
-        let insn = &TABLE[bucket.rows[i] as usize];
+        let index = bucket.rows[i] as usize;
+        let insn = &TABLE[index];
         if word & insn.mask == insn.bits && features.has(insn.feat) {
-            return Some(insn);
+            return Some(index);
         }
         i += 1;
     }
     None
+}
+
+/// How many slots [`MEMO`] has, as a power of two.
+///
+/// Four thousand is several times the number of distinct instruction words a
+/// kernel's hot paths cycle through, and thirty-two kilobytes — the whole
+/// table fits in a first-level data cache beside the guest's own state.
+const MEMO_BITS: u32 = 12;
+
+/// Where an entry keeps the feature set it was decoded under: above the word.
+const MEMO_FEATURES: u32 = 32;
+
+/// Where an entry keeps its answer: above the four feature bits.
+const MEMO_ROW: u32 = 36;
+
+/// The word and the feature set — everything that must match for a hit.
+const MEMO_KEY: u64 = (1 << MEMO_ROW) - 1;
+
+/// The row field of an entry whose word is UNDEFINED. Zero is the empty slot.
+const MEMO_UNDEFINED: u64 = 1;
+
+/// The row field of an entry that decodes to `TABLE[0]`.
+const MEMO_FIRST_ROW: u64 = 2;
+
+/// What [`decode`] has already answered.
+///
+/// One word per entry — the instruction, the feature set and the row, packed —
+/// so a slot is read and written whole and a reader can never see half of
+/// somebody else's write. That is what lets it be a plain `static` shared by
+/// every core, the lifter and the disassembler with relaxed atomics and no
+/// lock: two threads racing on a slot each store a complete, correct entry,
+/// and whichever lands is right. Nothing guest-visible can depend on which,
+/// because a miss computes the same answer the hit would have returned.
+static MEMO: [AtomicU64; 1 << MEMO_BITS] = [const { AtomicU64::new(0) }; 1 << MEMO_BITS];
+
+/// The slot a word is remembered in.
+///
+/// A multiplicative hash, because the bits that tell two A64 words apart are
+/// spread across the whole encoding — the register numbers at the bottom, the
+/// opcode at the top, an immediate in between — and any contiguous field would
+/// put a loop's worth of instructions in a handful of slots.
+#[inline]
+const fn memo_index(word: u32) -> usize {
+    (word.wrapping_mul(0x9e37_79b1) >> (32 - MEMO_BITS)) as usize
 }
 
 // ---------------------------------------------------------------------------
@@ -2649,6 +2746,77 @@ pub const fn barrier_domain(crm: u32) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`decode`] is [`scan`] remembered, so the two must agree — on a hit, on
+    /// a miss, on a slot another word has just evicted, and across feature
+    /// sets sharing one slot.
+    ///
+    /// Every row's own fixed bits with the free ones varied, and words nothing
+    /// allocates, each asked under four feature sets in an interleaved order:
+    /// the second pass asks every question again after the memo has been
+    /// through the whole corpus, so most of its slots have been evicted and
+    /// refilled in between and the rest are hits.
+    #[test]
+    fn the_decode_memo_agrees_with_the_table_scan() {
+        let sets = [
+            Features::NONE,
+            Features::ALL,
+            Features {
+                lse: true,
+                crc32: false,
+                fp: false,
+                advsimd: false,
+            },
+            Features {
+                lse: false,
+                crc32: true,
+                fp: true,
+                advsimd: true,
+            },
+        ];
+        let mut words = alloc::vec::Vec::new();
+        let mut noise = 0x9e37_79b9_7f4a_7c15u64;
+        for row in TABLE {
+            for _ in 0..24 {
+                // xorshift64: deterministic, and every free bit gets varied.
+                noise ^= noise << 13;
+                noise ^= noise >> 7;
+                noise ^= noise << 17;
+                words.push(row.bits | (noise as u32 & !row.mask));
+                words.push(noise as u32);
+            }
+        }
+        // Two words that share a slot, so a feature set and a word both get
+        // evicted by a neighbour at least once whatever the corpus did.
+        let twin = (0u32..)
+            .find(|w| *w != 0 && memo_index(*w) == memo_index(0))
+            .expect("some word shares a slot with zero");
+        words.extend([0, twin, 0, twin]);
+        let mut hits = 0usize;
+        for _pass in 0..2 {
+            for (n, &word) in words.iter().enumerate() {
+                for k in 0..sets.len() {
+                    let features = sets[(n + k) % sets.len()];
+                    let want = scan(word, features).map(|i| &TABLE[i]);
+                    let got = decode(word, features);
+                    assert_eq!(
+                        got.map(core::ptr::from_ref),
+                        want.map(core::ptr::from_ref),
+                        "{word:#010x} under {features:?}"
+                    );
+                    // And again, which is a hit unless another test's thread
+                    // took the slot in between.
+                    assert_eq!(
+                        decode(word, features).map(core::ptr::from_ref),
+                        want.map(core::ptr::from_ref),
+                        "{word:#010x} under {features:?}, remembered"
+                    );
+                    hits += usize::from(want.is_some());
+                }
+            }
+        }
+        assert!(hits > TABLE.len(), "the corpus decoded almost nothing");
+    }
 
     /// The busiest index bucket must leave room.
     ///
