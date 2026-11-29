@@ -6208,25 +6208,30 @@ fn drive_by_run(cpu: &Cpu, ticks: u64, chunk: u64) {
     }
 }
 
-/// A loop that moves the physical timer's comparator seven counts on, then
-/// idles for twelve instructions: the output falls at the `MSR` and rises
-/// part-way through the `NOP`s, every iteration.
+/// A loop that moves the physical timer's comparator `x10` counts on from the
+/// count, then idles for twelve instructions.
+///
+/// With seven in `x10` the output falls at the `MSR` and rises part-way
+/// through the `NOP`s, every iteration. With `2^63 + 9` it is the other way
+/// up: the comparator lands just short of half the circle behind the count,
+/// so the output *rises* at the `MSR` and falls nine counts later.
 fn timer_wave() -> Vec<u32> {
     let mut program = alloc::vec![
-        0xd53b_e029,         // mrs x9, cntpct_el0
-        add_imm(1, 9, 9, 7), // add x9, x9, #7
-        0xd51b_e249,         // msr cntp_cval_el0, x9
+        0xd53b_e029, // mrs x9, cntpct_el0
+        0x8b0a_0129, // add x9, x9, x10
+        0xd51b_e249, // msr cntp_cval_el0, x9
     ];
     program.extend([NOP; 12]);
     program.push(b(-60));
     program
 }
 
-fn timer_wave_core(engine: &str) -> (Arc<Cpu>, Arc<EdgeLog>) {
+fn timer_wave_core(engine: &str, ahead: u64) -> (Arc<Cpu>, Arc<EdgeLog>) {
     let props = Props::new().with("engine", engine);
     let cpu = Arc::new(Cpu::from_props(&props).expect("a core this build can run"));
     let h = Harness::new(Config::cortex_a53(), &timer_wave());
     cpu.attach_space(h.cpu.space().expect("the harness mapped RAM"));
+    cpu.set_x(10, ahead);
     let mut sys = cpu.sysregs();
     // Enabled and unmasked. `PSTATE.I` stays set, so nothing is ever *taken*
     // and the loop runs undisturbed while the output moves.
@@ -6245,8 +6250,25 @@ fn timer_wave_core(engine: &str) -> (Arc<Cpu>, Arc<EdgeLog>) {
 /// delivered.
 #[test]
 fn a_run_moves_the_timer_wire_where_a_stepped_core_does() {
+    timer_wave_agrees(7);
+}
+
+/// The same for an output that **falls** in the middle of a block.
+///
+/// `Count - CompareValue >= 0` is a signed comparison, so it stops holding
+/// 2^63 counts after it starts, and a comparator written just short of that
+/// far behind the count gives an output that is asserting now and is not nine
+/// counts later. A block used to be told an asserting output could not fall
+/// (`SysRegs::timer_edge`), so it ran on to the end of its chain and the wire
+/// dropped up to a thousand instructions after the interpreter's did.
+#[test]
+fn a_run_drops_the_timer_wire_where_a_stepped_core_does() {
+    timer_wave_agrees((1 << 63) + 9);
+}
+
+fn timer_wave_agrees(ahead: u64) {
     const TICKS: u64 = 900;
-    let (stepped, want) = timer_wave_core("interp");
+    let (stepped, want) = timer_wave_core("interp", ahead);
     drive_by_step(&stepped, TICKS);
     let want = want.seen.lock().clone();
     let rises = want.iter().filter(|e| e.2).count();
@@ -6257,7 +6279,7 @@ fn a_run_moves_the_timer_wire_where_a_stepped_core_does() {
     );
     for engine in engines() {
         for chunk in [TICKS, 64, 7, 1] {
-            let (run, got) = timer_wave_core(engine);
+            let (run, got) = timer_wave_core(engine, ahead);
             drive_by_run(&run, TICKS, chunk);
             assert_eq!(*got.seen.lock(), want, "{engine}, {chunk} ticks at a time");
             assert_eq!(run.pc(), stepped.pc(), "{engine}, {chunk}");

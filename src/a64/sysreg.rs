@@ -654,6 +654,59 @@ pub const fn timer_output(ctl: u64, cval: u64, count: u64) -> bool {
 }
 
 impl SysRegs {
+    /// The cycle count at which either timer output would next change, or
+    /// [`u64::MAX`] when nothing short of a register write will change them.
+    ///
+    /// `cycles` is the core's access count and `div` how many of those make
+    /// one tick of the system counter.
+    ///
+    /// # Which cycle that is
+    ///
+    /// A disabled or masked timer's output is low whatever the count says, so
+    /// only an enabled, unmasked one has an edge at all. Its output is the
+    /// comparison DDI 0487 D11.2.4 states as `Count - CompareValue >= 0` in
+    /// **signed** 64-bit arithmetic, which is true for half the circle of
+    /// counts and false for the other half: it rises where the count reaches
+    /// `cval` and it falls 2^63 counts later. The count only ever goes up and
+    /// passes through every value on the way, so the next edge is whichever
+    /// of those two lies ahead — `cval` if the condition is not met now,
+    /// `cval + 2^63` if it is — and the cycle is that count times `div`.
+    ///
+    /// The falling edge is not academic. A comparator written 2^63 counts
+    /// from the count is the far point of the circle, and one written just
+    /// short of that leaves an output that is asserting now and stops a few
+    /// counts later; a translated block that did not leave there would
+    /// publish the level late.
+    ///
+    /// An edge behind the count, or one whose cycle does not fit in 64 bits,
+    /// can only be reached by the counter wrapping, which is beyond any run,
+    /// and is reported as [`u64::MAX`].
+    #[must_use]
+    pub const fn timer_edge(&self, cycles: u64, div: u64) -> u64 {
+        const fn edge(ctl: u64, cval: u64, cycles: u64, div: u64) -> u64 {
+            let stored = ctl & cntctl::WRITABLE;
+            if stored & cntctl::ENABLE == 0 || stored & cntctl::IMASK != 0 {
+                return u64::MAX;
+            }
+            let count = cycles / div;
+            let flips_at = if timer_condition_met(cval, count) {
+                cval.wrapping_add(1 << 63)
+            } else {
+                cval
+            };
+            if flips_at <= count {
+                return u64::MAX;
+            }
+            match flips_at.checked_mul(div) {
+                Some(at) => at,
+                None => u64::MAX,
+            }
+        }
+        let phys = edge(self.cntp_ctl, self.cntp_cval, cycles, div);
+        let virt = edge(self.cntv_ctl, self.cntv_cval, cycles, div);
+        if phys < virt { phys } else { virt }
+    }
+
     /// The reset state of the system registers.
     ///
     /// DDI 0487: most of `SCTLR_EL1` resets to an architecturally UNKNOWN
@@ -879,6 +932,33 @@ impl Default for SysRegs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`SysRegs::timer_edge`] is the first cycle at which an output differs
+    /// from what it is now — checked by walking the cycle count up to it.
+    #[test]
+    fn the_timer_edge_is_the_first_cycle_an_output_changes_on() {
+        for div in [1u64, 16] {
+            // Rising a few counts ahead, already risen, masked, disabled,
+            // rising further out — and **falling**: a comparator just short
+            // of half the circle away leaves an output that is asserting now
+            // and stops nine counts later.
+            let falling = (1u64 << 63) + 9;
+            for (ctl, ahead) in [(1u64, 5u64), (1, 0), (3, 5), (0, 5), (1, 37), (1, falling)] {
+                let mut sys = SysRegs::new();
+                let cycles = 1_000u64;
+                sys.cntp_ctl = ctl;
+                sys.cntp_cval = (cycles / div).wrapping_add(ahead);
+                let now = sys.timer_levels(cycles / div);
+                let edge = sys.timer_edge(cycles, div);
+                let limit = cycles + 64 * div;
+                let first = (cycles..limit).find(|c| sys.timer_levels(c / div) != now);
+                match first {
+                    Some(at) => assert_eq!(edge, at, "ctl {ctl}, {ahead} ahead, div {div}"),
+                    None => assert!(edge >= limit, "ctl {ctl}, {ahead} ahead, div {div}"),
+                }
+            }
+        }
+    }
 
     /// Only the generic timer's counter and timer views are gated, and each by
     /// the bit DDI 0487 D11.2 names. A gate on the wrong row would either open
