@@ -1093,6 +1093,14 @@ pub struct Lines {
     reset: AtomicBool,
     /// The `hold` input: the core's supply is off and it runs nothing.
     hold: AtomicBool,
+    /// How many times any input above has been written, modulo 2³².
+    ///
+    /// The run loop reads every input before every instruction, and between
+    /// two instructions they have almost never moved. Each writer bumps this
+    /// *after* its write, so a reader that finds it where it last saw it
+    /// knows what it sampled then is still what is there — one load in place
+    /// of eleven. See [`Lines::version`].
+    version: AtomicU32,
 }
 
 impl Default for Lines {
@@ -1102,6 +1110,7 @@ impl Default for Lines {
             nmi: AtomicBool::new(false),
             reset: AtomicBool::new(false),
             hold: AtomicBool::new(false),
+            version: AtomicU32::new(0),
         }
     }
 }
@@ -1111,6 +1120,36 @@ impl Lines {
     /// non-maskable, not edge-triggered (DDI 0403 B1.5.14).
     fn set_nmi(&self, asserted: bool) {
         self.nmi.store(asserted, Ordering::Release);
+        self.touch();
+    }
+
+    /// Record that an input was written. Always after the write, so that a
+    /// reader who sees the new count sees the new value too.
+    #[inline]
+    fn touch(&self) {
+        self.version.fetch_add(1, Ordering::Release);
+    }
+
+    /// The count of writes to the inputs.
+    ///
+    /// Unchanged since a sample means the sample still stands: every write
+    /// — a level, NMI, `hold`, a reset request — ends by bumping it. The
+    /// reset latch is the one input the reader itself writes (it takes the
+    /// request), and that needs no bump: a taken latch is clear, and only a
+    /// writer who bumps can set it again.
+    ///
+    /// On one thread, which is the deterministic scheduler and every test,
+    /// this is exact: nothing can write an input between the load of the
+    /// count and the use of the sample. With a writer on another thread a
+    /// reader can load the count between that writer's store and its bump,
+    /// and so act on the write one instruction later than a reader that
+    /// sampled the input itself would have — an ordering between two threads
+    /// that was never defined to begin with. The count wraps at 2³², which
+    /// would take that many writes between two consecutive instructions to
+    /// be mistaken for none.
+    #[inline]
+    fn version(&self) -> u32 {
+        self.version.load(Ordering::Acquire)
     }
 
     fn nmi(&self) -> bool {
@@ -1120,6 +1159,7 @@ impl Lines {
     /// Drive the `hold` input.
     fn set_hold(&self, asserted: bool) {
         self.hold.store(asserted, Ordering::Release);
+        self.touch();
     }
 
     /// Whether `hold` is asserted. One relaxed load: asked once a step.
@@ -1134,6 +1174,7 @@ impl Lines {
     fn set_reset(&self, asserted: bool) {
         if asserted {
             self.reset.store(true, Ordering::Release);
+            self.touch();
         }
     }
 
@@ -1160,6 +1201,7 @@ impl Lines {
         } else {
             self.level[n / 32].fetch_and(!bit, Ordering::Release);
         }
+        self.touch();
     }
 
     fn get(&self, irq: u16) -> bool {
@@ -1176,10 +1218,22 @@ impl Lines {
         out
     }
 
+    /// [`Lines::snapshot`] into `out`, and whether any input is asserted at
+    /// all.
+    fn sample(&self, out: &mut [u32; IRQ_WORDS]) -> bool {
+        let mut any = 0;
+        for (slot, atomic) in out.iter_mut().zip(self.level.iter()) {
+            *slot = atomic.load(Ordering::Acquire);
+            any |= *slot;
+        }
+        any != 0
+    }
+
     fn restore(&self, values: &[u32; IRQ_WORDS]) {
         for (atomic, value) in self.level.iter().zip(values.iter()) {
             atomic.store(*value, Ordering::Release);
         }
+        self.touch();
     }
 }
 
@@ -2104,15 +2158,38 @@ impl ArmV7m {
         let mut exec = Exec::new(state, space, &self.cfg, spin, caches, idle, exc)
             .with_requester(*requester)
             .with_live(live);
+        // The inputs as last sampled, and the write count they were sampled
+        // at ([`Lines::version`]). Sampled again whenever the count has
+        // moved, in the order a step always has: `hold` first, and nothing
+        // else — the reset latch least of all — while it is asserted.
+        let mut seen = None;
+        let mut held = false;
+        let mut levels = [0u32; IRQ_WORDS];
+        let mut asserted = false;
+        let mut nmi = false;
         while *used < allowance {
-            if self.lines.held() {
+            let version = self.lines.version();
+            let mut reset = false;
+            if seen != Some(version) {
+                seen = Some(version);
+                held = self.lines.held();
+                if !held {
+                    asserted = self.lines.sample(&mut levels);
+                    nmi = self.lines.nmi();
+                    reset = self.lines.take_reset();
+                }
+            }
+            if held {
                 // `step_held`, under the lock already held.
                 let state = exec.state_mut();
                 state.cycles = state.cycles.wrapping_add(1);
                 *used += 1;
                 continue;
             }
-            let (n, idle, flush) = self.step_exec(&mut exec, reset_vtor);
+            // No input asserted is no levels at all, which the step reads
+            // as it would eight words of zero.
+            let external = asserted.then_some(&levels);
+            let (n, idle, flush) = self.step_exec(&mut exec, reset_vtor, external, nmi, reset);
             *used += n;
             let stop = n == 0;
             if stop || flush || (idle && *used < allowance) {
@@ -2172,17 +2249,25 @@ impl ArmV7m {
         let mut exec = Exec::new(state, space, &self.cfg, spin, caches, idle, exc)
             .with_requester(*requester)
             .with_live(live);
-        self.step_exec(&mut exec, *reset_vtor)
-    }
-
-    /// One step of `exec`: sample the inputs, run it, note the outputs and
-    /// tell the idle tracker. Returns as [`step_locked`](ArmV7m::step_locked)
-    /// does.
-    #[inline]
-    fn step_exec(&self, exec: &mut Exec<'_>, reset_vtor: u32) -> (u64, bool, bool) {
         let external = self.lines.snapshot();
         let nmi = self.lines.nmi();
         let reset = self.lines.take_reset();
+        self.step_exec(&mut exec, *reset_vtor, Some(&external), nmi, reset)
+    }
+
+    /// One step of `exec` with the inputs as sampled — the interrupt levels,
+    /// NMI, and whether a reset request was taken: run it, note the outputs
+    /// and tell the idle tracker. Returns as
+    /// [`step_locked`](ArmV7m::step_locked) does.
+    #[inline]
+    fn step_exec(
+        &self,
+        exec: &mut Exec<'_>,
+        reset_vtor: u32,
+        external: Option<&[u32; IRQ_WORDS]>,
+        nmi: bool,
+        reset: bool,
+    ) -> (u64, bool, bool) {
         let state = exec.state_mut();
         if reset {
             state.reset_pending = true;
@@ -2194,7 +2279,7 @@ impl ArmV7m {
             state.sys.vtor = reset_vtor;
         }
         let before = state.r[15];
-        let n = exec.step(&external, nmi);
+        let n = exec.step(external, nmi);
         let flush = self.outs.note(exec.state_mut());
         if !exec.idle_enabled() {
             return (n, false, flush);

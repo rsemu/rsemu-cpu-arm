@@ -646,8 +646,10 @@ pub(super) struct Exec<'a> {
     /// not a borrow: the caller samples afresh before every step, into a
     /// buffer this struct would otherwise hold borrowed across the steps.
     levels: [u32; Exception::COUNT / 32],
-    /// How many words of `levels` this step was given.
-    level_words: usize,
+    /// Whether this step was given any levels at all: `None` is how a caller
+    /// that already knows no input is asserted says so, and then `levels`
+    /// is stale and not looked at.
+    leveled: bool,
     attrs: MemAttrs,
     /// Address of the instruction being executed.
     insn_addr: u32,
@@ -694,7 +696,7 @@ impl<'a> Exec<'a> {
             exc,
             live: None,
             levels: [0; Exception::COUNT / 32],
-            level_words: 0,
+            leveled: false,
             attrs,
             insn_addr: 0,
             branched: false,
@@ -781,7 +783,11 @@ impl<'a> Exec<'a> {
     /// keeps for the length of a step is put back to what [`Exec::new`] sets
     /// before anything else happens, so stepping one `Exec` many times is
     /// stepping many of them once each.
-    pub(super) fn step(&mut self, external: &[u32], nmi: bool) -> u64 {
+    pub(super) fn step(
+        &mut self,
+        external: Option<&[u32; Exception::COUNT / 32]>,
+        nmi: bool,
+    ) -> u64 {
         self.used = 0;
         self.svc_entry = false;
         self.insn_addr = 0;
@@ -792,9 +798,10 @@ impl<'a> Exec<'a> {
             self.stkof = false;
             self.stack_floor = 0;
         }
-        let words = external.len().min(self.levels.len());
-        self.levels[..words].copy_from_slice(&external[..words]);
-        self.level_words = words;
+        self.leveled = external.is_some();
+        if let Some(levels) = external {
+            self.levels = *levels;
+        }
         if self.state.reset_pending {
             self.reset_sequence();
             return self.used;
@@ -822,7 +829,7 @@ impl<'a> Exec<'a> {
             return self.used;
         }
 
-        self.merge_external(external, nmi);
+        self.merge_external(nmi);
 
         // Arbitration happens before anything else in the step, so an
         // exception that arrives while a lower-priority one is being taken is
@@ -869,15 +876,18 @@ impl<'a> Exec<'a> {
     /// the handler runs as well would run every handler that clears its own
     /// source a second, spurious time — which is what happened before, and
     /// what sent the STM32U5 HAL's EXTI handler into a tail-chain.
-    fn merge_external(&mut self, external: &[u32], nmi: bool) {
+    fn merge_external(&mut self, nmi: bool) {
         if nmi {
             self.state.sys.set_pending(Exception::NMI, true);
         }
-        for (i, word) in external.iter().enumerate() {
-            if *word == 0 {
+        if !self.leveled {
+            return;
+        }
+        for (i, word) in self.levels.into_iter().enumerate() {
+            if word == 0 {
                 continue;
             }
-            let mut bits = *word;
+            let mut bits = word;
             while bits != 0 {
                 let bit = bits.trailing_zeros();
                 bits &= bits - 1;
@@ -1850,7 +1860,9 @@ impl<'a> Exec<'a> {
         // An external input still asserted as its handler returns pends again
         // now — in time to be tail-chained, which is what the hardware does.
         if let Some(n) = (returning.0 as usize).checked_sub(16)
-            && self.levels[..self.level_words]
+            && self.leveled
+            && self
+                .levels
                 .get(n / 32)
                 .is_some_and(|w| w & (1 << (n % 32)) != 0)
         {

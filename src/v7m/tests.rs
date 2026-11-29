@@ -3674,3 +3674,124 @@ fn idle_skip_wall_time() {
         }
     }
 }
+
+/// A device that drives the core's own inputs from inside the accesses the
+/// core makes to it: a write to its first word asserts external interrupt 3,
+/// a write to its second releases it, and the `reset_at`th write to the
+/// first also raises the reset input.
+#[derive(Debug)]
+struct InputDriver {
+    lines: Arc<Lines>,
+    writes: AtomicU32,
+    reset_at: u32,
+}
+
+impl MemOps for InputDriver {
+    fn read(&self, _offset: u64, dst: &mut [u8], _attrs: MemAttrs) -> MemResult {
+        dst.fill(0);
+        Ok(())
+    }
+
+    fn write(&self, offset: u64, _src: &[u8], _attrs: MemAttrs) -> MemResult {
+        if offset == 0 {
+            self.lines.set(3, true);
+            if self.writes.fetch_add(1, Ordering::Relaxed) + 1 == self.reset_at {
+                self.lines.set_reset(true);
+            }
+        } else {
+            self.lines.set(3, false);
+        }
+        Ok(())
+    }
+}
+
+/// A loop whose every iteration has a device raise an interrupt line from
+/// inside the store that reaches it, with a handler that has the device
+/// lower it again — and, `reset_at` iterations in, raise the reset input.
+fn driven_harness(reset_at: u32) -> Harness {
+    let h = Harness::m4(&[
+        0x3201, // adds r2, #1
+        0x600a, // str r2, [r1]       ; the device asserts irq3
+        0x3301, // adds r3, #1
+        0xe7fb, // b .-6
+    ]);
+    // The handler, at 0x300: lower the line, count, return.
+    h.set_word(0x300, 0x6048_2000); // movs r0, #0 ; str r0, [r1, #4]
+    h.set_word(0x304, 0x4770_3401); // adds r4, #1 ; bx lr
+    h.set_word((16 + 3) * 4, 0x301);
+    let driver = Arc::new(InputDriver {
+        lines: h.cpu.lines(),
+        writes: AtomicU32::new(0),
+        reset_at,
+    });
+    h.cpu
+        .space()
+        .unwrap()
+        .topology()
+        .map(
+            Region::io("driver", 8, driver as Arc<dyn MemOps>),
+            u64::from(COUNTER),
+        )
+        .unwrap();
+    h.cpu.with_sys(|s| s.set_enable(Exception(16 + 3), true));
+    h.cpu.set_reg(1, COUNTER);
+    h.cpu.set_pc(ENTRY);
+    h
+}
+
+#[test]
+fn an_input_a_device_moves_mid_budget_is_seen_by_the_next_instruction_through_every_door() {
+    // `step` samples every input before every instruction. `run` and
+    // `run_budget` hold the lock across a budget and sample again only when
+    // an input has been written (`Lines::version`), so this is the claim
+    // that makes that sound: a line a device raises from inside a store, a
+    // line it lowers from inside the handler's store, and a reset it
+    // requests, all land on the same instruction whichever door the core
+    // was run through.
+    for reset_at in [0, 37] {
+        const CYCLES: u64 = 20_000;
+        let stepped = driven_harness(reset_at);
+        let start = stepped.cpu.cycles();
+        while stepped.cpu.cycles() - start < CYCLES {
+            assert_ne!(stepped.cpu.step(), 0);
+        }
+        let want = (stepped.cpu.regs(), stepped.cpu.cycles());
+        // Both mechanisms were really exercised. Without a reset the handler
+        // runs once an iteration; with one it stops when the reset clears
+        // the NVIC's enables (`ResetSCSRegs`), and the loop — whose
+        // registers a reset does not touch — goes on without it.
+        let (iterations, handled) = (want.0.r[2], want.0.r[4]);
+        if reset_at == 0 {
+            assert!(handled > 300 && handled + 1 >= iterations, "{:?}", want.0);
+        } else {
+            assert!(
+                (reset_at - 1..=reset_at).contains(&handled) && iterations > 1_000,
+                "{:?}",
+                want.0
+            );
+        }
+
+        let ran = driven_harness(reset_at);
+        assert!(ran.cpu.run(CYCLES) >= CYCLES);
+        assert_eq!((ran.cpu.regs(), ran.cpu.cycles()), want, "run, {reset_at}");
+
+        // In quanta that divide nothing evenly, so a budget ends in the
+        // middle of everything at one time or another.
+        for quantum in [1, 7, 97, 1_000] {
+            let budgeted = driven_harness(reset_at);
+            let mut left = CYCLES;
+            while left > 0 {
+                let ticks = quantum.min(left);
+                assert_eq!(budgeted.cpu.run_budget(ticks), ticks);
+                left -= ticks;
+            }
+            // A budget ends on its tick and carries the overshoot as debt;
+            // the instruction that overshot has run, as it has for `step`.
+            assert_eq!(
+                (budgeted.cpu.regs(), budgeted.cpu.cycles()),
+                want,
+                "run_budget({quantum}), {reset_at}"
+            );
+        }
+    }
+}
