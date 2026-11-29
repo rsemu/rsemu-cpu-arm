@@ -875,7 +875,7 @@ pub(super) fn advance(
         // `Exec::step_once` would produce for a fetch abort. The walk this
         // translation just charged is *not* re-charged: the interpreter is not
         // asked to fetch again, because it would walk again.
-        Admit::Trap(trap) => return deliver(smc, disp, subset, exec, trap, pc, pc),
+        Admit::Trap(trap) => return deliver(smc, disp, subset, exec, trap, pc, pc, 0),
     };
 
     let mut front = Lifter {
@@ -953,7 +953,7 @@ pub(super) fn advance(
             // would carry.
             let trap = trap.unwrap_or_else(|| Trap::data_abort_at(fault.pc));
             let next = mark.map_or(fault.pc, |m| m.1);
-            deliver(smc, disp, subset, exec, trap, fault.pc, next)
+            deliver(smc, disp, subset, exec, trap, fault.pc, next, 0)
         }
         Stop::Unsupported { op, at } => panic!(
             "the AArch64 frontend emitted {op} at index {at}, which the IR backend cannot execute"
@@ -962,8 +962,8 @@ pub(super) fn advance(
         // `run.pc` has not started, so its own PC is both where the trap is
         // taken and where it resumes.
         Stop::Declined if entry_trap.is_some() => {
-            let trap = entry_trap.expect("just tested");
-            deliver(smc, disp, subset, exec, trap, run.pc, run.pc)
+            let (trap, before) = entry_trap.expect("just tested");
+            deliver(smc, disp, subset, exec, trap, run.pc, run.pc, before)
         }
         // A chained boundary the frontend declined, and a block whose lift
         // produced nothing: both mean the instruction at `run.pc` is one the
@@ -1050,6 +1050,25 @@ fn interpret(
 /// Take a trap the block or an entry fetch raised, exactly as `Exec::step`
 /// takes one: out of the core when the mask says so, into the guest's vector
 /// table otherwise.
+///
+/// # `before`, and the tick a trap that charged nothing still costs
+///
+/// `Exec::step` never reports zero: a step that charged no access — and a
+/// fetch that faults on a misaligned PC, or on an address in neither half of
+/// the address space, charges none — is still reported to the run loop as
+/// one tick of budget. On an interpreted core that fetch is a step of its
+/// own, so the run loop counts it.
+///
+/// `before` is what this call had charged when the instruction that trapped
+/// began, so that the same holds here: the trap is reported as at least one
+/// tick **beyond** that. For the first instruction of a call it is zero and
+/// this is `used.max(1)`. For an entry fetch at a *chained* boundary it is
+/// everything the blocks before it charged — and without it those ticks hid
+/// the trap's own, the call reported one tick fewer than an interpreted core
+/// consumed, and the two engines stood one access apart for the rest of the
+/// run. A fault inside a block passes zero: its instruction has charged its
+/// own fetch.
+#[allow(clippy::too_many_arguments)]
 fn deliver(
     smc: &mut u64,
     disp: &mut Dispatcher,
@@ -1058,6 +1077,7 @@ fn deliver(
     trap: Trap,
     at: u64,
     next: u64,
+    before: u64,
 ) -> (u64, Option<Exit>) {
     let out = exec.take_trap(trap, at, next);
     // The generic timer's comparator can be reached by the accesses the block
@@ -1066,7 +1086,7 @@ fn deliver(
     exec.publish_timer_levels();
     let used = exec.used;
     drain(smc, disp, subset, &mut exec);
-    (used.max(1), out)
+    (used.max(before + 1), out)
 }
 
 /// Hand what an interpreted instruction wrote to the block cache.
@@ -1112,9 +1132,13 @@ struct Lifter<'a> {
     /// Whether [`advance`]'s prologue has already admitted the entry PC, so
     /// the dispatcher's first `enter` neither translates nor charges twice.
     admitted: bool,
-    /// A trap raised by a *chained* boundary's entry fetch. The prologue's own
-    /// trap never lands here — it is delivered before a dispatcher exists.
-    entry_trap: Option<Trap>,
+    /// A trap raised by a *chained* boundary's entry fetch, and what the run
+    /// had charged when that fetch began. The prologue's own trap never lands
+    /// here — it is delivered before a dispatcher exists.
+    ///
+    /// The count is what lets [`deliver`] report the trap as the step of its
+    /// own that it is on an interpreted core — see there.
+    entry_trap: Option<(Trap, u64)>,
     /// Whether the last lift stopped because the **bus** refused a fetch of
     /// those bytes rather than because the instruction is outside the subset.
     ///
@@ -1167,6 +1191,7 @@ impl<'h, 'e> Frontend<Host<'h, 'e>> for Lifter<'_> {
         // of them — it reads the system registers, the core's TLB and the tick
         // counter — so a chained boundary sees the same world a fresh
         // `advance` would have seen.
+        let charged = host.exec.used;
         let entry = match admit(self.cfg, self.subset, host.exec, pc) {
             Admit::Ready(at) => {
                 host.code_page = at.base;
@@ -1185,7 +1210,7 @@ impl<'h, 'e> Frontend<Host<'h, 'e>> for Lifter<'_> {
             }
             Admit::Interpret => Entry::Leave,
             Admit::Trap(trap) => {
-                self.entry_trap = Some(trap);
+                self.entry_trap = Some((trap, charged));
                 Entry::Leave
             }
         };
@@ -2531,6 +2556,69 @@ mod tests {
             assert_eq!(interp.sysregs().far_el1, jit.sysregs().far_el1);
             assert_eq!(interp.pc(), jit.pc(), "the pc under {engine:?}");
             assert_eq!(interp.cycles(), jit.cycles(), "cycles under {engine:?}");
+        }
+    }
+
+    #[test]
+    fn a_chain_into_a_misaligned_pc_aborts_where_the_interpreter_does() {
+        // The same check at a **chained** boundary: a `BR` to an address two
+        // bytes into a word has to raise `PC_ALIGN` there, and has to cost the
+        // run what it costs an interpreted core. The second half is what this
+        // found: the fetch charges nothing, `Exec::step` reports such a step
+        // as one tick, and a chain that ended in one reported only the ticks
+        // of the blocks before it — see `deliver`.
+        //
+        // As above, the bytes at the misaligned address spell a `NOP`, so a
+        // core that skipped the check would run one instead of faulting.
+        let mut program = [0xd503_201fu32; 10]; // nop
+        program[0] = 0xd280_0441; // movz x1, #0x22
+        program[1] = 0x9100_04a5; // add  x5, x5, #1
+        program[2] = 0xd61f_0020; // br   x1
+        program[8] = 0x201f_0000; // 0x20: the low half of a NOP, two bytes up
+        program[9] = 0x0000_d503; // 0x24: and its high half
+        for paged in [false, true] {
+            for engine in [Engine::Jit, Engine::JitHost] {
+                let interp = core(Engine::Interp, &program);
+                let jit = core(engine, &program);
+                for cpu in [&interp, &jit] {
+                    if paged {
+                        enable_mmu(cpu);
+                    }
+                    let mut sys = cpu.sysregs();
+                    sys.vbar_el1 = VBAR;
+                    cpu.set_sysregs(sys);
+                    // `b .` at the synchronous vector, so the syndrome the
+                    // fault left is still there when the run ends.
+                    cpu.space()
+                        .expect("the core has its space")
+                        .write(VBAR + 0x200, Width::U32, 0x1400_0000, MemAttrs::DEFAULT)
+                        .expect("inside RAM");
+                }
+                for n in 0..2 {
+                    assert_eq!(
+                        interp.run_budget(4096),
+                        jit.run_budget(4096),
+                        "quantum {n} under {engine:?}, paged {paged}"
+                    );
+                }
+                assert_eq!(
+                    interp.sysregs().esr_el1 >> 26,
+                    crate::cpu::arm::a64::sysreg::ec::PC_ALIGN,
+                    "the interpreter took a PC alignment fault, paged {paged}"
+                );
+                assert_eq!(interp.sysregs().far_el1, 0x22, "the faulting address");
+                assert_eq!(interp.x(5), 1, "the block before the branch ran once");
+                for (what, a, b) in [
+                    ("ESR_EL1", interp.sysregs().esr_el1, jit.sysregs().esr_el1),
+                    ("FAR_EL1", interp.sysregs().far_el1, jit.sysregs().far_el1),
+                    ("ELR_EL1", interp.sysregs().elr_el1, jit.sysregs().elr_el1),
+                    ("x5", interp.x(5), jit.x(5)),
+                    ("the pc", interp.pc(), jit.pc()),
+                    ("cycles", interp.cycles(), jit.cycles()),
+                ] {
+                    assert_eq!(a, b, "{what} under {engine:?}, paged {paged}");
+                }
+            }
         }
     }
 
