@@ -1566,12 +1566,27 @@ impl Arm {
     /// the caller must treat as "stop", not "retry". A core waiting for an
     /// interrupt returns one cycle per call and keeps waiting.
     pub fn step(&self) -> u64 {
+        self.step_locked(&mut self.session.lock())
+    }
+
+    /// [`step`](Arm::step), for a caller that already holds the session.
+    ///
+    /// [`run_budget`](Arm::run_budget) takes the lock once for a whole budget
+    /// and comes here for each instruction: an uncontended lock is still two
+    /// locked operations, and paid per instruction they were a measurable
+    /// part of every one. Nothing is lost by holding it — the lock was
+    /// already held for the whole of every step, so nothing a step calls can
+    /// have been taking it, and between two steps of one budget this thread
+    /// runs nothing else. The inputs that *can* change under a running core
+    /// are the atomics in [`Lines`], and they are still sampled here, at
+    /// every instruction boundary.
+    fn step_locked(&self, session: &mut Session) -> u64 {
         if self.lines.hold.load(Ordering::Acquire) {
             // Held in reset: no fetch, no state change, and the latch a release
             // will set is still to come. A cycle passes all the same, so a
             // caller stepping by hand still sees time move.
             self.idle.store(true, Ordering::Relaxed);
-            self.session.lock().state.cycles += 1;
+            session.state.cycles += 1;
             return 1;
         }
         let (irq, fiq) = self.lines.snapshot();
@@ -1590,7 +1605,6 @@ impl Arm {
             }
         }
         let cfg = self.config();
-        let mut session = self.session.lock();
         let Session {
             state,
             space,
@@ -1598,7 +1612,7 @@ impl Arm {
             coprocessors,
             tlb,
             global_monitor,
-        } = &mut *session;
+        } = session;
         // The `reset` pin latches outside the lock; this is where the latch
         // becomes execution state, and it must happen before the step so an
         // assertion is honoured by the very next instruction boundary. An
@@ -1649,9 +1663,10 @@ impl Arm {
     /// [`run_budget`](Arm::run_budget) is the same loop with the overshoot
     /// carried forward instead, which is what the scheduler needs.
     pub fn run(&self, budget: u64) -> u64 {
+        let mut session = self.session.lock();
         let mut used = 0;
         while used < budget {
-            let n = self.step();
+            let n = self.step_locked(&mut session);
             if n == 0 {
                 break;
             }
@@ -1670,17 +1685,19 @@ impl Arm {
     /// A halted core, or one with no address space, consumes only the debt it
     /// owed plus whatever it managed.
     pub fn run_budget(&self, ticks: u64) -> u64 {
-        let owed = self.session.lock().state.debt;
+        // One acquisition for the whole budget; see `step_locked`.
+        let mut session = self.session.lock();
+        let owed = session.state.debt;
         if owed >= ticks {
             // The last instruction was longer than this whole budget: charge
             // the budget against the debt and execute nothing.
-            self.session.lock().state.debt = owed - ticks;
+            session.state.debt = owed - ticks;
             return ticks;
         }
         let allowance = ticks - owed;
         let mut used = 0u64;
         while used < allowance {
-            let n = self.step();
+            let n = self.step_locked(&mut session);
             if n == 0 {
                 // No address space. Stop — retrying would spin.
                 break;
@@ -1694,15 +1711,15 @@ impl Arm {
                 // this budget. So the rest passes at once, and the cycle count
                 // still says it passed.
                 let rest = allowance - used;
-                self.session.lock().state.cycles += rest;
+                session.state.cycles += rest;
                 used = allowance;
             }
         }
         if used >= allowance {
-            self.session.lock().state.debt = used - allowance;
+            session.state.debt = used - allowance;
             ticks
         } else {
-            self.session.lock().state.debt = 0;
+            session.state.debt = 0;
             owed + used
         }
     }
