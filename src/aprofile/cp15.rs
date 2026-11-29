@@ -569,6 +569,10 @@ impl Mmu for Cp15 {
         }
     }
 
+    fn translating(&self) -> bool {
+        self.control() & control::M != 0 || self.fcse_pid() != 0
+    }
+
     fn translate(
         &self,
         mem: &dyn PhysMem,

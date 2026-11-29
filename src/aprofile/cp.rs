@@ -562,6 +562,18 @@ pub trait Mmu: Send + Sync + fmt::Debug {
         Regime::FLAT
     }
 
+    /// [`Regime::translating`] alone: `self.regime().translating`, and an
+    /// implementation that overrides it must keep it exactly that.
+    ///
+    /// Its own method because the core asks this one question a second time
+    /// per instruction while translation is off — whether the instruction it
+    /// just executed switched it on — and building the whole [`Regime`] to
+    /// read one bit of it was a measurable part of every instruction a guest
+    /// runs before it enables its MMU.
+    fn translating(&self) -> bool {
+        self.regime().translating
+    }
+
     /// Translate one address, walking whatever tables this MMU has.
     ///
     /// Called only when [`Regime::translating`] is set, and only on a miss in
@@ -662,6 +674,10 @@ impl Mmu for FlatMmu {
             alignment_faults: self.alignment_faults,
             ..Regime::FLAT
         }
+    }
+
+    fn translating(&self) -> bool {
+        Regime::FLAT.translating
     }
 
     fn translate(

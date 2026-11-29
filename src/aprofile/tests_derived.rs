@@ -681,3 +681,130 @@ fn the_memo_decodes_once_per_stay_in_a_slot_and_never_confuses_two_keys() {
         "20 000 keys cannot all have stayed in 4096 slots"
     );
 }
+
+// ---------------------------------------------------------------------------
+// The run loop
+// ---------------------------------------------------------------------------
+
+/// `Arm::run_budget`, restated over `Arm::step`: an overshoot is owed to the
+/// next budget, and a budget smaller than what is owed executes nothing.
+fn budget_by_steps(cpu: &Arm, ticks: u64, debt: &mut u64) {
+    if *debt >= ticks {
+        *debt -= ticks;
+        return;
+    }
+    let allowance = ticks - *debt;
+    let mut used = 0;
+    while used < allowance {
+        used += cpu.step();
+    }
+    *debt = used - allowance;
+}
+
+#[test]
+fn a_budget_runs_exactly_the_instructions_that_stepping_through_it_would() {
+    // `run_budget` builds its interpreter once and steps it; `step` builds
+    // one per call. The program switches its MMU on part-way through and is
+    // interrupted throughout, so the things sampled per instruction — the
+    // regime, both generation counters, the interrupt line — all change
+    // inside a budget, at every quantum from "one instruction" up.
+    let mut m = image(&mmu_program());
+    tables(&mut m, 0xff0 | 0b10);
+    // An IRQ handler that returns at once: `subs pc, lr, #4`.
+    put_word(&mut m, 0x80, 0xe25e_f004);
+    for quantum in [1, 3, 7, 250, 10_000] {
+        let stepped = Machine::new(Config::ARM926EJS_MMU, &m, true);
+        let run = Machine::new(Config::ARM926EJS_MMU, &m, true);
+        let mut debt = 0;
+        let mut total = 0;
+        while total < 30_000 {
+            let irq = (total / quantum) % 3 == 1;
+            stepped.cpu.set_irq(irq);
+            run.cpu.set_irq(irq);
+            budget_by_steps(&stepped.cpu, quantum, &mut debt);
+            assert_eq!(run.cpu.run_budget(quantum), quantum);
+            total += quantum;
+            assert_eq!(stepped.cpu.regs(), run.cpu.regs(), "quantum {quantum}");
+            assert_eq!(stepped.cpu.cycles(), run.cpu.cycles(), "quantum {quantum}");
+            assert_eq!(debt, run.cpu.cycle_debt(), "quantum {quantum}");
+        }
+        assert_eq!(stepped.cpu.tlb_stats(), run.cpu.tlb_stats());
+        assert!(run.cpu.tlb_stats().0 > 0, "the MMU came on");
+        for at in (0..RAM_SIZE as u32).step_by(4) {
+            assert_eq!(stepped.word(at), run.word(at), "memory at {at:#x}");
+        }
+    }
+}
+
+#[test]
+fn a_core_with_no_address_space_still_consumes_its_inputs_and_runs_nothing() {
+    let cpu = Arm::new(Config::ARM926EJS_MMU);
+    cpu.send_event();
+    assert_eq!(cpu.step(), 0, "nothing to execute from");
+    assert!(cpu.reset_pending(), "the reset sequence did not run");
+    assert_eq!(cpu.cycles(), 0);
+    assert_eq!(cpu.run_budget(100), 0);
+    assert_eq!(cpu.run(100), 0);
+    // The event latch was folded into the state by the step that could not
+    // execute, exactly as it is by one that can.
+    assert!(cpu.event_pending());
+
+    // Held, it counts cycles whether or not there is anything to run.
+    let held = Arm::new(Config::ARM926EJS_MMU).held();
+    assert_eq!(held.step(), 1);
+    assert_eq!(held.run_budget(100), 100);
+    assert_eq!(held.cycles(), 101);
+}
+
+#[test]
+fn translating_is_the_regimes_own_answer_for_every_mmu_in_the_tree() {
+    use super::cp::{Coprocessor, CpOp, FlatMmu, Mmu};
+
+    fn agree(mmu: &dyn Mmu, want: bool) {
+        assert_eq!(mmu.regime().translating, want);
+        assert_eq!(mmu.translating(), want);
+    }
+    let op = |crn, crm, opc2| CpOp {
+        cp: 15,
+        opc1: 0,
+        crd: 0,
+        crn,
+        crm,
+        opc2,
+        privileged: true,
+    };
+
+    // VMSAv5: the `M` bit, and the FCSE process ID, which relocates
+    // addresses with the MMU off and so counts as translating by itself.
+    let cpu = Arm::new(Config::ARM926EJS_MMU);
+    let cp = cpu.cp15().expect("a CP15");
+    agree(&**cp, false);
+    cp.mcr(op(1, 0, 0), cp.control() | cp15::control::M)
+        .expect("c1");
+    agree(&**cp, true);
+    cp.mcr(op(1, 0, 0), cp.control() & !cp15::control::M)
+        .expect("c1");
+    agree(&**cp, false);
+    cp.mcr(op(13, 0, 0), 1 << 25).expect("c13");
+    agree(&**cp, true);
+    cp.reset();
+    agree(&**cp, false);
+
+    // VMSAv7: `SCTLR.M`.
+    let cpu = Arm::new(Config::CORTEX_A9);
+    let cp = cpu.cp15v7().expect("a CP15");
+    agree(&**cp, false);
+    cp.mcr(op(1, 0, 0), cp.sctlr() | 1).expect("SCTLR");
+    agree(&**cp, true);
+    cp.reset();
+    agree(&**cp, false);
+
+    // No CP15 at all.
+    agree(
+        &FlatMmu {
+            high_vectors: true,
+            alignment_faults: true,
+        },
+        false,
+    );
+}

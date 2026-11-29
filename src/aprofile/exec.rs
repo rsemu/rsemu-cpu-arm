@@ -475,7 +475,14 @@ pub(super) fn debug_translate(
     mmu.translate_debug(&walker, Va(va)).ok().map(|pa| pa.0)
 }
 
-/// One step's worth of execution, borrowing everything it needs.
+/// The interpreter, borrowing everything it needs from a locked session.
+///
+/// Built once per budget rather than once per instruction: nothing it borrows
+/// can change while the session lock is held, and assembling it again for
+/// every instruction was a dozen stores that said the same thing each time.
+/// What *is* per instruction — the [`Regime`], the TLB's view of the two
+/// generation counters, the cycle count — is set at the top of
+/// [`step`](Exec::step).
 pub(super) struct Exec<'a> {
     state: &'a mut State,
     space: &'a AddressSpace,
@@ -487,7 +494,7 @@ pub(super) struct Exec<'a> {
     /// The shared exclusive monitor, when a machine with several cores has
     /// attached one. `None` is one core and the local monitor alone.
     global: Option<&'a dyn GlobalMonitor>,
-    /// The MMU's control bits, sampled once for this instruction.
+    /// The MMU's control bits, sampled at the top of each instruction.
     regime: Regime,
     attrs: MemAttrs,
     /// Address of the instruction being executed.
@@ -506,15 +513,12 @@ pub(super) struct Exec<'a> {
 }
 
 impl<'a> Exec<'a> {
-    /// Borrow a core for one step.
-    ///
-    /// This is where the MMU is asked what it is doing — once, for the whole
-    /// instruction. See [`Regime`] for why that is both cheaper and closer to
-    /// the architecture than asking per access.
+    /// Borrow a core for as long as its session stays locked.
     ///
     /// One borrow per piece of the session and the wiring it needs, from a
-    /// single call site in `Arm::step`; bundling them into a struct would be
-    /// a second name for that call site's destructuring, not a simplification.
+    /// single call site in `Arm::runner`; bundling them into a struct would
+    /// be a second name for that call site's destructuring, not a
+    /// simplification.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         state: &'a mut State,
@@ -528,8 +532,6 @@ impl<'a> Exec<'a> {
         exceptions: &'a crate::core::trace::Exceptions,
     ) -> Exec<'a> {
         let attrs = MemAttrs::DEFAULT.with_requester(cfg.requester);
-        let regime = mmu.regime();
-        tlb.sync(regime.generation, space.generation());
         Exec {
             state,
             space,
@@ -539,7 +541,8 @@ impl<'a> Exec<'a> {
             coprocessors,
             cfg,
             global,
-            regime,
+            // Overwritten before anything reads it: see `step`.
+            regime: Regime::FLAT,
             attrs,
             insn_addr: 0,
             branched: false,
@@ -555,6 +558,21 @@ impl<'a> Exec<'a> {
     /// the top: ARM samples them at instruction boundaries, and an instruction
     /// is never interrupted part-way (ARM ARM A2.6.8).
     pub(super) fn step(&mut self, irq: bool, fiq: bool) -> u64 {
+        // This is where the MMU is asked what it is doing — once, for the
+        // whole instruction. See [`Regime`] for why that is both cheaper and
+        // closer to the architecture than asking per access. Asked again for
+        // every instruction, never carried over from the last one: a `TTBR`
+        // write or a `TLBIALL` on another core moves this core's generation
+        // from outside, and so does anything that touches CP15 between two
+        // steps.
+        self.regime = self.mmu.regime();
+        self.tlb
+            .sync(self.regime.generation, self.space.generation());
+        self.insn_addr = 0;
+        self.branched = false;
+        self.it_done = false;
+        self.used = 0;
+
         if self.state.reset_pending {
             self.state.reset_pending = false;
             self.state.halted = false;
@@ -620,10 +638,24 @@ impl<'a> Exec<'a> {
         if self.branched {
             self.state.flat_fetch = false;
         }
-        if !was_translating && self.mmu.regime().translating {
+        if !was_translating && self.mmu.translating() {
             self.state.flat_fetch = true;
         }
         self.used
+    }
+
+    /// The architectural state, for the run loop's own bookkeeping between
+    /// instructions.
+    #[inline]
+    pub(super) fn state(&mut self) -> &mut State {
+        self.state
+    }
+
+    /// The state and the software TLB together, which is what the run loop
+    /// needs to fold a reset in.
+    #[inline]
+    pub(super) fn parts(&mut self) -> (&mut State, &mut Tlb) {
+        (self.state, self.tlb)
     }
 
     // -----------------------------------------------------------------

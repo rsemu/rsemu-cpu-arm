@@ -1015,6 +1015,35 @@ pub struct Arm {
     pins: sync::Mutex<Pins>,
 }
 
+/// A locked session, ready to step.
+///
+/// Two shapes because a core may be stepped before it has an address space,
+/// and then there is nothing for an interpreter to borrow: the inputs are
+/// still sampled and a held core still counts its cycle, but nothing
+/// executes.
+enum Runner<'a> {
+    /// The ordinary case: an interpreter over the session.
+    Attached(Exec<'a>),
+    /// No address space yet. Just what a step touches without one.
+    Detached {
+        /// The architectural state.
+        state: &'a mut State,
+        /// The software TLB, which a reset empties.
+        tlb: &'a mut Tlb,
+    },
+}
+
+impl Runner<'_> {
+    /// The state and the TLB, whichever shape holds them.
+    #[inline]
+    fn parts(&mut self) -> (&mut State, &mut Tlb) {
+        match self {
+            Runner::Attached(exec) => exec.parts(),
+            Runner::Detached { state, tlb } => (state, tlb),
+        }
+    }
+}
+
 /// The system control coprocessor a core was built with, by architecture.
 ///
 /// An enum rather than a trait object because the two are genuinely different
@@ -1577,27 +1606,64 @@ impl Arm {
     /// the caller must treat as "stop", not "retry". A core waiting for an
     /// interrupt returns one cycle per call and keeps waiting.
     pub fn step(&self) -> u64 {
-        self.step_locked(&mut self.session.lock())
+        let cfg = self.config();
+        let mut session = self.session.lock();
+        self.step_runner(&mut self.runner(&mut session, &cfg))
     }
 
-    /// [`step`](Arm::step), for a caller that already holds the session.
+    /// Borrow a locked session for some number of steps.
     ///
     /// [`run_budget`](Arm::run_budget) takes the lock once for a whole budget
-    /// and comes here for each instruction: an uncontended lock is still two
+    /// and steps through one of these: an uncontended lock is still two
     /// locked operations, and paid per instruction they were a measurable
     /// part of every one. Nothing is lost by holding it — the lock was
     /// already held for the whole of every step, so nothing a step calls can
     /// have been taking it, and between two steps of one budget this thread
     /// runs nothing else. The inputs that *can* change under a running core
-    /// are the atomics in [`Lines`], and they are still sampled here, at
-    /// every instruction boundary.
-    fn step_locked(&self, session: &mut Session) -> u64 {
+    /// are the atomics in [`Lines`], and [`step_runner`](Arm::step_runner)
+    /// still samples them at every instruction boundary.
+    ///
+    /// `cfg` is the caller's because the interpreter borrows it: it is
+    /// [`config`](Arm::config), read once per budget.
+    fn runner<'a>(&'a self, session: &'a mut Session, cfg: &'a Config) -> Runner<'a> {
+        let Session {
+            state,
+            space,
+            mmu,
+            coprocessors,
+            tlb,
+            derived,
+            global_monitor,
+        } = session;
+        // All borrowed rather than cloned: the session lock is held for as
+        // long as the runner lives, so none of them can go away, and each
+        // `Arc` clone is two locked operations.
+        match space.as_deref() {
+            Some(space) => Runner::Attached(Exec::new(
+                state,
+                space,
+                &**mmu,
+                tlb,
+                derived,
+                coprocessors,
+                cfg,
+                global_monitor.as_deref(),
+                &self.lines.exceptions,
+            )),
+            None => Runner::Detached { state, tlb },
+        }
+    }
+
+    /// One reset sequence, one exception entry, or one instruction, on a
+    /// session the caller holds: [`step`](Arm::step) without the lock.
+    fn step_runner(&self, runner: &mut Runner<'_>) -> u64 {
+        let (state, tlb) = runner.parts();
         if self.lines.hold.load(Ordering::Acquire) {
             // Held in reset: no fetch, no state change, and the latch a release
             // will set is still to come. A cycle passes all the same, so a
             // caller stepping by hand still sees time move.
             self.idle.store(true, Ordering::Relaxed);
-            session.state.cycles += 1;
+            state.cycles += 1;
             return 1;
         }
         let (irq, fiq) = self.lines.snapshot();
@@ -1615,16 +1681,6 @@ impl Arm {
                 None => {}
             }
         }
-        let cfg = self.config();
-        let Session {
-            state,
-            space,
-            mmu,
-            coprocessors,
-            tlb,
-            derived,
-            global_monitor,
-        } = session;
         // The `reset` pin latches outside the lock; this is where the latch
         // becomes execution state, and it must happen before the step so an
         // assertion is honoured by the very next instruction boundary. An
@@ -1634,25 +1690,13 @@ impl Arm {
             tlb.flush();
         }
         state.event |= event;
-        // All three borrowed rather than cloned: the session lock is held
-        // until the step returns, so none of them can go away, and each
-        // `Arc` clone is two locked operations per instruction.
-        let Some(space) = space.as_deref() else {
+        let Runner::Attached(exec) = runner else {
+            // No address space: the inputs were consumed, and nothing ran.
             return 0;
         };
-        let resetting = state.reset_pending;
-        let used = Exec::new(
-            state,
-            space,
-            mmu.as_ref(),
-            tlb,
-            derived,
-            coprocessors,
-            &cfg,
-            global_monitor.as_deref(),
-            &self.lines.exceptions,
-        )
-        .step(irq, fiq);
+        let resetting = exec.state().reset_pending;
+        let used = exec.step(irq, fiq);
+        let state = exec.state();
         if resetting {
             // The reset sequence put the PC on the vector; a board that says
             // otherwise moves it, before the first fetch.
@@ -1676,10 +1720,12 @@ impl Arm {
     /// [`run_budget`](Arm::run_budget) is the same loop with the overshoot
     /// carried forward instead, which is what the scheduler needs.
     pub fn run(&self, budget: u64) -> u64 {
+        let cfg = self.config();
         let mut session = self.session.lock();
+        let mut runner = self.runner(&mut session, &cfg);
         let mut used = 0;
         while used < budget {
-            let n = self.step_locked(&mut session);
+            let n = self.step_runner(&mut runner);
             if n == 0 {
                 break;
             }
@@ -1698,7 +1744,8 @@ impl Arm {
     /// A halted core, or one with no address space, consumes only the debt it
     /// owed plus whatever it managed.
     pub fn run_budget(&self, ticks: u64) -> u64 {
-        // One acquisition for the whole budget; see `step_locked`.
+        let cfg = self.config();
+        // One acquisition for the whole budget; see `runner`.
         let mut session = self.session.lock();
         let owed = session.state.debt;
         if owed >= ticks {
@@ -1708,9 +1755,10 @@ impl Arm {
             return ticks;
         }
         let allowance = ticks - owed;
+        let mut runner = self.runner(&mut session, &cfg);
         let mut used = 0u64;
         while used < allowance {
-            let n = self.step_locked(&mut session);
+            let n = self.step_runner(&mut runner);
             if n == 0 {
                 // No address space. Stop — retrying would spin.
                 break;
@@ -1724,7 +1772,7 @@ impl Arm {
                 // this budget. So the rest passes at once, and the cycle count
                 // still says it passed.
                 let rest = allowance - used;
-                session.state.cycles += rest;
+                runner.parts().0.cycles += rest;
                 used = allowance;
             }
         }

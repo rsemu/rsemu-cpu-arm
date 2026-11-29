@@ -1038,6 +1038,10 @@ impl Mmu for Cp15v7 {
         }
     }
 
+    fn translating(&self) -> bool {
+        self.sctlr() & sctlr::M != 0
+    }
+
     fn translate(
         &self,
         mem: &dyn PhysMem,
