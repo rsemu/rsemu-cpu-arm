@@ -2677,7 +2677,7 @@ mod tests {
             0xf900_00e5, // str  x5, [x7]             ; faults, from a block
             0x1400_0000, // b    .
         ];
-        let rows = |cpu: &Cpu| -> Vec<_> {
+        let rows = |cpu: &Cpu| -> alloc::vec::Vec<_> {
             cpu.exceptions()
                 .expect("an AArch64 core counts")
                 .into_iter()
