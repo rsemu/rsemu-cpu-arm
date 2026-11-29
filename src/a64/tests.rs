@@ -6067,7 +6067,7 @@ fn store_pair(cfg: Config, program: &[u32], data: &[(u64, u64)]) -> [Stored; 2] 
             space.topology().map(window, 0).unwrap();
         }
         let space = Arc::new(space);
-        let cpu = Cpu::new(cfg.clone());
+        let cpu = Cpu::new(cfg);
         cpu.attach_space(Arc::clone(&space));
         Stored { cpu, ram, space }
     })
