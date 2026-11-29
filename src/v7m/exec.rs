@@ -651,6 +651,9 @@ pub(super) struct Exec<'a> {
     /// is stale and not looked at.
     leveled: bool,
     attrs: MemAttrs,
+    /// `attrs` with the fetch purpose: what every instruction halfword is
+    /// read with, worked out once rather than per halfword.
+    fetch_attrs: MemAttrs,
     /// Address of the instruction being executed.
     insn_addr: u32,
     /// Set when the instruction wrote the PC, so the fall-through advance is
@@ -698,6 +701,7 @@ impl<'a> Exec<'a> {
             levels: [0; Exception::COUNT / 32],
             leveled: false,
             attrs,
+            fetch_attrs: attrs.with_purpose(AccessPurpose::FETCH),
             insn_addr: 0,
             branched: false,
             it_settled: false,
@@ -741,6 +745,7 @@ impl<'a> Exec<'a> {
     /// Carry `id` in every access this step makes (`MemAttrs::requester`).
     pub(super) fn with_requester(mut self, id: RequesterId) -> Exec<'a> {
         self.attrs = self.attrs.with_requester(id);
+        self.fetch_attrs = self.attrs.with_purpose(AccessPurpose::FETCH);
         self
     }
 
@@ -1540,16 +1545,24 @@ impl<'a> Exec<'a> {
     }
 
     /// Fetch one instruction halfword.
+    #[inline]
     fn fetch(&mut self, addr: u32) -> Ex<u16> {
         // Instructions are always little-endian in ARMv7-M, whatever the data
         // endianness (DDI 0403 A3.3).
-        self.check_mpu(addr, 2, Access::Fetch, self.state.privileged())?;
+        //
+        // `check_mpu`, with the privilege level worked out only once the
+        // MPU is known to be on: it is the MPU's question, and this is asked
+        // for every halfword.
+        if self.state.sys.mpu_enabled() {
+            let privileged = self.state.privileged();
+            self.check_mpu_enabled(addr, 2, Access::Fetch, privileged)?;
+        }
         // The bus is told this is a fetch, so a mapping without `Perms::EXEC`
         // refuses it and still answers a load of the same bytes. This is the
         // *bus* decode, one layer out from the MPU check above — an M-profile
         // XN region and a board that does not sell instructions on that
         // aperture are two different refusals, and both are `BusFault`.
-        let attrs = self.attrs.with_purpose(AccessPurpose::FETCH);
+        let attrs = self.fetch_attrs;
         match self
             .caches
             .fetches
