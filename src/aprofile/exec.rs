@@ -987,16 +987,17 @@ impl<'a> Exec<'a> {
         if !self.regime.translating {
             return Ok(va);
         }
-        self.translate_slow(va, kind, privileged)
-    }
-
-    /// The half of [`translate`](Exec::translate) that is not the common case,
-    /// kept out of line so the common case stays small enough to inline.
-    fn translate_slow(&mut self, va: u32, kind: AccessKind, privileged: bool) -> Ex<u32> {
-        let va = Va(va);
-        if let Some(pa) = self.tlb.lookup(kind, va, privileged) {
+        if let Some(pa) = self.tlb.lookup(kind, Va(va), privileged) {
             return Ok(pa.0);
         }
+        self.translate_walk(va, kind, privileged)
+    }
+
+    /// The miss: the half of [`translate`](Exec::translate) that walks, kept
+    /// out of line so the two common cases stay small enough to inline.
+    #[inline(never)]
+    fn translate_walk(&mut self, va: u32, kind: AccessKind, privileged: bool) -> Ex<u32> {
+        let va = Va(va);
         // A table walk is the memory system's own access, not the guest's: it
         // is privileged whatever the instruction was, because the MMU makes it
         // rather than the program.

@@ -873,6 +873,10 @@ pub struct Tlb {
     seen: (u32, u64),
     /// Bumped on every change; mixed into every tag.
     epoch: u64,
+    /// The epoch's contribution to a tag, [`Tlb::salt_of`] the current
+    /// epoch: kept beside it so that a lookup multiplies once, for the page,
+    /// rather than twice.
+    salt: u64,
     hits: u64,
     misses: u64,
 }
@@ -891,6 +895,7 @@ impl Tlb {
             slots: [[Entry::default(); TLB_ENTRIES]; 3],
             seen: (0, 0),
             epoch: 1,
+            salt: Tlb::salt_of(1),
             hits: 0,
             misses: 0,
         }
@@ -901,7 +906,7 @@ impl Tlb {
     /// Used by reset and by a snapshot restore. The ordinary invalidation path
     /// is [`sync`](Tlb::sync), which costs one comparison and touches no entry.
     pub fn flush(&mut self) {
-        self.epoch = self.epoch.wrapping_add(1);
+        self.advance();
         self.hits = 0;
         self.misses = 0;
     }
@@ -914,8 +919,24 @@ impl Tlb {
     pub fn sync(&mut self, generation: u32, topology: u64) {
         if self.seen != (generation, topology) {
             self.seen = (generation, topology);
-            self.epoch = self.epoch.wrapping_add(1);
+            self.advance();
         }
+    }
+
+    /// Move to the next epoch, which is what invalidates every entry.
+    fn advance(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.salt = Tlb::salt_of(self.epoch);
+    }
+
+    /// What an epoch contributes to every tag made under it.
+    ///
+    /// Multiplied rather than shifted into a field: shifting a `u64` epoch
+    /// into the top of a `u64` tag throws away everything above the shift,
+    /// and an epoch that has passed that many invalidations would start
+    /// colliding with itself — which is a stale entry read as a hit.
+    const fn salt_of(epoch: u64) -> u64 {
+        epoch.wrapping_mul(0xff51_afd7_ed55_8ccd)
     }
 
     /// How many lookups hit and how many missed, for `rsemu` statistics.
@@ -930,13 +951,8 @@ impl Tlb {
         // Both inputs are multiplied rather than shifted into fields. The
         // page number needs it because the low-order bits that select the slot
         // would otherwise be the only bits distinguishing one page from
-        // another; the epoch needs it because shifting a `u64` epoch into the
-        // top of a `u64` tag throws away everything above the shift, and an
-        // epoch that has passed that many invalidations would start colliding
-        // with itself — which is a stale entry read as a hit.
-        self.epoch.wrapping_mul(0xff51_afd7_ed55_8ccd)
-            ^ u64::from(page).wrapping_mul(0x9e37_79b9_7f4a_7c15)
-            ^ u64::from(privileged)
+        // another; the epoch's reason is `salt_of`'s.
+        self.salt ^ u64::from(page).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ u64::from(privileged)
     }
 
     /// Look a page up. `None` is a miss, and the caller walks.
@@ -1148,5 +1164,35 @@ mod tests {
         tlb.flush();
         assert_eq!(tlb.stats(), (0, 0));
         assert_eq!(tlb.lookup(AccessKind::Read, Va(0), true), None);
+    }
+
+    #[test]
+    fn no_entry_outlives_its_epoch_however_the_epoch_ended() {
+        // The epoch's share of a tag is computed when the epoch changes, not
+        // per lookup, so every way of changing it has to recompute it: a
+        // flush, the MMU's generation, the topology's.
+        let mut tlb = Tlb::new();
+        let (mut generation, mut topology) = (0u32, 0u64);
+        tlb.sync(generation, topology);
+        for round in 0..3_000u32 {
+            for kind in [AccessKind::Fetch, AccessKind::Read, AccessKind::Write] {
+                tlb.insert(kind, Va(0x4000), true, Pa(round << 10));
+                assert_eq!(tlb.lookup(kind, Va(0x4000), true), Some(Pa(round << 10)));
+            }
+            match round % 3 {
+                0 => tlb.flush(),
+                1 => {
+                    generation += 1;
+                    tlb.sync(generation, topology);
+                }
+                _ => {
+                    topology += 1;
+                    tlb.sync(generation, topology);
+                }
+            }
+            for kind in [AccessKind::Fetch, AccessKind::Read, AccessKind::Write] {
+                assert_eq!(tlb.lookup(kind, Va(0x4000), true), None, "round {round}");
+            }
+        }
     }
 }
