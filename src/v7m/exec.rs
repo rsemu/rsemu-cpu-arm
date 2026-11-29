@@ -44,7 +44,7 @@
 
 use crate::core::idle;
 use crate::core::sched::TickCursor;
-use crate::core::space::{AccessPurpose, AddressSpace, MemAttrs, RequesterId};
+use crate::core::space::{AccessPurpose, AddressSpace, MemAttrs, ReadCache, RequesterId};
 use crate::core::spin::Watch;
 use crate::core::trace::Exceptions;
 use crate::core::value::{Endian, Width};
@@ -462,6 +462,19 @@ pub(super) struct Exec<'a> {
     /// and not architectural state: a snapshot restore replaces the whole
     /// `State` and must not take the detector with it.
     spin: &'a mut Watch,
+    /// The core's own cache of the RAM and ROM pages it has read lately
+    /// (`core::space::ReadCache`): the same read with the same errors as
+    /// [`AddressSpace::read`], without the topology guard and the dispatch
+    /// walk for a page that is plain memory. Derived state, so borrowed from
+    /// the session beside `spin` rather than held in [`State`].
+    reads: &'a mut ReadCache,
+    /// The same for instruction fetches, and a second cache rather than the
+    /// first one shared. The cache is direct-mapped on the low bits of the
+    /// page number, and a Cortex-M's memory map puts code and data at
+    /// addresses that agree in exactly those bits — flash at `0x0800_0000`,
+    /// SRAM at `0x2000_0000` — so one cache would have every load evict the
+    /// page the next fetch needs.
+    fetches: &'a mut ReadCache,
     /// The idle-loop tracker (`core::idle`), borrowed beside `spin` and for
     /// the same reason: derived, not architectural.
     idle: &'a mut idle::Tracker<IdleSnap>,
@@ -511,6 +524,8 @@ impl<'a> Exec<'a> {
         space: &'a AddressSpace,
         cfg: &'a Config,
         spin: &'a mut Watch,
+        reads: &'a mut ReadCache,
+        fetches: &'a mut ReadCache,
         idle: &'a mut idle::Tracker<IdleSnap>,
         exc: &'a Exceptions,
     ) -> Exec<'a> {
@@ -520,6 +535,8 @@ impl<'a> Exec<'a> {
             space,
             cfg,
             spin,
+            reads,
+            fetches,
             idle,
             svc_entry: false,
             exc,
@@ -747,8 +764,8 @@ impl<'a> Exec<'a> {
             self.idle.load(u64::from(addr), steady);
             self.idle.loaded(u64::from(addr), 4, self.space);
         }
-        self.space
-            .read(u64::from(addr), Width::U32, self.attrs)
+        self.reads
+            .read(self.space, u64::from(addr), Width::U32, self.attrs)
             .ok()
             .map(|v| self.to_cpu_order(addr, Width::U32, v as u32))
     }
@@ -1029,7 +1046,7 @@ impl<'a> Exec<'a> {
         self.publish_position();
         if addr.is_multiple_of(bytes) {
             let width = width_of(bytes);
-            return match self.space.read(u64::from(addr), width, attrs) {
+            return match self.reads.read(self.space, u64::from(addr), width, attrs) {
                 Ok(v) => Ok(self.to_cpu_order(addr, width, v as u32)),
                 Err(_) => Err(self.bus_fault(addr, Access::Read)),
             };
@@ -1039,7 +1056,7 @@ impl<'a> Exec<'a> {
         let mut value = 0u32;
         for k in 0..bytes {
             let at = addr.wrapping_add(k);
-            let byte = match self.space.read(u64::from(at), Width::U8, attrs) {
+            let byte = match self.reads.read(self.space, u64::from(at), Width::U8, attrs) {
                 Ok(v) => v as u32,
                 Err(_) => return Err(self.bus_fault(addr, Access::Read)),
             };
@@ -1175,7 +1192,10 @@ impl<'a> Exec<'a> {
     fn bit_band_word(&mut self, alias: u32, word: u32, privileged: bool) -> Ex<u32> {
         let attrs = self.attrs.with_privileged(privileged);
         self.publish_position();
-        match self.space.read(u64::from(word), Width::U32, attrs) {
+        match self
+            .reads
+            .read(self.space, u64::from(word), Width::U32, attrs)
+        {
             Ok(v) => Ok(self.to_cpu_order(word, Width::U32, v as u32)),
             Err(_) => Err(self.bus_fault(alias, Access::Read)),
         }
@@ -1323,7 +1343,10 @@ impl<'a> Exec<'a> {
         // XN region and a board that does not sell instructions on that
         // aperture are two different refusals, and both are `BusFault`.
         let attrs = self.attrs.with_purpose(AccessPurpose::FETCH);
-        match self.space.read(u64::from(addr), Width::U16, attrs) {
+        match self
+            .fetches
+            .read(self.space, u64::from(addr), Width::U16, attrs)
+        {
             Ok(v) => Ok(v as u16),
             Err(_) => Err(self.bus_fault(addr, Access::Fetch)),
         }
