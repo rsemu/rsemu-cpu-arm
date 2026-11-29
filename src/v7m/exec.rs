@@ -47,7 +47,7 @@ use alloc::vec::Vec;
 use crate::core::idle;
 use crate::core::sched::TickCursor;
 use crate::core::space::{
-    AccessPurpose, AddressSpace, MemAttrs, MemResult, ReadCache, RequesterId,
+    AccessPurpose, AddressSpace, MemAttrs, MemResult, Perms, ReadCache, RequesterId,
 };
 use crate::core::spin::Watch;
 use crate::core::trace::Exceptions;
@@ -654,6 +654,9 @@ pub(super) struct Exec<'a> {
     /// `attrs` with the fetch purpose: what every instruction halfword is
     /// read with, worked out once rather than per halfword.
     fetch_attrs: MemAttrs,
+    /// The permission a fetch is checked for, `fetch_attrs.read_perm()`:
+    /// what the fetch cache is asked with.
+    fetch_need: Perms,
     /// Address of the instruction being executed.
     insn_addr: u32,
     /// Set when the instruction wrote the PC, so the fall-through advance is
@@ -702,6 +705,7 @@ impl<'a> Exec<'a> {
             leveled: false,
             attrs,
             fetch_attrs: attrs.with_purpose(AccessPurpose::FETCH),
+            fetch_need: attrs.with_purpose(AccessPurpose::FETCH).read_perm(),
             insn_addr: 0,
             branched: false,
             it_settled: false,
@@ -746,6 +750,7 @@ impl<'a> Exec<'a> {
     pub(super) fn with_requester(mut self, id: RequesterId) -> Exec<'a> {
         self.attrs = self.attrs.with_requester(id);
         self.fetch_attrs = self.attrs.with_purpose(AccessPurpose::FETCH);
+        self.fetch_need = self.fetch_attrs.read_perm();
         self
     }
 
@@ -1592,7 +1597,7 @@ impl<'a> Exec<'a> {
     fn fetch_insn(&mut self, pc: u32) -> Ex<(u16, u16)> {
         if !self.state.sys.mpu_enabled() {
             let at = u64::from(pc) & (ReadCache::PAGE - 1);
-            let need = self.fetch_attrs.read_perm();
+            let need = self.fetch_need;
             if let Some(span) = self.caches.fetches.span_at(self.space, u64::from(pc), need)
                 && let Some(first) = span.read_value(at, Width::U16)
             {
@@ -2179,7 +2184,12 @@ impl<'a> Exec<'a> {
         // Gated by the configured architecture: on ARMv6-M everything
         // outside its subset is UNDEFINED before execution ever sees it.
         let mut insn = self.caches.decoded.decode(self.cfg.arch, first, second);
-        let it = self.state.itstate();
+        // Zero outside an `IT` block, and then there is nothing to gather.
+        let it = if self.state.xpsr & xpsr::IT_MASK == 0 {
+            0
+        } else {
+            self.state.itstate()
+        };
         // The sixteen-bit data-processing encodings have no `S` bit: they set
         // the flags outside an `IT` block and leave them alone inside one
         // (DDI 0403 A7.7.76's "MOVS outside IT block; MOV<c> inside IT
