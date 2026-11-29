@@ -693,17 +693,35 @@ impl<'a> Exec<'a> {
         if self.sampled != Some(now) {
             self.regime = self.mmu.regime();
             self.sampled = Some(now);
+        } else {
+            #[cfg(test)]
+            self.check_regime(stamp, now);
+        }
+    }
+
+    /// The call [`sample_regime`](Exec::sample_regime) skipped, made anyway:
+    /// a regime that differs from the remembered one under a stamp that has
+    /// not moved is a broken [`Mmu::regime_stamp`] promise.
+    ///
+    /// A writer on another thread stores its change and *then* moves the
+    /// stamp, so a difference seen in between is not a broken promise yet;
+    /// it is given time to become a moved stamp before it is called one.
+    #[cfg(test)]
+    fn check_regime(&self, stamp: &AtomicU64, seen: u64) {
+        let live = self.mmu.regime();
+        if live == self.regime {
             return;
         }
-        #[cfg(test)]
-        {
-            let live = self.mmu.regime();
-            assert!(
-                live == self.regime || stamp.load(Ordering::Acquire) != now,
-                "the regime changed and its stamp did not move: {:?} -> {live:?}",
-                self.regime
-            );
+        for _ in 0..1_000_000 {
+            if stamp.load(Ordering::Acquire) != seen {
+                return;
+            }
+            core::hint::spin_loop();
         }
+        panic!(
+            "the regime changed and its stamp did not move: {:?} -> {live:?}",
+            self.regime
+        );
     }
 
     /// Whether the regime could differ from the one this step sampled.
