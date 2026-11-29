@@ -1605,7 +1605,123 @@ impl<'a> Exec<'a> {
         {
             return self.execute_vfp(decoded.raw);
         }
-        self.execute_insn(decoded)
+        // The handful of encodings that are most of any program are
+        // dispatched from here, each to its own function, and everything else
+        // goes to `execute_insn`. That function has an arm for each of them
+        // too and they call the same code — this is a shorter road to it, not
+        // a second implementation: `execute_insn`'s frame is sized for the
+        // largest of its arms and was set up and torn down around every
+        // instruction, 28 host instructions of the 497 an `ADD` cost.
+        match decoded.insn {
+            Insn::DataProc {
+                op,
+                s,
+                rd,
+                rn,
+                operand,
+            } => {
+                self.data_proc(op, s, rd, rn, operand);
+                Ok(())
+            }
+            Insn::Branch { link, offset } => {
+                self.branch(link, offset);
+                Ok(())
+            }
+            Insn::LoadStore {
+                load,
+                byte,
+                up,
+                index,
+                rn,
+                rd,
+                offset,
+            } => self.load_store(load, byte, up, index, rn, rd, offset),
+            Insn::LoadStoreExtra {
+                op,
+                up,
+                index,
+                rn,
+                rd,
+                offset,
+            } => self.load_store_extra(op, up, index, rn, rd, offset),
+            Insn::BlockTransfer {
+                load,
+                before,
+                up,
+                user,
+                writeback,
+                rn,
+                list,
+            } => self.block_transfer(load, before, up, user, writeback, rn, list),
+            _ => self.execute_insn(decoded),
+        }
+    }
+
+    /// `B` and `BL` (ARM ARM A4.1.5), in either instruction set.
+    fn branch(&mut self, link: bool, offset: i32) {
+        // The offset is from the PC as read — the instruction plus eight in
+        // ARM state, plus four in Thumb — in both encodings.
+        let target = self.state.regs.r[15].wrapping_add(offset as u32);
+        if link {
+            self.state.regs.r[14] = self.link_value();
+        }
+        self.branch_to(target);
+    }
+
+    /// One data-processing instruction (ARM ARM A3.4), which cannot abort.
+    ///
+    /// Its own function so that [`execute_arm`](Exec::execute_arm) can reach
+    /// it without going through [`execute_insn`](Exec::execute_insn).
+    fn data_proc(&mut self, op: DpOp, s: bool, rd: u8, rn: u8, operand: Operand) {
+        let register_shift = operand.is_register_shifted();
+        if register_shift {
+            self.cycle(1);
+        }
+        let extra = if register_shift { 4 } else { 0 };
+        let carry_in = self.flag(psr::C);
+        let (b, shifter_carry) = self.eval_operand(operand, extra, carry_in);
+        let a = if !op.reads_rn() {
+            0
+        } else if rn & 0xf == 15 && self.flag(psr::T) {
+            // T32's `ADR` (`ADDW`/`SUBW` from the PC): the only Thumb
+            // data-processing read of the PC, and it is aligned.
+            self.base_reg(rn)
+        } else {
+            self.reg_plus(rn, extra)
+        };
+        let (result, c, v) = Exec::alu(op, a, b, carry_in, shifter_carry, self.flag(psr::V));
+        if !op.writes_result() {
+            self.commit_flags(result, c, v);
+            return;
+        }
+        if rd & 0xf == 15 {
+            if s && self.state.regs.spsr().is_some() {
+                self.return_from_exception(result);
+            } else {
+                // `S` with `Rd == R15` in User or System mode has no
+                // `SPSR` to restore and the architecture calls it
+                // UNPREDICTABLE. An ARM7TDMI sets the flags from the
+                // result as an ordinary `S` would and branches, which
+                // is both measurable and the more useful of the two
+                // readings — silently swallowing the flag update is
+                // the alternative.
+                if s {
+                    self.commit_flags(result, c, v);
+                }
+                // `ALUWritePC` (DDI 0406C A2.3.2): on ARMv7 an ARM
+                // data-processing write to the PC interworks.
+                if self.cfg.arch.alu_write_pc_interworks() && !self.flag(psr::T) {
+                    self.branch_exchange(result);
+                } else {
+                    self.branch_to(result);
+                }
+            }
+        } else {
+            self.set_reg(rd, result);
+            if s {
+                self.commit_flags(result, c, v);
+            }
+        }
     }
 
     /// Execute one decoded instruction, whichever encoding it came from.
@@ -1619,56 +1735,7 @@ impl<'a> Exec<'a> {
                 rn,
                 operand,
             } => {
-                let register_shift = operand.is_register_shifted();
-                if register_shift {
-                    self.cycle(1);
-                }
-                let extra = if register_shift { 4 } else { 0 };
-                let carry_in = self.flag(psr::C);
-                let (b, shifter_carry) = self.eval_operand(operand, extra, carry_in);
-                let a = if !op.reads_rn() {
-                    0
-                } else if rn & 0xf == 15 && self.flag(psr::T) {
-                    // T32's `ADR` (`ADDW`/`SUBW` from the PC): the only Thumb
-                    // data-processing read of the PC, and it is aligned.
-                    self.base_reg(rn)
-                } else {
-                    self.reg_plus(rn, extra)
-                };
-                let (result, c, v) =
-                    Exec::alu(op, a, b, carry_in, shifter_carry, self.flag(psr::V));
-                if !op.writes_result() {
-                    self.commit_flags(result, c, v);
-                    return Ok(());
-                }
-                if rd & 0xf == 15 {
-                    if s && self.state.regs.spsr().is_some() {
-                        self.return_from_exception(result);
-                    } else {
-                        // `S` with `Rd == R15` in User or System mode has no
-                        // `SPSR` to restore and the architecture calls it
-                        // UNPREDICTABLE. An ARM7TDMI sets the flags from the
-                        // result as an ordinary `S` would and branches, which
-                        // is both measurable and the more useful of the two
-                        // readings — silently swallowing the flag update is
-                        // the alternative.
-                        if s {
-                            self.commit_flags(result, c, v);
-                        }
-                        // `ALUWritePC` (DDI 0406C A2.3.2): on ARMv7 an ARM
-                        // data-processing write to the PC interworks.
-                        if self.cfg.arch.alu_write_pc_interworks() && !self.flag(psr::T) {
-                            self.branch_exchange(result);
-                        } else {
-                            self.branch_to(result);
-                        }
-                    }
-                } else {
-                    self.set_reg(rd, result);
-                    if s {
-                        self.commit_flags(result, c, v);
-                    }
-                }
+                self.data_proc(op, s, rd, rn, operand);
                 Ok(())
             }
             Insn::Mrs { rd, spsr } => {
@@ -1721,13 +1788,7 @@ impl<'a> Exec<'a> {
                 Ok(())
             }
             Insn::Branch { link, offset } => {
-                // The offset is from the PC as read — the instruction plus
-                // eight in ARM state, plus four in Thumb — in both encodings.
-                let target = self.state.regs.r[15].wrapping_add(offset as u32);
-                if link {
-                    self.state.regs.r[14] = self.link_value();
-                }
-                self.branch_to(target);
+                self.branch(link, offset);
                 Ok(())
             }
             Insn::BlxImm { offset } => {
