@@ -5946,3 +5946,287 @@ fn a_core_moved_to_another_space_reads_that_space() {
     cpu.step();
     assert_eq!(cpu.x(3), 0x22);
 }
+
+// ---------------------------------------------------------------------------
+// The run loop: many steps under one lock
+// ---------------------------------------------------------------------------
+//
+// `Cpu::advance` used to be one step per acquisition of the execution lock and
+// is now a loop under one. Everything the old round trip did between two steps
+// is observable from outside the core — a wire driven, a reset taken, a core
+// that switched itself off — so each of these compares a core driven through
+// the run loop against one driven a `step` at a time, which still makes the
+// round trip per instruction and is the definition.
+
+/// Every engine this build can run, by the name a machine file uses.
+fn engines() -> &'static [&'static str] {
+    if cfg!(all(feature = "cpu-arm-a64-lift", feature = "jit")) {
+        &["interp", "jit", "jit-host"]
+    } else {
+        &["interp"]
+    }
+}
+
+/// A sink that records where the core stood each time a wire moved, and can
+/// ask for a reset when it does.
+struct EdgeLog {
+    cpu: crate::core::sync::Mutex<alloc::sync::Weak<Cpu>>,
+    /// `(pc, cycles, high)` at each delivered edge.
+    seen: crate::core::sync::Mutex<Vec<(u64, u64, bool)>>,
+    reset_on_high: bool,
+}
+
+impl crate::core::wire::WireSink for EdgeLog {
+    fn set_level(
+        &self,
+        _src: crate::core::wire::WireId,
+        _line: u32,
+        level: crate::core::wire::Level,
+    ) {
+        // Reaching back into the core from a wire callback is exactly what the
+        // re-entrancy contract permits and what a board's reset controller
+        // does. It deadlocks if the run loop drove the wire with its own lock
+        // held, which is the first thing these tests check.
+        let cpu = self.cpu.lock().upgrade();
+        let Some(cpu) = cpu else {
+            return;
+        };
+        let high = level == crate::core::wire::Level::High;
+        // Read before the log is locked: the core's lock ranks below it.
+        let edge = (cpu.pc(), cpu.cycles(), high);
+        self.seen.lock().push(edge);
+        if high && self.reset_on_high {
+            cpu.request_reset();
+        }
+    }
+}
+
+/// Take `port` of `cpu` out onto a wire with an [`EdgeLog`] on the end of it.
+fn watch(cpu: &Arc<Cpu>, port: &str, reset_on_high: bool) -> Arc<EdgeLog> {
+    use crate::core::wire::{Wire, WireId, WireSink, WireSource};
+    let log = Arc::new(EdgeLog {
+        cpu: crate::core::sync::Mutex::new(Arc::downgrade(cpu)),
+        seen: crate::core::sync::Mutex::new(Vec::new()),
+        reset_on_high,
+    });
+    let id = WireId(1);
+    let wire = Wire::builder()
+        .source(id)
+        .sink(Arc::clone(&log) as Arc<dyn WireSink>, 0)
+        .build_shared();
+    cpu.connect(port, WireSource::new(wire, id))
+        .expect("a port this core drives");
+    log
+}
+
+/// Charge `ticks` accesses one `step` at a time: the round trip per
+/// instruction that the run loop is measured against.
+fn drive_by_step(cpu: &Cpu, ticks: u64) {
+    let mut used = 0;
+    while used < ticks {
+        let n = cpu.step();
+        if n == 0 {
+            break;
+        }
+        used += n;
+    }
+}
+
+/// Charge `ticks` accesses through the run loop, `chunk` at a time.
+fn drive_by_run(cpu: &Cpu, ticks: u64, chunk: u64) {
+    let mut left = ticks;
+    while left > 0 {
+        let now = chunk.min(left);
+        assert_eq!(cpu.run_budget(now), now, "a running core uses its budget");
+        left -= now;
+    }
+}
+
+/// A loop that moves the physical timer's comparator seven counts on, then
+/// idles for twelve instructions: the output falls at the `MSR` and rises
+/// part-way through the `NOP`s, every iteration.
+fn timer_wave() -> Vec<u32> {
+    let mut program = alloc::vec![
+        0xd53b_e029,         // mrs x9, cntpct_el0
+        add_imm(1, 9, 9, 7), // add x9, x9, #7
+        0xd51b_e249,         // msr cntp_cval_el0, x9
+    ];
+    program.extend([NOP; 12]);
+    program.push(b(-60));
+    program
+}
+
+fn timer_wave_core(engine: &str) -> (Arc<Cpu>, Arc<EdgeLog>) {
+    let props = Props::new().with("engine", engine);
+    let cpu = Arc::new(Cpu::from_props(&props).expect("a core this build can run"));
+    let h = Harness::new(Config::cortex_a53(), &timer_wave());
+    cpu.attach_space(h.cpu.space().expect("the harness mapped RAM"));
+    let mut sys = cpu.sysregs();
+    // Enabled and unmasked. `PSTATE.I` stays set, so nothing is ever *taken*
+    // and the loop runs undisturbed while the output moves.
+    sys.cntp_ctl = 1;
+    cpu.set_sysregs(sys);
+    let log = watch(&cpu, "cntp", false);
+    (cpu, log)
+}
+
+/// The timer's wire moves after the same instruction whether the core is
+/// stepped or run, on every engine and however the run is cut into budgets.
+///
+/// The run loop skips driving the outputs after a step that cannot have
+/// changed one. This is the test that it skips nothing else: every edge, in
+/// order, with the PC and the access count the core stood at when it was
+/// delivered.
+#[test]
+fn a_run_moves_the_timer_wire_where_a_stepped_core_does() {
+    const TICKS: u64 = 900;
+    let (stepped, want) = timer_wave_core("interp");
+    drive_by_step(&stepped, TICKS);
+    let want = want.seen.lock().clone();
+    let rises = want.iter().filter(|e| e.2).count();
+    let falls = want.len() - rises;
+    assert!(
+        rises > 20 && falls > 20,
+        "the wave should have moved the wire both ways many times: {want:?}"
+    );
+    for engine in engines() {
+        for chunk in [TICKS, 64, 7, 1] {
+            let (run, got) = timer_wave_core(engine);
+            drive_by_run(&run, TICKS, chunk);
+            assert_eq!(*got.seen.lock(), want, "{engine}, {chunk} ticks at a time");
+            assert_eq!(run.pc(), stepped.pc(), "{engine}, {chunk}");
+            assert_eq!(run.cycles(), stepped.cycles(), "{engine}, {chunk}");
+            assert_eq!(run.x(9), stepped.x(9), "{engine}, {chunk}");
+        }
+    }
+}
+
+/// `SYSTEM_OFF`, then arithmetic: `x0` is the function id, and the core
+/// carries on after the call because what the board does about the request is
+/// the board's business.
+fn power_program() -> Vec<u32> {
+    alloc::vec![
+        add_imm(1, 5, 5, 1),
+        add_imm(1, 5, 5, 1),
+        SMC0,
+        add_imm(1, 6, 6, 1),
+        add_imm(1, 6, 6, 1),
+        add_imm(1, 6, 6, 1),
+        b(-12),
+    ]
+}
+
+fn power_core(engine: &str, reset_on_high: bool) -> (Arc<Cpu>, Arc<EdgeLog>) {
+    let (boot, _second, _ram) = cluster_pair_on(engine, &power_program());
+    let boot = Arc::new(boot);
+    boot.set_x(0, 0x8400_0008);
+    let log = watch(&boot, "poweroff", reset_on_high);
+    (boot, log)
+}
+
+/// A power request is pulsed onto its wire after the call that made it and
+/// before the next instruction — not at the end of the budget.
+#[test]
+fn a_run_pulses_poweroff_after_the_call_that_asked_for_it() {
+    const TICKS: u64 = 200;
+    let (stepped, want) = power_core("interp", false);
+    drive_by_step(&stepped, TICKS);
+    let want = want.seen.lock().clone();
+    assert_eq!(
+        want.iter().map(|e| (e.0, e.2)).collect::<Vec<_>>(),
+        [(12, true), (12, false)],
+        "one pulse, delivered with the core standing just past the SMC"
+    );
+    for engine in engines() {
+        for chunk in [TICKS, 3, 1] {
+            let (run, got) = power_core(engine, false);
+            drive_by_run(&run, TICKS, chunk);
+            assert_eq!(*got.seen.lock(), want, "{engine}, {chunk}");
+            assert_eq!(run.pc(), stepped.pc(), "{engine}, {chunk}");
+            assert_eq!(run.x(6), stepped.x(6), "{engine}, {chunk}");
+            assert_eq!(run.cycles(), stepped.cycles(), "{engine}, {chunk}");
+        }
+    }
+}
+
+/// A reset requested from a wire callback is taken before the next
+/// instruction, in the middle of a budget.
+///
+/// The sink asks for a reset when `poweroff` rises — a board's reset
+/// controller in miniature. A stepped core takes it at its next `step`; a run
+/// has to take it at the same boundary rather than when its budget ends, or
+/// the instructions in between run on a core that should not exist any more.
+/// `x6` is what they would have incremented, and reset zeroes it.
+#[test]
+fn a_run_takes_a_reset_requested_from_a_wire_at_the_next_instruction() {
+    // Short enough that the reset core does not get back round to the SMC.
+    const TICKS: u64 = 4;
+    for engine in engines() {
+        let (stepped, _) = power_core("interp", true);
+        drive_by_step(&stepped, TICKS);
+        let (run, got) = power_core(engine, true);
+        drive_by_run(&run, TICKS, TICKS);
+        assert_eq!(got.seen.lock().len(), 2, "{engine}: the pulse arrived");
+        assert_eq!(
+            run.x(6),
+            0,
+            "{engine}: nothing ran between the call and the reset"
+        );
+        assert_eq!(run.x(5), stepped.x(5), "{engine}");
+        assert_eq!(run.pc(), stepped.pc(), "{engine}");
+        assert_eq!(run.cycles(), stepped.cycles(), "{engine}");
+    }
+}
+
+/// A core that switches itself off in the middle of a budget stops on that
+/// instruction, and the rest of the budget is charged to the counter without
+/// anything running.
+#[test]
+fn a_run_stops_at_the_instruction_that_switched_the_core_off() {
+    for engine in engines() {
+        // The secondary starts at word 1 with `CPU_OFF`'s id as its context:
+        // two additions, the call, and then code that must never run.
+        let program = [
+            SMC0,
+            add_imm(1, 5, 5, 1),
+            add_imm(1, 5, 5, 1),
+            SMC0,
+            add_imm(1, 6, 6, 1),
+            b(0),
+        ];
+        let (boot, second, _ram) = cluster_pair_on(engine, &program);
+        boot.set_x(0, 0xc400_0003);
+        boot.set_x(1, 1);
+        boot.set_x(2, 4);
+        boot.set_x(3, 0x8400_0002);
+        boot.step();
+        let before = second.cycles();
+        assert_eq!(second.run_budget(500), 500, "{engine}");
+        assert_eq!(second.pc(), 16, "{engine}: it stopped just past the call");
+        assert_eq!(second.x(5), 2, "{engine}: having run what came before it");
+        assert_eq!(second.x(6), 0, "{engine}: and nothing after");
+        assert_eq!(
+            second.cycles() - before,
+            500,
+            "{engine}: the counter runs while the core is off"
+        );
+    }
+}
+
+/// A raised exit flag stops a run at the next boundary rather than at the end
+/// of the budget (`ROADMAP.md` §4.7).
+#[test]
+fn a_raised_exit_flag_stops_an_interpreted_run_after_one_instruction() {
+    let h = Harness::a53(&[add_imm(1, 5, 5, 1), b(-4)]);
+    let cursor = crate::core::sched::TickCursor::new();
+    h.cpu.attach_cursor(&cursor);
+    cursor.exit_flag().raise();
+    assert_eq!(h.cpu.run_budget(1000), 1, "one instruction, then out");
+    assert_eq!(h.cpu.x(5), 1);
+    cursor.exit_flag().clear();
+    assert_eq!(
+        h.cpu.run_budget(1000),
+        1000,
+        "and the whole budget once clear"
+    );
+}

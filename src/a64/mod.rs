@@ -924,6 +924,13 @@ impl Lines {
             .compare_exchange(0, what as u32, Ordering::Relaxed, Ordering::Relaxed);
     }
 
+    /// Whether a power request is waiting for
+    /// [`Lines::take_power_request`], without taking it.
+    #[must_use]
+    pub fn power_requested(&self) -> bool {
+        self.power.load(Ordering::Relaxed) != 0
+    }
+
     /// Take a pending power request, clearing it.
     ///
     /// Load-then-swap, like [`Lines::take_reset_request`] and for the same
@@ -1620,15 +1627,19 @@ impl Cpu {
     /// Never called with the session lock held. The timer levels were sampled
     /// inside the step and stashed in [`Lines`]; the power request was put
     /// there by a PSCI call.
-    fn drive_outputs(&self) {
+    ///
+    /// Returns the timer levels it drove, which is what lets
+    /// [`Cpu::advance`] tell a call that would change a wire from one that
+    /// would only repeat it.
+    fn drive_outputs(&self) -> u64 {
         let routed = self.lines.routed_timers();
         let power = self.lines.take_power_request();
+        let levels = self.lines.timer_level();
         if routed == 0 && power.is_none() {
             // The common case, and the whole of what an `a64-mini`-shaped
             // board with no interrupt controller ever does here.
-            return;
+            return levels;
         }
-        let levels = self.lines.timer_level();
         // Only the pins this call will drive are taken out from under the
         // lock. This runs after every instruction on a board that routes a
         // timer, and it used to clone all four handles and drop them again —
@@ -1658,6 +1669,7 @@ impl Cpu {
             out.set(Level::High);
             out.set(Level::Low);
         }
+        levels
     }
 
     /// Apply a `CPU_ON` a sibling asked for, at this core's own instruction
@@ -1679,7 +1691,12 @@ impl Cpu {
             return;
         };
         let cfg = self.effective_config();
-        let mut session = self.session.lock();
+        Cpu::start(&mut self.session.lock(), &cfg, entry, context);
+    }
+
+    /// The state change of [`Cpu::apply_pending_start`], on a session the
+    /// caller already holds.
+    fn start(session: &mut Session, cfg: &Config, entry: u64, context: u64) {
         // **Except the counter.** DDI 0487 D11.1.2 puts the system counter in
         // the always-on power domain: it does not stop when a processor is
         // switched off and it does not restart when one is switched on. A
@@ -1689,7 +1706,7 @@ impl Cpu {
         // of an unsigned register. `debt` travels with it, because it is the
         // unspent remainder of the same count.
         let (cycles, debt) = (session.state.cycles, session.state.debt);
-        session.state = State::new(&cfg);
+        session.state = State::new(cfg);
         session.state.cycles = cycles;
         session.state.debt = debt;
         session.state.pc = entry;
@@ -1705,46 +1722,134 @@ impl Cpu {
         }
     }
 
-    /// One step of the run loop, on whichever engine this core runs.
+    /// The run loop, on whichever engine this core runs: steps — or chains of
+    /// blocks — until `remaining` ticks are charged or something makes the
+    /// core stop early.
     ///
     /// `remaining` is what is left of the caller's budget, and it is binding
-    /// rather than advisory: a block whose worst case does not fit is not run
-    /// and the instruction is interpreted instead, so that the core stops on
-    /// the same instruction whichever engine drives it and carries the same
-    /// `State::debt` into the next quantum. Both numbers are in the snapshot a
-    /// machine's state hash is taken over.
-    #[allow(unused_variables)]
-    fn advance(&self, remaining: u64) -> (u64, Option<Exit>) {
-        self.apply_pending_start();
-        if !self.lines.powered() {
-            // The whole quantum, consumed and unused. Returning zero instead
-            // would look like a core that cannot make progress, and the run
-            // loops above break on that — which would spin the scheduler on a
-            // processor that is merely switched off, and would stop the
-            // *machine's* clock from advancing past it.
-            let used = remaining.max(1);
-            // And the counter runs anyway, for the reason
-            // `apply_pending_start` gives: the system counter is in the
-            // always-on domain and a switched-off processor is not a stopped
-            // clock. This is the only place it can be charged, because the
-            // interpreter — which is what charges it otherwise — is not
-            // running.
+    /// rather than advisory: the core stops on the same instruction whichever
+    /// engine drives it and carries the same `State::debt` into the next
+    /// quantum. Both numbers are in the snapshot a machine's state hash is
+    /// taken over.
+    ///
+    /// # One lock for many steps
+    ///
+    /// This used to be *one* step: take the execution lock, run an instruction
+    /// or a chain, release it, drive the outputs, return, and let the caller's
+    /// loop come back for the next. Measured under callgrind on an arithmetic
+    /// loop, the interpreter spent about 230 of its 680 host instructions per
+    /// guest instruction on that round trip — the lock and unlock, a `Config`
+    /// built and dropped, three calls that each found nothing to do — and a
+    /// translating engine paid it again for every instruction outside the
+    /// lifted subset, which is how a floating-point loop came to run *slower*
+    /// translated than interpreted.
+    ///
+    /// So the loop is in here now, under one acquisition, and everything the
+    /// old round trip did between two steps is still done between two steps,
+    /// in the same order, because each of them is observable:
+    ///
+    /// * a pending `CPU_ON` is applied and the power state is read **before**
+    ///   each step, so a core that switches itself off stops there;
+    /// * a reset request is taken before each step;
+    /// * the exit mask and the requester are re-read for each step;
+    /// * the caller's exit flag is polled after each step
+    ///   (`ROADMAP.md` §4.7);
+    /// * and the outputs are driven after each step **that could change
+    ///   one** — with the lock released, which is the re-entrancy contract
+    ///   (`CLAUDE.md`) and the reason this is two nested loops rather than
+    ///   one.
+    ///
+    /// That last one is the only thing skipped, and only where it is provably
+    /// nothing: [`Wire::set`](crate::core::wire::Wire::set) documents a repeat
+    /// of the level a source already drives as delivering nothing, so a step
+    /// that left both timer levels where this call last drove them and raised
+    /// no power request has nothing to say. The first step of a call always
+    /// drives, because what the wires carry from before the call is not this
+    /// function's to assume.
+    fn advance(&self, remaining: u64, flag: Option<&ExitFlag>) -> (u64, Option<Exit>) {
+        let mut cfg = self.effective_config();
+        let mut used = 0u64;
+        // The timer levels the wires carry, once this call has driven them.
+        let mut driven: Option<u64> = None;
+        loop {
             let mut session = self.session.lock();
-            session.state.cycles = session.state.cycles.wrapping_add(used);
-            return (used, None);
+            let (exit, done) = loop {
+                cfg.requester = RequesterId(self.requester.load(Ordering::Relaxed));
+                if let Some((entry, context)) = self.lines.take_start() {
+                    Cpu::start(&mut session, &cfg, entry, context);
+                }
+                if !self.lines.powered() {
+                    // The whole of what is left, consumed and unused.
+                    // Returning zero instead would look like a core that
+                    // cannot make progress, and the run loops above break on
+                    // that — which would spin the scheduler on a processor
+                    // that is merely switched off, and would stop the
+                    // *machine's* clock from advancing past it.
+                    let idle = remaining.saturating_sub(used).max(1);
+                    // And the counter runs anyway, for the reason
+                    // `Cpu::start` gives: the system counter is in the
+                    // always-on domain and a switched-off processor is not a
+                    // stopped clock. This is the only place it can be
+                    // charged, because the interpreter — which is what
+                    // charges it otherwise — is not running.
+                    session.state.cycles = session.state.cycles.wrapping_add(idle);
+                    used += idle;
+                    break (None, true);
+                }
+                let exits = self.exit_mask();
+                let (n, exit) = self.unit(&mut session, &cfg, exits, remaining - used);
+                used += n;
+                if exit.is_some()
+                    || n == 0
+                    || used >= remaining
+                    || flag.is_some_and(ExitFlag::raised)
+                {
+                    break (exit, true);
+                }
+                let routed = self.lines.routed_timers();
+                if self.lines.power_requested()
+                    || (routed != 0 && driven != Some(self.lines.timer_level()))
+                {
+                    break (None, false);
+                }
+            };
+            // Everything outward happens **here**, with the execution lock
+            // released. A wire callback reaches another device, that device
+            // may reach back through the bus, and a core that drove a line
+            // while holding its own `BUS`-ranked lock would be the deadlock
+            // the ranked order exists to prevent (`CLAUDE.md`, the
+            // re-entrancy contract).
+            drop(session);
+            driven = Some(self.drive_outputs());
+            if done {
+                return (used, exit);
+            }
+        }
+    }
+
+    /// One step of [`Cpu::advance`]'s loop with the session held: an
+    /// interpreted instruction, or a chain of translated blocks.
+    ///
+    /// Zero accesses means the core has no address space and cannot run.
+    #[inline]
+    #[allow(unused_variables)]
+    fn unit(
+        &self,
+        session: &mut Session,
+        cfg: &Config,
+        exits: ExitMask,
+        remaining: u64,
+    ) -> (u64, Option<Exit>) {
+        if self.lines.take_reset_request() {
+            session.state = State::new(cfg);
+            session.tlb.flush();
+            #[cfg(all(feature = "cpu-arm-a64-lift", feature = "jit"))]
+            if let Some(jit) = session.jit.as_mut() {
+                jit.flush();
+            }
         }
         #[cfg(all(feature = "cpu-arm-a64-lift", feature = "jit"))]
         if self.engine.translates() {
-            let cfg = self.effective_config();
-            let exits = self.exit_mask();
-            let mut session = self.session.lock();
-            if self.lines.take_reset_request() {
-                session.state = State::new(&cfg);
-                session.tlb.flush();
-                if let Some(jit) = session.jit.as_mut() {
-                    jit.flush();
-                }
-            }
             if session.jit.is_none() {
                 session.jit = Some(Box::new(engine::Jit::new(self.engine == Engine::JitHost)));
             }
@@ -1765,37 +1870,54 @@ impl Cpu {
                 space,
                 monitor,
                 jit,
-            } = &mut *session;
-            let Some(space) = space.clone() else {
+            } = session;
+            // Borrowed, not cloned: the session lock is held for the whole of
+            // this call, so the `Arc` cannot go away under it, and a clone is
+            // two locked operations per chain.
+            let Some(space) = space.as_ref() else {
                 return (0, None);
             };
             let jit = jit.as_mut().expect("just installed");
-            let out = engine::advance(
+            return engine::advance(
                 jit,
                 state,
                 tlb,
-                &space,
-                &cfg,
+                space,
+                cfg,
                 &self.lines,
                 exits,
                 monitor.as_ref(),
                 remaining,
             );
-            // Everything outward happens **here**, with the execution lock
-            // released — the same rule `step_to_exit` follows and for the same
-            // reason (CLAUDE.md, the re-entrancy contract).
-            drop(session);
-            self.drive_outputs();
-            return out;
         }
-        self.step_to_exit()
+        let Session {
+            state,
+            tlb,
+            space,
+            monitor,
+            #[cfg(all(feature = "cpu-arm-a64-lift", feature = "jit"))]
+                jit: _jit,
+        } = session;
+        // Borrowed, not cloned, for the same reason.
+        let Some(space) = space.as_deref() else {
+            return (0, None);
+        };
+        let mut exec = Exec::new(state, tlb, space, cfg, &self.lines, exits, monitor.as_ref());
+        let used = exec.step();
+        // What one interpreted instruction wrote, handed to the block cache —
+        // see `Cpu::step_to_exit`, which this is the body of.
+        #[cfg(all(feature = "cpu-arm-a64-lift", feature = "jit"))]
+        if let Some(jit) = _jit.as_mut() {
+            jit.note_writes(&mut exec);
+        }
+        (used, exec.take_exit())
     }
 
     /// Execute until at least `budget` accesses have been charged.
     pub fn run(&self, budget: u64) -> u64 {
         let mut used = 0;
         while used < budget {
-            let n = self.advance(budget - used).0;
+            let n = self.advance(budget - used, None).0;
             if n == 0 {
                 break;
             }
@@ -1822,7 +1944,7 @@ impl Cpu {
         let allowance = ticks - owed;
         let mut used = 0u64;
         while used < allowance {
-            let n = self.advance(allowance - used).0;
+            let n = self.advance(allowance - used, exit.as_ref()).0;
             if n == 0 {
                 break;
             }
@@ -1863,7 +1985,7 @@ impl Cpu {
         let allowance = ticks - owed;
         let mut used = 0u64;
         while used < allowance {
-            let (n, exit) = self.advance(allowance - used);
+            let (n, exit) = self.advance(allowance - used, None);
             if n == 0 {
                 break;
             }
