@@ -812,16 +812,30 @@ impl<'a> Exec<'a> {
             {
                 return Ok(base | (va & mmu::PAGE_MASK));
             }
-        } else if matches!(kind, Access::Fetch)
-            || !cfg!(all(feature = "cpu-arm-a64-lift", feature = "jit"))
-        {
+        } else if matches!(kind, Access::Fetch) || !self.has_shadow() {
             // Bare mode is the identity. A load or a store may also owe the
             // compiled path's shadow a fill, which is `translate_miss`'s; a
-            // fetch never does, and a build with no translating engine has no
-            // shadow to fill.
+            // fetch never does, a build with no translating engine has no
+            // shadow to fill, and neither has a core running the interpreter
+            // in a build that has one — where `translate_miss` was being
+            // called for every data access to find that out and return.
             return Ok(va);
         }
         self.translate_miss(va, kind)
+    }
+
+    /// Whether this core's TLB has a shadow for compiled code to read, which
+    /// only a translating engine ever attaches.
+    #[inline]
+    fn has_shadow(&self) -> bool {
+        #[cfg(all(feature = "cpu-arm-a64-lift", feature = "jit"))]
+        {
+            self.tlb.has_shadow()
+        }
+        #[cfg(not(all(feature = "cpu-arm-a64-lift", feature = "jit")))]
+        {
+            false
+        }
     }
 
     /// What a TLB entry made now is tagged with, besides its page: the
