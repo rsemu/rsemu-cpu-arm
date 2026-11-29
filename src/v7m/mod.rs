@@ -1250,10 +1250,14 @@ impl Outputs {
     }
 
     /// Record what a step left, under the session lock. No outward call.
+    ///
+    /// Returns whether [`Outputs::flush`] now has a wire to drive — the two
+    /// tests it makes itself, so a caller that skips the flush on `false`
+    /// skips nothing.
     #[inline]
-    fn note(&self, state: &mut State) {
+    fn note(&self, state: &mut State) -> bool {
         if !self.wired.load(Ordering::Relaxed) {
-            return;
+            return false;
         }
         let deep = state.asleep && state.sys.scr & SCR_SLEEPDEEP != 0;
         self.deep.store(deep, Ordering::Relaxed);
@@ -1261,6 +1265,7 @@ impl Outputs {
             state.sys.reset_requested = false;
             self.reset_due.store(true, Ordering::Relaxed);
         }
+        deep != self.deep_driven.load(Ordering::Relaxed) || self.reset_due.load(Ordering::Relaxed)
     }
 
     /// Drive the wires to what was noted. **No lock held.**
@@ -2002,9 +2007,61 @@ impl ArmV7m {
         if self.lines.held() {
             return (self.step_held(), false);
         }
-        let stepped = self.step_session();
+        let (n, idle, _) = self.step_locked(&mut self.session.lock());
         self.outs.flush();
-        stepped
+        (n, idle)
+    }
+
+    /// Step until `allowance` cycles have been charged, or the core has no
+    /// address space to run in; returns the cycles charged.
+    ///
+    /// What [`step_idle`](ArmV7m::step_idle) and
+    /// [`idle_skip`](ArmV7m::idle_skip) called in a loop do, with one
+    /// difference that is not visible to the guest: the session lock is held
+    /// from one instruction to the next instead of being taken and released
+    /// around each. An uncontended lock is still two atomic read-modify-write
+    /// operations, and at one pair per instruction they were a fifth of the
+    /// interpreter's time.
+    ///
+    /// Everything that happened between two steps still happens there, in
+    /// the same order. The inputs are sampled before each step — `hold`
+    /// first, then the interrupt levels, NMI and the reset latch — because a
+    /// device may move any of them from inside an access the step before
+    /// made. The outputs are driven after the step that changed them and
+    /// before anything else, **with the lock released**: a sink is free to
+    /// call back into this core (the reset controller `sysresetreq` reaches
+    /// does exactly that), which is the re-entrancy contract and the reason
+    /// the lock cannot simply be held across the flush.
+    fn run_steps(&self, allowance: u64) -> u64 {
+        let mut used = 0u64;
+        let mut session = self.session.lock();
+        while used < allowance {
+            if self.lines.held() {
+                // `step_held`, under the lock already held.
+                if session.space.is_none() {
+                    break;
+                }
+                session.state.cycles = session.state.cycles.wrapping_add(1);
+                used += 1;
+                continue;
+            }
+            let (n, idle, flush) = self.step_locked(&mut session);
+            if flush {
+                drop(session);
+                self.outs.flush();
+                session = self.session.lock();
+            }
+            if n == 0 {
+                break;
+            }
+            used += n;
+            if idle && used < allowance {
+                let external = self.lines.snapshot();
+                let nmi = self.lines.nmi();
+                used += Self::idle_skip_locked(&mut session, &external, nmi, allowance - used);
+            }
+        }
+        used
     }
 
     /// One cycle of a core whose supply is off (`hold`): time passes and
@@ -2019,11 +2076,13 @@ impl ArmV7m {
         1
     }
 
-    fn step_session(&self) -> (u64, bool) {
+    /// One step under the session lock: the cycles it charged, whether the
+    /// core now sits where an idle skip can start, and whether the step left
+    /// an output for [`Outputs::flush`] to drive once the lock is released.
+    fn step_locked(&self, session: &mut Session) -> (u64, bool, bool) {
         let external = self.lines.snapshot();
         let nmi = self.lines.nmi();
         let reset = self.lines.take_reset();
-        let mut session = self.session.lock();
         let Session {
             state,
             space,
@@ -2036,7 +2095,7 @@ impl ArmV7m {
             cursor,
             live_offset,
             requester,
-        } = &mut *session;
+        } = session;
         if reset {
             state.reset_pending = true;
         }
@@ -2050,7 +2109,7 @@ impl ArmV7m {
         // step returns, so the `Arc` cannot go away, and a clone is two
         // locked operations per instruction.
         let Some(space) = space.as_deref() else {
-            return (0, false);
+            return (0, false, false);
         };
         let live = cursor.as_ref().zip(*live_offset);
         let before = state.r[15];
@@ -2058,9 +2117,9 @@ impl ArmV7m {
             .with_requester(*requester)
             .with_live(live)
             .step(&external, nmi);
-        self.outs.note(state);
+        let flush = self.outs.note(state);
         if !idle.enabled() {
-            return (n, false);
+            return (n, false, flush);
         }
         let at_head = idle.step(
             u64::from(before),
@@ -2070,7 +2129,7 @@ impl ArmV7m {
             space,
         );
         let sleeping = state.asleep && !state.locked_up && state.sys.highest_pending().is_none();
-        (n, at_head || sleeping)
+        (n, at_head || sleeping, flush)
     }
 
     /// Turn idle skipping ([`core::idle`](crate::core::idle)) on or off.
@@ -2255,18 +2314,7 @@ impl ArmV7m {
             session.spin.refresh();
             session.idle.restart();
         }
-        let mut used = 0;
-        while used < budget {
-            let (n, idle) = self.step_tracked();
-            if n == 0 {
-                break;
-            }
-            used += n;
-            if idle && used < budget {
-                used += self.idle_skip(budget - used);
-            }
-        }
-        used
+        self.run_steps(budget)
     }
 
     /// Run a scheduler budget, reporting exactly what was consumed — never
@@ -2308,17 +2356,7 @@ impl ArmV7m {
             return ticks;
         }
         let allowance = ticks - owed;
-        let mut used = 0u64;
-        while used < allowance {
-            let (n, idle) = self.step_tracked();
-            if n == 0 {
-                break;
-            }
-            used += n;
-            if idle && used < allowance {
-                used += self.idle_skip(allowance - used);
-            }
-        }
+        let used = self.run_steps(allowance);
         let mut session = self.session.lock();
         session.live_offset = None;
         if used >= allowance {
