@@ -1276,6 +1276,20 @@ impl<'a> Exec<'a> {
     }
 
     /// An instruction fetch.
+    ///
+    /// # `inline(always)`
+    ///
+    /// `CLAUDE.md` allows `#[inline]` on a hot-path accessor and nothing
+    /// stronger, so the stronger form owes a reason. This is called from
+    /// three places, each with a constant `width`, and out of line that
+    /// constant is a run-time value all the way down: the alignment mask,
+    /// the bounds check and the byte-assembly loop in the store are computed
+    /// and branched on per fetch. With three callers LLVM leaves a plain
+    /// `#[inline]` out of line — the build is bit-for-bit the one without the
+    /// attribute — and forcing it took 55 host instructions off every guest
+    /// instruction (550 to 495 in ARM state, 665 to 572 in Thumb-2, under
+    /// callgrind), together with [`execute_arm`](Exec::execute_arm).
+    #[inline(always)]
     fn fetch(&mut self, va: u32, width: Width) -> Ex<u32> {
         // A fetch never presents the low address bits: an ARM core reads the
         // word containing `R15` and a Thumb core the halfword. This is where
@@ -1576,6 +1590,12 @@ impl<'a> Exec<'a> {
     /// or `0xFC`–`0xFE` (the `2` forms, A32's `1111` space), and no other T32
     /// word has bits 27..25 of `110` or bits 27..24 of `1110` with a top
     /// nibble of `0xE` (DDI 0406C A6.3.18).
+    ///
+    /// `inline(always)` for [`fetch`](Exec::fetch)'s reason: two callers, so
+    /// a plain `#[inline]` is ignored, and out of line this is a second call
+    /// frame and a second copy of the [`Decoded`] in front of every A32 and
+    /// Thumb-2 instruction, to make one test.
+    #[inline(always)]
     fn execute_arm(&mut self, decoded: Decoded) -> Ex {
         #[cfg(feature = "cpu-arm-aprofile-vfp")]
         if self.cfg.arch.ext.vfp.is_some()
