@@ -601,3 +601,83 @@ fn a_big_endian_core_reads_the_same_values_from_plain_ram_as_from_a_device() {
         .collect();
     assert_eq!(results, [0x1234_5678, 0x1234_5678]);
 }
+
+// ---------------------------------------------------------------------------
+// The decode memo
+// ---------------------------------------------------------------------------
+
+/// A xorshift stream: enough encodings to fill the memo several times over.
+fn encodings(mut seed: u32, count: usize) -> Vec<u32> {
+    (0..count)
+        .map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        })
+        .collect()
+}
+
+#[test]
+fn a_memoized_decode_is_the_decoders_own_answer_through_any_number_of_evictions() {
+    use super::exec::Memo;
+
+    // Far more distinct encodings than slots, each asked for twice in a
+    // row and then again on a second pass: every lookup is a first sight, an
+    // immediate repeat, or a return to a slot something else has since taken.
+    let words = encodings(0x2545_f491, 60_000);
+    for arch in [Arch::V5TE, Arch::CORTEX_A9] {
+        let mut memo = Memo::default();
+        for _pass in 0..2 {
+            for &w in &words {
+                let want = isa::decode_for(&arch, w);
+                assert_eq!(memo.get(w, || isa::decode_for(&arch, w)), want, "{w:#010x}");
+                assert_eq!(memo.get(w, || isa::decode_for(&arch, w)), want, "{w:#010x}");
+            }
+        }
+        let mut memo = Memo::default();
+        for _pass in 0..2 {
+            for &w in &words {
+                let (hw1, hw2) = ((w >> 16) as u16, w as u16);
+                let want = thumb2::decode_for(&arch, hw1, hw2);
+                let got = memo.get(w, || thumb2::decode_for(&arch, hw1, hw2));
+                assert_eq!(got, want, "{w:#010x}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_memo_decodes_once_per_stay_in_a_slot_and_never_confuses_two_keys() {
+    use super::exec::Memo;
+    use core::cell::Cell;
+
+    let calls = Cell::new(0u32);
+    let mut memo = Memo::default();
+    let mut ask = |key: u32| {
+        memo.get(key, || {
+            calls.set(calls.get() + 1);
+            // The answer names its key, so a slot answering for the wrong
+            // one cannot go unnoticed.
+            !key
+        })
+    };
+    assert_eq!(ask(7), !7);
+    assert_eq!(ask(7), !7);
+    assert_eq!(calls.get(), 1, "the second lookup was a hit");
+    // Zero is a key like any other, and is not what an empty slot holds.
+    assert_eq!(ask(0), !0);
+    assert_eq!(ask(u32::MAX), 0);
+    // More keys than slots: by the pigeonhole principle some of these evict
+    // each other, and every answer must still be its own key's.
+    for key in 0..20_000u32 {
+        assert_eq!(ask(key), !key);
+    }
+    for key in 0..20_000u32 {
+        assert_eq!(ask(key), !key);
+    }
+    assert!(
+        calls.get() > 20_000,
+        "20 000 keys cannot all have stayed in 4096 slots"
+    );
+}

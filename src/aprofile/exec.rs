@@ -89,6 +89,7 @@
 //! datasheets. No emulator source of any licence was consulted.
 
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::cell::Cell;
 
 use crate::core::space::{AccessPurpose, AddressSpace, MemAttrs, ReadCache};
@@ -289,32 +290,120 @@ impl State {
     }
 }
 
-/// What the core remembers about the address space between accesses.
+/// A decoder's answers, remembered by the instruction's own bits.
+///
+/// Decoding is a pure function of the encoding and of the part's
+/// [`Arch`](super::arch::Arch), and a core's `Arch` is fixed when it is built
+/// — so an answer, once computed, is right for as long as the core exists.
+/// That is the whole of the invalidation story, and it is why this is keyed on
+/// the **encoding** and not on the address it was fetched from: the fetch
+/// still happens, every time, on the bus, and what comes back is looked up
+/// here. Self-modifying code, a remap, a context switch, another core's store,
+/// a restored snapshot — each changes which bits a fetch returns and none
+/// changes what those bits mean. A cache keyed on the PC would have to hear
+/// about every one of them.
+///
+/// Direct-mapped and lossy: a second encoding that lands on an occupied slot
+/// replaces it. A wrong answer is impossible because the slot stores the whole
+/// key and a lookup compares all of it.
+#[derive(Debug)]
+pub(super) struct Memo<T> {
+    /// Empty until the first lookup, so a core that never runs an instruction
+    /// set pays nothing for its table.
+    slots: Vec<(u64, T)>,
+}
+
+impl<T> Default for Memo<T> {
+    fn default() -> Memo<T> {
+        Memo { slots: Vec::new() }
+    }
+}
+
+impl<T: Copy> Memo<T> {
+    /// `log2` of the slot count: 4096, a few times the distinct encodings in
+    /// the hot paths of a kernel, in a table that still fits in a host's L2.
+    const BITS: u32 = 12;
+    /// No encoding equals this: a key is at most 32 bits wide.
+    const EMPTY: u64 = u64::MAX;
+
+    /// The slot `key` lands in. A multiplicative hash, because the bits that
+    /// tell one ARM instruction from its neighbour are spread over the whole
+    /// word — the condition at the top, the registers in the middle, an
+    /// immediate at the bottom — and no contiguous field of it would do.
+    #[inline]
+    fn index(key: u32) -> usize {
+        (key.wrapping_mul(0x9e37_79b9) >> (32 - Self::BITS)) as usize
+    }
+
+    /// What `decode` answers for `key`, computed at most once while the slot
+    /// survives.
+    #[inline]
+    pub(super) fn get(&mut self, key: u32, decode: impl FnOnce() -> T) -> T {
+        let index = Self::index(key);
+        if let Some(slot) = self.slots.get(index)
+            && slot.0 == u64::from(key)
+        {
+            return slot.1;
+        }
+        self.fill(index, key, decode())
+    }
+
+    /// The miss, out of line: it allocates on first use and is never the
+    /// common case.
+    #[inline(never)]
+    fn fill(&mut self, index: usize, key: u32, value: T) -> T {
+        if self.slots.is_empty() {
+            self.slots.resize(1 << Self::BITS, (Self::EMPTY, value));
+        }
+        if let Some(slot) = self.slots.get_mut(index) {
+            *slot = (u64::from(key), value);
+        }
+        value
+    }
+}
+
+/// What the core remembers between instructions that is not architectural.
 ///
 /// Derived state (`CLAUDE.md`, *Devices*): never serialized, never compared,
-/// and safe to throw away at any moment. Each half is a
-/// [`ReadCache`] — the page's backing store resolved once and reused for as
-/// long as the space's topology generation stands — so a read through it is
-/// [`AddressSpace::read`] exactly, errors included, and a page that is not
-/// plain memory still goes to the space every time. Nothing here can go stale
-/// by a store: it remembers *where* a page's bytes live, never the bytes.
+/// and safe to throw away at any moment.
+///
+/// # The address space
+///
+/// Each of `fetch` and `data` is a [`ReadCache`] — the page's backing store
+/// resolved once and reused for as long as the space's topology generation
+/// stands — so a read through it is [`AddressSpace::read`] exactly, errors
+/// included, and a page that is not plain memory still goes to the space
+/// every time. Neither can go stale by a store: it remembers *where* a page's
+/// bytes live, never the bytes.
 ///
 /// Two caches rather than one because a slot is keyed on the permission it
 /// was resolved for as well as the page, and a fetch asks for execute where a
 /// load asks for read: sharing one would have a literal pool and the code
 /// beside it evict each other on every instruction.
+///
+/// # The decoders
+///
+/// One [`Memo`] for each of the two 32-bit instruction sets, with nothing to
+/// invalidate. 16-bit Thumb has none because it does not pay — see
+/// `Exec::step_thumb`.
 #[derive(Debug, Default)]
 pub(super) struct Derived {
     /// Pages instructions were fetched from.
     fetch: ReadCache,
     /// Pages data was loaded from.
     data: ReadCache,
+    /// A32 words.
+    arm: Memo<Decoded>,
+    /// 32-bit Thumb-2 instructions, keyed `hw1:hw2`.
+    thumb2: Memo<Decoded>,
 }
 
 impl Derived {
-    /// Forget everything, because the core is being given another address
-    /// space: a generation is a counter each space keeps for itself, so the
-    /// new one may stand at the number the old one did.
+    /// Forget everything resolved against the address space, because the core
+    /// is being given another: a generation is a counter each space keeps for
+    /// itself, so the new one may stand at the number the old one did.
+    ///
+    /// The decoders' answers are not about the space and are kept.
     pub(super) fn clear(&mut self) {
         self.fetch.clear();
         self.data.clear();
@@ -1417,7 +1506,11 @@ impl<'a> Exec<'a> {
                 return;
             }
         };
-        let decoded = super::isa::decode_for(&self.cfg.arch, word);
+        let arch = &self.cfg.arch;
+        let decoded = self
+            .derived
+            .arm
+            .get(word, || super::isa::decode_for(arch, word));
         let saved = self.state.regs.r;
         let outcome = if decoded.passes(self.state.regs.cpsr) {
             self.execute_arm(decoded)
@@ -2535,7 +2628,12 @@ impl<'a> Exec<'a> {
                     return;
                 }
             };
-            let decoded = super::thumb2::decode_for(&arch, half, second);
+            let decoded = self
+                .derived
+                .thumb2
+                .get((u32::from(half) << 16) | u32::from(second), || {
+                    super::thumb2::decode_for(&arch, half, second)
+                });
             let passes = if it.in_block() {
                 self.it_condition_passes(it.cond())
             } else {
@@ -2548,6 +2646,9 @@ impl<'a> Exec<'a> {
             };
             (outcome, 4)
         } else {
+            // Not memoized: a 16-bit Thumb decode is one small match, and
+            // looking the halfword up cost more than doing it again
+            // (`arm32_dispatch`'s `thumb-alu` ran 11% slower with a memo).
             let insn = super::thumb::decode_for(&arch, half);
             // `BKPT` executes whatever the block's condition (A8.8.24).
             let passes = !it.in_block()
