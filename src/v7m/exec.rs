@@ -509,23 +509,29 @@ impl DataReads {
 /// fetch produces, not what any key means. The fetch itself is not cached
 /// and still happens, per halfword, through the bus.
 ///
-/// Direct-mapped, because firmware spends its time in a few hundred distinct
-/// encodings and a miss costs only the decode it would have done anyway.
+/// Two ways to a set. Firmware spends its time in a few hundred distinct
+/// encodings, so the table is rarely full — but a direct-mapped one has a
+/// failure that does not need it to be: two encodings of one hot loop that
+/// hash alike evict each other on every iteration, and the loop then pays
+/// for a miss *and* a decode twice a turn. (It happened to the first loop
+/// measured: `str r2, [r1]` and the `b` that closes it.) With two ways that
+/// takes three hot encodings in one set, and the newest two still hit.
 /// Derived state: borrowed from the session, in no snapshot.
 #[derive(Debug, Default)]
 pub(super) struct Decoded {
-    /// `(encoding, decoded)`; empty until the first instruction, so building
-    /// a core allocates nothing.
-    slots: Vec<(u32, Insn)>,
+    /// `[(encoding, decoded); 2]` per set, the more recently filled way
+    /// first; empty until the first instruction, so building a core
+    /// allocates nothing.
+    sets: Vec<[(u32, Insn); 2]>,
 }
 
 impl Decoded {
-    /// How many encodings are remembered. A power of two.
-    const SLOTS: usize = 1024;
+    /// How many sets there are. A power of two.
+    const SETS: usize = 1024;
 
     /// An empty memo.
     pub(super) const fn new() -> Decoded {
-        Decoded { slots: Vec::new() }
+        Decoded { sets: Vec::new() }
     }
 
     /// [`decode_for`]`(arch, first, second)`. `second` must be zero for a
@@ -536,11 +542,14 @@ impl Decoded {
         // Fibonacci hashing: the top bits of the product depend on every bit
         // of the key, and the sixteen-bit encodings — whose low half is zero
         // — spread as well as the wide ones.
-        let index = (key.wrapping_mul(0x9e37_79b1) >> 22) as usize & (Self::SLOTS - 1);
-        if let Some(&(k, insn)) = self.slots.get(index)
-            && k == key
-        {
-            return insn;
+        let index = (key.wrapping_mul(0x9e37_79b1) >> 22) as usize & (Self::SETS - 1);
+        if let Some(set) = self.sets.get(index) {
+            if set[0].0 == key {
+                return set[0].1;
+            }
+            if set[1].0 == key {
+                return set[1].1;
+            }
         }
         self.fill(arch, index, key)
     }
@@ -548,15 +557,16 @@ impl Decoded {
     /// The miss, out of line.
     #[inline(never)]
     fn fill(&mut self, arch: super::Arch, index: usize, key: u32) -> Insn {
-        if self.slots.is_empty() {
-            // Every slot starts out holding a true statement — the decode of
-            // the all-zero encoding, under key zero — so no slot needs a
+        if self.sets.is_empty() {
+            // Every way starts out holding a true statement — the decode of
+            // the all-zero encoding, under key zero — so no way needs a
             // "valid" bit and no key can be mistaken for "empty".
-            self.slots = alloc::vec![(0, decode_for(arch, 0, 0)); Self::SLOTS];
+            self.sets = alloc::vec![[(0, decode_for(arch, 0, 0)); 2]; Self::SETS];
         }
         let insn = decode_for(arch, (key >> 16) as u16, key as u16);
-        if let Some(slot) = self.slots.get_mut(index) {
-            *slot = (key, insn);
+        if let Some(set) = self.sets.get_mut(index) {
+            set[1] = set[0];
+            set[0] = (key, insn);
         }
         insn
     }
