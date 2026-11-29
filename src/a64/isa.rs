@@ -1954,15 +1954,15 @@ const fn build_index(table: &[Insn]) -> [Bucket; 1 << INDEX_BITS] {
 ///
 /// # The memo
 ///
-/// [`scan`] is the definition: the first row of [`TABLE`], in table order,
+/// `scan` is the definition: the first row of [`TABLE`], in table order,
 /// whose fixed bits match and whose feature is present. It is a linear search
 /// of a bucket, and the buckets are not small — an Advanced SIMD word looks at
 /// over a hundred rows before it finds its own, which was 258 host
 /// instructions per guest instruction on a floating-point loop and a fifth of
 /// everything the interpreter did there.
 ///
-/// So the answer is remembered, in [`MEMO`], keyed on the whole word and the
-/// whole feature set. That is every input [`scan`] has and [`TABLE`] is a
+/// So the answer is remembered, in `MEMO`, keyed on the whole word and the
+/// whole feature set. That is every input `scan` has and [`TABLE`] is a
 /// `static`, so an entry can never be stale: there is nothing to invalidate
 /// and nothing a snapshot, a reset or self-modifying code could make wrong. A
 /// program rewriting itself changes which *word* is asked about, and the word
