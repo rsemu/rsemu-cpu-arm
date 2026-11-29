@@ -2173,7 +2173,7 @@ impl Device for Cpu {
             jit.flush();
         }
         drop(session);
-        if kind == ResetKind::Cold {
+        if kind.is_power_on() {
             // A cold start has nothing driving the interrupt pins yet. A warm
             // one does, and clearing them would make the reset lie about the
             // machine.

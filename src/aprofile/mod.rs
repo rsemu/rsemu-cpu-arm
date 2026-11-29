@@ -2029,7 +2029,7 @@ impl Device for Arm {
             let mut session = self.session.lock();
             // Derived state, and the cheapest correct thing to do with it.
             session.tlb.flush();
-            if kind == ResetKind::Cold {
+            if kind.is_power_on() {
                 session.state = State::new();
             } else {
                 // A warm reset is a pulse on the reset input: the reset
@@ -2039,7 +2039,7 @@ impl Device for Arm {
                 session.state.waiting_for_event = false;
             }
         }
-        if kind == ResetKind::Cold {
+        if kind.is_power_on() {
             // The input levels belong to whatever drives them; only a cold
             // start may assume they are idle.
             self.lines.restore((false, false));

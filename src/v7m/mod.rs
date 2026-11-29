@@ -2596,7 +2596,7 @@ impl Device for ArmV7m {
         {
             let mut session = self.session.lock();
             session.idle.restart();
-            if kind == ResetKind::Cold {
+            if kind.is_power_on() {
                 session.state = State::new(&self.cfg);
             } else {
                 // A warm reset is a pulse on the reset input: the sequence
@@ -2606,7 +2606,7 @@ impl Device for ArmV7m {
                 session.state.locked_up = false;
             }
         }
-        if kind == ResetKind::Cold {
+        if kind.is_power_on() {
             // A cold start has nothing driving the inputs yet, so zeroing them
             // is the truth. A *warm* reset does have drivers, and clearing
             // what they assert would make the reset lie about the machine —
