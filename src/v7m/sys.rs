@@ -821,7 +821,18 @@ impl Sys {
     /// the same priority number, the exception with the lowest exception
     /// number takes precedence").
     #[must_use]
+    #[inline]
     pub fn highest_pending(&self) -> Option<(Exception, i32)> {
+        // Asked before every instruction, and nearly every time nothing is
+        // pending at all: one comparison rather than a walk of the bitmap.
+        if self.pending == [0; WORDS] {
+            return None;
+        }
+        self.highest_of_pending()
+    }
+
+    /// [`Sys::highest_pending`] with at least one bit pending.
+    fn highest_of_pending(&self) -> Option<(Exception, i32)> {
         // The whole priority value orders both fields at once: the group
         // priority is its high bits and the sub-priority its low ones.
         let mut best: Option<(Exception, i32, i32)> = None;
