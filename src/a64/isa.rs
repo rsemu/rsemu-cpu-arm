@@ -1971,24 +1971,39 @@ const fn build_index(table: &[Insn]) -> [Bucket; 1 << INDEX_BITS] {
 #[must_use]
 pub fn decode(word: u32, features: Features) -> Option<&'static Insn> {
     let key = u64::from(word) | (features.bits() << MEMO_FEATURES);
-    let slot = &MEMO[memo_index(word)];
-    let entry = slot.load(Ordering::Relaxed);
-    if entry & MEMO_KEY == key {
-        match entry >> MEMO_ROW {
-            // An empty slot is all zeroes, which is also the key for word
-            // zero on a core with no optional feature. The row field is what
-            // tells them apart.
-            0 => {}
-            MEMO_UNDEFINED => return None,
-            row => return TABLE.get(row as usize - MEMO_FIRST_ROW as usize),
-        }
+    let entry = MEMO[memo_index(word)].load(Ordering::Relaxed);
+    let row = entry >> MEMO_ROW;
+    // The one case worth being inline for: a word this feature set has decoded
+    // before, to an instruction. An empty slot is all zeroes — which is also
+    // the key for word zero on a core with no optional feature — and the row
+    // field is what tells the two apart, so one comparison against
+    // `MEMO_FIRST_ROW` rules out the empty slot and the UNDEFINED one
+    // together.
+    if entry & MEMO_KEY == key && row >= MEMO_FIRST_ROW {
+        return TABLE.get((row - MEMO_FIRST_ROW) as usize);
+    }
+    decode_miss(word, features, key, entry)
+}
+
+/// Everything [`decode`] does that is not a remembered instruction: a
+/// remembered UNDEFINED, and the scan-and-remember of a word not seen before.
+///
+/// Out of line, so that the caller's inlined hit is a load, a compare and an
+/// index rather than a function with [`scan`] in it — which is what `decode`
+/// was for one commit, and it cost a frame's worth of saved registers on every
+/// instruction to make room for a loop that almost never ran.
+#[cold]
+#[inline(never)]
+fn decode_miss(word: u32, features: Features, key: u64, entry: u64) -> Option<&'static Insn> {
+    if entry & MEMO_KEY == key && entry >> MEMO_ROW == MEMO_UNDEFINED {
+        return None;
     }
     let found = scan(word, features);
     let row = match found {
         Some(index) => index as u64 + MEMO_FIRST_ROW,
         None => MEMO_UNDEFINED,
     };
-    slot.store(key | (row << MEMO_ROW), Ordering::Relaxed);
+    MEMO[memo_index(word)].store(key | (row << MEMO_ROW), Ordering::Relaxed);
     found.map(|index| &TABLE[index])
 }
 
