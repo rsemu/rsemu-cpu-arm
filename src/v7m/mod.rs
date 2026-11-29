@@ -209,7 +209,7 @@ use crate::core::idle;
 use crate::core::props::{Props, ValueKind};
 use crate::core::registry::Registry;
 use crate::core::sched::{Budget, Consumed, TickCursor};
-use crate::core::space::{AddressSpace, MemAttrs, ReadCache, RequesterId};
+use crate::core::space::{AddressSpace, MemAttrs, RequesterId};
 use crate::core::spin;
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{self, AtomicBool, AtomicU32, LockRank, Ordering};
@@ -1365,13 +1365,10 @@ struct Session {
     /// machine attached would be a diagnostic that quietly stops working after
     /// the first snapshot.
     spin: spin::Watch,
-    /// The pages of RAM and ROM the core has read lately, resolved to their
-    /// stores (`core::space::ReadCache`). Derived state: in no snapshot,
-    /// checked against the space's topology generation on every use, and
-    /// emptied when the core is attached to another space.
-    reads: exec::DataReads,
-    /// The same for instruction fetches (see `Exec::fetches` for why two).
-    fetches: ReadCache,
+    /// The read caches and the decoder's memo (`exec::Caches`). Derived
+    /// state: in no snapshot, and the read caches are emptied when the core
+    /// is attached to another space.
+    caches: exec::Caches,
     /// The idle-loop tracker (`core::idle`): derived wiring like `spin`, so a
     /// restore restarts it rather than carrying it.
     idle: idle::Tracker<exec::IdleSnap>,
@@ -1505,8 +1502,7 @@ impl ArmV7m {
                     state: State::new(&cfg),
                     space: None,
                     spin: spin::Watch::new(cfg.requester),
-                    reads: exec::DataReads::new(),
-                    fetches: ReadCache::new(),
+                    caches: exec::Caches::new(),
                     idle: idle::Tracker::new(),
                     exc: crate::core::trace::Exceptions::new(EXCEPTION_CODES),
                     reset_vtor: cfg.reset_vtor,
@@ -1714,10 +1710,7 @@ impl ArmV7m {
     pub fn attach_space(&self, space: Arc<AddressSpace>) {
         let mut session = self.session.lock();
         session.space = Some(space);
-        // A page resolved against the old space says nothing about this one,
-        // and two spaces' generations can agree by accident.
-        session.reads.clear();
-        session.fetches.clear();
+        session.caches.rehome();
     }
 
     /// The address space this core executes from, if one is attached.
@@ -2087,8 +2080,7 @@ impl ArmV7m {
             state,
             space,
             spin,
-            reads,
-            fetches,
+            caches,
             idle,
             exc,
             reset_vtor,
@@ -2113,7 +2105,7 @@ impl ArmV7m {
         };
         let live = cursor.as_ref().zip(*live_offset);
         let before = state.r[15];
-        let n = Exec::new(state, space, &self.cfg, spin, reads, fetches, idle, exc)
+        let n = Exec::new(state, space, &self.cfg, spin, caches, idle, exc)
             .with_requester(*requester)
             .with_live(live)
             .step(&external, nmi);

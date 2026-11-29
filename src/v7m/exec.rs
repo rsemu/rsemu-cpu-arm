@@ -42,6 +42,8 @@
 //! timing tables. No emulator source of any licence was consulted
 //! (`ROADMAP.md` §1).
 
+use alloc::vec::Vec;
+
 use crate::core::idle;
 use crate::core::sched::TickCursor;
 use crate::core::space::{
@@ -496,6 +498,109 @@ impl DataReads {
     }
 }
 
+/// What [`decode_for`] answered for the encodings this core has executed
+/// lately.
+///
+/// Decoding is a pure function of the two halfwords and the architecture,
+/// and the architecture is fixed when the core is built, so this is
+/// memoisation and nothing more: the key is the *whole* encoding, a hit
+/// returns exactly what the decoder returned for those bits, and there is
+/// nothing to invalidate — self-modifying code changes which key the next
+/// fetch produces, not what any key means. The fetch itself is not cached
+/// and still happens, per halfword, through the bus.
+///
+/// Direct-mapped, because firmware spends its time in a few hundred distinct
+/// encodings and a miss costs only the decode it would have done anyway.
+/// Derived state: borrowed from the session, in no snapshot.
+#[derive(Debug, Default)]
+pub(super) struct Decoded {
+    /// `(encoding, decoded)`; empty until the first instruction, so building
+    /// a core allocates nothing.
+    slots: Vec<(u32, Insn)>,
+}
+
+impl Decoded {
+    /// How many encodings are remembered. A power of two.
+    const SLOTS: usize = 1024;
+
+    /// An empty memo.
+    pub(super) const fn new() -> Decoded {
+        Decoded { slots: Vec::new() }
+    }
+
+    /// [`decode_for`]`(arch, first, second)`. `second` must be zero for a
+    /// sixteen-bit encoding, which is what makes the pair a key.
+    #[inline]
+    fn decode(&mut self, arch: super::Arch, first: u16, second: u16) -> Insn {
+        let key = (u32::from(first) << 16) | u32::from(second);
+        // Fibonacci hashing: the top bits of the product depend on every bit
+        // of the key, and the sixteen-bit encodings — whose low half is zero
+        // — spread as well as the wide ones.
+        let index = (key.wrapping_mul(0x9e37_79b1) >> 22) as usize & (Self::SLOTS - 1);
+        if let Some(&(k, insn)) = self.slots.get(index)
+            && k == key
+        {
+            return insn;
+        }
+        self.fill(arch, index, key)
+    }
+
+    /// The miss, out of line.
+    #[inline(never)]
+    fn fill(&mut self, arch: super::Arch, index: usize, key: u32) -> Insn {
+        if self.slots.is_empty() {
+            // Every slot starts out holding a true statement — the decode of
+            // the all-zero encoding, under key zero — so no slot needs a
+            // "valid" bit and no key can be mistaken for "empty".
+            self.slots = alloc::vec![(0, decode_for(arch, 0, 0)); Self::SLOTS];
+        }
+        let insn = decode_for(arch, (key >> 16) as u16, key as u16);
+        if let Some(slot) = self.slots.get_mut(index) {
+            *slot = (key, insn);
+        }
+        insn
+    }
+}
+
+/// Everything the interpreter keeps that could be thrown away and rebuilt:
+/// derived state, so in the session beside the spin watch, in no snapshot
+/// and not in the state hash.
+#[derive(Debug, Default)]
+pub(super) struct Caches {
+    /// The pages loaded from lately ([`DataReads`]): the same read with the
+    /// same errors as [`AddressSpace::read`], without the topology guard and
+    /// the dispatch walk for a page that is plain memory.
+    reads: DataReads,
+    /// The same for instruction fetches, and a cache of their own: a fetch
+    /// asks for `Perms::EXEC` where a load asks for `Perms::READ`, and a
+    /// slot answers for one permission at a time, so a function loading from
+    /// the literal pool beside its own code would otherwise refill the slot
+    /// twice an instruction.
+    fetches: ReadCache,
+    /// The decoder's memo ([`Decoded`]).
+    decoded: Decoded,
+}
+
+impl Caches {
+    /// Empty caches.
+    pub(super) const fn new() -> Caches {
+        Caches {
+            reads: DataReads::new(),
+            fetches: ReadCache::new(),
+            decoded: Decoded::new(),
+        }
+    }
+
+    /// The core has been attached to another space: a page resolved against
+    /// the old one says nothing about this one, and two spaces' generations
+    /// can agree by accident. The decoder's memo is kept — it never looked
+    /// at a space.
+    pub(super) fn rehome(&mut self) {
+        self.reads.clear();
+        self.fetches.clear();
+    }
+}
+
 /// One step's worth of execution, borrowing everything it needs.
 pub(super) struct Exec<'a> {
     state: &'a mut State,
@@ -506,18 +611,8 @@ pub(super) struct Exec<'a> {
     /// and not architectural state: a snapshot restore replaces the whole
     /// `State` and must not take the detector with it.
     spin: &'a mut Watch,
-    /// The core's own cache of the RAM and ROM pages it has read lately
-    /// ([`DataReads`]): the same read with the same errors as
-    /// [`AddressSpace::read`], without the topology guard and the dispatch
-    /// walk for a page that is plain memory. Derived state, so borrowed from
-    /// the session beside `spin` rather than held in [`State`].
-    reads: &'a mut DataReads,
-    /// The same for instruction fetches, and a cache of their own: a fetch
-    /// asks for `Perms::EXEC` where a load asks for `Perms::READ`, and a
-    /// slot answers for one permission at a time, so a function loading from
-    /// the literal pool beside its own code would otherwise refill the slot
-    /// twice an instruction.
-    fetches: &'a mut ReadCache,
+    /// The read caches and the decoder's memo ([`Caches`]).
+    caches: &'a mut Caches,
     /// The idle-loop tracker (`core::idle`), borrowed beside `spin` and for
     /// the same reason: derived, not architectural.
     idle: &'a mut idle::Tracker<IdleSnap>,
@@ -567,8 +662,7 @@ impl<'a> Exec<'a> {
         space: &'a AddressSpace,
         cfg: &'a Config,
         spin: &'a mut Watch,
-        reads: &'a mut DataReads,
-        fetches: &'a mut ReadCache,
+        caches: &'a mut Caches,
         idle: &'a mut idle::Tracker<IdleSnap>,
         exc: &'a Exceptions,
     ) -> Exec<'a> {
@@ -578,8 +672,7 @@ impl<'a> Exec<'a> {
             space,
             cfg,
             spin,
-            reads,
-            fetches,
+            caches,
             idle,
             svc_entry: false,
             exc,
@@ -807,7 +900,8 @@ impl<'a> Exec<'a> {
             self.idle.load(u64::from(addr), steady);
             self.idle.loaded(u64::from(addr), 4, self.space);
         }
-        self.reads
+        self.caches
+            .reads
             .read(self.space, addr, Width::U32, self.attrs)
             .ok()
             .map(|v| self.to_cpu_order(addr, Width::U32, v as u32))
@@ -1089,7 +1183,7 @@ impl<'a> Exec<'a> {
         self.publish_position();
         if addr.is_multiple_of(bytes) {
             let width = width_of(bytes);
-            return match self.reads.read(self.space, addr, width, attrs) {
+            return match self.caches.reads.read(self.space, addr, width, attrs) {
                 Ok(v) => Ok(self.to_cpu_order(addr, width, v as u32)),
                 Err(_) => Err(self.bus_fault(addr, Access::Read)),
             };
@@ -1099,7 +1193,7 @@ impl<'a> Exec<'a> {
         let mut value = 0u32;
         for k in 0..bytes {
             let at = addr.wrapping_add(k);
-            let byte = match self.reads.read(self.space, at, Width::U8, attrs) {
+            let byte = match self.caches.reads.read(self.space, at, Width::U8, attrs) {
                 Ok(v) => v as u32,
                 Err(_) => return Err(self.bus_fault(addr, Access::Read)),
             };
@@ -1235,7 +1329,7 @@ impl<'a> Exec<'a> {
     fn bit_band_word(&mut self, alias: u32, word: u32, privileged: bool) -> Ex<u32> {
         let attrs = self.attrs.with_privileged(privileged);
         self.publish_position();
-        match self.reads.read(self.space, word, Width::U32, attrs) {
+        match self.caches.reads.read(self.space, word, Width::U32, attrs) {
             Ok(v) => Ok(self.to_cpu_order(word, Width::U32, v as u32)),
             Err(_) => Err(self.bus_fault(alias, Access::Read)),
         }
@@ -1384,6 +1478,7 @@ impl<'a> Exec<'a> {
         // aperture are two different refusals, and both are `BusFault`.
         let attrs = self.attrs.with_purpose(AccessPurpose::FETCH);
         match self
+            .caches
             .fetches
             .read(self.space, u64::from(addr), Width::U16, attrs)
         {
@@ -1965,7 +2060,7 @@ impl<'a> Exec<'a> {
 
         // Gated by the configured architecture: on ARMv6-M everything
         // outside its subset is UNDEFINED before execution ever sees it.
-        let mut insn = decode_for(self.cfg.arch, first, second);
+        let mut insn = self.caches.decoded.decode(self.cfg.arch, first, second);
         let it = self.state.itstate();
         // The sixteen-bit data-processing encodings have no `S` bit: they set
         // the flags outside an `IT` block and leave them alone inside one
@@ -4168,5 +4263,60 @@ const fn suppress_flags(insn: Insn) -> Insn {
             s: false,
         },
         other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::Arch;
+    use super::*;
+
+    /// The memo answers what the decoder answers, for every sixteen-bit
+    /// encoding and a spread of thirty-two-bit ones, on a miss, on a hit and
+    /// after the slot has been taken by something else and taken back.
+    #[test]
+    fn the_decode_memo_returns_what_the_decoder_returns() {
+        let archs = [
+            Arch::V7m,
+            #[cfg(feature = "cpu-arm-v8m")]
+            Arch::V8mMainline,
+            #[cfg(feature = "cpu-arm-v6m")]
+            Arch::V6m,
+        ];
+        for arch in archs {
+            let mut memo = Decoded::new();
+            let mut keys: Vec<(u16, u16)> = Vec::new();
+            for first in 0..=u16::MAX {
+                if is_32bit(first) {
+                    // Every prefix, with second halfwords that walk all
+                    // sixteen bits over the run.
+                    for k in 0..4u16 {
+                        let second = first
+                            .wrapping_mul(0x9e37)
+                            .wrapping_add(k.wrapping_mul(0x4f1b));
+                        keys.push((first, second));
+                    }
+                } else {
+                    keys.push((first, 0));
+                }
+            }
+            // Far more keys than slots, so the later passes are mostly
+            // evictions and the back-to-back repeat is always a hit.
+            for pass in 0..3 {
+                for &(first, second) in &keys {
+                    let want = decode_for(arch, first, second);
+                    assert_eq!(
+                        memo.decode(arch, first, second),
+                        want,
+                        "{arch:?} {first:04x} {second:04x} pass {pass}"
+                    );
+                    assert_eq!(
+                        memo.decode(arch, first, second),
+                        want,
+                        "{arch:?} {first:04x} {second:04x} pass {pass}, the hit"
+                    );
+                }
+            }
+        }
     }
 }
