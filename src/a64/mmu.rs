@@ -537,6 +537,9 @@ pub struct Tlb {
     /// behind them — the interpreter's half of what the shadow below is for
     /// compiled code. See [`Tlb::read_phys`].
     reads: ReadCache,
+    /// The same, for the pages it has fetched from — see
+    /// [`Tlb::fetch_phys`].
+    fetches: ReadCache,
     /// The same, for the translation tables a walk reads — see
     /// [`Tlb::read_descriptor`].
     tables: ReadCache,
@@ -565,6 +568,7 @@ impl Tlb {
             hits: 0,
             misses: 0,
             reads: ReadCache::new(),
+            fetches: ReadCache::new(),
             tables: ReadCache::new(),
             writes: AccessCache::new(),
             #[cfg(feature = "jit")]
@@ -575,9 +579,9 @@ impl Tlb {
     /// Read `width` bytes at a **physical** address: [`AddressSpace::read`],
     /// served from a remembered store where the page is plain memory.
     ///
-    /// Every fetch and every load the interpreter makes ends in one of these,
-    /// after the translation. [`ReadCache`] makes the same read with the same
-    /// errors; what it skips is finding the page in the space again.
+    /// Every load the interpreter makes ends in one of these, after the
+    /// translation. [`ReadCache`] makes the same read with the same errors;
+    /// what it skips is finding the page in the space again.
     ///
     /// It lives here because it is per core and derived, and this is the
     /// object that is replaced when the core is attached to another space —
@@ -595,6 +599,36 @@ impl Tlb {
         attrs: MemAttrs,
     ) -> MemResult<u64> {
         self.reads.read(space, phys, width, attrs)
+    }
+
+    /// [`Tlb::read_phys`] for an instruction fetch: the same read, through a
+    /// cache the loads do not share.
+    ///
+    /// A [`ReadCache`] slot is filled for one page *and one permission*, and
+    /// a fetch asks for execute where a load asks for read. A64 code loads
+    /// its constants and addresses PC-relative, from a literal pool on the
+    /// page it is running from, so with one cache for both that page's slot
+    /// was refilled — a guarded probe of the space — on every such load and
+    /// again on the fetch after it: `benches/a64_dispatch.rs`'s `literal`
+    /// row ran at 27 Mi/s against 45 with a cache each. It also keeps a page
+    /// of code and a page of data that share an index, sixty-four pages
+    /// apart, from evicting each other.
+    ///
+    /// Which cache serves a read is not observable: either makes
+    /// [`AddressSpace::read`]'s read or hands it to the space.
+    ///
+    /// # Errors
+    ///
+    /// Exactly those of [`AddressSpace::read`].
+    #[inline]
+    pub fn fetch_phys(
+        &mut self,
+        space: &AddressSpace,
+        phys: u64,
+        width: Width,
+        attrs: MemAttrs,
+    ) -> MemResult<u64> {
+        self.fetches.read(space, phys, width, attrs)
     }
 
     /// Write `width` bytes at a **physical** address: [`AddressSpace::write`],
@@ -668,6 +702,7 @@ impl Tlb {
         // `Cpu::attach_space` does, which is where a cache of another space's
         // stores has to go.
         self.reads.clear();
+        self.fetches.clear();
         self.tables.clear();
         self.writes.clear();
         // The shadow is only ever as live as this table is, so it goes with

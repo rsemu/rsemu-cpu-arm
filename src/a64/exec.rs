@@ -1068,12 +1068,16 @@ impl<'a> Exec<'a> {
     fn read_at(&mut self, va: u64, pa: u64, width: Width, kind: Access) -> Result<u64, Trap> {
         self.charge();
         // The bus is told which of the two reasons for reading this is, so a
-        // mapping without `Perms::EXEC` refuses a fetch and answers a load.
-        let attrs = match kind {
-            Access::Fetch => self.attrs.with_purpose(AccessPurpose::FETCH),
-            _ => self.attrs,
+        // mapping without `Perms::EXEC` refuses a fetch and answers a load —
+        // and each has a cache of its own, for `Tlb::fetch_phys`'s reason.
+        let read = match kind {
+            Access::Fetch => {
+                let attrs = self.attrs.with_purpose(AccessPurpose::FETCH);
+                self.tlb.fetch_phys(self.space, pa, width, attrs)
+            }
+            _ => self.tlb.read_phys(self.space, pa, width, self.attrs),
         };
-        match self.tlb.read_phys(self.space, pa, width, attrs) {
+        match read {
             Ok(v) => Ok(v),
             Err(_) => {
                 self.st.faults = self.st.faults.wrapping_add(1);

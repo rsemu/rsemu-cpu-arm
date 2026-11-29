@@ -5947,6 +5947,79 @@ fn a_core_moved_to_another_space_reads_that_space() {
     assert_eq!(cpu.x(3), 0x22);
 }
 
+#[test]
+fn a_fetch_and_a_load_of_one_page_are_each_the_read_the_space_makes() {
+    // Fetches and loads are remembered separately, and this is the program
+    // that would tell if either were served the other's answer: literal loads
+    // from the page the loop is fetched from, and a load from a data page
+    // sixty-four pages on, which is the same slot of a page-indexed cache.
+    let program = [
+        0x5800_00c5,           // 00: ldr x5, 0x18
+        ldr_x(6, 1, 0),        // 04
+        add_imm(1, 10, 10, 1), // 08
+        0x1800_0067,           // 0c: ldr w7, 0x18
+        b(-0x10),              // 10
+        NOP,                   // 14
+        0x1234_5678,           // 18: .quad 0x9abcdef012345678
+        0x9abc_def0,
+    ];
+    let (fast, slow) = cached_and_uncached(&program, &[(0x4_0000, 0xfeed)]);
+    for cpu in [&fast, &slow] {
+        cpu.set_x(1, 0x4_0000);
+    }
+    for step in 0..60 {
+        assert_eq!(fast.step(), slow.step(), "accesses charged by step {step}");
+        assert_eq!(observed(&fast), observed(&slow), "after step {step}");
+    }
+    assert_eq!(fast.x(5), 0x9abc_def0_1234_5678);
+    assert_eq!(fast.x(6), 0xfeed);
+    assert_eq!(fast.x(7), 0x1234_5678);
+    assert_eq!(fast.x(10), 12);
+}
+
+#[test]
+fn memory_mapped_without_execute_answers_a_load_and_refuses_a_fetch() {
+    use crate::core::space::Perms;
+
+    // One page, read first as data and then branched to. The load is what
+    // the page's mapping permits and the fetch is not, so the answer
+    // remembered for the load must not be the one the fetch gets — and the
+    // refusal must not stop the next load either.
+    const AT: u64 = 0x10_0000;
+    let h = Harness::a53(&[
+        ldr_x(1, 0, 0),      // 00
+        0xd61f_0000,         // 04: br x0
+        add_imm(1, 9, 9, 1), // 08
+    ]);
+    let page = Arc::new(RamStore::new(0x1000));
+    page.write_at(0, &movz(1, 3, 9, 0).to_le_bytes())
+        .expect("in range");
+    h.cpu
+        .space()
+        .expect("the harness mapped RAM")
+        .topology()
+        .map_with_perms(Region::ram("data", page), AT, Perms::RW)
+        .unwrap();
+    h.cpu.set_x(0, AT);
+    for pass in 0..2 {
+        h.cpu.set_pc(0);
+        h.cpu.set_x(1, 0);
+        let faults = h.cpu.bus_faults();
+        h.steps(3);
+        assert_eq!(
+            h.cpu.x(1),
+            u64::from(movz(1, 3, 9, 0)),
+            "pass {pass}: the load read the page"
+        );
+        assert_eq!(h.cpu.x(3), 0, "pass {pass}: nothing on it ran");
+        assert_eq!(h.cpu.bus_faults(), faults + 1, "pass {pass}");
+        let sys = h.cpu.sysregs();
+        assert_eq!(sys.esr_el1 >> 26, ec::IABT_SAME, "pass {pass}");
+        assert_eq!(sys.esr_el1 & 0x3f, 0b01_0000, "pass {pass}: external");
+        assert_eq!(sys.elr_el1, AT, "pass {pass}");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The store cache (`mmu::Tlb::write_phys`)
 // ---------------------------------------------------------------------------
