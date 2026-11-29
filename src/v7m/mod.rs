@@ -1954,7 +1954,7 @@ impl ArmV7m {
     /// Diagnostics: the load addresses that kept candidate idle loops from
     /// being confirmed, and the heads of candidates that failed, with counts.
     #[must_use]
-    pub fn idle_rejections(&self) -> (Vec<(u64, u64)>, Vec<(u64, u64)>) {
+    pub fn idle_rejections(&self) -> (crate::core::idle::Counts, crate::core::idle::Counts) {
         self.session.lock().idle.rejections()
     }
 
