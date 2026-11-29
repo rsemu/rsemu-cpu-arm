@@ -1324,7 +1324,28 @@ impl<'a> Exec<'a> {
                 advance: false,
             });
         }
-        Ok(self.read_once(pc, Width::U32, Access::Fetch)? as u32)
+        // `read_once(pc, Width::U32, Access::Fetch)`, written out — the same
+        // translation, the same tick, the same read and the same two aborts
+        // — because it is the one read every instruction makes and it was
+        // making it through three calls that each took the width and the kind
+        // of access as run-time values: `translate_for`, `read_at`, and a
+        // `DirectSpan::read_value` that could not be specialised for a word.
+        // Here both are constants and the hit is inline, which took 74 host
+        // instructions off every guest instruction (550 to 476 on an
+        // arithmetic loop, under callgrind).
+        let pa = match self.translate(pc, Access::Fetch) {
+            Ok(pa) => pa,
+            Err(fault) => return Err(self.insn_abort(pc, fault)),
+        };
+        self.charge();
+        let attrs = self.attrs.with_purpose(AccessPurpose::FETCH);
+        match self.tlb.fetch_phys(self.space, pa, Width::U32, attrs) {
+            Ok(word) => Ok(word as u32),
+            Err(_) => {
+                self.st.faults = self.st.faults.wrapping_add(1);
+                Err(self.insn_abort(pc, mmu::Fault::External))
+            }
+        }
     }
 
     // -----------------------------------------------------------------
