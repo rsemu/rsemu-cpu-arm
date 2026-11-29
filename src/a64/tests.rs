@@ -5948,6 +5948,394 @@ fn a_core_moved_to_another_space_reads_that_space() {
 }
 
 // ---------------------------------------------------------------------------
+// The store cache (`mmu::Tlb::write_phys`)
+// ---------------------------------------------------------------------------
+//
+// A store to plain RAM reaches its store through the core's own `AccessCache`
+// rather than through `AddressSpace::write`. Everything that call does still
+// has to happen — the bytes, the dirty page, the space's exclusive monitor —
+// and so does everything this core does around it: the local reservation, the
+// write permission a walk checks, the page noted for the block cache. Every
+// test in this file that stores into `Harness`'s RAM now goes that way; these
+// are the ones that compare it with the space directly, and the events that
+// make a remembered store path wrong.
+
+/// One of the two machines [`store_pair`] builds.
+struct Stored {
+    cpu: Cpu,
+    ram: Arc<RamStore>,
+    space: Arc<AddressSpace>,
+}
+
+/// [`cached_and_uncached`] for a test that needs the RAM and the space as
+/// well: the same program on a core whose RAM is mapped plainly, which the
+/// store cache serves, and on one whose RAM is behind an alias, which it must
+/// refuse — so every store there is `AddressSpace::write`, the definition.
+fn store_pair(cfg: Config, program: &[u32], data: &[(u64, u64)]) -> [Stored; 2] {
+    [true, false].map(|direct| {
+        let ram = Arc::new(RamStore::new(RAM));
+        for (n, word) in program.iter().enumerate() {
+            for (k, byte) in word.to_le_bytes().iter().enumerate() {
+                ram.write_u8(4 * n as u64 + k as u64, *byte).unwrap();
+            }
+        }
+        for (at, value) in data {
+            for (k, byte) in value.to_le_bytes().iter().enumerate() {
+                ram.write_u8(*at + k as u64, *byte).unwrap();
+            }
+        }
+        ram.clear_dirty();
+        let space = AddressSpace::new("mem", 64);
+        let region: crate::core::space::RegionRef = Region::ram("ram", Arc::clone(&ram)).into();
+        if direct {
+            space.topology().map(region, 0).unwrap();
+        } else {
+            let window = Region::alias("window", region, 0, RAM).unwrap();
+            space.topology().map(window, 0).unwrap();
+        }
+        let space = Arc::new(space);
+        let cpu = Cpu::new(cfg.clone());
+        cpu.attach_space(Arc::clone(&space));
+        Stored { cpu, ram, space }
+    })
+}
+
+/// Every byte of a store, and the pages it has marked dirty.
+fn contents(ram: &RamStore) -> (Vec<u8>, Vec<u64>) {
+    let mut bytes = alloc::vec![0u8; RAM as usize];
+    ram.read_at(0, &mut bytes).expect("in range");
+    let mut dirty = Vec::new();
+    ram.for_each_dirty_page(|page| dirty.push(page));
+    (bytes, dirty)
+}
+
+#[test]
+fn a_store_made_through_the_cache_is_the_store_the_space_makes() {
+    // Every kind of store the interpreter makes, round a loop: a doubleword,
+    // a byte, a pair with writeback, a doubleword split into bytes across a
+    // page boundary, an exclusive that succeeds, one that fails because a
+    // plain store hit its granule in between, a compare-and-swap and an
+    // atomic add.
+    let program = [
+        movz(1, 5, 0x2000, 0),     // 00
+        add_imm(1, 7, 7, 0x123),   // 04: the value stored, different each pass
+        str_x(7, 5, 0),            // 08
+        strb(7, 5, 0x11),          // 0c
+        stp_x_pre(7, 10, 6, -16),  // 10: x6 is a stack
+        str_x(7, 9, 0),            // 14: x9 is three bytes short of a page
+        ldxr_x(11, 5),             // 18
+        stxr_x(12, 7, 5),          // 1c: holds
+        ldxr_x(11, 5),             // 20
+        str_x(7, 5, 8),            // 24: into the reserved granule
+        stxr_x(13, 7, 5),          // 28: lost
+        ldr_x(14, 5, 0),           // 2c
+        cas_x(14, 10, 5),          // 30: swaps, x14 being what is there
+        ldadd_x(7, 15, 5),         // 34
+        add_imm(1, 10, 10, 1),     // 38
+        ldp_x_post(16, 17, 6, 16), // 3c
+        b(-0x3c),                  // 40: back to 04
+    ];
+    let [fast, slow] = store_pair(Config::neoverse_n1(), &program, &[]);
+    for m in [&fast, &slow] {
+        m.cpu.set_x(6, 0x8000);
+        m.cpu.set_x(9, 0x2ffd);
+    }
+    for step in 0..400 {
+        assert_eq!(
+            fast.cpu.step(),
+            slow.cpu.step(),
+            "accesses charged by step {step}"
+        );
+        assert_eq!(
+            observed(&fast.cpu),
+            observed(&slow.cpu),
+            "after step {step}"
+        );
+    }
+    assert_eq!(fast.cpu.sysregs().esr_el1, 0, "nothing faulted");
+    assert_eq!(fast.cpu.x(12), 0, "the undisturbed exclusive stored");
+    assert_eq!(fast.cpu.x(13), 1, "the disturbed one did not");
+    assert!(fast.cpu.x(10) > 20, "the loop went round");
+    let (bytes, dirty) = contents(&fast.ram);
+    let (want_bytes, want_dirty) = contents(&slow.ram);
+    assert!(bytes == want_bytes, "the same bytes in RAM");
+    assert_eq!(dirty, want_dirty, "and the same pages marked dirty");
+    // 0x2000 (twice over, with the split store's first three bytes), 0x3000
+    // (its other five) and the stack's page.
+    assert_eq!(dirty, [2, 3, 7]);
+}
+
+#[test]
+fn a_cached_store_breaks_a_reservation_held_in_the_spaces_monitor() {
+    use crate::core::space::MonitorSlot;
+
+    // Another master's reservation on the granule a plain store hits must be
+    // gone afterwards, and one on a granule it does not hit must stand — on
+    // the cached path exactly as through the space.
+    let program = [str_x(1, 0, 0), strb(1, 0, 0x40), b(-8)];
+    for m in store_pair(Config::cortex_a53(), &program, &[]) {
+        m.cpu.set_x(0, 0x2000);
+        let word = MonitorSlot::new(Arc::clone(&m.space), 4).expect("a free slot");
+        let byte = MonitorSlot::new(Arc::clone(&m.space), 4).expect("a free slot");
+        let miss = MonitorSlot::new(Arc::clone(&m.space), 4).expect("a free slot");
+        // The second pass is certainly served by a warm cache.
+        for pass in 0..2 {
+            word.reserve(0x2000);
+            byte.reserve(0x2040);
+            miss.reserve(0x2080);
+            for _ in 0..3 {
+                m.cpu.step();
+            }
+            assert!(!word.holds(), "pass {pass}: the doubleword store broke it");
+            assert!(!byte.holds(), "pass {pass}: the byte store broke it");
+            assert!(miss.holds(), "pass {pass}: nothing was stored there");
+        }
+    }
+}
+
+#[test]
+fn a_store_a_walk_refuses_aborts_the_same_and_stores_nothing() {
+    // The second of the two leaf pages is read-only at EL1 (`AP[2]`, bit 7 of
+    // the descriptor). A load of it succeeds and a store aborts with a
+    // permission fault that says it was a write — decided by the walk, in
+    // front of the cache — with the same syndrome, the same fault address and
+    // the same accesses charged whichever way the RAM is mapped.
+    let program = [ldr_x(2, 0, 0), str_x(1, 0, 8), str_x(1, 0, 8)];
+    let mut data = alloc::vec![(0x9000u64, 0x77u64), (0x9008, 0x88)];
+    data.extend(walk_tables(WALK_TABLES, 0x8000, 0x9000).map(|(at, value)| {
+        let read_only = if at == 0x2008 { 1 << 7 } else { 0 };
+        (WALK_TABLES + at, value | read_only)
+    }));
+    let machines = store_pair(Config::cortex_a53(), &program, &data);
+    for m in &machines {
+        walk_from(&m.cpu, WALK_TABLES);
+        m.cpu.set_x(0, 0x20_1000);
+        m.cpu.set_x(1, 0xdead);
+    }
+    let [fast, slow] = &machines;
+    for step in 0..2 {
+        assert_eq!(fast.cpu.step(), slow.cpu.step(), "charged by step {step}");
+        assert_eq!(observed(&fast.cpu), observed(&slow.cpu), "step {step}");
+    }
+    let (a, b) = (fast.cpu.sysregs(), slow.cpu.sysregs());
+    assert_eq!(
+        (a.esr_el1, a.far_el1, a.elr_el1, a.spsr_el1),
+        (b.esr_el1, b.far_el1, b.elr_el1, b.spsr_el1)
+    );
+    assert_eq!(fast.cpu.x(2), 0x77, "the load was permitted");
+    assert_eq!(a.esr_el1 >> 26, ec::DABT_SAME);
+    assert_eq!(a.esr_el1 & 0x3f, 0b00_1111, "a level-3 permission fault");
+    assert_ne!(a.esr_el1 & (1 << 6), 0, "on a write");
+    assert_eq!(a.far_el1, 0x20_1008);
+    assert_eq!(a.elr_el1, 4);
+    for m in &machines {
+        let mut b = [0u8; 8];
+        m.ram.read_at(0x9008, &mut b).expect("in range");
+        assert_eq!(u64::from_le_bytes(b), 0x88, "nothing was stored");
+    }
+}
+
+/// Memory as a device, for the one test that needs a store to be a call.
+#[derive(Debug)]
+struct StoreLog(crate::core::sync::Mutex<Vec<(u64, Vec<u8>)>>);
+
+impl crate::core::space::MemOps for StoreLog {
+    fn read(
+        &self,
+        _offset: u64,
+        dst: &mut [u8],
+        _attrs: crate::core::space::MemAttrs,
+    ) -> crate::core::space::MemResult {
+        dst.fill(0);
+        Ok(())
+    }
+
+    fn write(
+        &self,
+        offset: u64,
+        src: &[u8],
+        _attrs: crate::core::space::MemAttrs,
+    ) -> crate::core::space::MemResult {
+        self.0.lock().push((offset, src.to_vec()));
+        Ok(())
+    }
+}
+
+#[test]
+fn a_store_after_a_remap_lands_where_the_space_now_says() {
+    use crate::core::space::Perms;
+
+    // A region of its own above the harness's RAM, replaced between stores.
+    // The address stays and what is behind it does not, so a store that kept
+    // the path it resolved the first time would write into memory the machine
+    // no longer has.
+    const AT: u64 = 0x10_0000;
+    let h = Harness::a53(&[str_x(1, 0, 0), b(-4)]);
+    h.cpu.set_x(0, AT);
+    h.cpu.set_x(1, 0x1234_5678);
+    let space = h.cpu.space().expect("the harness mapped RAM");
+    let word = |store: &RamStore| {
+        let mut b = [0u8; 8];
+        store.read_at(0, &mut b).expect("in range");
+        u64::from_le_bytes(b)
+    };
+    // One pass of the loop, from wherever the last one left the core.
+    let again = || {
+        h.cpu.set_pc(0);
+        h.cpu.step()
+    };
+
+    let first = Arc::new(RamStore::new(0x1000));
+    let mut mapped = space
+        .topology()
+        .map(Region::ram("first", Arc::clone(&first)), AT)
+        .unwrap();
+    again();
+    assert_eq!(word(&first), 0x1234_5678, "the cache is warm");
+    first.write_at(0, &[0; 8]).expect("in range");
+
+    // Another store in its place.
+    let second = Arc::new(RamStore::new(0x1000));
+    {
+        let mut topology = space.topology();
+        topology.unmap(mapped).unwrap();
+        mapped = topology
+            .map(Region::ram("second", Arc::clone(&second)), AT)
+            .unwrap();
+    }
+    again();
+    assert_eq!(word(&second), 0x1234_5678, "the new store took it");
+    assert_eq!(word(&first), 0, "and the old one did not");
+    second.write_at(0, &[0; 8]).expect("in range");
+
+    // The same store without write permission: an external abort, nothing
+    // written, and the page still noted for the block cache's benefit.
+    {
+        let mut topology = space.topology();
+        topology.unmap(mapped).unwrap();
+        mapped = topology
+            .map_with_perms(Region::ram("second", Arc::clone(&second)), AT, Perms::RX)
+            .unwrap();
+    }
+    let faults = h.cpu.bus_faults();
+    again();
+    assert_eq!(h.cpu.bus_faults(), faults + 1);
+    let sys = h.cpu.sysregs();
+    assert_eq!(sys.esr_el1 >> 26, ec::DABT_SAME);
+    assert_eq!(
+        sys.esr_el1 & 0x3f,
+        0b01_0000,
+        "a synchronous external abort"
+    );
+    assert_ne!(sys.esr_el1 & (1 << 6), 0, "on a write");
+    assert_eq!(sys.far_el1, AT);
+    assert_eq!(word(&second), 0);
+
+    // A device: the store is a call to it.
+    let device = Arc::new(StoreLog(crate::core::sync::Mutex::new(Vec::new())));
+    {
+        let mut topology = space.topology();
+        topology.unmap(mapped).unwrap();
+        mapped = topology
+            .map(Region::io("device", 0x1000, device.clone()), AT)
+            .unwrap();
+    }
+    again();
+    assert_eq!(
+        *device.0.lock(),
+        [(0u64, 0x1234_5678u64.to_le_bytes().to_vec())]
+    );
+    assert_eq!(word(&second), 0, "the store it replaced is left alone");
+
+    // Nothing at all.
+    space.topology().unmap(mapped).unwrap();
+    let faults = h.cpu.bus_faults();
+    again();
+    assert_eq!(h.cpu.bus_faults(), faults + 1, "a store into a hole aborts");
+}
+
+#[test]
+fn a_core_moved_to_another_space_stores_into_that_space() {
+    // The stores' twin of `a_core_moved_to_another_space_reads_that_space`.
+    let build = || {
+        let ram = Arc::new(RamStore::new(RAM));
+        for (k, byte) in str_x(1, 0, 0).to_le_bytes().iter().enumerate() {
+            ram.write_u8(k as u64, *byte).unwrap();
+        }
+        let space = AddressSpace::new("mem", 64);
+        space
+            .topology()
+            .map(Region::ram("ram", Arc::clone(&ram)), 0)
+            .unwrap();
+        (Arc::new(space), ram)
+    };
+    let word = |ram: &RamStore| {
+        let mut b = [0u8; 8];
+        ram.read_at(0x2000, &mut b).expect("in range");
+        u64::from_le_bytes(b)
+    };
+    let ((first, first_ram), (second, second_ram)) = (build(), build());
+    assert_eq!(first.generation(), second.generation());
+    let cpu = Cpu::new(Config::cortex_a53());
+    cpu.attach_space(first);
+    cpu.set_x(0, 0x2000);
+    cpu.set_x(1, 0x11);
+    cpu.step();
+    assert_eq!(word(&first_ram), 0x11);
+    cpu.attach_space(second);
+    cpu.set_pc(0);
+    cpu.set_x(1, 0x22);
+    cpu.step();
+    assert_eq!(word(&second_ram), 0x22, "the new space's RAM took it");
+    assert_eq!(word(&first_ram), 0x11, "and the old one's was left alone");
+}
+
+#[test]
+fn every_engine_leaves_the_memory_the_interpreter_leaves() {
+    // A copy loop with a store every iteration and a patch of its own code
+    // every pass of the outer loop, run by stepping the interpreter and by
+    // each engine's run loop: the registers, the accesses charged, every byte
+    // of RAM and the set of dirty pages must come out the same, and the
+    // patched instruction must be the one that runs.
+    let program = [
+        movz(1, 5, 0x4000, 0),   // 00
+        movz(1, 8, 0x18, 0),     // 04: where the patched instruction is
+        ldr_x(7, 5, 0),          // 08: the patch, from data
+        add_imm(1, 6, 5, 0x100), // 0c
+        str_x(10, 6, 0),         // 10
+        strb(10, 6, 0x21),       // 14
+        add_imm(1, 10, 10, 1),   // 18: becomes `add x10, x10, #3`
+        subs_imm(1, 11, 10, 40), // 1c
+        b_cond(Cond::NE, -0x10), // 20: back to 0c
+        0xb900_0107,             // 24: str w7, [x8] — the patch goes in
+        add_imm(1, 12, 12, 1),   // 28
+        movz(1, 10, 1, 0),       // 2c
+        b(-0x24),                // 30: back to 0c
+    ];
+    const TICKS: u64 = 4000;
+    let build = |engine: &str| {
+        let (cpu, _second, ram) = cluster_pair_on(engine, &program);
+        for (k, byte) in add_imm(1, 10, 10, 3).to_le_bytes().iter().enumerate() {
+            ram.write_u8(0x4000 + k as u64, *byte).unwrap();
+        }
+        ram.clear_dirty();
+        (cpu, ram)
+    };
+    let (stepped, want_ram) = build("interp");
+    drive_by_step(&stepped, TICKS);
+    assert!(stepped.x(12) > 2, "the patch was applied and run");
+    let want = (observed(&stepped), contents(&want_ram));
+    for engine in engines() {
+        for chunk in [TICKS, 250, 7] {
+            let (run, ram) = build(engine);
+            drive_by_run(&run, TICKS, chunk);
+            let got = (observed(&run), contents(&ram));
+            assert!(got == want, "{engine}, {chunk} ticks at a time");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // The walk's own read cache
 // ---------------------------------------------------------------------------
 //

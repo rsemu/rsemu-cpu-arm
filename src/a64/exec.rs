@@ -1097,7 +1097,10 @@ impl<'a> Exec<'a> {
         // stale. Recorded whatever the bus said, for the same reason a split
         // store that faults halfway still wrote its first half.
         self.note_write(pa);
-        match self.space.write(pa, width, value, self.attrs) {
+        match self
+            .tlb
+            .write_phys(self.space, pa, width, value, self.attrs)
+        {
             Ok(()) => Ok(()),
             Err(_) => {
                 self.st.faults = self.st.faults.wrapping_add(1);

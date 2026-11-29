@@ -35,7 +35,7 @@
 //! translation-table walk, the VMSAv8-64 descriptor formats, the access
 //! permissions and the fault encodings `ESR_ELx.DFSC` uses.
 
-use crate::core::space::{AddressSpace, MemAttrs, MemResult, ReadCache};
+use crate::core::space::{AccessCache, AddressSpace, MemAttrs, MemResult, ReadCache};
 use crate::core::value::Width;
 
 use super::sysreg::{El, SysRegs, sctlr};
@@ -540,6 +540,9 @@ pub struct Tlb {
     /// The same, for the translation tables a walk reads — see
     /// [`Tlb::read_descriptor`].
     tables: ReadCache,
+    /// The space's plain RAM, for the interpreter's stores — see
+    /// [`Tlb::write_phys`].
+    writes: AccessCache,
     /// A [`jit::Tlb`](crate::jit::Tlb) indexed exactly as this table is, so a
     /// compiled access can resolve a guest address to a host one without
     /// calling back. See [`Tlb::attach_shadow`].
@@ -563,6 +566,7 @@ impl Tlb {
             misses: 0,
             reads: ReadCache::new(),
             tables: ReadCache::new(),
+            writes: AccessCache::new(),
             #[cfg(feature = "jit")]
             shadow: None,
         }
@@ -591,6 +595,41 @@ impl Tlb {
         attrs: MemAttrs,
     ) -> MemResult<u64> {
         self.reads.read(space, phys, width, attrs)
+    }
+
+    /// Write `width` bytes at a **physical** address: [`AddressSpace::write`],
+    /// made straight into the store where the address is plain RAM.
+    ///
+    /// Every store the interpreter makes ends in one of these, after the
+    /// translation. [`AccessCache`] makes the same store — the same bytes, the
+    /// same dirty page, the same two calls to the space's exclusive monitor,
+    /// the same error — without taking the topology guard, and anything that
+    /// is not plain RAM is handed to the space unchanged.
+    ///
+    /// What it does **not** do is what the caller did around
+    /// [`AddressSpace::write`] and still does around this: break the local
+    /// reservation, and record the page for the block cache
+    /// (`Exec::note_write`).
+    ///
+    /// The reads keep their [`ReadCache`]s although an [`AccessCache`] reads
+    /// too, because that was measured: a hit there is an index and three
+    /// compares where this is a bucket lookup, and with fetches, loads and
+    /// descriptors through it every workload of `benches/a64_dispatch.rs` ran
+    /// seven to eleven percent more host instructions.
+    ///
+    /// # Errors
+    ///
+    /// Exactly those of [`AddressSpace::write`].
+    #[inline]
+    pub fn write_phys(
+        &mut self,
+        space: &AddressSpace,
+        phys: u64,
+        width: Width,
+        value: u64,
+        attrs: MemAttrs,
+    ) -> MemResult {
+        self.writes.write(space, phys, width, value, attrs)
     }
 
     /// Read one translation-table descriptor at a **physical** address:
@@ -625,9 +664,12 @@ impl Tlb {
         self.slots = [[Entry::default(); TLB_ENTRIES]; 3];
         // Never stale within one space, but a flush is also what a reset and a
         // restore do, and holding sixty-four stores alive across either would
-        // be keeping derived state for no reason.
+        // be keeping derived state for no reason. It is also what
+        // `Cpu::attach_space` does, which is where a cache of another space's
+        // stores has to go.
         self.reads.clear();
         self.tables.clear();
+        self.writes.clear();
         // The shadow is only ever as live as this table is, so it goes with
         // it: an entry that promised a hit here must not outlive the entry
         // that made the promise.
