@@ -92,7 +92,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::Cell;
 
-use crate::core::space::{AccessPurpose, AddressSpace, MemAttrs, ReadCache};
+use crate::core::space::{AccessCache, AccessPurpose, AddressSpace, MemAttrs, ReadCache};
 use crate::core::value::{Endian, Width};
 
 use super::cp::{
@@ -381,6 +381,18 @@ impl<T: Copy> Memo<T> {
 /// load asks for read: sharing one would have a literal pool and the code
 /// beside it evict each other on every instruction.
 ///
+/// `stores` is an [`AccessCache`], the form that also writes: a store to
+/// plain RAM through it is [`AddressSpace::write`] exactly — the same bytes,
+/// the same dirty page, the same two calls to the space's exclusive monitor,
+/// the same error — without the topology guard, and a store to anything else
+/// *is* that call. It could serve the fetches and loads as well, and does
+/// not, because it was measured: a hit in a [`ReadCache`] is an index and
+/// three compares where this is a bucket lookup, and with all three kinds of
+/// access through it every workload in `benches/arm32_dispatch.rs` ran about
+/// forty host instructions an access *slower* than with the two page caches
+/// (`mem` 31.6 MIPS against 33.1, where stores alone through it give 36.6).
+/// The stores are where the guard was still being paid.
+///
 /// # The decoders
 ///
 /// One [`Memo`] for each of the two 32-bit instruction sets, with nothing to
@@ -392,6 +404,8 @@ pub(super) struct Derived {
     fetch: ReadCache,
     /// Pages data was loaded from.
     data: ReadCache,
+    /// The space's plain RAM, for stores.
+    stores: AccessCache,
     /// A32 words.
     arm: Memo<Decoded>,
     /// 32-bit Thumb-2 instructions, keyed `hw1:hw2`.
@@ -407,6 +421,7 @@ impl Derived {
     pub(super) fn clear(&mut self) {
         self.fetch.clear();
         self.data.clear();
+        self.stores.clear();
     }
 }
 
@@ -1088,9 +1103,14 @@ impl<'a> Exec<'a> {
         self.cycle(1);
         let attrs = self.attrs.with_privileged(privileged);
         let value = self.to_cpu_order(pa, width, self.data_order(width, value));
+        // Through the cache: see `Derived`. This core keeps nothing keyed on
+        // the contents of memory — the decoders are keyed on the encoding
+        // (`Memo`) — so a store has no translation of its own to invalidate,
+        // and what it owes the machine's other observers is below.
         match self
-            .space
-            .write(u64::from(pa), width, u64::from(value), attrs)
+            .derived
+            .stores
+            .write(self.space, u64::from(pa), width, u64::from(value), attrs)
         {
             Ok(()) => {
                 if let Some(global) = self.global {

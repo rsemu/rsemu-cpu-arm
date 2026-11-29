@@ -212,6 +212,21 @@ fn tables(m: &mut [u8], small_page: u32) {
 /// everything the core exposes after every step, and all of memory at the
 /// end. `irq_every` raises the IRQ line for one step at that interval.
 fn differential(cfg: Config, image: &[u8], steps: u32, irq_every: Option<u32>) -> Regs {
+    differential_machines(cfg, image, steps, irq_every)
+        .1
+        .cpu
+        .regs()
+}
+
+/// [`differential`], handing back both machines — the device-backed oracle
+/// first — for a test that goes on to compare something only one of them
+/// can be asked directly.
+fn differential_machines(
+    cfg: Config,
+    image: &[u8],
+    steps: u32,
+    irq_every: Option<u32>,
+) -> (Machine, Machine) {
     let oracle = Machine::new(cfg, image, false);
     let fast = Machine::new(cfg, image, true);
     for n in 0..steps {
@@ -235,7 +250,7 @@ fn differential(cfg: Config, image: &[u8], steps: u32, irq_every: Option<u32>) -
         fast.cpu.regs().pc() >= START,
         "the program faulted into a vector"
     );
-    fast.cpu.regs()
+    (oracle, fast)
 }
 
 #[test]
@@ -807,4 +822,413 @@ fn translating_is_the_regimes_own_answer_for_every_mmu_in_the_tree() {
         },
         false,
     );
+}
+
+// ---------------------------------------------------------------------------
+// Stores through the access cache
+// ---------------------------------------------------------------------------
+//
+// A store to plain RAM does not call `AddressSpace::write`: it reaches the
+// store through the core's own `AccessCache`. Everything that call does still
+// has to happen, and each test below is one of those things. The differential
+// tests above already run stores of every width on both machines and compare
+// all of memory; these add what a register-and-memory comparison cannot see,
+// and the events that make a remembered store path wrong.
+
+/// Where [`Split`] maps its data store.
+const DATA: u32 = 0x1_0000;
+
+/// A core over a code store (64 KiB at zero) and a separate data store at
+/// [`DATA`], so the data mapping can be replaced without moving the code.
+struct Split {
+    cpu: Arm,
+    space: Arc<AddressSpace>,
+    data: Arc<RamStore>,
+    mapping: crate::core::space::MappingId,
+}
+
+impl Split {
+    fn new(cfg: Config, program: &[u8]) -> Split {
+        let m = image(program);
+        let code = Arc::new(RamStore::new(u64::from(DATA)));
+        code.write_at(0, &m[..DATA as usize]).expect("fits");
+        let data = Arc::new(RamStore::new(u64::from(DATA)));
+        let space = Arc::new(AddressSpace::new("cpu", 32).with_unassigned(UnassignedPolicy::FAULT));
+        let mapping = {
+            let mut topo = space.topology();
+            topo.map(Region::ram("code", code), 0).expect("maps");
+            topo.map(Region::ram("data", Arc::clone(&data)), u64::from(DATA))
+                .expect("maps")
+        };
+        let cpu = Arm::new(cfg);
+        cpu.attach_space(Arc::clone(&space));
+        Split {
+            cpu,
+            space,
+            data,
+            mapping,
+        }
+    }
+
+    /// Run the program again from its start, in Supervisor mode.
+    fn rerun(&self) -> u32 {
+        self.cpu.set_cpsr(0xd3);
+        self.cpu.set_pc(START);
+        settle(&self.cpu)
+    }
+}
+
+fn store_word(store: &RamStore, at: u64) -> u32 {
+    let mut b = [0u8; 4];
+    store.read_at(at, &mut b).expect("in range");
+    u32::from_le_bytes(b)
+}
+
+fn dirty_pages(store: &RamStore) -> Vec<u64> {
+    let mut pages = Vec::new();
+    store.for_each_dirty_page(|p| pages.push(p));
+    pages
+}
+
+/// A word, a byte and a halfword store, each to a page of its own.
+fn three_stores() -> Vec<u8> {
+    arm(&[
+        0xe3a0_1801, //    mov   r1, #0x10000
+        0xe3a0_00ab, //    mov   r0, #0xab
+        0xe581_0100, //    str   r0, [r1, #0x100]
+        0xe281_2a02, //    add   r2, r1, #0x2000
+        0xe5c2_0001, //    strb  r0, [r2, #1]
+        0xe281_3a05, //    add   r3, r1, #0x5000
+        0xe1c3_00b2, //    strh  r0, [r3, #2]
+        SPIN,        //    b     .
+    ])
+}
+
+#[test]
+fn a_cached_store_marks_dirty_exactly_the_pages_the_space_would() {
+    // The oracle is `AddressSpace::write` itself, making the same three
+    // stores into an identical store.
+    let ran = Split::new(Config::ARM926EJS_MMU, &three_stores());
+    let wrote = Split::new(Config::ARM926EJS_MMU, &three_stores());
+    ran.data.clear_dirty();
+    wrote.data.clear_dirty();
+    settle(&ran.cpu);
+    for (at, width) in [
+        (0x1_0100u64, Width::U32),
+        (0x1_2001, Width::U8),
+        (0x1_5002, Width::U16),
+    ] {
+        wrote
+            .space
+            .write(at, width, 0xab, MemAttrs::DEFAULT)
+            .expect("ram");
+    }
+    assert_eq!(dirty_pages(&ran.data), dirty_pages(&wrote.data));
+    assert_eq!(dirty_pages(&ran.data).len(), 3, "one page per store");
+    let bytes = |s: &Split| {
+        let mut b = alloc::vec![0u8; DATA as usize];
+        s.data.read_at(0, &mut b).expect("in range");
+        b
+    };
+    assert!(bytes(&ran) == bytes(&wrote), "and the same bytes");
+    assert_eq!(store_word(&ran.data, 0x100), 0xab);
+}
+
+#[test]
+fn a_cached_store_breaks_a_reservation_in_the_spaces_exclusive_monitor() {
+    use crate::core::space::MonitorSlot;
+
+    // Another master of the same space holds a reservation in the space's
+    // own monitor. `AddressSpace::write` breaks it on a store to the granule;
+    // the cached store must too, and must leave alone one on a granule it
+    // did not touch.
+    let m = Split::new(Config::ARM926EJS_MMU, &three_stores());
+    let hit = MonitorSlot::new(Arc::clone(&m.space), 4).expect("a free slot");
+    let byte = MonitorSlot::new(Arc::clone(&m.space), 4).expect("a free slot");
+    let miss = MonitorSlot::new(Arc::clone(&m.space), 4).expect("a free slot");
+    settle(&m.cpu);
+    // Twice more, so these passes are certainly served by a warm cache.
+    for pass in 0..2 {
+        hit.reserve(0x1_0100);
+        byte.reserve(0x1_2000);
+        miss.reserve(0x1_8000);
+        m.rerun();
+        assert!(!hit.holds(), "pass {pass}: the word store broke it");
+        assert!(!byte.holds(), "pass {pass}: the byte store broke it");
+        assert!(miss.holds(), "pass {pass}: nothing wrote there");
+    }
+}
+
+#[test]
+fn a_cached_store_is_still_reported_to_the_global_monitor() {
+    use super::monitor::SharedMonitor;
+    use crate::core::space::RequesterId;
+
+    // Two Cortex-A9s on one RAM. The second marks a word with `LDREX`; the
+    // first stores to it with a plain `STR`, on the cached path; the second's
+    // `STREX` must then fail and store nothing. Without the first core's
+    // store it succeeds, which is the control.
+    let program = arm(&[
+        0xe581_0000, //    str   r0, [r1]
+        SPIN,        //    b     .
+        0xe191_0f9f, //    ldrex r0, [r1]                @ at START + 8
+        0xe181_2f90, //    strex r2, r0, [r1]
+        SPIN,        //    b     .
+    ]);
+    for interfere in [false, true] {
+        let space = Arc::new(AddressSpace::new("cpu", 32).with_unassigned(UnassignedPolicy::FAULT));
+        let ram = ram_holding(&image(&program));
+        space
+            .topology()
+            .map(Region::ram("ram", Arc::clone(&ram)), 0)
+            .expect("maps");
+        let shared = Arc::new(SharedMonitor::new(2));
+        let core = |n: u32| {
+            let cpu = Arm::new(Config::CORTEX_A9.with_requester(RequesterId(n)));
+            cpu.attach_space(Arc::clone(&space));
+            cpu.attach_global_monitor(shared.clone());
+            cpu.step(); // reset
+            cpu.set_reg(1, DATA);
+            cpu
+        };
+        let (first, second) = (core(1), core(2));
+        first.set_pc(START);
+        first.set_reg(0, 0x1111);
+        second.set_pc(START + 8);
+        second.step(); // ldrex
+        if interfere {
+            first.step(); // str
+        }
+        second.set_reg(0, 0x2222);
+        second.step(); // strex
+        if interfere {
+            assert_eq!(second.reg(2), 1, "the mark was lost to the other core");
+            assert_eq!(store_word(&ram, u64::from(DATA)), 0x1111);
+        } else {
+            assert_eq!(second.reg(2), 0, "nothing interfered");
+            assert_eq!(store_word(&ram, u64::from(DATA)), 0x2222);
+        }
+    }
+}
+
+#[test]
+fn a_store_after_a_remap_lands_where_the_space_now_says() {
+    // One event per block, each of which makes the store path the core
+    // remembered wrong: the store must follow the space every time.
+    let program = arm(&[
+        0xe3a0_1801, //    mov   r1, #0x10000
+        0xe3a0_00ab, //    mov   r0, #0xab
+        0xe581_0100, //    str   r0, [r1, #0x100]
+        0xe3a0_0001, //    mov   r0, #1                  @ skipped by an abort
+        SPIN,        //    b     .
+    ]);
+    let mut m = Split::new(Config::ARM926EJS_MMU, &program);
+    // The data-abort vector: `mov r0, #0xdd ; b .`, by way of a stub.
+    for (at, word) in [(0x10, 0xea00_0012), (0x60, mov_r0(0xdd)), (0x64, SPIN)] {
+        m.space
+            .write(at, Width::U32, u64::from(word), MemAttrs::DEBUG)
+            .expect("ram");
+    }
+    let remap = |m: &mut Split, region: Option<(Region, Perms)>| {
+        let mut topo = m.space.topology();
+        topo.unmap(m.mapping).expect("was mapped");
+        if let Some((region, perms)) = region {
+            m.mapping = topo
+                .map_with_perms(region, u64::from(DATA), perms)
+                .expect("maps");
+        }
+    };
+
+    assert_eq!(settle(&m.cpu), 1);
+    assert_eq!(store_word(&m.data, 0x100), 0xab, "the cache is warm");
+    m.data.write_at(0x100, &[0; 4]).expect("in range");
+
+    // Another store in its place.
+    let second = Arc::new(RamStore::new(u64::from(DATA)));
+    remap(
+        &mut m,
+        Some((Region::ram("second", Arc::clone(&second)), Perms::RWX)),
+    );
+    assert_eq!(m.rerun(), 1);
+    assert_eq!(store_word(&second, 0x100), 0xab, "the new store took it");
+    assert_eq!(store_word(&m.data, 0x100), 0, "and the old one did not");
+    second.write_at(0x100, &[0; 4]).expect("in range");
+
+    // The same store, mapped without write permission: an external abort,
+    // and not one byte changed.
+    remap(
+        &mut m,
+        Some((Region::ram("second", Arc::clone(&second)), Perms::RX)),
+    );
+    let faults = m.cpu.bus_faults().0;
+    assert_eq!(m.rerun(), 0xdd, "the store aborted");
+    assert_eq!(m.cpu.mode(), Mode::ABORT);
+    assert_eq!(m.cpu.bus_faults(), (faults + 1, 0x1_0100));
+    assert_eq!(store_word(&second, 0x100), 0);
+
+    // A device: the store is a call to it, with the bytes the core stored.
+    let device = Arc::new(DeviceRam(sync::Mutex::with_rank(
+        LockRank::DEVICE,
+        alloc::vec![0u8; DATA as usize],
+    )));
+    remap(
+        &mut m,
+        Some((
+            Region::io("device", u64::from(DATA), device.clone()),
+            Perms::RWX,
+        )),
+    );
+    assert_eq!(m.rerun(), 1);
+    assert_eq!(device.0.lock()[0x100..0x104], [0xab, 0, 0, 0]);
+    assert_eq!(
+        store_word(&second, 0x100),
+        0,
+        "the store it replaced is left"
+    );
+
+    // Nothing at all.
+    remap(&mut m, None);
+    let faults = m.cpu.bus_faults().0;
+    assert_eq!(m.rerun(), 0xdd, "a store into a hole aborts");
+    assert_eq!(m.cpu.bus_faults().0, faults + 1);
+}
+
+#[test]
+fn a_store_after_attaching_another_space_lands_in_that_space() {
+    // The stores' twin of the fetch-and-load test above: two spaces at the
+    // same generation, and the store path resolved against the first must
+    // not survive the move to the second.
+    let first = Split::new(Config::ARM926EJS_MMU, &three_stores());
+    let second = Split::new(Config::ARM926EJS_MMU, &three_stores());
+    assert_eq!(first.space.generation(), second.space.generation());
+    settle(&first.cpu);
+    assert_eq!(store_word(&first.data, 0x100), 0xab);
+    first.data.write_at(0x100, &[0; 4]).expect("in range");
+
+    first.cpu.attach_space(Arc::clone(&second.space));
+    first.rerun();
+    assert_eq!(store_word(&second.data, 0x100), 0xab, "the new space's RAM");
+    assert_eq!(store_word(&first.data, 0x100), 0, "not the old one's");
+}
+
+#[test]
+fn a_store_the_mmu_refuses_aborts_with_the_same_syndrome_on_plain_ram() {
+    // Megabyte 1 through small pages, page 5 of it read-only; megabyte 2 a
+    // section in a domain the DACR gives no access to. A store to each must
+    // abort before it reaches memory — the translation is in front of the
+    // cache, not behind it — and leave the same fault status and address a
+    // device-backed machine does. A load of the read-only page succeeds, so
+    // what is refused is the write and nothing else.
+    let program = arm(&[
+        0xe3a0_0901, //    mov   r0, #0x4000
+        0xee02_0f10, //    mcr   p15, 0, r0, c2, c0, 0   @ TTBR0
+        0xe3a0_0001, //    mov   r0, #1
+        0xee03_0f10, //    mcr   p15, 0, r0, c3, c0, 0   @ domain 0: client
+        0xee11_0f10, //    mrc   p15, 0, r0, c1, c0, 0
+        0xe380_0001, //    orr   r0, r0, #1
+        0xee01_0f10, //    mcr   p15, 0, r0, c1, c0, 0   @ M
+        0xe1a0_0000, //    nop
+        0xe1a0_0000, //    nop
+        0xe3a0_a601, //    mov   r10, #0x100000
+        0xe3a0_0055, //    mov   r0, #0x55
+        0xe58a_0020, //    str   r0, [r10, #0x20]        @ writable: lands
+        0xe28a_3a05, //    add   r3, r10, #0x5000
+        0xe593_4010, //    ldr   r4, [r3, #0x10]         @ read-only: reads
+        0xe583_0020, //    str   r0, [r3, #0x20]         @ permission fault
+        0xe5c3_0021, //    strb  r0, [r3, #0x21]         @ permission fault
+        0xe3a0_5602, //    mov   r5, #0x200000
+        0xe585_0040, //    str   r0, [r5, #0x40]         @ domain fault
+        0xe287_7001, //    add   r7, r7, #1
+        SPIN,        //    b     .
+    ]);
+    // VMSAv7 short descriptors: `AP[2:0] = 0b011` is read/write and `0b101`
+    // privileged read-only (DDI 0406C B3.7.1).
+    let mut m = image(&program);
+    tables(&mut m, (0b11 << 4) | 0b10);
+    let frame = 0x10_0000 + ((5 * 37) & 0xff) * 0x1000;
+    put_word(
+        &mut m,
+        0x8000 + 5 * 4,
+        frame | (1 << 9) | (0b01 << 4) | 0b10,
+    );
+    put_word(&mut m, 0x4008, 0x10_0000 | (0b11 << 10) | (1 << 5) | 0b10);
+    // The data-abort handler skips the instruction: `subs pc, lr, #4`.
+    put_word(&mut m, 0x10, 0xe25e_f004);
+    let at = (frame + 0x20) as usize;
+    let before = u32::from_le_bytes([m[at], m[at + 1], m[at + 2], m[at + 3]]);
+
+    let (oracle, fast) = differential_machines(Config::CORTEX_A9, &m, 40, None);
+    assert_eq!(fast.cpu.reg(7), 1, "the program ran to its end");
+    assert_eq!(fast.cpu.mode(), Mode::SUPERVISOR);
+    let cp = |m: &Machine| {
+        let cp = m.cpu.cp15v7().expect("a CP15");
+        (cp.data_fault(), cp.instruction_fault())
+    };
+    assert_eq!(cp(&oracle), cp(&fast), "DFSR, DFAR, IFSR and IFAR");
+    let ((dfsr, dfar), _) = cp(&fast);
+    assert_eq!(dfar, 0x20_0040, "the last abort was the domain fault");
+    assert_ne!(dfsr & (1 << 11), 0, "and it was a write");
+    assert_eq!(fast.word(0x10_0020), 0x55, "the permitted store landed");
+    assert_eq!(fast.word(frame + 0x20), before, "the refused ones did not");
+}
+
+#[test]
+fn stores_in_either_data_byte_order_land_the_same_on_plain_ram() {
+    // `SETEND BE` flips the order of data accesses and nothing else (BE-8);
+    // the cached store must write the bytes the space would.
+    let program = arm(&[
+        0xe3a0_1801, //    mov   r1, #0x10000
+        0xe59f_0020, //    ldr   r0, [pc, #32]           @ the literal below
+        0xe581_0000, //    str   r0, [r1]
+        0xf101_0200, //    setend be
+        0xe581_0004, //    str   r0, [r1, #4]
+        0xe1c1_00b8, //    strh  r0, [r1, #8]
+        0xe591_2000, //    ldr   r2, [r1]
+        0xf101_0000, //    setend le
+        0xe591_3004, //    ldr   r3, [r1, #4]
+        0xe1c1_00ba, //    strh  r0, [r1, #10]
+        SPIN,        //    b     .
+        0x1234_5678, //    .word 0x12345678
+    ]);
+    let (_, fast) = differential_machines(Config::CORTEX_A9, &image(&program), 16, None);
+    assert_eq!(fast.word(0x1_0000), 0x1234_5678);
+    assert_eq!(fast.word(0x1_0004), 0x7856_3412, "stored big-endian");
+    assert_eq!(fast.word(0x1_0008), 0x5678_7856, "both halfword orders");
+    assert_eq!(fast.cpu.reg(2), 0x7856_3412);
+    assert_eq!(fast.cpu.reg(3), 0x7856_3412);
+}
+
+#[test]
+fn a_big_endian_core_stores_the_same_bytes_to_plain_ram_as_to_a_device() {
+    // The core's own byte order, against a little-endian region: the swap is
+    // the core's and happens in front of the cache.
+    let cfg = Config::ARM926EJS_MMU.with_endian(Endian::Big);
+    let program: Vec<u8> = [
+        0xe3a0_1801u32, //    mov   r1, #0x10000
+        0xe59f_0008,    //    ldr   r0, [pc, #8]
+        0xe581_0000,    //    str   r0, [r1]
+        0xe1c1_00b4,    //    strh  r0, [r1, #4]
+        SPIN,           //    b     .
+        0x1234_5678,    //    .word 0x12345678
+    ]
+    .iter()
+    .flat_map(|w| w.to_be_bytes())
+    .collect();
+    let mut m = alloc::vec![0u8; RAM_SIZE as usize];
+    put(&mut m, 0, &0xea00_0006u32.to_be_bytes()); // b 0x20
+    put(&mut m, START, &program);
+    let bytes = |plain: bool| {
+        let machine = Machine::new(cfg, &m, plain);
+        settle(&machine.cpu);
+        (0x1_0000..0x1_0008u64)
+            .map(|at| {
+                machine
+                    .space
+                    .read(at, Width::U8, MemAttrs::DEBUG)
+                    .expect("mapped") as u8
+            })
+            .collect::<Vec<u8>>()
+    };
+    assert_eq!(bytes(true), bytes(false));
+    assert_eq!(bytes(true), [0x12, 0x34, 0x56, 0x78, 0x56, 0x78, 0, 0]);
 }
