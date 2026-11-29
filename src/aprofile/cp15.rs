@@ -61,7 +61,7 @@ use alloc::fmt;
 
 use crate::core::error::Result;
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
-use crate::core::sync::{AtomicU32, Ordering};
+use crate::core::sync::{AtomicU32, AtomicU64, Ordering};
 use crate::core::value::Endian;
 
 use super::Config;
@@ -209,6 +209,11 @@ pub struct Cp15 {
     fcse_pid: AtomicU32,
     /// Bumped by anything that could invalidate a cached translation.
     generation: AtomicU32,
+    /// [`Mmu::regime_stamp`]: moved after anything [`Mmu::regime`] reports
+    /// has changed. On this part that is exactly when `generation` is bumped
+    /// — c1 and the FCSE PID are the only other inputs, and a write to
+    /// either invalidates — so [`invalidate`](Cp15::invalidate) moves both.
+    stamp: AtomicU64,
 }
 
 impl Cp15 {
@@ -267,6 +272,7 @@ impl Cp15 {
             ],
             fcse_pid: AtomicU32::new(0),
             generation: AtomicU32::new(0),
+            stamp: AtomicU64::new(0),
         }
     }
 
@@ -331,8 +337,12 @@ impl Cp15 {
     }
 
     /// Tell the core's TLB that everything it cached may be wrong.
+    ///
+    /// Every caller has already stored whatever it changed, and the stamp
+    /// moves last of all, which is the order [`Mmu::regime_stamp`] asks for.
     fn invalidate(&self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
+        self.stamp.fetch_add(1, Ordering::AcqRel);
     }
 
     /// The modified virtual address `va` becomes, under the FCSE.
@@ -571,6 +581,10 @@ impl Mmu for Cp15 {
 
     fn translating(&self) -> bool {
         self.control() & control::M != 0 || self.fcse_pid() != 0
+    }
+
+    fn regime_stamp(&self) -> Option<&AtomicU64> {
+        Some(&self.stamp)
     }
 
     fn translate(

@@ -58,7 +58,7 @@
 
 use alloc::fmt;
 
-use crate::core::sync::{AtomicU32, Ordering};
+use crate::core::sync::{AtomicU32, AtomicU64, Ordering};
 
 /// Which register a coprocessor instruction names.
 ///
@@ -574,6 +574,34 @@ pub trait Mmu: Send + Sync + fmt::Debug {
         self.regime().translating
     }
 
+    /// A counter that moves whenever [`regime`](Mmu::regime) could answer
+    /// differently, if this MMU keeps one.
+    ///
+    /// The core samples the [`Regime`] at every instruction boundary, and for
+    /// almost every instruction of every guest it is the one the last
+    /// instruction had. With a stamp the boundary costs one load and one
+    /// compare — the core reads the cell it borrowed when it took the session
+    /// and calls `regime` only when the value has moved — where the call it
+    /// replaces was an indirect call, several loads and a nine-field copy,
+    /// about a tenth of a data-processing instruction.
+    ///
+    /// # The promise
+    ///
+    /// An implementation that returns `Some` promises that **every** change
+    /// to what `regime` returns, made by anything on any thread, is followed
+    /// by a change of the cell's value — *followed*, so the new state is in
+    /// place before the stamp says to look: a reader that saw the stamp move
+    /// and then sampled can only have sampled the new state or a newer one.
+    /// That includes [`Regime::generation`]: a peer core's broadcast TLB
+    /// invalidation has to move this core's stamp, or its TLB keeps entries
+    /// it was told to drop. Moving the stamp when nothing changed is free.
+    ///
+    /// The default, `None`, makes no promise and costs what it always did:
+    /// `regime` is called for every instruction.
+    fn regime_stamp(&self) -> Option<&AtomicU64> {
+        None
+    }
+
     /// Translate one address, walking whatever tables this MMU has.
     ///
     /// Called only when [`Regime::translating`] is set, and only on a miss in
@@ -678,6 +706,13 @@ impl Mmu for FlatMmu {
 
     fn translating(&self) -> bool {
         Regime::FLAT.translating
+    }
+
+    fn regime_stamp(&self) -> Option<&AtomicU64> {
+        // Both fields are fixed for as long as the core holds this value
+        // behind its shared reference, so the stamp is one that never moves.
+        static NEVER: AtomicU64 = AtomicU64::new(0);
+        Some(&NEVER)
     }
 
     fn translate(

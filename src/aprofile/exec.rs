@@ -93,6 +93,7 @@ use alloc::vec::Vec;
 use core::cell::Cell;
 
 use crate::core::space::{AccessCache, AccessPurpose, AddressSpace, MemAttrs, ReadCache};
+use crate::core::sync::{AtomicU64, Ordering};
 use crate::core::value::{Endian, Width};
 
 use super::cp::{
@@ -509,8 +510,14 @@ pub(super) struct Exec<'a> {
     /// The shared exclusive monitor, when a machine with several cores has
     /// attached one. `None` is one core and the local monitor alone.
     global: Option<&'a dyn GlobalMonitor>,
-    /// The MMU's control bits, sampled at the top of each instruction.
+    /// The MMU's control bits, as of the top of this instruction.
     regime: Regime,
+    /// [`Mmu::regime_stamp`], borrowed once for as long as the MMU is: the
+    /// counter that says when `regime` has to be asked for again.
+    stamp: Option<&'a AtomicU64>,
+    /// The stamp's value just before `regime` was last sampled, or `None`
+    /// until it has been.
+    sampled: Option<u64>,
     attrs: MemAttrs,
     /// Address of the instruction being executed.
     insn_addr: u32,
@@ -558,6 +565,8 @@ impl<'a> Exec<'a> {
             global,
             // Overwritten before anything reads it: see `step`.
             regime: Regime::FLAT,
+            stamp: mmu.regime_stamp(),
+            sampled: None,
             attrs,
             insn_addr: 0,
             branched: false,
@@ -575,12 +584,11 @@ impl<'a> Exec<'a> {
     pub(super) fn step(&mut self, irq: bool, fiq: bool) -> u64 {
         // This is where the MMU is asked what it is doing — once, for the
         // whole instruction. See [`Regime`] for why that is both cheaper and
-        // closer to the architecture than asking per access. Asked again for
-        // every instruction, never carried over from the last one: a `TTBR`
-        // write or a `TLBIALL` on another core moves this core's generation
-        // from outside, and so does anything that touches CP15 between two
-        // steps.
-        self.regime = self.mmu.regime();
+        // closer to the architecture than asking per access. Settled again
+        // for every instruction: a `TTBR` write or a `TLBIALL` on another
+        // core moves this core's generation from outside, and so does
+        // anything that touches CP15 between two steps.
+        self.sample_regime();
         self.tlb
             .sync(self.regime.generation, self.space.generation());
         self.insn_addr = 0;
@@ -653,10 +661,58 @@ impl<'a> Exec<'a> {
         if self.branched {
             self.state.flat_fetch = false;
         }
-        if !was_translating && self.mmu.translating() {
+        // Whether that instruction switched translation on. It can only have
+        // done so by changing the regime, and where the MMU keeps a stamp a
+        // regime that changed moved it — so a stamp standing where the top
+        // of this step found it answers "no" without asking.
+        if !was_translating && self.regime_may_have_moved() && self.mmu.translating() {
             self.state.flat_fetch = true;
         }
         self.used
+    }
+
+    /// Make `self.regime` the MMU's current one.
+    ///
+    /// With no stamp that is a call to [`Mmu::regime`]. With one, it is that
+    /// call only when the stamp is not where it stood before the last sample
+    /// — and the stamp is read *before* the regime, so a change that lands
+    /// between the two is sampled now and sampled again next time, never
+    /// missed (see [`Mmu::regime_stamp`] for the writer's half of that).
+    ///
+    /// What a matching stamp proves is that the remembered regime is the one
+    /// `regime` would return, which is the whole of why skipping the call
+    /// changes nothing; under test every skipped call is made anyway and
+    /// compared.
+    #[inline]
+    fn sample_regime(&mut self) {
+        let Some(stamp) = self.stamp else {
+            self.regime = self.mmu.regime();
+            return;
+        };
+        let now = stamp.load(Ordering::Acquire);
+        if self.sampled != Some(now) {
+            self.regime = self.mmu.regime();
+            self.sampled = Some(now);
+            return;
+        }
+        #[cfg(test)]
+        {
+            let live = self.mmu.regime();
+            assert!(
+                live == self.regime || stamp.load(Ordering::Acquire) != now,
+                "the regime changed and its stamp did not move: {:?} -> {live:?}",
+                self.regime
+            );
+        }
+    }
+
+    /// Whether the regime could differ from the one this step sampled.
+    #[inline]
+    fn regime_may_have_moved(&self) -> bool {
+        match (self.stamp, self.sampled) {
+            (Some(stamp), Some(seen)) => stamp.load(Ordering::Acquire) != seen,
+            _ => true,
+        }
     }
 
     /// The architectural state, for the run loop's own bookkeeping between

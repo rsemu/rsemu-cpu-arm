@@ -98,7 +98,7 @@ use alloc::vec::Vec;
 
 use crate::core::error::Result;
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
-use crate::core::sync::{self, AtomicU32, LockRank, Ordering};
+use crate::core::sync::{self, AtomicU32, AtomicU64, LockRank, Ordering};
 use crate::core::value::Endian;
 
 use super::cp::{
@@ -369,15 +369,36 @@ pub struct Cp15v7 {
     /// The core's interrupt inputs, for `ISR`. `None` for a coprocessor built
     /// outside a core, whose `ISR` then reads zero.
     lines: Option<Arc<Lines>>,
-    /// Bumped by anything that could invalidate a cached translation.
+    /// The two counters the core watches.
     ///
     /// Shared (an `Arc`) so that a peer's inner-shareable TLB operation can
-    /// bump it without reaching into this core's lock.
-    generation: Arc<AtomicU32>,
-    /// The other cores' generations, for the inner-shareable operations.
+    /// move them without reaching into this core's lock.
+    watched: Arc<Watched>,
+    /// The other cores' counters, for the inner-shareable operations.
     /// Touched only by a `c8, c3` operation and by [`join`](Cp15v7::join),
     /// so a lock is fine here.
-    peers: sync::Mutex<Vec<Arc<AtomicU32>>>,
+    peers: sync::Mutex<Vec<Arc<Watched>>>,
+}
+
+/// What a core's interpreter watches for change, and a peer may move.
+#[derive(Debug, Default)]
+struct Watched {
+    /// Bumped by anything that could invalidate a cached translation.
+    generation: AtomicU32,
+    /// [`Mmu::regime_stamp`]: moved after anything [`Mmu::regime`] reports
+    /// has changed — a register write of any kind, since `SCTLR`, `VBAR`
+    /// and `CPACR` are all in the regime and only some of them invalidate,
+    /// and every bump of `generation`, this core's own or a peer's.
+    stamp: AtomicU64,
+}
+
+impl Watched {
+    /// Drop every cached translation: the generation, then the stamp that
+    /// tells the core to look at it.
+    fn invalidate(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.stamp.fetch_add(1, Ordering::AcqRel);
+    }
 }
 
 impl fmt::Debug for Cp15v7 {
@@ -447,7 +468,7 @@ impl Cp15v7 {
             cpacr_writable: writable,
             cpacr_one: one,
             lines: None,
-            generation: Arc::new(AtomicU32::new(0)),
+            watched: Arc::new(Watched::default()),
             peers: sync::Mutex::with_rank(LockRank::LEAF, Vec::new()),
         }
     }
@@ -464,13 +485,13 @@ impl Cp15v7 {
     /// Joining is pairwise; a four-core cluster joins every pair. Joining a
     /// coprocessor to itself, or the same pair twice, is harmless.
     pub fn join(&self, other: &Cp15v7) {
-        if Arc::ptr_eq(&self.generation, &other.generation) {
+        if Arc::ptr_eq(&self.watched, &other.watched) {
             return;
         }
         for (me, them) in [(self, other), (other, self)] {
             let mut peers = me.peers.lock();
-            if !peers.iter().any(|p| Arc::ptr_eq(p, &them.generation)) {
-                peers.push(Arc::clone(&them.generation));
+            if !peers.iter().any(|p| Arc::ptr_eq(p, &them.watched)) {
+                peers.push(Arc::clone(&them.watched));
             }
         }
     }
@@ -488,8 +509,16 @@ impl Cp15v7 {
         self.regs[r].load(Ordering::Acquire)
     }
 
+    /// Store one register. The only way a register is written outside
+    /// [`reset`](Cp15v7::reset) and [`load`](Cp15v7::load), which
+    /// invalidate — so moving the stamp here, after the store, is what keeps
+    /// [`Mmu::regime_stamp`]'s promise for `SCTLR`, `VBAR` and `CPACR`
+    /// without this function knowing which register it was handed. (The
+    /// performance monitors' set and clear forms write theirs in place;
+    /// nothing in the regime is one of them.)
     fn set(&self, r: usize, value: u32) {
         self.regs[r].store(value, Ordering::Release);
+        self.watched.stamp.fetch_add(1, Ordering::AcqRel);
     }
 
     /// `SCTLR`.
@@ -578,7 +607,7 @@ impl Cp15v7 {
 
     /// Tell the core's TLB that everything it cached may be wrong.
     fn invalidate(&self) {
-        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.watched.invalidate();
     }
 
     /// The same, for this core and every core it was [`join`](Cp15v7::join)ed
@@ -586,7 +615,7 @@ impl Cp15v7 {
     fn invalidate_shareable(&self) {
         self.invalidate();
         for peer in self.peers.lock().iter() {
-            peer.fetch_add(1, Ordering::AcqRel);
+            peer.invalidate();
         }
     }
 
@@ -1025,7 +1054,7 @@ impl Mmu for Cp15v7 {
     fn regime(&self) -> Regime {
         let sctlr = self.sctlr();
         Regime {
-            generation: self.generation.load(Ordering::Acquire),
+            generation: self.watched.generation.load(Ordering::Acquire),
             translating: sctlr & sctlr::M != 0,
             high_vectors: sctlr & sctlr::V != 0,
             alignment_faults: sctlr & sctlr::A != 0,
@@ -1040,6 +1069,10 @@ impl Mmu for Cp15v7 {
 
     fn translating(&self) -> bool {
         self.sctlr() & sctlr::M != 0
+    }
+
+    fn regime_stamp(&self) -> Option<&AtomicU64> {
+        Some(&self.watched.stamp)
     }
 
     fn translate(

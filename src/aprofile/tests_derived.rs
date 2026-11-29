@@ -1232,3 +1232,231 @@ fn a_big_endian_core_stores_the_same_bytes_to_plain_ram_as_to_a_device() {
     assert_eq!(bytes(true), bytes(false));
     assert_eq!(bytes(true), [0x12, 0x34, 0x56, 0x78, 0x56, 0x78, 0, 0]);
 }
+
+// ---------------------------------------------------------------------------
+// The regime stamp
+// ---------------------------------------------------------------------------
+//
+// The interpreter asks the MMU for its `Regime` only when the MMU's stamp has
+// moved (`Mmu::regime_stamp`). Under test `Exec::sample_regime` makes every
+// call it would have skipped and compares, so every test in this core that
+// runs an instruction is also a test of the stamp. These two are the ones
+// about it: the promise itself, over the whole CP15 encoding space, and the
+// case the promise is hardest to keep — a change made from outside the core,
+// in the middle of a budget.
+
+#[test]
+fn every_write_that_changes_a_regime_moves_its_stamp() {
+    use super::cp::{Coprocessor, CpOp, Mmu};
+    use crate::core::sync::Ordering;
+
+    /// Every `MCR p15` there is, with values that reach every field of the
+    /// regime, and a reset between them: whenever what `regime` returns
+    /// changed, the stamp must have changed too. Returns how many did.
+    fn sweep(cp: &(impl Mmu + Coprocessor), reset: &dyn Fn()) -> u32 {
+        let stamp = cp.regime_stamp().expect("this MMU keeps a stamp");
+        let look = || (cp.regime(), stamp.load(Ordering::Acquire));
+        let mut changed = 0;
+        let mut check = |what: &dyn Fn(), name: &dyn Fn() -> alloc::string::String| {
+            let before = look();
+            what();
+            let after = look();
+            if after.0 != before.0 {
+                changed += 1;
+                assert_ne!(
+                    after.1,
+                    before.1,
+                    "{}: {:?} -> {:?}",
+                    name(),
+                    before.0,
+                    after.0
+                );
+            }
+        };
+        for value in [
+            u32::MAX,
+            0,
+            1,
+            0x2000,
+            0x00f0_0000,
+            0x4000_0000,
+            0xfe00_0000,
+            0x8000,
+        ] {
+            for opc1 in 0..8u8 {
+                for crn in 0..16u8 {
+                    for crm in 0..16u8 {
+                        for opc2 in 0..8u8 {
+                            let op = CpOp {
+                                cp: 15,
+                                opc1,
+                                crd: 0,
+                                crn,
+                                crm,
+                                opc2,
+                                privileged: true,
+                            };
+                            check(
+                                &|| {
+                                    let _ = cp.mcr(op, value);
+                                },
+                                &|| alloc::format!("{op:?} <- {value:#x}"),
+                            );
+                        }
+                    }
+                }
+            }
+            check(reset, &|| alloc::string::String::from("reset"));
+        }
+        changed
+    }
+
+    let cpu = Arm::new(Config::ARM926EJS_MMU);
+    let cp = cpu.cp15().expect("a CP15");
+    // The control register in several states, each FCSE PID, every
+    // invalidation: far more than the eight resets.
+    assert!(sweep(&**cp, &|| cp.reset()) > 100);
+
+    let cpu = Arm::new(Config::CORTEX_A9);
+    let cp = cpu.cp15v7().expect("a CP15");
+    assert!(sweep(&**cp, &|| cp.reset()) > 100);
+
+    // And from a peer: an inner-shareable TLB operation on one core changes
+    // the other's generation, so it has to move the other's stamp.
+    let (a, b) = (Arm::new(Config::CORTEX_A9), Arm::new(Config::CORTEX_A9));
+    a.join_cluster(&b);
+    let (a, b) = (a.cp15v7().expect("a CP15"), b.cp15v7().expect("a CP15"));
+    let stamp = b.regime_stamp().expect("a stamp");
+    let before = (b.regime(), stamp.load(Ordering::Acquire));
+    let tlbiallis = CpOp {
+        cp: 15,
+        opc1: 0,
+        crd: 0,
+        crn: 8,
+        crm: 3,
+        opc2: 0,
+        privileged: true,
+    };
+    a.mcr(tlbiallis, 0).expect("TLBIALLIS");
+    assert_ne!(b.regime().generation, before.0.generation);
+    assert_ne!(stamp.load(Ordering::Acquire), before.1);
+}
+
+/// A device whose write repoints one page of the guest's tables and, if it
+/// has a peer's CP15, has that peer broadcast a TLB invalidation — another
+/// core doing both, compressed into one bus access so it lands at a known
+/// instruction in the middle of a budget.
+#[derive(Debug)]
+struct Repoint {
+    ram: Arc<RamStore>,
+    descriptor: u32,
+    peer: Option<Arc<cp15v7::Cp15v7>>,
+}
+
+impl MemOps for Repoint {
+    fn read(&self, _offset: u64, dst: &mut [u8], _attrs: MemAttrs) -> MemResult {
+        dst.fill(0);
+        Ok(())
+    }
+
+    fn write(&self, _offset: u64, _src: &[u8], _attrs: MemAttrs) -> MemResult {
+        use super::cp::{Coprocessor, CpOp};
+        self.ram
+            .write_at(0x8000, &self.descriptor.to_le_bytes())
+            .expect("in range");
+        if let Some(peer) = &self.peer {
+            let tlbiallis = CpOp {
+                cp: 15,
+                opc1: 0,
+                crd: 0,
+                crn: 8,
+                crm: 3,
+                opc2: 0,
+                privileged: true,
+            };
+            peer.mcr(tlbiallis, 0).expect("TLBIALLIS");
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn a_peers_tlb_invalidation_inside_a_budget_is_seen_by_the_next_instruction() {
+    // The core loads through a page, a peer repoints that page and
+    // broadcasts `TLBIALLIS`, and the core loads through it again — all
+    // inside one `run_budget`, so the interpreter that made the first load
+    // is the one that makes the second and nothing rebuilt it in between.
+    // The second load must walk again and read the new frame. Without the
+    // broadcast it must *not*: the TLB entry is still good, which is the
+    // control that shows the first half is the invalidation's doing.
+    const DEVICE: u32 = 0x30_0000;
+    let program = arm(&[
+        0xe3a0_0901, //    mov   r0, #0x4000
+        0xee02_0f10, //    mcr   p15, 0, r0, c2, c0, 0   @ TTBR0
+        0xe3a0_0001, //    mov   r0, #1
+        0xee03_0f10, //    mcr   p15, 0, r0, c3, c0, 0   @ domain 0: client
+        0xee11_0f10, //    mrc   p15, 0, r0, c1, c0, 0
+        0xe380_0001, //    orr   r0, r0, #1
+        0xee01_0f10, //    mcr   p15, 0, r0, c1, c0, 0   @ M
+        0xe1a0_0000, //    nop
+        0xe1a0_0000, //    nop
+        0xe3a0_a601, //    mov   r10, #0x100000
+        0xe3a0_9603, //    mov   r9, #0x300000
+        0xe59a_4010, //    ldr   r4, [r10, #0x10]
+        0xe589_0000, //    str   r0, [r9]                @ the peer acts
+        0xe59a_5010, //    ldr   r5, [r10, #0x10]
+        SPIN,        //    b     .
+    ]);
+    let small_page = (0b11 << 4) | 0b10;
+    let mut m = image(&program);
+    tables(&mut m, small_page);
+    put_word(&mut m, 0x400c, DEVICE | (0b11 << 10) | 0b10);
+    // Page 0 of the paged megabyte starts on frame 0 and is moved to the
+    // frame page 1 has.
+    let (old, new) = (0x10_0000u32, 0x10_0000 + 37 * 0x1000);
+    put_word(&mut m, old + 0x10, 0x0101_0101);
+    put_word(&mut m, new + 0x10, 0x0202_0202);
+    let word = |at: u32| u32::from_le_bytes(m[at as usize..at as usize + 4].try_into().unwrap());
+
+    let run = |broadcast: bool, budget: bool| {
+        let ram = ram_holding(&m);
+        let space = Arc::new(AddressSpace::new("cpu", 32).with_unassigned(UnassignedPolicy::FAULT));
+        let (cpu, peer) = (Arm::new(Config::CORTEX_A9), Arm::new(Config::CORTEX_A9));
+        cpu.join_cluster(&peer);
+        let device = Repoint {
+            ram: Arc::clone(&ram),
+            descriptor: new | small_page,
+            peer: broadcast.then(|| Arc::clone(peer.cp15v7().expect("a CP15"))),
+        };
+        {
+            let mut topo = space.topology();
+            topo.map(Region::ram("ram", ram), 0).expect("maps");
+            topo.map(
+                Region::io("peer", 0x1000, Arc::new(device)),
+                u64::from(DEVICE),
+            )
+            .expect("maps");
+        }
+        cpu.attach_space(space);
+        if budget {
+            assert_eq!(cpu.run_budget(200), 200);
+        } else {
+            let mut used = 0;
+            while used < 200 {
+                used += cpu.step();
+            }
+        }
+        assert_eq!(cpu.mode(), Mode::SUPERVISOR, "nothing aborted");
+        (cpu.reg(4), cpu.reg(5), cpu.tlb_stats())
+    };
+    for budget in [true, false] {
+        let (first, second, _) = run(true, budget);
+        assert_eq!(first, word(old + 0x10), "budget = {budget}");
+        assert_eq!(second, word(new + 0x10), "budget = {budget}: walked again");
+        let (first, second, _) = run(false, budget);
+        assert_eq!(first, word(old + 0x10), "budget = {budget}");
+        assert_eq!(second, first, "budget = {budget}: the entry was still good");
+    }
+    // And a budget charges and counts exactly what stepping through it does.
+    assert_eq!(run(true, true), run(true, false));
+}
