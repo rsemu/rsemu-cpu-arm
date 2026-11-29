@@ -45,7 +45,7 @@
 use alloc::vec::Vec;
 
 use crate::core::idle;
-use crate::core::sched::TickCursor;
+use crate::core::sched::{Stops, TickCursor};
 use crate::core::space::{
     AccessPurpose, AddressSpace, MemAttrs, MemResult, Perms, ReadCache, RequesterId,
 };
@@ -640,11 +640,16 @@ pub(super) struct Exec<'a> {
     /// The scheduler's cursor and the offset that turns [`State::cycles`]
     /// into this core's live position, while a scheduled `run` is under way.
     live: Option<(&'a TickCursor, u64)>,
-    /// Where the scheduler has said this stretch must end, as a position in
-    /// this core's own domain — the count [`Exec::publish_position`]
-    /// publishes — or `u64::MAX` for nowhere short of the budget. Set by
-    /// [`Exec::settle`] and taken by the stretch loop between steps.
-    stop: u64,
+    /// What answers [`Exec::settle`] for the scheduled `run` under way
+    /// (`core::sched::Stops`), or `None` when nothing would.
+    stops: Option<&'a Stops>,
+    /// How many cycles the stretch this is running may charge before it
+    /// ends, counted the way its caller counts them ([`Exec::with_stops`]).
+    /// [`Exec::settle`] lowers it; the stretch loop reads it between steps.
+    room: u64,
+    /// What to add to [`State::cycles`] to get the cycles the stretch has
+    /// charged so far, in the terms `room` is in.
+    spent: u64,
     /// The external interrupt levels sampled for this step, one bit per
     /// input. Kept so an exception return can re-pend a level-sensitive
     /// input that is still asserted (see [`Exec::merge_external`]). A copy,
@@ -706,7 +711,9 @@ impl<'a> Exec<'a> {
             svc_entry: false,
             exc,
             live: None,
-            stop: u64::MAX,
+            stops: None,
+            room: u64::MAX,
+            spent: 0,
             levels: [0; Exception::COUNT / 32],
             leveled: false,
             attrs,
@@ -768,6 +775,71 @@ impl<'a> Exec<'a> {
         self
     }
 
+    /// Give this stretch its allowance — `room` cycles, of which `used` are
+    /// already charged — and what to ask whether an access has moved its end
+    /// ([`Exec::settle`]).
+    pub(super) fn with_stops(mut self, stops: Option<&'a Stops>, room: u64, used: u64) -> Exec<'a> {
+        self.stops = self.live.and(stops);
+        self.room = room;
+        self.spent = used.wrapping_sub(self.state.cycles);
+        self
+    }
+
+    /// The stretch's allowance as it now stands: what it was given, or less
+    /// if an access has moved the end of the budget in.
+    #[inline]
+    pub(super) fn room(&self) -> u64 {
+        self.room
+    }
+
+    /// Ask the scheduler whether the access just made moved where this
+    /// stretch has to end, immediately after a data access comes back from
+    /// the address space.
+    ///
+    /// A write that starts a timer gives that timer an event the round was
+    /// not bounded by, and a lazily advanced device is delivered its own
+    /// events at a round's end; left alone, a timer enabled in the middle of
+    /// a round is first looked at when the round ends and the periods that
+    /// elapsed arrive as one update (`TickCursor::settle`). So every access
+    /// that may have reached a device asks, and when the answer is a
+    /// position short of the budget's end the stretch's allowance comes down
+    /// to it.
+    ///
+    /// Asked after the access rather than with the position published before
+    /// it: the write is what creates the event. Two loads and a branch when
+    /// the access was served by plain memory, which is nearly all of them.
+    #[inline]
+    fn settle(&mut self) {
+        if let Some(stops) = self.stops
+            && stops.touched()
+        {
+            self.settle_touched(stops);
+        }
+    }
+
+    /// The rare half of [`Exec::settle`]: the access reached a lazily
+    /// advanced device. Out of line, so the common half stays as small as it
+    /// is.
+    ///
+    /// The scheduler looks at the devices that were reached, each under its
+    /// own leaf lock, and takes none of its own — so this nests under the
+    /// session lock a stretch holds and the bus lock a bit-band write holds
+    /// (`core::sync`).
+    #[cold]
+    #[inline(never)]
+    fn settle_touched(&mut self, stops: &Stops) {
+        let Some((_, offset)) = self.live else {
+            return;
+        };
+        // Where the core stands, in the terms a stop is given in.
+        let here = offset.wrapping_add(self.state.cycles);
+        if let Some(at) = stops.settle_touched(here) {
+            // What is left to the stop is what is left of the allowance.
+            let used = self.spent.wrapping_add(self.state.cycles);
+            self.room = self.room.min(used.saturating_add(at.saturating_sub(here)));
+        }
+    }
+
     /// Tell the cursor where this core has got to, immediately before a data
     /// access leaves for the address space.
     ///
@@ -785,44 +857,6 @@ impl<'a> Exec<'a> {
         if let Some((cursor, offset)) = self.live {
             cursor.set(offset.wrapping_add(self.state.cycles));
         }
-    }
-
-    /// Ask the scheduler whether the access just made moved where this
-    /// stretch has to end, immediately after a data access comes back from
-    /// the address space.
-    ///
-    /// A write that starts a timer gives that timer an event the round was
-    /// not bounded by, and a lazily advanced device is delivered its own
-    /// events at a round's end; left alone, a timer enabled in the middle of
-    /// a round is first looked at when the round ends and the periods that
-    /// elapsed arrive as one update (`TickCursor::settle`). So every access
-    /// that may have reached a device asks, and the answer — a position of
-    /// this core's — is where the stretch loop lowers its allowance to.
-    ///
-    /// Asked after the access rather than with the position published before
-    /// it: the write is what creates the event. One relaxed load when the
-    /// access was served by plain memory, which is nearly all of them; the
-    /// scheduler is told which devices were reached and looks at only those.
-    /// It takes two leaf locks one after the other and none of the
-    /// scheduler's own, so it nests under the session lock a stretch holds
-    /// and the bus lock a bit-band write holds (`core::sync`).
-    #[inline]
-    fn settle(&mut self) {
-        if let Some((cursor, offset)) = self.live
-            && let Some(stop) = cursor.settle(offset.wrapping_add(self.state.cycles))
-        {
-            self.stop = self.stop.min(stop);
-        }
-    }
-
-    /// The position [`Exec::settle`] was told to stop at since this was last
-    /// asked, if it was told one. One compare per step when it was not.
-    #[inline]
-    pub(super) fn take_stop(&mut self) -> Option<u64> {
-        if self.stop == u64::MAX {
-            return None;
-        }
-        Some(core::mem::replace(&mut self.stop, u64::MAX))
     }
 
     /// Run one reset sequence, one exception entry, or one instruction.

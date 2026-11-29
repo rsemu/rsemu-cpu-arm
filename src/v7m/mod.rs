@@ -208,7 +208,7 @@ use crate::core::error::{Error, Result};
 use crate::core::idle;
 use crate::core::props::{Props, ValueKind};
 use crate::core::registry::Registry;
-use crate::core::sched::{Budget, Consumed, TickCursor};
+use crate::core::sched::{Budget, Consumed, Stops, TickCursor};
 use crate::core::space::{AddressSpace, MemAttrs, RequesterId};
 use crate::core::spin;
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
@@ -1473,6 +1473,11 @@ struct Session {
     /// or a snapshot load replaces `State` and with it the count, and the
     /// scheduler's anchor is the one number nothing in the guest can move.
     live_offset: Option<u64>,
+    /// For the length of one [`ArmV7m::run_budget`] call, what the scheduler
+    /// answers *did that access move the end of the budget?* from
+    /// (`core::sched::Stops`). Taken once per call rather than found again
+    /// after every access; `None` beside a `live_offset` of `None`.
+    stops: Option<Stops>,
     /// The identity every access carries in `MemAttrs::requester`:
     /// [`Config::requester`], or — when that is anonymous — the id the machine
     /// layer assigned this core at realize. Wiring, like `cursor`.
@@ -1581,6 +1586,7 @@ impl ArmV7m {
                     reset_vtor: cfg.reset_vtor,
                     cursor: None,
                     live_offset: None,
+                    stops: None,
                     requester: cfg.requester,
                 },
             ),
@@ -2142,16 +2148,26 @@ impl ArmV7m {
     /// A step that reached a lazily advanced device may have given it an
     /// event inside this budget — the write that enables a timer — and the
     /// scheduler delivers a device its own events at the end of a round, so
-    /// the round has to end there. `Exec::settle` asks after every such
-    /// access; when the answer is a position short of the budget's end,
-    /// `allowance` is lowered to it here, between steps, and everything
-    /// downstream is what already happens at a budget's end: the loop stops
-    /// at the first instruction boundary at or past it, an idle skip is
-    /// bounded by what is left, a held core counts its cycles up to it, and
-    /// [`run_budget`](ArmV7m::run_budget) reports the lowered allowance as
-    /// consumed and carries the overrun as debt. The test that stops the
-    /// core is the budget test, at an instruction boundary, which is what
-    /// would make any other engine of this core stop on the same instruction.
+    /// the round has to end there; left alone, a timer enabled in the middle
+    /// of a round is first looked at when the round ends and the periods
+    /// that elapsed arrive as one update (`TickCursor::settle`).
+    ///
+    /// So the step asks after every data access that leaves for the address
+    /// space (`Exec::settle`), which is two loads and a branch for an access
+    /// plain memory served, and keeps the stretch's allowance where the
+    /// answer can lower it (`Exec::room`). The loop reads the allowance from
+    /// there between steps, in place of the copy it used to hold, so a step
+    /// that reached no device costs the loop nothing it did not cost before.
+    ///
+    /// When the answer is a position short of the budget's end, the
+    /// allowance comes down to it, and everything downstream is what already happens
+    /// at a budget's end: the loop stops at the first instruction boundary
+    /// at or past it, an idle skip is bounded by what is left, a held core
+    /// counts its cycles up to it, and [`run_budget`](ArmV7m::run_budget)
+    /// reports the lowered allowance as consumed and carries the overrun as
+    /// debt. The test that stops the core is the budget test, at an
+    /// instruction boundary, which is what would make any other engine of
+    /// this core stop on the same instruction.
     fn run_stretch(&self, session: &mut Session, allowance: &mut u64, used: &mut u64) -> Paused {
         if session.space.is_none() {
             // Nowhere to run, so the step is refused — but not before it
@@ -2178,6 +2194,7 @@ impl ArmV7m {
             reset_vtor,
             cursor,
             live_offset,
+            stops,
             requester,
         } = session;
         let Some(space) = space.as_deref() else {
@@ -2187,7 +2204,8 @@ impl ArmV7m {
         let live = cursor.as_ref().zip(*live_offset);
         let mut exec = Exec::new(state, space, &self.cfg, spin, caches, idle, exc)
             .with_requester(*requester)
-            .with_live(live);
+            .with_live(live)
+            .with_stops(stops.as_ref(), *allowance, *used);
         // The inputs as last sampled, and the write count they were sampled
         // at ([`Lines::version`]). Sampled again whenever the count has
         // moved, in the order a step always has: `hold` first, and nothing
@@ -2197,7 +2215,16 @@ impl ArmV7m {
         let mut levels = [0u32; IRQ_WORDS];
         let mut asserted = false;
         let mut nmi = false;
-        while *used < *allowance {
+        // The allowance is the step's to lower (`Exec::settle`), so it is
+        // read from there between steps and handed back on the way out.
+        let paused = loop {
+            if *used >= exec.room() {
+                break Paused {
+                    stop: false,
+                    flush: false,
+                    idle: false,
+                };
+            }
             let version = self.lines.version();
             let mut reset = false;
             if seen != Some(version) {
@@ -2224,22 +2251,13 @@ impl ArmV7m {
             let external = asserted.then_some(&levels);
             let (n, idle, flush) = self.step_exec(&mut exec, reset_vtor, external, nmi, reset);
             *used += n;
-            if let (Some(at), Some((_, offset))) = (exec.take_stop(), live) {
-                // Where the core stands now, in the terms the stop is in:
-                // what is left to it is what is left of the budget.
-                let here = offset.wrapping_add(exec.state_mut().cycles);
-                *allowance = (*allowance).min(*used + at.saturating_sub(here));
-            }
             let stop = n == 0;
             if stop || flush || idle {
-                return Paused { stop, flush, idle };
+                break Paused { stop, flush, idle };
             }
-        }
-        Paused {
-            stop: false,
-            flush: false,
-            idle: false,
-        }
+        };
+        *allowance = exec.room();
+        paused
     }
 
     /// One step of `exec` with the inputs as sampled — the interrupt levels,
@@ -2491,12 +2509,14 @@ impl ArmV7m {
                     .wrapping_add(owed)
                     .wrapping_sub(session.state.cycles)
             });
+            session.stops = session.cursor.as_ref().and_then(TickCursor::stops);
             owed
         };
         if owed >= ticks {
             let mut session = self.session.lock();
             session.state.debt = owed - ticks;
             session.live_offset = None;
+            session.stops = None;
             return ticks;
         }
         // `allowance` comes back lower than `ticks - owed` when a device the
@@ -2506,6 +2526,7 @@ impl ArmV7m {
         let (used, allowance) = self.run_steps(ticks - owed);
         let mut session = self.session.lock();
         session.live_offset = None;
+        session.stops = None;
         if used >= allowance {
             session.state.debt = used - allowance;
             owed + allowance
