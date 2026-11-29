@@ -214,7 +214,7 @@ use crate::core::spin;
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{self, AtomicBool, AtomicU32, LockRank, Ordering};
 use crate::core::value::{Endian, Width};
-use crate::core::wire::{FanIn, Level, Resolve, WireId, WireSink};
+use crate::core::wire::{FanIn, Level, Resolve, WireId, WireSink, WireSource};
 use crate::machine::validate::port_index;
 
 use exec::{Exec, State};
@@ -1091,6 +1091,8 @@ pub struct Lines {
     level: [AtomicU32; IRQ_WORDS],
     nmi: AtomicBool,
     reset: AtomicBool,
+    /// The `hold` input: the core's supply is off and it runs nothing.
+    hold: AtomicBool,
 }
 
 impl Default for Lines {
@@ -1099,6 +1101,7 @@ impl Default for Lines {
             level: [const { AtomicU32::new(0) }; IRQ_WORDS],
             nmi: AtomicBool::new(false),
             reset: AtomicBool::new(false),
+            hold: AtomicBool::new(false),
         }
     }
 }
@@ -1112,6 +1115,17 @@ impl Lines {
 
     fn nmi(&self) -> bool {
         self.nmi.load(Ordering::Acquire)
+    }
+
+    /// Drive the `hold` input.
+    fn set_hold(&self, asserted: bool) {
+        self.hold.store(asserted, Ordering::Release);
+    }
+
+    /// Whether `hold` is asserted. One relaxed load: asked once a step.
+    #[inline]
+    fn held(&self) -> bool {
+        self.hold.load(Ordering::Relaxed)
     }
 
     /// Drive the reset input. A high level latches a request; the sequence
@@ -1191,6 +1205,96 @@ struct Pins {
     interrupts: Vec<Arc<InterruptPin>>,
     nmi: Option<Arc<NmiPin>>,
     reset: Option<Arc<ResetPin>>,
+    hold: Option<Arc<HoldPin>>,
+}
+
+/// `SCR.SLEEPDEEP` (DDI 0403E.b B3.2.7): the sleep `WFI`/`WFE` enters is the
+/// deep one, which is what the `SLEEPDEEP` output of the processor tells the
+/// SoC's power controller.
+const SCR_SLEEPDEEP: u32 = 1 << 2;
+
+/// The core's two outputs, `sysresetreq` and `sleepdeep`.
+///
+/// A step notes what it left behind in two atomics while it holds the session
+/// lock, and [`Outputs::flush`] drives the wires once the lock is released —
+/// the re-entrancy contract's order, and it keeps a sink free to do whatever
+/// it likes. `wired` keeps the whole thing off the path of a core nothing is
+/// connected to, which is every core but a handful of SoC boards'.
+#[derive(Debug)]
+struct Outputs {
+    wired: AtomicBool,
+    sysresetreq: sync::Mutex<Option<WireSource>>,
+    sleepdeep: sync::Mutex<Option<WireSource>>,
+    /// Whether `sysresetreq` is connected: the step then hands the request
+    /// to the wire instead of leaving the flag for an embedder to poll.
+    reset_wired: AtomicBool,
+    /// A `SYSRESETREQ` not yet pulsed.
+    reset_due: AtomicBool,
+    /// Asleep with `SCR.SLEEPDEEP` set, as of the last step.
+    deep: AtomicBool,
+    /// The level `sleepdeep` was last driven to.
+    deep_driven: AtomicBool,
+}
+
+impl Outputs {
+    fn new() -> Outputs {
+        Outputs {
+            wired: AtomicBool::new(false),
+            sysresetreq: sync::Mutex::with_rank(LockRank::WIRE, None),
+            sleepdeep: sync::Mutex::with_rank(LockRank::WIRE, None),
+            reset_wired: AtomicBool::new(false),
+            reset_due: AtomicBool::new(false),
+            deep: AtomicBool::new(false),
+            deep_driven: AtomicBool::new(false),
+        }
+    }
+
+    /// Record what a step left, under the session lock. No outward call.
+    #[inline]
+    fn note(&self, state: &mut State) {
+        if !self.wired.load(Ordering::Relaxed) {
+            return;
+        }
+        let deep = state.asleep && state.sys.scr & SCR_SLEEPDEEP != 0;
+        self.deep.store(deep, Ordering::Relaxed);
+        if state.sys.reset_requested && self.reset_wired.load(Ordering::Relaxed) {
+            state.sys.reset_requested = false;
+            self.reset_due.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Drive the wires to what was noted. **No lock held.**
+    fn flush(&self) {
+        if !self.wired.load(Ordering::Relaxed) {
+            return;
+        }
+        let deep = self.deep.load(Ordering::Relaxed);
+        if self.deep_driven.swap(deep, Ordering::Relaxed) != deep {
+            let source = self.sleepdeep.lock().clone();
+            if let Some(source) = source {
+                source.set(Level::from_bool(deep));
+            }
+        }
+        if self.reset_due.swap(false, Ordering::Relaxed) {
+            // A pulse: the reset controller latches the rising edge.
+            let source = self.sysresetreq.lock().clone();
+            if let Some(source) = source {
+                source.set(Level::High);
+                source.set(Level::Low);
+            }
+        }
+    }
+
+    /// Drive `sleepdeep` whatever was last driven: a net that has just been
+    /// built, or a state that has just been loaded.
+    fn republish(&self) {
+        let deep = self.deep.load(Ordering::Relaxed);
+        self.deep_driven.store(deep, Ordering::Relaxed);
+        let source = self.sleepdeep.lock().clone();
+        if let Some(source) = source {
+            source.set(Level::from_bool(deep));
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1320,6 +1424,7 @@ pub struct ArmV7m {
     cfg: Config,
     lines: Arc<Lines>,
     pins: sync::Mutex<Pins>,
+    outs: Outputs,
     session: sync::Mutex<Session>,
 }
 
@@ -1381,6 +1486,7 @@ impl ArmV7m {
             cfg,
             lines: Arc::new(Lines::default()),
             pins: sync::Mutex::with_rank(LockRank::DEVICE, Pins::default()),
+            outs: Outputs::new(),
             session: sync::Mutex::with_rank(
                 LockRank::BUS,
                 Session {
@@ -1879,6 +1985,27 @@ impl ArmV7m {
     }
 
     fn step_tracked(&self) -> (u64, bool) {
+        if self.lines.held() {
+            return (self.step_held(), false);
+        }
+        let stepped = self.step_session();
+        self.outs.flush();
+        stepped
+    }
+
+    /// One cycle of a core whose supply is off (`hold`): time passes and
+    /// nothing else does — no fetch, no SysTick, no wake-up. What ends it is
+    /// the reset the power controller raises on the way back up.
+    fn step_held(&self) -> u64 {
+        let mut session = self.session.lock();
+        if session.space.is_none() {
+            return 0;
+        }
+        session.state.cycles = session.state.cycles.wrapping_add(1);
+        1
+    }
+
+    fn step_session(&self) -> (u64, bool) {
         let external = self.lines.snapshot();
         let nmi = self.lines.nmi();
         let reset = self.lines.take_reset();
@@ -1915,6 +2042,7 @@ impl ArmV7m {
             .with_requester(*requester)
             .with_live(live)
             .step(&external, nmi);
+        self.outs.note(state);
         if !idle.enabled() {
             return (n, false);
         }
@@ -2394,6 +2522,30 @@ impl Device for ArmV7m {
         Ok(())
     }
 
+    fn connect(&self, port: &str, source: WireSource) -> Result<()> {
+        match port {
+            "sysresetreq" => {
+                *self.outs.sysresetreq.lock() = Some(source);
+                self.outs.reset_wired.store(true, Ordering::Relaxed);
+            }
+            "sleepdeep" => *self.outs.sleepdeep.lock() = Some(source),
+            _ => {
+                return Err(Error::Config {
+                    at: port.to_string(),
+                    message: "an ARMv7-M core drives `sysresetreq` and `sleepdeep`".to_string(),
+                });
+            }
+        }
+        self.outs.wired.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn announce(&self, port: &str) {
+        if port == "sleepdeep" {
+            self.outs.republish();
+        }
+    }
+
     fn sink(&self, port: &str, sources: &[WireId]) -> Option<SinkPin> {
         // The fan-in can only be built now: it is told its sources at
         // construction and no `WireId` existed when this core was made. The
@@ -2415,6 +2567,14 @@ impl Device for ArmV7m {
                     sink: pin,
                     line: u32::from(Exception::RESET.0),
                 })
+            }
+            "hold" => {
+                let pin = Arc::new(HoldPin {
+                    lines: Arc::clone(&self.lines),
+                    inputs: FanIn::new(sources),
+                });
+                pins.hold = Some(Arc::clone(&pin));
+                Some(SinkPin { sink: pin, line: 0 })
             }
             _ => {
                 let irq = port_index(port, "irq", IRQ_LINES)?;
@@ -2454,6 +2614,10 @@ impl Device for ArmV7m {
             self.lines.restore(&[0; IRQ_WORDS]);
             self.lines.set_nmi(false);
         }
+        // Awake again, whichever it was; `hold` is its driver's to release.
+        self.outs.deep.store(false, Ordering::Relaxed);
+        self.outs.reset_due.store(false, Ordering::Relaxed);
+        self.outs.flush();
     }
 
     fn save(&self, w: &mut ChunkWriter<'_>) -> Result<()> {
@@ -2548,11 +2712,17 @@ impl Device for ArmV7m {
             *word = r.read_u32()?;
         }
         let nmi = r.read_bool()?;
-        let mut session = self.session.lock();
-        session.state = state;
-        session.idle.restart();
-        self.lines.restore(&lines);
-        self.lines.set_nmi(nmi);
+        {
+            let mut session = self.session.lock();
+            session.state = state;
+            session.idle.restart();
+            self.lines.restore(&lines);
+            self.lines.set_nmi(nmi);
+            let state = &session.state;
+            let deep = state.asleep && state.sys.scr & SCR_SLEEPDEEP != 0;
+            self.outs.deep.store(deep, Ordering::Relaxed);
+        }
+        self.outs.flush();
         Ok(())
     }
 
@@ -2561,6 +2731,14 @@ impl Device for ArmV7m {
     }
 
     fn run(&self, budget: Budget) -> Consumed {
+        if self.lines.held() {
+            // Powered off for the whole budget: the time passes in one piece
+            // rather than a cycle a call. A hold that begins part-way through
+            // a budget takes the slow way to its end (`step_held`).
+            let mut session = self.session.lock();
+            session.state.cycles = session.state.cycles.wrapping_add(budget.ticks);
+            return Consumed::new(budget.ticks);
+        }
         Consumed::new(self.run_budget(budget.ticks))
     }
 }
@@ -2761,10 +2939,16 @@ pub fn schema() -> crate::machine::validate::ClassSchema {
         .prop(PropSchema::new("cpuid", ValueKind::Uint).range(0, 0xffff_ffff))
         .prop(PropSchema::new("syst-calib", ValueKind::Uint).range(0, 0xffff_ffff))
         .prop(PropSchema::new("security", ValueKind::Str).values(SECURITY))
-        // Inputs only. `irq0`…`irq239` are the NVIC's external lines.
+        // `irq0`…`irq239` are the NVIC's external lines.
         .port_bank("irq", PortDir::In, IRQ_LINES)
         .port("nmi", PortDir::In)
         .port("reset", PortDir::In)
+        // The supply is off: the core runs nothing while this is high.
+        .port("hold", PortDir::In)
+        // `AIRCR.SYSRESETREQ`, a pulse, for the SoC's reset controller; and
+        // asleep with `SCR.SLEEPDEEP` set, a level, for its power controller.
+        .port("sysresetreq", PortDir::Out)
+        .port("sleepdeep", PortDir::Out)
 }
 
 /// One external interrupt input, as something a [`Wire`] can drive.
@@ -2906,6 +3090,27 @@ impl ResetPin {
     #[must_use]
     pub fn inputs(&self) -> &FanIn {
         &self.inputs
+    }
+}
+
+/// The `hold` input: high while the core's supply is off.
+///
+/// What an SoC's power controller drives for as long as the core domain is
+/// powered down (an STM32's Standby and Shutdown). A held core executes
+/// nothing and is woken by nothing — not an interrupt, not SysTick — and its
+/// domain's time still passes. A level, not a latch: the controller releases
+/// it on the way back up, and resets the core as it does.
+#[derive(Debug)]
+pub struct HoldPin {
+    lines: Arc<Lines>,
+    inputs: FanIn,
+}
+
+impl WireSink for HoldPin {
+    fn set_level(&self, src: WireId, _line: u32, level: Level) {
+        self.inputs.set(src, level);
+        self.lines
+            .set_hold(self.inputs.resolve(Resolve::Or).is_high());
     }
 }
 

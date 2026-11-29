@@ -2093,7 +2093,7 @@ fn the_schema_and_the_sinks_agree_about_every_pin() {
     let h = Harness::m4(&[0xbf00]);
     let schema = super::schema();
     let src = WireId::new(1);
-    for name in ["irq0", "irq38", "irq239", "nmi", "reset"] {
+    for name in ["irq0", "irq38", "irq239", "nmi", "reset", "hold"] {
         let port = schema
             .port_named(name)
             .unwrap_or_else(|| panic!("the schema should know `{name}`"));
@@ -2110,8 +2110,21 @@ fn the_schema_and_the_sinks_agree_about_every_pin() {
             "{name}"
         );
     }
-    // An M-profile core drives nothing this model carries.
-    assert!(schema.ports.iter().all(|p| p.dir == PortDir::In));
+    // What it drives is for the SoC around it: the reset request and the
+    // deep-sleep indication, and nothing else.
+    let outs: Vec<&str> = schema
+        .ports
+        .iter()
+        .filter(|p| p.dir == PortDir::Out)
+        .map(|p| p.name.as_ref())
+        .collect();
+    assert_eq!(outs, ["sysresetreq", "sleepdeep"]);
+    for name in outs {
+        assert!(
+            Device::sink(h.cpu.as_ref(), name, &[src]).is_none(),
+            "{name} is not an input"
+        );
+    }
 }
 
 /// A core whose vector table is at `0x2000` and *nothing* at zero, booting
@@ -3175,4 +3188,137 @@ fn a_skipped_loop_sees_a_word_changed_from_outside_on_the_next_run() {
     a.set_word(POLLED, 0x5a);
     a.cpu.run(10);
     assert_eq!(a.cpu.reg(0), 0x5a);
+}
+
+// ---------------------------------------------------------------------------
+// The SoC-facing pins: `sysresetreq`, `sleepdeep`, `hold`
+// ---------------------------------------------------------------------------
+
+/// Counts rising edges and remembers the level.
+#[derive(Debug, Default)]
+struct PinProbe {
+    high: crate::core::sync::AtomicBool,
+    rises: crate::core::sync::AtomicU32,
+}
+
+impl crate::core::wire::WireSink for PinProbe {
+    fn set_level(&self, _src: crate::core::wire::WireId, _line: u32, level: Level) {
+        use crate::core::sync::Ordering;
+        if level.is_high() && !self.high.swap(true, Ordering::Relaxed) {
+            self.rises.fetch_add(1, Ordering::Relaxed);
+        } else if !level.is_high() {
+            self.high.store(false, Ordering::Relaxed);
+        }
+    }
+}
+
+impl PinProbe {
+    fn on(cpu: &ArmV7m, port: &str) -> Arc<PinProbe> {
+        use crate::core::wire::{Wire, WireIdAllocator, WireSource};
+        let id = WireIdAllocator::new().alloc();
+        let probe = Arc::new(PinProbe::default());
+        let wire = Wire::builder()
+            .source(id)
+            .sink(
+                Arc::clone(&probe) as Arc<dyn crate::core::wire::WireSink>,
+                0,
+            )
+            .build_shared();
+        Device::connect(cpu, port, WireSource::new(wire, id)).expect("an output of the core");
+        Device::announce(cpu, port);
+        probe
+    }
+
+    fn high(&self) -> bool {
+        self.high.load(crate::core::sync::Ordering::Relaxed)
+    }
+
+    fn rises(&self) -> u32 {
+        self.rises.load(crate::core::sync::Ordering::Relaxed)
+    }
+}
+
+#[test]
+fn sysresetreq_pulses_its_wire_and_hands_the_request_over() {
+    let h = Harness::m4(&[0xbf00, 0xbf00, 0xbf00]);
+    let probe = PinProbe::on(&h.cpu, "sysresetreq");
+    h.cpu.step();
+    assert_eq!(probe.rises(), 0);
+    h.cpu
+        .with_sys(|s| assert!(s.write_word(0xe000_ed0c, 0x05fa_0004)));
+    h.cpu.step();
+    assert_eq!(probe.rises(), 1, "one pulse");
+    assert!(!probe.high(), "and it is a pulse");
+    assert!(
+        !h.cpu.reset_requested(),
+        "the wire took the request: nothing is left to poll"
+    );
+    h.cpu.step();
+    assert_eq!(probe.rises(), 1);
+}
+
+#[test]
+fn sleepdeep_follows_a_deep_sleep_and_not_a_plain_one() {
+    let h = Harness::m4(&[0xbf30, 0xbf00]);
+    let probe = PinProbe::on(&h.cpu, "sleepdeep");
+    h.cpu.step();
+    assert!(h.cpu.is_asleep());
+    assert!(!probe.high(), "CSleep is not CStop");
+
+    let h = Harness::m4(&[0xbf30, 0xbf00]);
+    let probe = PinProbe::on(&h.cpu, "sleepdeep");
+    h.cpu
+        .with_sys(|s| assert!(s.write_word(0xe000_ed10, 1 << 2)));
+    h.cpu.step();
+    assert!(h.cpu.is_asleep());
+    assert!(probe.high(), "asleep with SCR.SLEEPDEEP set");
+    h.cpu.step();
+    assert_eq!(probe.rises(), 1, "a level, driven once");
+    h.cpu.with_sys(|s| s.set_enable(Exception::IRQ0, true));
+    h.cpu.pend_irq(0);
+    h.cpu.step();
+    assert!(!h.cpu.is_asleep());
+    assert!(!probe.high(), "awake");
+
+    // A reset wakes it too, and says so.
+    let h = Harness::m4(&[0xbf30]);
+    let probe = PinProbe::on(&h.cpu, "sleepdeep");
+    h.cpu
+        .with_sys(|s| assert!(s.write_word(0xe000_ed10, 1 << 2)));
+    h.cpu.step();
+    assert!(probe.high());
+    Device::reset(h.cpu.as_ref(), crate::core::device::ResetKind::Warm);
+    assert!(!probe.high());
+}
+
+#[test]
+fn a_held_core_runs_nothing_and_nothing_wakes_it() {
+    use crate::core::wire::WireIdAllocator;
+    let h = Harness::m4(&[0xbf00, 0xbf00, 0xbf00, 0xbf00]);
+    h.cpu.step();
+    let id = WireIdAllocator::new().alloc();
+    let pin = Device::sink(h.cpu.as_ref(), "hold", &[id]).expect("the hold input");
+    pin.sink.set_level(id, pin.line, Level::High);
+
+    let (pc, cycles) = (h.cpu.pc(), h.cpu.cycles());
+    h.cpu.with_sys(|s| s.set_enable(Exception::IRQ0, true));
+    h.cpu.pend_irq(0);
+    assert_eq!(h.cpu.step(), 1);
+    assert_eq!(h.cpu.pc(), pc, "no fetch");
+    assert_eq!(h.cpu.current_exception(), Exception::THREAD, "no entry");
+    assert_eq!(h.cpu.cycles(), cycles + 1, "time still passes");
+    let used = Device::run(
+        h.cpu.as_ref(),
+        crate::core::sched::Budget {
+            until: crate::core::clock::GlobalTime::MAX,
+            ticks: 1000,
+        },
+    );
+    assert_eq!(used.ticks, 1000);
+    assert_eq!(h.cpu.pc(), pc);
+    assert_eq!(h.cpu.cycles(), cycles + 1001);
+
+    pin.sink.set_level(id, pin.line, Level::Low);
+    h.cpu.step();
+    assert_ne!(h.cpu.pc(), pc, "released, it runs");
 }
