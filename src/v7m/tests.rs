@@ -3322,3 +3322,355 @@ fn a_held_core_runs_nothing_and_nothing_wakes_it() {
     h.cpu.step();
     assert_ne!(h.cpu.pc(), pc, "released, it runs");
 }
+
+/// A word the SysTick handler of [`with_tick_handler`] counts in — not one
+/// the idle loops read.
+const TICKS: u32 = SRAM + 0x200;
+
+/// A `BL` at `from` to `to` (encoding T1, a short forward or backward hop).
+fn bl(from: u32, to: u32) -> [u16; 2] {
+    let off = to.wrapping_sub(from + 4);
+    let s = (off >> 24) & 1;
+    [
+        0xf000 | ((s as u16) << 10) | ((off >> 12) & 0x3ff) as u16,
+        // J1 = J2 = 1 is I1 = I2 = S, which every hop inside 4 MB has.
+        0xf800 | ((off >> 1) & 0x7ff) as u16,
+    ]
+}
+
+/// The shape of a firmware main loop with nothing to do — a sequencer, an
+/// RTOS idle task: `calls` calls in a row to a function that saves five
+/// registers, reads four words at `r1`, calls a second that reads two more
+/// inside a `PRIMASK` critical section, and returns their OR; then `b loop`.
+/// Every word is zero and stays zero, so each iteration is the last one
+/// again, across two stack frames. With `one_word`, all six loads read the
+/// word at `r1` itself — for pointing the loop at a four-byte register.
+fn sequencer_loop(calls: u32, one_word: bool) -> Vec<u16> {
+    assert!((1..=30).contains(&calls));
+    const F1: u32 = ENTRY + 0x80;
+    const F2: u32 = ENTRY + 0xa0;
+    let mut code = Vec::new();
+    for k in 0..calls {
+        code.extend(bl(ENTRY + 4 * k, F1));
+    }
+    // b loop
+    let back = (ENTRY as i32 - (ENTRY + 4 * calls + 4) as i32) >> 1;
+    code.push(0xe000 | (back as u16 & 0x7ff));
+    code.resize(((F1 - ENTRY) / 2) as usize, 0xbf00);
+    // `ldr rt,[r1,#4*word]`, or `[r1]` whatever the word.
+    let ldr = |rt: u16, word: u16| 0x6808 | rt | if one_word { 0 } else { word << 6 };
+    code.extend([
+        0xb5f0, // push {r4-r7,lr}
+        ldr(4, 0),
+        ldr(5, 1),
+        ldr(6, 2),
+        ldr(7, 3),
+    ]);
+    code.extend(bl(F1 + 10, F2));
+    code.extend([
+        0x432c, // orrs r4,r5
+        0x4334, // orrs r4,r6
+        0x433c, // orrs r4,r7
+        0x4320, // orrs r0,r4
+        0xbdf0, // pop {r4-r7,pc}
+    ]);
+    code.resize(((F2 - ENTRY) / 2) as usize, 0xbf00);
+    code.extend([
+        0xb530, // push {r4,r5,lr}
+        0xf3ef,
+        0x8410, // mrs r4,primask
+        0xb672, // cpsid i
+        ldr(0, 4),
+        ldr(5, 5),
+        0x4328, // orrs r0,r5
+        0xf384,
+        0x8810, // msr primask,r4
+        0xbd30, // pop {r4,r5,pc}
+    ]);
+    code
+}
+
+/// SysTick every `period` cycles, its handler at 0x300 counting in
+/// [`TICKS`]: `ldr r3,=TICKS; ldr r2,[r3]; adds r2,#1; str r2,[r3]; bx lr`.
+fn with_tick_handler(h: &Harness, period: u32) {
+    h.set_word(0x300, 0x681a_4b02);
+    h.set_word(0x304, 0x601a_3201);
+    h.set_word(0x308, 0x0000_4770);
+    h.set_word(0x30c, TICKS);
+    h.set_word(15 * 4, 0x301);
+    h.set_word(0xe000_e014, period - 1); // SYST_RVR
+    h.set_word(0xe000_e018, 0); // SYST_CVR
+    h.set_word(0xe000_e010, 0b111); // ENABLE | TICKINT | CLKSOURCE
+}
+
+/// Everything a run of one of the loops above can have touched: what
+/// [`idle_state`] names, the tick count, the exception in service, and the
+/// whole stack.
+fn idle_image(h: &Harness) -> (Regs, u64, u32, u32, u32, Vec<u32>) {
+    (
+        h.cpu.regs(),
+        h.cpu.cycles(),
+        h.word(0xe000_e018),
+        h.word(TICKS),
+        u32::from(h.cpu.current_exception().0),
+        (STACK - 0x200..STACK)
+            .step_by(4)
+            .map(|a| h.word(a))
+            .collect(),
+    )
+}
+
+/// A SysTick period for [`run_rounds`] under which no skip ever fits.
+const REFUSED: u32 = 3;
+
+/// `rounds` scheduler budgets of `budget` cycles over `code`, SysTick
+/// ticking every `tick` cycles (0: off; [`REFUSED`]: wrapping without an
+/// interrupt, too often for any skip to fit).
+fn run_rounds(code: &[u16], addr: u32, on: bool, budget: u64, rounds: u64, tick: u32) -> Harness {
+    run_rounds_with(code, addr, on, budget, rounds, tick, |_, _| {})
+}
+
+/// [`run_rounds`], calling `between(harness, round)` before each budget —
+/// the world outside the core moving between scheduler rounds.
+fn run_rounds_with(
+    code: &[u16],
+    addr: u32,
+    on: bool,
+    budget: u64,
+    rounds: u64,
+    tick: u32,
+    between: impl Fn(&Harness, u64),
+) -> Harness {
+    let h = Harness::with_counter(Config::CORTEX_M4, code);
+    h.cpu.set_idle_skip(on);
+    if tick != 0 {
+        with_tick_handler(&h, tick);
+    }
+    if tick == REFUSED {
+        // No interrupt, and a wrap always nearer than two iterations: the
+        // core never has room to skip.
+        h.set_word(0xe000_e010, 0b101);
+    }
+    h.cpu.set_reg(1, addr);
+    h.cpu.set_pc(ENTRY);
+    for round in 0..rounds {
+        between(&h, round);
+        assert_eq!(h.cpu.run_budget(budget), budget);
+    }
+    h
+}
+
+#[test]
+fn a_confirmed_loop_is_recorded_once_however_many_budgets_it_spans() {
+    // A main loop across two stack frames, a dozen iterations to a budget:
+    // it is recorded and confirmed in the first, and every later budget
+    // finds it at its head again — skipping costs no recorded iteration per
+    // budget, so the work of confirming does not grow with their number.
+    let work = |rounds: u64, tick: u32| {
+        let code = sequencer_loop(8, false);
+        let a = run_rounds(&code, POLLED, true, 6_400, rounds, tick);
+        let b = run_rounds(&code, POLLED, false, 6_400, rounds, tick);
+        assert_eq!(
+            idle_image(&a),
+            idle_image(&b),
+            "{rounds} rounds, tick {tick}"
+        );
+        let skipped = a.cpu.idle_stats().1;
+        assert!(skipped > rounds * 6_400 / 2, "{rounds}: {skipped} skipped");
+        a.cpu.idle_work()
+    };
+    let (few, many) = (work(40, 0), work(400, 0));
+    assert_eq!(few.confirmed, 1, "{few:?}");
+    assert_eq!(
+        (many.begun, many.recorded, many.confirmed, many.failed),
+        (few.begun, few.recorded, few.confirmed, few.failed),
+        "{few:?} / {many:?}"
+    );
+    assert!(many.resumed >= 400, "{many:?}");
+    assert_eq!((many.missed, many.dropped), (0, 0), "{many:?}");
+
+    // With a SysTick interrupt every ten budgets, it is recorded again after
+    // each one — the handler ran, and left its frame below the stack — and
+    // not otherwise: the recordings follow the interrupts, not the budgets.
+    let ticked = work(400, 64_000);
+    let ticks = 400 * 6_400 / 64_000;
+    assert!(ticked.confirmed <= ticks + 1, "{ticked:?}");
+    assert!(ticked.resumed >= 400, "{ticked:?}");
+    assert!(
+        ticked.recorded < many.recorded * (ticks + 1) * 4,
+        "{ticked:?}"
+    );
+}
+
+#[test]
+fn a_loop_no_budget_holds_is_not_recorded_at_every_budget() {
+    // The same loop under budgets shorter than one iteration: nothing can
+    // be skipped, and the tracker must not record its way through the run.
+    let code = sequencer_loop(8, false);
+    let rounds = 5_000;
+    let a = run_rounds(&code, POLLED, true, 320, rounds, 0);
+    let b = run_rounds(&code, POLLED, false, 320, rounds, 0);
+    assert_eq!(idle_image(&a), idle_image(&b));
+    let w = a.cpu.idle_work();
+    assert_eq!(a.cpu.idle_stats().0, 0);
+    // Some hundred and fifty instructions fit a budget; under a tenth of
+    // them were recorded (all but all of them were, once).
+    assert!(w.recorded < rounds * 15, "{w:?}");
+    assert!(
+        a.cpu
+            .idle_failures()
+            .iter()
+            .any(|f| f.1 == idle::Failure::Cut),
+        "{:?}",
+        a.cpu.idle_failures()
+    );
+}
+
+#[test]
+fn a_confirmed_loop_nobody_can_skip_is_shelved() {
+    // SysTick wrapping every three cycles, its interrupt off: the poll is a
+    // fixed point, and there is never room to skip two iterations of it.
+    // Checking it at its head every iteration would cost more than the
+    // iteration.
+    let rounds = 200;
+    let a = run_rounds(&poll_loop(), POLLED, true, 3_200, rounds, REFUSED);
+    let b = run_rounds(&poll_loop(), POLLED, false, 3_200, rounds, REFUSED);
+    assert_eq!(idle_image(&a), idle_image(&b));
+    let w = a.cpu.idle_work();
+    assert_eq!(a.cpu.idle_stats().0, 0);
+    assert!(w.shelved > 0, "{w:?}");
+    // Some hundred thousand iterations ran.
+    assert!(w.resumed + w.confirmed < 2_000, "{w:?}");
+    assert!(
+        a.cpu
+            .idle_failures()
+            .iter()
+            .any(|f| f.1 == idle::Failure::Unused),
+        "{:?}",
+        a.cpu.idle_failures()
+    );
+}
+
+#[test]
+fn skipping_changes_nothing_at_any_budget_whatever_moves_between_them() {
+    // The oracle is the same core with skipping off. Three loops, budgets
+    // from a fraction of an iteration to a thousand, SysTick off, interrupting
+    // (often, and seldom) and wrapping silently; the world still, or a word
+    // the loop reads set and cleared between budgets; and the loop's words
+    // placed so that the tick handler's own counter is one of them.
+    let guests = [
+        poll_loop().to_vec(),
+        sequencer_loop(1, false),
+        sequencer_loop(8, false),
+    ];
+    for (g, code) in guests.iter().enumerate() {
+        for budget in [97u64, 800, 3_200] {
+            for tick in [0u32, 1_000, 64_000, REFUSED] {
+                for (poke, addr) in [(false, POLLED), (true, POLLED), (false, TICKS - 8)] {
+                    let rounds = 48_000 / budget;
+                    let run = |on: bool| {
+                        run_rounds_with(code, addr, on, budget, rounds, tick, |h, round| {
+                            if poke && round % 7 == 3 {
+                                h.set_word(addr, u32::from(round % 14 == 3));
+                            }
+                        })
+                    };
+                    let (a, b) = (run(true), run(false));
+                    assert_eq!(
+                        idle_image(&a),
+                        idle_image(&b),
+                        "guest {g}, budget {budget}, tick {tick}, poke {poke}, at {addr:#x}"
+                    );
+                    assert_eq!(a.word(POLLED), b.word(POLLED));
+                }
+            }
+        }
+    }
+}
+
+/// The wall-clock cost of idle skipping, on and off, over the loops above at
+/// several scheduler quanta — the measurement behind the tracker's
+/// across-a-restart path. Slow, and it asserts nothing about time (a loaded
+/// host would fail it): run it by hand,
+///
+/// ```text
+/// cargo test --release --lib cpu::arm::v7m::tests::idle_skip_wall_time \
+///     -- --ignored --nocapture
+/// ```
+///
+/// `RSEMU_IDLE_BENCH_CYCLES` sets the virtual time per run (default 32 M
+/// cycles, half a second of a 64 MHz part), `RSEMU_IDLE_BENCH_RUNS` the
+/// runs per cell (default 5), and `RSEMU_IDLE_BENCH_GUEST` picks the guests
+/// whose name contains it. Every cell also checks that the run with skipping
+/// ends where the run without it does.
+#[cfg(feature = "std")]
+#[test]
+#[ignore = "a benchmark: minutes of wall time, and prints rather than asserts"]
+fn idle_skip_wall_time() {
+    use std::time::Instant;
+    let env = |name: &str, default: u64| {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default)
+    };
+    let cycles = env("RSEMU_IDLE_BENCH_CYCLES", 32_000_000);
+    let runs = env("RSEMU_IDLE_BENCH_RUNS", 5);
+    let guests: [(&str, Vec<u16>, u32); 7] = [
+        ("poll", poll_loop().to_vec(), POLLED),
+        ("seq1", sequencer_loop(1, false), POLLED),
+        ("seq8", sequencer_loop(8, false), POLLED),
+        ("seq16", sequencer_loop(16, false), POLLED),
+        // Never skipped, so the tracker is pure cost: a loop with more loads
+        // than one records, a counter in RAM, and a main loop polling a
+        // register nobody vouches for.
+        ("seq30", sequencer_loop(30, false), POLLED),
+        ("count", counting_loop().to_vec(), POLLED),
+        ("seq8-unsteady", sequencer_loop(8, true), COUNTER),
+    ];
+    std::println!(
+        "{:<14} {:>6} {:>5} | {:>24} | {:>24} | ratio | work (on)",
+        "guest",
+        "budget",
+        "tick",
+        "off ms med [min..max]",
+        "on ms med [min..max]"
+    );
+    let only = std::env::var("RSEMU_IDLE_BENCH_GUEST").unwrap_or_default();
+    for (name, code, addr) in guests.iter().filter(|g| g.0.contains(&only)) {
+        for budget in [320u64, 800, 3_200, 64_000] {
+            for tick in [0u32, 64_000, REFUSED] {
+                let rounds = cycles / budget;
+                let time = |on: bool| {
+                    let mut ms = Vec::new();
+                    let mut last = None;
+                    for _ in 0..runs {
+                        let t = Instant::now();
+                        let h = run_rounds(code, *addr, on, budget, rounds, tick);
+                        ms.push(t.elapsed().as_secs_f64() * 1e3);
+                        last = Some(h);
+                    }
+                    ms.sort_by(f64::total_cmp);
+                    (ms, last.expect("at least one run"))
+                };
+                let (off, b) = time(false);
+                let (on, a) = time(true);
+                assert_eq!(idle_image(&a), idle_image(&b), "{name} {budget} {tick}");
+                let med = |v: &[f64]| v[v.len() / 2];
+                let (skips, skipped, _) = a.cpu.idle_stats();
+                std::println!(
+                    "{name:<14} {budget:>6} {tick:>5} | {:>8.1} [{:>6.1}..{:>6.1}] | {:>8.1} [{:>6.1}..{:>6.1}] | {:>5.2} | skips {skips} ({:.1}% of cycles) {:?}",
+                    med(&off),
+                    off[0],
+                    off[off.len() - 1],
+                    med(&on),
+                    on[0],
+                    on[on.len() - 1],
+                    med(&on) / med(&off),
+                    100.0 * skipped as f64 / a.cpu.cycles() as f64,
+                    a.cpu.idle_work(),
+                );
+            }
+        }
+    }
+}

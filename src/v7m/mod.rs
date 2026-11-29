@@ -2093,6 +2093,13 @@ impl ArmV7m {
         self.session.lock().idle.kinds()
     }
 
+    /// Diagnostics: the work the idle-loop tracker has done — recordings,
+    /// resumptions, the steps each took ([`idle::Work`]).
+    #[must_use]
+    pub fn idle_work(&self) -> idle::Work {
+        self.session.lock().idle.work()
+    }
+
     /// Diagnostics: how often each candidate idle loop head failed, by cause.
     #[must_use]
     pub fn idle_failures(&self) -> Vec<(u64, idle::Failure, u64)> {
@@ -2595,7 +2602,7 @@ impl Device for ArmV7m {
     fn reset(&self, kind: ResetKind) {
         {
             let mut session = self.session.lock();
-            session.idle.restart();
+            session.idle.reset();
             if kind.is_power_on() {
                 session.state = State::new(&self.cfg);
             } else {
@@ -2715,7 +2722,7 @@ impl Device for ArmV7m {
         {
             let mut session = self.session.lock();
             session.state = state;
-            session.idle.restart();
+            session.idle.reset();
             self.lines.restore(&lines);
             self.lines.set_nmi(nmi);
             let state = &session.state;
