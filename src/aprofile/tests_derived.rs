@@ -1,0 +1,603 @@
+//! Tests for the core's derived state: everything it remembers between
+//! instructions that is not architectural, and so everything that could go
+//! stale.
+//!
+//! The rest of this core's tests run against a *device* that happens to hold
+//! bytes ([`super::tests`]'s `LogRam`), because they assert the bus log — and
+//! a device page is exactly the page no cache may serve. So the fast paths
+//! are invisible to them by construction, and are tested here instead, two
+//! ways:
+//!
+//! * **differentially** — the same program on a machine whose memory is a
+//!   device and on one whose memory is a [`RamStore`], compared after every
+//!   single step. The device machine takes the slow path for every access
+//!   and is the oracle.
+//! * **by invalidation** — one test per event that can make a remembered
+//!   answer wrong, each of which fails if the answer is kept.
+//!
+//! Encodings are raw words with the assembler syntax beside them, as in
+//! [`super::tests`], and were assembled with `llvm-mc`.
+
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+
+use crate::core::space::{
+    AddressSpace, MemAttrs, MemOps, MemResult, Perms, RamStore, Region, UnassignedPolicy,
+};
+use crate::core::sync::{self, LockRank};
+use crate::core::value::{Endian, Width};
+
+use super::*;
+
+const RAM_SIZE: u64 = 0x20_0000;
+/// Programs load just above the vectors.
+const START: u32 = 0x20;
+
+/// Memory as a device: every access is a call, so nothing can be cached.
+#[derive(Debug)]
+struct DeviceRam(sync::Mutex<Vec<u8>>);
+
+impl MemOps for DeviceRam {
+    fn read(&self, offset: u64, dst: &mut [u8], _attrs: MemAttrs) -> MemResult {
+        let m = self.0.lock();
+        let at = offset as usize;
+        dst.copy_from_slice(&m[at..at + dst.len()]);
+        Ok(())
+    }
+
+    fn write(&self, offset: u64, src: &[u8], _attrs: MemAttrs) -> MemResult {
+        let mut m = self.0.lock();
+        let at = offset as usize;
+        m[at..at + src.len()].copy_from_slice(src);
+        Ok(())
+    }
+}
+
+/// A core over one flat region at zero.
+struct Machine {
+    cpu: Arm,
+    space: Arc<AddressSpace>,
+}
+
+impl Machine {
+    /// Memory holding `image`, as plain RAM or as a device.
+    fn new(cfg: Config, image: &[u8], plain: bool) -> Machine {
+        let region = if plain {
+            Region::ram("ram", ram_holding(image))
+        } else {
+            Region::io(
+                "ram",
+                RAM_SIZE,
+                Arc::new(DeviceRam(sync::Mutex::with_rank(
+                    LockRank::DEVICE,
+                    image.to_vec(),
+                ))),
+            )
+        };
+        let space = Arc::new(AddressSpace::new("cpu", 32).with_unassigned(UnassignedPolicy::FAULT));
+        space.topology().map(region, 0).expect("maps");
+        let cpu = Arm::new(cfg);
+        cpu.attach_space(Arc::clone(&space));
+        Machine { cpu, space }
+    }
+
+    fn word(&self, at: u32) -> u32 {
+        self.space
+            .read(u64::from(at), Width::U32, MemAttrs::DEBUG)
+            .expect("mapped") as u32
+    }
+}
+
+fn ram_holding(image: &[u8]) -> Arc<RamStore> {
+    let ram = Arc::new(RamStore::new(RAM_SIZE));
+    ram.write_at(0, image).expect("fits");
+    ram
+}
+
+/// A memory image: the vectors, `program` at [`START`], and a pattern where
+/// the programs below read their data.
+fn image(program: &[u8]) -> Vec<u8> {
+    let mut m = alloc::vec![0u8; RAM_SIZE as usize];
+    // b 0x20 ; b . (x5) ; b 0x80 ; b .
+    let vectors = [
+        0xea00_0006u32,
+        0xeaff_fffe,
+        0xeaff_fffe,
+        0xeaff_fffe,
+        0xeaff_fffe,
+        0xeaff_fffe,
+        0xea00_0018,
+        0xeaff_fffe,
+    ];
+    put(&mut m, 0, &arm(&vectors));
+    put(&mut m, START, program);
+    for at in (0x1_0000..0x2_0000).chain(0x10_0000..0x20_0000) {
+        m[at] = (at.wrapping_mul(31) >> 3) as u8;
+    }
+    m
+}
+
+fn put(m: &mut [u8], at: u32, bytes: &[u8]) {
+    m[at as usize..at as usize + bytes.len()].copy_from_slice(bytes);
+}
+
+fn put_word(m: &mut [u8], at: u32, word: u32) {
+    put(m, at, &word.to_le_bytes());
+}
+
+fn arm(words: &[u32]) -> Vec<u8> {
+    words.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+/// Thumb halfwords behind an ARM veneer that enters them.
+fn thumb(halves: &[u16]) -> Vec<u8> {
+    let mut out = arm(&[
+        0xe28f_0001, // add r0, pc, #1
+        0xe12f_ff10, // bx  r0
+    ]);
+    out.extend(halves.iter().flat_map(|h| h.to_le_bytes()));
+    out
+}
+
+/// Loads and stores of every width, a register offset, `PUSH`/`POP`, a call
+/// and a conditional — and a literal load from the code's own page, so the
+/// fetch and data caches meet on one page.
+fn mixed_program() -> Vec<u8> {
+    arm(&[
+        0xe3a0_d802, //    mov   sp, #0x20000
+        0xe3a0_a801, //    mov   r10, #0x10000
+        0xe3a0_1000, //    mov   r1, #0
+        0xe201_2d3f, // 1: and   r2, r1, #0xfc0
+        0xe08a_3002, //    add   r3, r10, r2
+        0xe593_4000, //    ldr   r4, [r3]
+        0xe593_5004, //    ldr   r5, [r3, #4]
+        0xe084_4005, //    add   r4, r4, r5
+        0xe583_4008, //    str   r4, [r3, #8]
+        0xe5d3_600d, //    ldrb  r6, [r3, #13]
+        0xe5c3_600e, //    strb  r6, [r3, #14]
+        0xe1d3_71b0, //    ldrh  r7, [r3, #16]
+        0xe1c3_71b2, //    strh  r7, [r3, #18]
+        0xe79a_8002, //    ldr   r8, [r10, r2]
+        0xe92d_41f0, //    push  {r4-r8, lr}
+        0xe8bd_41f0, //    pop   {r4-r8, lr}
+        0xe59f_9014, //    ldr   r9, [pc, #20]           @ the literal below
+        0xe311_0040, //    tst   r1, #0x40
+        0x1b00_0001, //    blne  2f
+        0xe281_1040, //    add   r1, r1, #0x40
+        0xeaff_ffed, //    b     1b
+        0xe084_4009, // 2: add   r4, r4, r9
+        0xe12f_ff1e, //    bx    lr
+        0x1234_5678, //    .word 0x12345678
+    ])
+}
+
+/// The MMU on, striding a load/store loop over 64 small pages.
+fn mmu_program() -> Vec<u8> {
+    arm(&[
+        0xe3a0_0901, //    mov   r0, #0x4000
+        0xee02_0f10, //    mcr   p15, 0, r0, c2, c0, 0   @ TTBR0
+        0xe3a0_0001, //    mov   r0, #1
+        0xee03_0f10, //    mcr   p15, 0, r0, c3, c0, 0   @ domain 0: client
+        0xee11_0f10, //    mrc   p15, 0, r0, c1, c0, 0
+        0xe380_0001, //    orr   r0, r0, #1
+        0xee01_0f10, //    mcr   p15, 0, r0, c1, c0, 0   @ M
+        0xe1a0_0000, //    nop
+        0xe1a0_0000, //    nop
+        0xe3a0_a601, //    mov   r10, #0x100000
+        0xe3a0_1000, //    mov   r1, #0
+        0xe08a_3601, // 1: add   r3, r10, r1, lsl #12
+        0xe593_4010, //    ldr   r4, [r3, #0x10]
+        0xe084_4001, //    add   r4, r4, r1
+        0xe583_4020, //    str   r4, [r3, #0x20]
+        0xe5d3_5031, //    ldrb  r5, [r3, #0x31]
+        0xe086_6005, //    add   r6, r6, r5
+        0xe281_1001, //    add   r1, r1, #1
+        0xe201_103f, //    and   r1, r1, #63
+        0xeaff_fff6, //    b     1b
+    ])
+}
+
+/// Megabyte 0 as an identity section and megabyte 1 through a second-level
+/// table at `0x8000`, page `n` to frame `37 n mod 256`.
+fn tables(m: &mut [u8], small_page: u32) {
+    put_word(m, 0x4000, (0b11 << 10) | 0b10);
+    put_word(m, 0x4004, 0x8000 | 0b01);
+    for n in 0..256u32 {
+        let frame = 0x10_0000 + ((n * 37) & 0xff) * 0x1000;
+        put_word(m, 0x8000 + n * 4, frame | small_page);
+    }
+}
+
+/// Run `image` on a device-backed machine and a RAM-backed one, comparing
+/// everything the core exposes after every step, and all of memory at the
+/// end. `irq_every` raises the IRQ line for one step at that interval.
+fn differential(cfg: Config, image: &[u8], steps: u32, irq_every: Option<u32>) -> Regs {
+    let oracle = Machine::new(cfg, image, false);
+    let fast = Machine::new(cfg, image, true);
+    for n in 0..steps {
+        let irq = irq_every.is_some_and(|every| n % every == every - 1);
+        oracle.cpu.set_irq(irq);
+        fast.cpu.set_irq(irq);
+        let (a, b) = (oracle.cpu.step(), fast.cpu.step());
+        assert_eq!(a, b, "step {n}: cycles charged");
+        assert_eq!(oracle.cpu.regs(), fast.cpu.regs(), "step {n}: registers");
+        assert_eq!(oracle.cpu.cycles(), fast.cpu.cycles(), "step {n}: cycles");
+        assert_eq!(
+            oracle.cpu.bus_faults(),
+            fast.cpu.bus_faults(),
+            "step {n}: bus faults"
+        );
+    }
+    for at in (0..RAM_SIZE as u32).step_by(4) {
+        assert_eq!(oracle.word(at), fast.word(at), "memory at {at:#x}");
+    }
+    assert!(
+        fast.cpu.regs().pc() >= START,
+        "the program faulted into a vector"
+    );
+    fast.cpu.regs()
+}
+
+#[test]
+fn plain_ram_executes_exactly_as_a_device_holding_the_same_bytes() {
+    let regs = differential(
+        Config::ARM926EJS_MMU,
+        &image(&mixed_program()),
+        20_000,
+        None,
+    );
+    assert_eq!(regs.r[9], 0x1234_5678, "the literal was loaded");
+    assert_ne!(regs.r[1], 0, "the loop ran");
+}
+
+#[test]
+fn plain_ram_executes_exactly_as_a_device_on_a_cortex_a9() {
+    differential(Config::CORTEX_A9, &image(&mixed_program()), 20_000, None);
+}
+
+#[test]
+fn plain_ram_executes_exactly_as_a_device_in_thumb() {
+    let program = thumb(&[
+        0x2000, //    movs r0, #0
+        0x2101, //    movs r1, #1
+        0x1840, // 1: adds r0, r0, r1
+        0x00c2, //    lsls r2, r0, #3
+        0x404a, //    eors r2, r1
+        0x0883, //    lsrs r3, r0, #2
+        0x1ad3, //    subs r3, r2, r3
+        0x4303, //    orrs r3, r0
+        0x415c, //    adcs r4, r3
+        0x46a0, //    mov  r8, r4
+        0x3101, //    adds r1, #1
+        0x2900, //    cmp  r1, #0
+        0xd1f4, //    bne  1b
+        0xe7f3, //    b    1b
+    ]);
+    let regs = differential(Config::ARM926EJS_MMU, &image(&program), 20_000, None);
+    assert!(regs.is_thumb());
+}
+
+#[test]
+fn plain_ram_executes_exactly_as_a_device_in_thumb2() {
+    let program = thumb(&[
+        0xf04f, 0x0000, //    mov.w  r0, #0
+        0xf04f, 0x0101, //    mov.w  r1, #1
+        0xeb00, 0x0001, // 1: add.w  r0, r0, r1
+        0xea80, 0x02c1, //    eor.w  r2, r0, r1, lsl #3
+        0xeba2, 0x0390, //    sub.w  r3, r2, r0, lsr #2
+        0xf443, 0x447f, //    orr    r4, r3, #0xff00
+        0xeb14, 0x15f2, //    adds.w r5, r4, r2, ror #7
+        0xeb45, 0x0600, //    adc.w  r6, r5, r0
+        0xf3c6, 0x1707, //    ubfx   r7, r6, #4, #8
+        0xf241, 0x2934, //    movw   r9, #0x1234
+        0x3101, //            adds   r1, #1
+        0xf011, 0x0f01, //    tst.w  r1, #1
+        0xbf18, //            it     ne
+        0xeb08, 0x0801, //    addne.w r8, r8, r1
+        0x2900, //            cmp    r1, #0
+        0xf47f, 0xafe7, //    bne.w  1b
+        0xe7e5, //            b      1b
+    ]);
+    let regs = differential(Config::CORTEX_A9, &image(&program), 20_000, None);
+    assert!(regs.is_thumb());
+    assert_eq!(regs.r[9], 0x1234);
+}
+
+#[test]
+fn plain_ram_executes_exactly_as_a_device_with_the_mmu_on() {
+    // VMSAv5: a small page whose four subpages are all `AP = 0b11`.
+    let mut m = image(&mmu_program());
+    tables(&mut m, 0xff0 | 0b10);
+    let regs = differential(Config::ARM926EJS_MMU, &m, 20_000, None);
+    assert_ne!(regs.r[6], 0, "the paged megabyte was read");
+
+    // VMSAv7 short descriptors: `AP[1:0] = 0b11`, executable.
+    let mut m = image(&mmu_program());
+    tables(&mut m, (0b11 << 4) | 0b10);
+    let regs = differential(Config::CORTEX_A9, &m, 20_000, None);
+    assert_ne!(regs.r[6], 0, "the paged megabyte was read");
+}
+
+#[test]
+fn plain_ram_executes_exactly_as_a_device_under_interrupts() {
+    let mut program = arm(&[
+        0xe3a0_d802, //    mov   sp, #0x20000
+        0xe321_f0d2, //    msr   cpsr_c, #0xd2           @ IRQ mode, masked
+        0xe3a0_d803, //    mov   sp, #0x30000
+        0xe321_f013, //    msr   cpsr_c, #0x13           @ SVC, IRQ unmasked
+        0xe280_0001, // 1: add   r0, r0, #1
+        0xe021_1000, //    eor   r1, r1, r0
+        0xeaff_fffc, //    b     1b
+    ]);
+    program.resize(0x60, 0);
+    program.extend(arm(&[
+        0xe24e_e004, //    sub   lr, lr, #4
+        0xe92d_400f, //    push  {r0-r3, lr}
+        0xe289_9001, //    add   r9, r9, #1
+        0xe8fd_800f, //    ldm   sp!, {r0-r3, pc}^
+    ]));
+    let regs = differential(Config::ARM926EJS_MMU, &image(&program), 20_000, Some(97));
+    assert!(regs.r[9] > 100, "interrupts were taken: {}", regs.r[9]);
+}
+
+// ---------------------------------------------------------------------------
+// Invalidation
+// ---------------------------------------------------------------------------
+
+/// `mov r0, #n`.
+const fn mov_r0(n: u32) -> u32 {
+    0xe3a0_0000 | n
+}
+
+/// `b .` — the instruction at `at` branches to itself.
+const SPIN: u32 = 0xeaff_fffe;
+
+/// Step until the PC stops moving, and say what `r0` holds.
+fn settle(cpu: &Arm) -> u32 {
+    if cpu.reset_pending() {
+        // The reset sequence leaves a fresh core's PC where it was: at zero.
+        cpu.step();
+    }
+    for _ in 0..64 {
+        let before = cpu.pc();
+        cpu.step();
+        if cpu.pc() == before {
+            return cpu.reg(0);
+        }
+    }
+    panic!("the program never reached its `b .`");
+}
+
+#[test]
+fn a_store_into_code_already_executed_is_what_runs_next() {
+    // The loop body is executed, then overwritten by the program itself,
+    // then executed again: the second pass must run the new instruction. On
+    // an ARM926EJ-S with no cache modelled there is no window in which the
+    // old one may still run.
+    let program = arm(&[
+        0xe59f_1018, //    ldr   r1, [pc, #24]           @ the replacement
+        0xe3a0_2000, //    mov   r2, #0
+        0xe3a0_0001, // 1: mov   r0, #1                  @ patched to #2
+        0xe352_0000, //    cmp   r2, #0
+        0x1a00_0003, //    bne   2f
+        0xe3a0_2001, //    mov   r2, #1
+        0xe50f_1018, //    str   r1, [pc, #-24]          @ over 1:
+        0xeaff_fff9, //    b     1b
+        mov_r0(2),   //    .word (mov r0, #2)
+        SPIN,        // 2: b     .
+    ]);
+    for plain in [false, true] {
+        let m = Machine::new(Config::ARM926EJS_MMU, &image(&program), plain);
+        assert_eq!(settle(&m.cpu), 2, "plain = {plain}");
+    }
+}
+
+#[test]
+fn a_store_from_outside_the_core_into_code_it_ran_is_what_runs_next() {
+    // The same, but the store is not the core's own: a debugger, a DMA
+    // device or another core wrote it, so nothing in this core saw it happen.
+    let program = arm(&[
+        mov_r0(1),   // 1: mov   r0, #1
+        0xe352_0000, //    cmp   r2, #0
+        0xe3a0_2001, //    mov   r2, #1
+        0x0aff_fffb, //    beq   1b
+        SPIN,        //    b     .
+    ]);
+    let m = Machine::new(Config::ARM926EJS_MMU, &image(&program), true);
+    m.cpu.step(); // reset
+    m.cpu.step(); // the vector's branch
+    m.cpu.step(); // mov r0, #1
+    assert_eq!(m.cpu.reg(0), 1);
+    m.space
+        .write(
+            u64::from(START),
+            Width::U32,
+            u64::from(mov_r0(7)),
+            MemAttrs::DEFAULT,
+        )
+        .expect("ram");
+    assert_eq!(settle(&m.cpu), 7);
+}
+
+#[test]
+fn remapping_the_memory_under_the_pc_changes_what_is_fetched_and_loaded() {
+    // Two stores, each with a program that loads a literal of its own. The
+    // core runs the first, then the first is unmapped and the second mapped
+    // in its place: the topology generation moves, and both the next fetch
+    // and the next load must come from the second store.
+    let program = |n: u32, literal: u32| {
+        arm(&[
+            mov_r0(n),   //    mov   r0, #n
+            0xe59f_1004, //    ldr   r1, [pc, #4]
+            0xe1a0_0000, //    nop
+            SPIN,        //    b     .
+            literal,     //    .word literal
+        ])
+    };
+    let first = ram_holding(&image(&program(1, 0x1111_1111)));
+    let second = ram_holding(&image(&program(2, 0x2222_2222)));
+    let space = Arc::new(AddressSpace::new("cpu", 32).with_unassigned(UnassignedPolicy::FAULT));
+    let id = space
+        .topology()
+        .map(Region::ram("first", first), 0)
+        .expect("maps");
+    let cpu = Arm::new(Config::ARM926EJS_MMU);
+    cpu.attach_space(Arc::clone(&space));
+    assert_eq!(settle(&cpu), 1);
+    assert_eq!(cpu.reg(1), 0x1111_1111);
+
+    {
+        let mut topo = space.topology();
+        topo.unmap(id).expect("was mapped");
+        topo.map(Region::ram("second", second), 0).expect("maps");
+    }
+    cpu.set_pc(START);
+    assert_eq!(settle(&cpu), 2, "the fetch came from the new store");
+    assert_eq!(cpu.reg(1), 0x2222_2222, "and so did the load");
+}
+
+#[test]
+fn attaching_another_space_forgets_what_was_resolved_against_the_first() {
+    // Two spaces built the same way stand at the same topology generation,
+    // so a generation comparison alone cannot tell them apart: the answers
+    // resolved against the first must be dropped when the second is attached.
+    let build = |n: u32, literal: u32| {
+        let program = arm(&[
+            mov_r0(n),   //    mov   r0, #n
+            0xe59f_1004, //    ldr   r1, [pc, #4]
+            0xe1a0_0000, //    nop
+            SPIN,        //    b     .
+            literal,     //    .word literal
+        ]);
+        let space = AddressSpace::new("cpu", 32).with_unassigned(UnassignedPolicy::FAULT);
+        space
+            .topology()
+            .map(Region::ram("ram", ram_holding(&image(&program))), 0)
+            .expect("maps");
+        Arc::new(space)
+    };
+    let (first, second) = (build(1, 0x1111_1111), build(2, 0x2222_2222));
+    assert_eq!(
+        first.generation(),
+        second.generation(),
+        "the premise: the generations agree"
+    );
+    let cpu = Arm::new(Config::ARM926EJS_MMU);
+    cpu.attach_space(first);
+    assert_eq!(settle(&cpu), 1);
+    assert_eq!(cpu.reg(1), 0x1111_1111);
+
+    cpu.attach_space(second);
+    cpu.set_pc(START);
+    assert_eq!(settle(&cpu), 2, "the fetch came from the new space");
+    assert_eq!(cpu.reg(1), 0x2222_2222, "and so did the load");
+}
+
+#[test]
+fn memory_mapped_without_execute_refuses_a_fetch_and_still_answers_a_load() {
+    // The fetch cache asks for execute permission and the data cache for
+    // read, so one page can be in the second and never in the first.
+    let mut m = image(&arm(&[
+        0xe3a0_1801, //    mov   r1, #0x10000
+        0xe591_0000, //    ldr   r0, [r1]
+        0xe1a0_f001, //    mov   pc, r1
+    ]));
+    put_word(&mut m, 0x1_0000, mov_r0(9));
+    // The prefetch-abort vector: `mov r2, #0xab ; b .` will not fit in one
+    // word, so branch to a stub.
+    put_word(&mut m, 0x0c, 0xea00_0013); // b 0x60
+    put_word(&mut m, 0x60, 0xe3a0_20ab); // mov r2, #0xab
+    put_word(&mut m, 0x64, SPIN);
+
+    let space = Arc::new(AddressSpace::new("cpu", 32).with_unassigned(UnassignedPolicy::FAULT));
+    {
+        let low = Arc::new(RamStore::new(0x1_0000));
+        low.write_at(0, &m[..0x1_0000]).expect("fits");
+        let data = Arc::new(RamStore::new(0x1_0000));
+        data.write_at(0, &m[0x1_0000..0x2_0000]).expect("fits");
+        let mut topo = space.topology();
+        topo.map(Region::ram("code", low), 0).expect("maps");
+        topo.map_with_perms(Region::ram("data", data), 0x1_0000, Perms::RW)
+            .expect("maps");
+    }
+    let cpu = Arm::new(Config::ARM926EJS_MMU);
+    cpu.attach_space(space);
+    settle(&cpu);
+    assert_eq!(cpu.reg(0), mov_r0(9), "the load read the page");
+    assert_eq!(cpu.reg(2), 0xab, "and the fetch from it aborted");
+    assert_eq!(cpu.mode(), Mode::ABORT);
+}
+
+#[test]
+fn a_reset_and_a_snapshot_restore_leave_nothing_stale() {
+    use crate::core::device::{Device, ResetKind};
+    use crate::core::state::{MachineShape, Migrations, StateReader, StateWriter};
+    let class = Device::class(&Arm::new(Config::ARM926EJS_MMU));
+
+    // Run with the MMU on so the TLB and both read caches are warm, snapshot,
+    // run on, then go back: the restored core must retrace exactly what a
+    // device-backed one — which never had anything cached — does from the
+    // same snapshot. Then the same for a reset.
+    let mut m = image(&mmu_program());
+    tables(&mut m, 0xff0 | 0b10);
+    let run = |plain: bool| {
+        let machine = Machine::new(Config::ARM926EJS_MMU, &m, plain);
+        for _ in 0..500 {
+            machine.cpu.step();
+        }
+        let mut shape = MachineShape::new();
+        shape.add_device("cpu", class.name).expect("a device");
+        let mut writer = StateWriter::new(shape);
+        {
+            let mut chunk = writer
+                .chunk("cpu", class.name, class.version)
+                .expect("a chunk");
+            machine.cpu.save(&mut chunk).expect("it saves");
+        }
+        let snapshot = writer.to_vec().expect("a snapshot");
+        for _ in 0..300 {
+            machine.cpu.step();
+        }
+        let reader = StateReader::new(&snapshot).expect("it opens");
+        let chunk = reader
+            .load("cpu", class.name, class.version, &Migrations::new())
+            .expect("a chunk");
+        machine.cpu.load(&mut chunk.reader()).expect("it loads");
+        let mut trace = Vec::new();
+        for _ in 0..300 {
+            machine.cpu.step();
+            trace.push((machine.cpu.regs(), machine.cpu.cycles()));
+        }
+        machine.cpu.reset(ResetKind::Cold);
+        for _ in 0..300 {
+            machine.cpu.step();
+            trace.push((machine.cpu.regs(), machine.cpu.cycles()));
+        }
+        trace
+    };
+    assert_eq!(run(false), run(true));
+}
+
+#[test]
+fn a_big_endian_core_reads_the_same_values_from_plain_ram_as_from_a_device() {
+    // A big-endian core over little-endian RAM swaps what it reads; the
+    // cached path must hand back the value in the same order the space does.
+    let cfg = Config::ARM926EJS_MMU.with_endian(Endian::Big);
+    let program: Vec<u8> = [
+        0xe59f_0004u32, //    ldr   r0, [pc, #4]
+        0xe1a0_0000,    //    nop
+        SPIN,           //    b     .
+        0x1234_5678,    //    .word 0x12345678
+    ]
+    .iter()
+    .flat_map(|w| w.to_be_bytes())
+    .collect();
+    let mut m = alloc::vec![0u8; RAM_SIZE as usize];
+    put(&mut m, 0, &0xea00_0006u32.to_be_bytes()); // b 0x20
+    put(&mut m, START, &program);
+    let results: Vec<u32> = [false, true]
+        .into_iter()
+        .map(|plain| settle(&Machine::new(cfg, &m, plain).cpu))
+        .collect();
+    assert_eq!(results, [0x1234_5678, 0x1234_5678]);
+}

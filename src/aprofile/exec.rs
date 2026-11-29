@@ -91,7 +91,7 @@
 use alloc::sync::Arc;
 use core::cell::Cell;
 
-use crate::core::space::{AccessPurpose, AddressSpace, MemAttrs};
+use crate::core::space::{AccessPurpose, AddressSpace, MemAttrs, ReadCache};
 use crate::core::value::{Endian, Width};
 
 use super::cp::{
@@ -289,6 +289,38 @@ impl State {
     }
 }
 
+/// What the core remembers about the address space between accesses.
+///
+/// Derived state (`CLAUDE.md`, *Devices*): never serialized, never compared,
+/// and safe to throw away at any moment. Each half is a
+/// [`ReadCache`] — the page's backing store resolved once and reused for as
+/// long as the space's topology generation stands — so a read through it is
+/// [`AddressSpace::read`] exactly, errors included, and a page that is not
+/// plain memory still goes to the space every time. Nothing here can go stale
+/// by a store: it remembers *where* a page's bytes live, never the bytes.
+///
+/// Two caches rather than one because a slot is keyed on the permission it
+/// was resolved for as well as the page, and a fetch asks for execute where a
+/// load asks for read: sharing one would have a literal pool and the code
+/// beside it evict each other on every instruction.
+#[derive(Debug, Default)]
+pub(super) struct Derived {
+    /// Pages instructions were fetched from.
+    fetch: ReadCache,
+    /// Pages data was loaded from.
+    data: ReadCache,
+}
+
+impl Derived {
+    /// Forget everything, because the core is being given another address
+    /// space: a generation is a counter each space keeps for itself, so the
+    /// new one may stand at the number the old one did.
+    pub(super) fn clear(&mut self) {
+        self.fetch.clear();
+        self.data.clear();
+    }
+}
+
 /// Physical memory, as the MMU's table walk sees it.
 ///
 /// Built fresh for each walk rather than kept on [`Exec`], because it counts
@@ -360,6 +392,7 @@ pub(super) struct Exec<'a> {
     space: &'a AddressSpace,
     mmu: &'a dyn Mmu,
     tlb: &'a mut Tlb,
+    derived: &'a mut Derived,
     coprocessors: &'a [Option<Arc<dyn Coprocessor>>; 16],
     cfg: &'a Config,
     /// The shared exclusive monitor, when a machine with several cores has
@@ -399,6 +432,7 @@ impl<'a> Exec<'a> {
         space: &'a AddressSpace,
         mmu: &'a dyn Mmu,
         tlb: &'a mut Tlb,
+        derived: &'a mut Derived,
         coprocessors: &'a [Option<Arc<dyn Coprocessor>>; 16],
         cfg: &'a Config,
         global: Option<&'a dyn GlobalMonitor>,
@@ -412,6 +446,7 @@ impl<'a> Exec<'a> {
             space,
             mmu,
             tlb,
+            derived,
             coprocessors,
             cfg,
             global,
@@ -907,7 +942,11 @@ impl<'a> Exec<'a> {
         let pa = self.translate(va, AccessKind::Read, privileged)?;
         self.cycle(1);
         let attrs = self.attrs.with_privileged(privileged);
-        match self.space.read(u64::from(pa), width, attrs) {
+        match self
+            .derived
+            .data
+            .read(self.space, u64::from(pa), width, attrs)
+        {
             Ok(v) => Ok(self.data_order(width, self.to_cpu_order(pa, width, v as u32))),
             Err(_) => {
                 self.state.faults = self.state.faults.wrapping_add(1);
@@ -1131,7 +1170,11 @@ impl<'a> Exec<'a> {
         // The bus is told this is a fetch, so a mapping without `Perms::EXEC`
         // refuses it and still answers a load of the same bytes.
         let attrs = self.attrs.with_purpose(AccessPurpose::FETCH);
-        match self.space.read(u64::from(pa), width, attrs) {
+        match self
+            .derived
+            .fetch
+            .read(self.space, u64::from(pa), width, attrs)
+        {
             Ok(v) => Ok(self.to_cpu_order(pa, width, v as u32)),
             Err(_) => {
                 self.state.faults = self.state.faults.wrapping_add(1);

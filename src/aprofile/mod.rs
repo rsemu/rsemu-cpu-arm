@@ -139,6 +139,8 @@ pub mod vfpisa;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_derived;
+#[cfg(test)]
 mod tests_t32;
 #[cfg(test)]
 mod tests_v7;
@@ -174,7 +176,7 @@ pub use arch::{Arch, Extensions, Version, Vfp};
 use cp::{Coprocessor, FlatMmu, Mmu, Tlb};
 use cp15::Cp15;
 use cp15v7::Cp15v7;
-use exec::{Exec, State};
+use exec::{Derived, Exec, State};
 use monitor::{GlobalMonitor, LocalMonitor};
 
 pub use exec::Exception;
@@ -930,6 +932,9 @@ struct Session {
     /// The software TLB. Derived state: never serialized, emptied by reset, by
     /// a snapshot restore, and by either generation counter moving.
     tlb: Tlb,
+    /// What the core remembers about the address space. Derived state too,
+    /// and its own invalidation: see [`Derived`].
+    derived: Derived,
     /// The global exclusive monitor, when the machine has several cores.
     global_monitor: Option<Arc<dyn GlobalMonitor>>,
 }
@@ -945,6 +950,7 @@ impl fmt::Debug for Session {
                 &self.coprocessors.iter().filter(|c| c.is_some()).count(),
             )
             .field("tlb", &self.tlb.stats())
+            .field("derived", &self.derived)
             .field("global_monitor", &self.global_monitor.is_some())
             .finish()
     }
@@ -1096,6 +1102,7 @@ impl Arm {
                     mmu,
                     coprocessors,
                     tlb: Tlb::new(),
+                    derived: Derived::default(),
                     global_monitor: None,
                 },
             ),
@@ -1323,7 +1330,11 @@ impl Arm {
     /// Separate from construction because the space is built by the machine
     /// assembly layer; a crate driving the core directly calls this itself.
     pub fn attach_space(&self, space: Arc<AddressSpace>) {
-        self.session.lock().space = Some(space);
+        let mut session = self.session.lock();
+        session.space = Some(space);
+        // Whatever was resolved against the old space says nothing about
+        // this one.
+        session.derived.clear();
     }
 
     /// The address space this core executes from, if one is attached.
@@ -1611,6 +1622,7 @@ impl Arm {
             mmu,
             coprocessors,
             tlb,
+            derived,
             global_monitor,
         } = session;
         // The `reset` pin latches outside the lock; this is where the latch
@@ -1634,6 +1646,7 @@ impl Arm {
             space,
             mmu.as_ref(),
             tlb,
+            derived,
             coprocessors,
             &cfg,
             global_monitor.as_deref(),
