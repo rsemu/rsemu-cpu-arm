@@ -3795,3 +3795,38 @@ fn an_input_a_device_moves_mid_budget_is_seen_by_the_next_instruction_through_ev
         }
     }
 }
+
+#[test]
+fn a_wide_instruction_is_fetched_across_a_page_and_refused_off_the_end_of_memory() {
+    // Both halfwords of a thirty-two-bit encoding normally come out of one
+    // lookup of the page they are in (`Exec::fetch_insn`). These are the
+    // two instructions that cannot: one whose halves are in different
+    // pages, and one whose second half is not in memory at all.
+    //
+    // `movw r0, #0x1234` is `f241 2034`.
+    let h = Harness::m4(&[]);
+    h.set_word(0xffc, 0xf241_bf00); // …, 0xffe: the first half
+    h.set_word(0x1000, 0xe7fe_2034); // 0x1000: the second half, then `b .`
+    h.cpu.set_pc(0xffe);
+    assert_eq!(h.cpu.step(), 1);
+    assert_eq!((h.cpu.reg(0), h.cpu.pc()), (0x1234, 0x1002));
+
+    // The same first half in the last two bytes of RAM: the second fetch is
+    // a bus fault on the fetch, charged to the address that was refused,
+    // with the instruction's own address stacked.
+    let h = Harness::m4(&[]);
+    let top = RAM as u32;
+    h.set_word(top - 4, 0xf241_bf00);
+    h.cpu.set_pc(top - 2);
+    let (faults, _) = h.cpu.bus_faults();
+    h.cpu.step();
+    assert_eq!(h.cpu.bus_faults(), (faults + 1, top));
+    assert_ne!(h.word(0xe000_ed28) & fsr::BF_IBUSERR, 0);
+    assert_eq!(h.cpu.current_exception(), Exception::HARD_FAULT);
+    assert_eq!(
+        h.word(h.cpu.msp() + 24),
+        top - 2,
+        "the stacked return address"
+    );
+    assert_eq!(h.cpu.reg(0), 0, "and the instruction did not run");
+}

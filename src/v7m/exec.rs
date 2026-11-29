@@ -1573,6 +1573,48 @@ impl<'a> Exec<'a> {
         }
     }
 
+    /// Fetch the instruction at `pc`: its first halfword, and its second if
+    /// the first says there is one (zero otherwise).
+    ///
+    /// [`Exec::fetch`] once or twice — and that is literally what it is
+    /// whenever the MPU is on or the page is not plain memory. With the MPU
+    /// off and the instruction in a page the fetch cache can describe, both
+    /// halfwords come out of one lookup of that page instead of two, and
+    /// nearly a third of Thumb-2 code is thirty-two-bit encodings.
+    ///
+    /// Nothing is reordered to get there. With the MPU off `fetch` is its
+    /// read and nothing else; a read through a [`ReadCache`] span is the
+    /// read `fetch` would have made, with the same value, and cannot fail;
+    /// and the second halfword is read only once the first has said it
+    /// exists. An instruction that straddles a page has its second halfword
+    /// fetched the ordinary way.
+    #[inline]
+    fn fetch_insn(&mut self, pc: u32) -> Ex<(u16, u16)> {
+        if !self.state.sys.mpu_enabled() {
+            let at = u64::from(pc) & (ReadCache::PAGE - 1);
+            let need = self.fetch_attrs.read_perm();
+            if let Some(span) = self.caches.fetches.span_at(self.space, u64::from(pc), need)
+                && let Some(first) = span.read_value(at, Width::U16)
+            {
+                let first = first as u16;
+                if !is_32bit(first) {
+                    return Ok((first, 0));
+                }
+                if let Some(second) = span.read_value(at + 2, Width::U16) {
+                    return Ok((first, second as u16));
+                }
+                return Ok((first, self.fetch(pc.wrapping_add(2))?));
+            }
+        }
+        let first = self.fetch(pc)?;
+        let second = if is_32bit(first) {
+            self.fetch(pc.wrapping_add(2))?
+        } else {
+            0
+        };
+        Ok((first, second))
+    }
+
     // -----------------------------------------------------------------
     // Exceptions
     // -----------------------------------------------------------------
@@ -2122,25 +2164,14 @@ impl<'a> Exec<'a> {
             return;
         }
 
-        let first = match self.fetch(pc) {
-            Ok(h) => h,
+        let (first, second) = match self.fetch_insn(pc) {
+            Ok(halves) => halves,
             Err(trap) => {
                 self.take_trap(trap, pc);
                 return;
             }
         };
         let wide = is_32bit(first);
-        let second = if wide {
-            match self.fetch(pc.wrapping_add(2)) {
-                Ok(h) => h,
-                Err(trap) => {
-                    self.take_trap(trap, pc);
-                    return;
-                }
-            }
-        } else {
-            0
-        };
         let width = if wide { 4 } else { 2 };
         // The PC reads as the instruction's address plus four in both widths.
         self.state.r[15] = pc.wrapping_add(4);
