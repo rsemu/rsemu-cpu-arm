@@ -1369,7 +1369,7 @@ struct Session {
     /// stores (`core::space::ReadCache`). Derived state: in no snapshot,
     /// checked against the space's topology generation on every use, and
     /// emptied when the core is attached to another space.
-    reads: ReadCache,
+    reads: exec::DataReads,
     /// The same for instruction fetches (see `Exec::fetches` for why two).
     fetches: ReadCache,
     /// The idle-loop tracker (`core::idle`): derived wiring like `spin`, so a
@@ -1505,7 +1505,7 @@ impl ArmV7m {
                     state: State::new(&cfg),
                     space: None,
                     spin: spin::Watch::new(cfg.requester),
-                    reads: ReadCache::new(),
+                    reads: exec::DataReads::new(),
                     fetches: ReadCache::new(),
                     idle: idle::Tracker::new(),
                     exc: crate::core::trace::Exceptions::new(EXCEPTION_CODES),

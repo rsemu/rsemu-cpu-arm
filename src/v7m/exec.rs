@@ -44,7 +44,9 @@
 
 use crate::core::idle;
 use crate::core::sched::TickCursor;
-use crate::core::space::{AccessPurpose, AddressSpace, MemAttrs, ReadCache, RequesterId};
+use crate::core::space::{
+    AccessPurpose, AddressSpace, MemAttrs, MemResult, ReadCache, RequesterId,
+};
 use crate::core::spin::Watch;
 use crate::core::trace::Exceptions;
 use crate::core::value::{Endian, Width};
@@ -452,6 +454,48 @@ impl State {
     }
 }
 
+/// The core's caches of the RAM and ROM pages it has loaded from lately
+/// (`core::space::ReadCache`), one per eighth of the address space.
+///
+/// One cache would do for correctness; eight is for the shape of the map.
+/// `ReadCache` is direct-mapped on the low six bits of the page number, and
+/// an M-profile part lays its memory out in 512 MiB regions that all start
+/// at a multiple of that (DDI 0403E.b B3.1, "The system address map": code
+/// at `0x0000_0000`, SRAM at `0x2000_0000`, peripherals at `0x4000_0000`…).
+/// So the literal pool a function loads its constants from, the variable in
+/// SRAM it loads next and the status register it polls after that all tend
+/// to land in the same slot — and a slot remembers a device page too, as
+/// "not cacheable" — where a loop touching two of them would refill the
+/// slot on every load. Indexing by the region first keeps them apart.
+#[derive(Debug, Default)]
+pub(super) struct DataReads([ReadCache; 8]);
+
+impl DataReads {
+    /// Empty caches.
+    pub(super) const fn new() -> DataReads {
+        DataReads([const { ReadCache::new() }; 8])
+    }
+
+    /// Forget everything: the core has been attached to another space.
+    pub(super) fn clear(&mut self) {
+        for cache in &mut self.0 {
+            cache.clear();
+        }
+    }
+
+    /// [`AddressSpace::read`], with the same value and the same errors.
+    #[inline]
+    fn read(
+        &mut self,
+        space: &AddressSpace,
+        addr: u32,
+        width: Width,
+        attrs: MemAttrs,
+    ) -> MemResult<u64> {
+        self.0[(addr >> 29) as usize].read(space, u64::from(addr), width, attrs)
+    }
+}
+
 /// One step's worth of execution, borrowing everything it needs.
 pub(super) struct Exec<'a> {
     state: &'a mut State,
@@ -463,17 +507,16 @@ pub(super) struct Exec<'a> {
     /// `State` and must not take the detector with it.
     spin: &'a mut Watch,
     /// The core's own cache of the RAM and ROM pages it has read lately
-    /// (`core::space::ReadCache`): the same read with the same errors as
+    /// ([`DataReads`]): the same read with the same errors as
     /// [`AddressSpace::read`], without the topology guard and the dispatch
     /// walk for a page that is plain memory. Derived state, so borrowed from
     /// the session beside `spin` rather than held in [`State`].
-    reads: &'a mut ReadCache,
-    /// The same for instruction fetches, and a second cache rather than the
-    /// first one shared. The cache is direct-mapped on the low bits of the
-    /// page number, and a Cortex-M's memory map puts code and data at
-    /// addresses that agree in exactly those bits — flash at `0x0800_0000`,
-    /// SRAM at `0x2000_0000` — so one cache would have every load evict the
-    /// page the next fetch needs.
+    reads: &'a mut DataReads,
+    /// The same for instruction fetches, and a cache of their own: a fetch
+    /// asks for `Perms::EXEC` where a load asks for `Perms::READ`, and a
+    /// slot answers for one permission at a time, so a function loading from
+    /// the literal pool beside its own code would otherwise refill the slot
+    /// twice an instruction.
     fetches: &'a mut ReadCache,
     /// The idle-loop tracker (`core::idle`), borrowed beside `spin` and for
     /// the same reason: derived, not architectural.
@@ -524,7 +567,7 @@ impl<'a> Exec<'a> {
         space: &'a AddressSpace,
         cfg: &'a Config,
         spin: &'a mut Watch,
-        reads: &'a mut ReadCache,
+        reads: &'a mut DataReads,
         fetches: &'a mut ReadCache,
         idle: &'a mut idle::Tracker<IdleSnap>,
         exc: &'a Exceptions,
@@ -765,7 +808,7 @@ impl<'a> Exec<'a> {
             self.idle.loaded(u64::from(addr), 4, self.space);
         }
         self.reads
-            .read(self.space, u64::from(addr), Width::U32, self.attrs)
+            .read(self.space, addr, Width::U32, self.attrs)
             .ok()
             .map(|v| self.to_cpu_order(addr, Width::U32, v as u32))
     }
@@ -1046,7 +1089,7 @@ impl<'a> Exec<'a> {
         self.publish_position();
         if addr.is_multiple_of(bytes) {
             let width = width_of(bytes);
-            return match self.reads.read(self.space, u64::from(addr), width, attrs) {
+            return match self.reads.read(self.space, addr, width, attrs) {
                 Ok(v) => Ok(self.to_cpu_order(addr, width, v as u32)),
                 Err(_) => Err(self.bus_fault(addr, Access::Read)),
             };
@@ -1056,7 +1099,7 @@ impl<'a> Exec<'a> {
         let mut value = 0u32;
         for k in 0..bytes {
             let at = addr.wrapping_add(k);
-            let byte = match self.reads.read(self.space, u64::from(at), Width::U8, attrs) {
+            let byte = match self.reads.read(self.space, at, Width::U8, attrs) {
                 Ok(v) => v as u32,
                 Err(_) => return Err(self.bus_fault(addr, Access::Read)),
             };
@@ -1192,10 +1235,7 @@ impl<'a> Exec<'a> {
     fn bit_band_word(&mut self, alias: u32, word: u32, privileged: bool) -> Ex<u32> {
         let attrs = self.attrs.with_privileged(privileged);
         self.publish_position();
-        match self
-            .reads
-            .read(self.space, u64::from(word), Width::U32, attrs)
-        {
+        match self.reads.read(self.space, word, Width::U32, attrs) {
             Ok(v) => Ok(self.to_cpu_order(word, Width::U32, v as u32)),
             Err(_) => Err(self.bus_fault(alias, Access::Read)),
         }
