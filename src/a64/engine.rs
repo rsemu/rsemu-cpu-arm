@@ -138,13 +138,34 @@
 //! guest this core exists to run. That is written down so the next person
 //! picks by measurement rather than by list order.
 //!
+//! **The first row of that list has since been picked.** `lift` now lifts an
+//! `MRS` of the ten registers that cannot change inside a run and can be
+//! read without a condition — `SP_EL0`, `DAIF`, `TCR_EL1`, `CTR_EL0` and
+//! `ID_AA64ISAR0_EL1` among them — as a read of a slot [`Host::new`] fills
+//! (`lift::publish_sysregs`) or as a constant, with the exception level and
+//! `PSTATE.SP` in the block key as the guard (`lift`'s "Reading a system
+//! register"). Over the first 200 ms of the same boot, with the same state
+//! hash at the end:
+//!
+//! | | `MRS` interpreted | `MRS` lifted |
+//! | --- | --- | --- |
+//! | guest instructions the interpreter took | 1 799 938 | **794 452** |
+//! | blocks executed | 14 267 494 | 13 702 340 |
+//! | calls of [`advance`] | 2 323 837 | 1 493 341 |
+//! | host instructions, whole run | 22 282 571 772 | **20 988 159 211** (−5.8%) |
+//!
+//! What the interpreter still takes there is `SYS` 204 552, the exclusives
+//! and the acquire/release accesses about 340 000, and the three ways of
+//! writing `DAIF` about 225 000 between them.
+//!
 //! # What is checked at a block boundary rather than at an instruction
 //!
 //! **Pending interrupts and the `WFI` stall**, and within a block nothing this
-//! core does can raise either: `MSR`, `MRS`, `ERET`, `WFI`, `SVC` and every
-//! system operation are outside the lifted subset and end the block, a
-//! **store** ends the block by construction, and a line asserted from outside
-//! changes between quanta, where both engines meet it at the same boundary.
+//! core does can raise either: `MSR`, `ERET`, `WFI`, `SVC` and every system
+//! operation are outside the lifted subset and end the block — the `MRS`s
+//! that are inside it read and change nothing — a **store** ends the block by
+//! construction, and a line asserted from outside changes between quanta,
+//! where both engines meet it at the same boundary.
 //!
 //! **The generic timer is not in that list, and used to be.** Its comparator
 //! is reached by ticks the block itself charges, so nothing outside the run
@@ -264,9 +285,9 @@ use crate::jit::{
 
 use super::exec::{Exec, State, Trap};
 use super::isa::Nzcv;
-use super::lift::{self, Origin, PC, SP, Shape, Smc, World};
+use super::lift::{self, Mode, Origin, PC, SP, Shape, Smc, World};
 use super::mmu::{Access, Tlb};
-use super::sysreg::{El, sctlr};
+use super::sysreg::sctlr;
 use super::{Config, Lines};
 
 /// How much of a block the frontend is allowed to swallow.
@@ -667,10 +688,10 @@ struct Admitted {
     /// translation is what names it. So there is a window between them, and a
     /// translation-table walk lives in it — see [`admit`]'s own docs.
     leave: bool,
-    /// The exception level and `SysRegs::translation_gen` the entry
-    /// translation was made under: with [`Admitted::page`], everything that
-    /// tags the fetch entry it hit or filled. What [`again`] compares.
-    el: El,
+    /// The `SysRegs::translation_gen` the entry translation was made under:
+    /// with [`Admitted::page`] and the exception level — which
+    /// [`World::mode`] carries — everything that tags the fetch entry it hit
+    /// or filled. What [`again`] compares.
     generation: u64,
 }
 
@@ -789,7 +810,8 @@ fn admit(cfg: &Config, subset: &mut Subset, exec: &mut Exec<'_>, pc: u64) -> Adm
     }
     let translating = exec.st.sys.mmu_enabled();
     let strict_align = exec.st.sys.sctlr & sctlr::A != 0;
-    let (el, generation) = (exec.st.sys.el, exec.st.sys.translation_gen);
+    let generation = exec.st.sys.translation_gen;
+    let mode = Mode::of(&exec.st.sys);
     let charged = exec.used;
     let phys = match exec.translate_fetch(pc) {
         Ok(phys) => phys,
@@ -801,6 +823,7 @@ fn admit(cfg: &Config, subset: &mut Subset, exec: &mut Exec<'_>, pc: u64) -> Adm
         features: cfg.features,
         origin: key_origin(translating, phys),
         strict_align,
+        mode,
     };
     let key = lift::key(&world, SHAPE, SMC);
 
@@ -817,7 +840,6 @@ fn admit(cfg: &Config, subset: &mut Subset, exec: &mut Exec<'_>, pc: u64) -> Adm
         page: pc & !PAGE_MASK,
         base: phys & !PAGE_MASK,
         leave,
-        el,
         generation,
     })
 }
@@ -851,16 +873,20 @@ enum Again {
 /// * **The page, and the PC's low two bits.** `pc & !0xffc == at.page` is
 ///   both at once. A different page is a different translation; a misaligned
 ///   PC is a trap `Exec::translate_fetch` raises before it translates.
-/// * **The exception level and the translation generation.** With the page
-///   they are the whole tag of the fetch entry `at`'s translation hit or
-///   filled — `mmu::Tlb::lookup` compares the page, the level, the generation
-///   and the ASID, and the ASID is a field of `TTBR0_EL1`/`TTBR1_EL1` selected
-///   by `TCR_EL1`, a write to any of which moves the generation. The same
-///   counter covers `SCTLR_EL1`, so `World::strict_align` and whether the
-///   MMU is on at all are unchanged too. Nothing a block does moves either —
-///   every `MSR`, `ERET`, `SVC` and `TLBI` is outside the lifted subset — so
-///   on today's frontend both compares always pass; they are here so that the
-///   shortcut's correctness does not rest on that list staying as it is.
+/// * **The mode and the translation generation.** [`World::mode`] is the
+///   exception level and `PSTATE.SP`. With the page, the level and the
+///   generation are the whole tag of the fetch entry `at`'s translation hit
+///   or filled — `mmu::Tlb::lookup` compares the page, the level, the
+///   generation and the ASID, and the ASID is a field of
+///   `TTBR0_EL1`/`TTBR1_EL1` selected by `TCR_EL1`, a write to any of which
+///   moves the generation. The same counter covers `SCTLR_EL1`, so
+///   `World::strict_align` and whether the MMU is on at all are unchanged
+///   too. `PSTATE.SP` tags no translation, but it is in the block key: it
+///   decides what a lifted `MRS SP_EL0` reads. Nothing a block does moves
+///   any of them — every `MSR`, `ERET`, `SVC` and `TLBI` is outside the
+///   lifted subset — so on today's frontend these compares always pass; they
+///   are here so that the shortcut's correctness does not rest on that list
+///   staying as it is.
 /// * **A pending interrupt and a stalled `WFI`**, asked exactly as [`admit`]
 ///   asks them and before anything else it would do.
 /// * **The subset table**, under the key `at` carries, because the PC is new
@@ -892,7 +918,7 @@ enum Again {
 #[inline]
 fn again(at: &Admitted, subset: &Subset, exec: &Exec<'_>, pc: u64) -> Again {
     if pc & !(PAGE_MASK & !3) != at.page
-        || exec.st.sys.el != at.el
+        || Mode::of(&exec.st.sys) != at.world.mode
         || exec.st.sys.translation_gen != at.generation
     {
         return Again::Ask;
@@ -1515,6 +1541,12 @@ impl<'a, 'e> Host<'a, 'e> {
         slots[lift::C.0 as usize] = u64::from(flags.c());
         slots[lift::V.0 as usize] = u64::from(flags.v());
         slots[PC.0 as usize] = pc;
+        // The registers a lifted `MRS` reads. Filled here and never read
+        // back: nothing in the lifted subset writes one, so they are as
+        // constant over a run as the run's own exception level, and every
+        // instruction that does write one is interpreted between two runs —
+        // which is two calls of this function.
+        lift::publish_sysregs(&exec.st.sys, &mut slots);
         Host {
             timer_edge: exec.timer_edge(),
             topology: exec.topology(),
@@ -1812,6 +1844,7 @@ mod tests {
     use super::*;
     use crate::core::space::{MonitorSlot, Perms, RamStore, Region};
     use crate::cpu::arm::a64::mmu::desc;
+    use crate::cpu::arm::a64::sysreg::El;
     use crate::cpu::arm::a64::{Cpu, Engine};
 
     /// How much RAM a test core gets, at address zero.
@@ -3117,6 +3150,134 @@ mod tests {
         );
     }
 
+    /// A loop that **writes** two system registers and then reads them back,
+    /// with two more reads beside them.
+    ///
+    /// The writes are `MSR`s, which the interpreter takes; the reads are
+    /// lifted. So every pass crosses from an interpreted instruction that
+    /// changed a register into a block that reads it out of a slot, and the
+    /// value changes every pass — which is what a host that filled those
+    /// slots once per core, rather than once per run, would get wrong.
+    const SYSTEM_READS: [u32; 10] = [
+        0xd280_0025, // movz x5, #1
+        0x9100_04a5, // add  x5, x5, #1      ; the loop starts here
+        0xd518_d085, // msr  tpidr_el1, x5   ; interpreted
+        0xd518_4105, // msr  sp_el0, x5      ; interpreted
+        0xd538_d086, // mrs  x6, tpidr_el1
+        0xd538_4107, // mrs  x7, sp_el0
+        0xd53b_4228, // mrs  x8, daif
+        0xd538_4249, // mrs  x9, currentel
+        0x8b07_00ca, // add  x10, x6, x7
+        0x17ff_fff8, // b    .-32
+    ];
+
+    #[test]
+    fn a_lifted_system_read_sees_what_an_interpreted_write_just_left() {
+        // Over every small budget, so a quantum ends on each instruction of
+        // the loop in turn — between the two writes, between a write and its
+        // read, and in the middle of the reads.
+        for budget in 1..=24 {
+            agree(&SYSTEM_READS, budget, 40);
+        }
+        let (interp, jit) = agree(&SYSTEM_READS, 4096, 6);
+        assert_ne!(interp.x(6), 0, "the loop ran");
+        assert_eq!(interp.x(6), interp.x(5), "TPIDR_EL1 read back");
+        assert_eq!(interp.x(7), interp.x(5), "SP_EL0 read back");
+        assert_eq!(interp.x(9), 4, "CurrentEL at EL1");
+        assert_eq!(interp.x(8), interp.sysregs().daif, "DAIF");
+        // The mechanism, apart from the agreement: only the two writes of
+        // each pass are interpreted, so six of its eight instructions retire
+        // inside a block. Before `MRS` was lifted all eight were the
+        // interpreter's but the two adds and the branch.
+        let stats = jit.jit_stats().expect("a jit core");
+        assert!(
+            stats.retired > 2 * stats.interpreted,
+            "the system reads are still interpreted: {stats:?}"
+        );
+    }
+
+    /// One page of code that is reached at **both** exception levels.
+    ///
+    /// `MRS CurrentEL` is a constant in a block lifted at EL1 and an
+    /// `UNDEFINED` exception at EL0, so this is the smallest program whose
+    /// two meanings a block cache keyed without the level would confuse.
+    /// The handler at the lower-level synchronous vector counts in `x2`.
+    fn both_levels() -> Vec<u32> {
+        let mut program = vec![
+            0xd538_4240, // mrs  x0, currentel
+            0x9100_0421, // add  x1, x1, #1
+            0x17ff_fffe, // b    .-8
+        ];
+        // "Lower exception level, AArch64, synchronous" is the vector table's
+        // ninth slot: `VBAR_EL1 + 0x400`.
+        program.resize(((VBAR + 0x400) / 4) as usize, 0);
+        program.extend([
+            0x9100_0442, // add  x2, x2, #1
+            0x1400_0000, // b    .
+        ]);
+        program
+    }
+
+    #[test]
+    fn a_block_lifted_at_one_exception_level_is_not_run_at_the_other() {
+        for engine in [Engine::Jit, Engine::JitHost] {
+            let program = both_levels();
+            let interp = core(Engine::Interp, &program);
+            let jit = core(engine, &program);
+            let step = |what: &str| {
+                for n in 0..4 {
+                    assert_eq!(
+                        (
+                            interp.run_budget(200),
+                            interp.pc(),
+                            interp.cycles(),
+                            interp.cycle_debt()
+                        ),
+                        (
+                            jit.run_budget(200),
+                            jit.pc(),
+                            jit.cycles(),
+                            jit.cycle_debt()
+                        ),
+                        "{what}, quantum {n} under {engine:?}"
+                    );
+                }
+                for n in 0..3 {
+                    assert_eq!(interp.x(n), jit.x(n), "{what}: x{n} under {engine:?}");
+                }
+                assert_eq!(
+                    (interp.sysregs().el, interp.sysregs().esr_el1),
+                    (jit.sysregs().el, jit.sysregs().esr_el1),
+                    "{what}: the level and the syndrome under {engine:?}"
+                );
+            };
+            // At EL1 the loop is a block, and the read is the constant 4.
+            step("at EL1");
+            assert_eq!(jit.x(0), 4);
+            assert!(jit.x(1) > 16, "the loop ran as blocks");
+            assert_eq!(jit.x(2), 0, "nothing trapped");
+            // Drop both cores to EL0 at the loop's first instruction, with
+            // the block cache as warm as the loop left it.
+            for cpu in [&interp, &jit] {
+                let mut sys = cpu.sysregs();
+                sys.el = El::El0;
+                sys.vbar_el1 = VBAR;
+                cpu.set_sysregs(sys);
+                cpu.set_pc(0);
+            }
+            let before = jit.x(1);
+            step("at EL0");
+            assert_eq!(
+                jit.x(1),
+                before,
+                "the loop ran on at EL0 under {engine:?}: a block lifted at \
+                 EL1 was found by a lookup at EL0"
+            );
+            assert!(jit.x(2) > 0, "the read was not UNDEFINED at EL0");
+            assert_eq!(jit.sysregs().el, El::El1, "the exception was taken");
+        }
+    }
+
     /// Everything [`again`] is tested against: a paged core's state, standing
     /// in a run whose first block [`admit`] has just admitted at `0x8`.
     ///
@@ -3134,6 +3295,11 @@ mod tests {
         /// raised any earlier would have prevented.
         lines: Arc<Lines>,
         subset: Subset,
+        /// The block key the run's first block was admitted under, and the
+        /// one [`admit`] answered the boundary with where it answered
+        /// [`Admit::Ready`] — for the condition that changes nothing *but*
+        /// the key.
+        keys: Option<(u64, Option<u64>)>,
     }
 
     impl Boundary {
@@ -3152,6 +3318,7 @@ mod tests {
                 tlb: Tlb::new(),
                 lines: Arc::new(Lines::default()),
                 subset: Subset::new(),
+                keys: None,
             }
         }
 
@@ -3186,21 +3353,21 @@ mod tests {
             let before = exec.used;
             let full = admit(&cfg, &mut self.subset, &mut exec, pc);
             let charged = exec.used - before;
+            self.keys = Some((
+                at.key,
+                match &full {
+                    Admit::Ready(now) => Some(now.key),
+                    _ => None,
+                },
+            ));
             match said {
                 Again::Same => {
                     let Admit::Ready(now) = full else {
                         panic!("the shortcut admitted a boundary `admit` answers {full:?} for");
                     };
                     assert_eq!(
-                        (
-                            now.world,
-                            now.key,
-                            now.page,
-                            now.base,
-                            now.el,
-                            now.generation
-                        ),
-                        (at.world, at.key, at.page, at.base, at.el, at.generation),
+                        (now.world, now.key, now.page, now.base, now.generation),
+                        (at.world, at.key, at.page, at.base, at.generation),
                         "the shortcut kept an `Admitted` that `admit` would have replaced"
                     );
                     assert!(!now.leave, "and `admit` would have handed the run back");
@@ -3272,6 +3439,26 @@ mod tests {
         });
         assert_eq!(said, Again::Ask);
         assert_ne!(charged, 0, "EL0's translation of the same page is a walk");
+    }
+
+    #[test]
+    fn a_change_of_stack_pointer_selection_defeats_the_shortcut() {
+        // `PSTATE.SP` tags no translation, so `admit` finds the same entry
+        // and charges nothing — and still answers with a **different block**:
+        // an `MRS SP_EL0` lifted at EL1h reads a slot, and at EL1t it reads
+        // the selected stack pointer, so the two are keyed apart. A shortcut
+        // that kept the old key would run the wrong one.
+        let mut b = Boundary::new();
+        let (said, charged) = b.check(Boundary::ENTRY, |exec, _, _| {
+            exec.st.sys.spsel = !exec.st.sys.spsel;
+        });
+        assert_eq!(said, Again::Ask);
+        assert_eq!(charged, 0, "the translation is the same one");
+        let (was, now) = b.keys.expect("`check` records them");
+        assert!(
+            now.is_some_and(|now| now != was),
+            "the block key did not move with `PSTATE.SP`: {was:#x} then {now:#x?}"
+        );
     }
 
     #[test]

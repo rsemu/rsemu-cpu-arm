@@ -69,9 +69,9 @@ use crate::core::value::Width;
 use crate::ir::{Align, InsnStart, Interp, IrHost, MemOp, Outcome, RegSlot, verify};
 
 use super::isa::{self, Nzcv};
-use super::lift::{self, Origin, PC, SP, Shape, Smc, World, x_slot};
+use super::lift::{self, Mode, Origin, PC, SP, Shape, Smc, World, x_slot};
 use super::mmu::PAGE_MASK as MMU_PAGE_MASK;
-use super::sysreg::sctlr;
+use super::sysreg::{SysRegs, sctlr};
 use super::{Config, Cpu};
 
 #[cfg(feature = "jit")]
@@ -140,6 +140,19 @@ pub struct Case {
     pub shape: Shape,
     /// What a store does to the block it is in.
     pub smc: Smc,
+    /// `PSTATE` and the system registers the case starts from, where it
+    /// states them.
+    ///
+    /// `None` is the reset state, lifted under [`Mode::Unstated`] — so no
+    /// `MRS` is lifted and a case that does not care about the register file
+    /// is the case it always was. `Some` is what makes an `MRS` comparable:
+    /// the oracle starts from exactly this file, the block's host publishes
+    /// it into the read-only slots, and the world names its mode.
+    ///
+    /// [`Case::sp`], [`Case::nzcv`] and [`Case::strict_align`] are applied on
+    /// top of it, so the stack pointer the *mode* selects is always
+    /// [`Case::sp`]. `SCTLR_EL1.M` must be clear: this harness is bare-mode.
+    pub sys: Option<SysRegs>,
 }
 
 impl Case {
@@ -155,7 +168,16 @@ impl Case {
             strict_align: false,
             shape: Shape::default(),
             smc: Smc::default(),
+            sys: None,
         }
+    }
+
+    /// The same case starting from a stated register file — see
+    /// [`Case::sys`].
+    #[must_use]
+    pub fn with_sys(mut self, sys: SysRegs) -> Case {
+        self.sys = Some(sys);
+        self
     }
 
     /// The same, with `X1`–`X4` pointing into the data window.
@@ -231,6 +253,7 @@ impl Case {
             features: self.cfg.features,
             origin: Origin::Bare,
             strict_align: self.strict_align,
+            mode: self.sys.as_ref().map_or(Mode::Unstated, Mode::of),
         }
     }
 }
@@ -345,13 +368,15 @@ fn oracle(case: &Case, space: Arc<AddressSpace>) -> Cpu {
     for (n, value) in case.regs.iter().enumerate() {
         cpu.set_x(n as u32, *value);
     }
-    cpu.set_sp(case.sp);
-    let mut sys = cpu.sysregs();
+    let mut sys = case.sys.clone().unwrap_or_else(|| cpu.sysregs());
     sys.nzcv = Nzcv(case.nzcv);
     if case.strict_align {
         sys.sctlr |= sctlr::A;
     }
     cpu.set_sysregs(sys);
+    // After the register file, which carries both banked stack pointers:
+    // this sets whichever one the file's own mode selects.
+    cpu.set_sp(case.sp);
     cpu
 }
 
@@ -650,6 +675,11 @@ impl Host {
         slots[lift::C.0 as usize] = u64::from(flags.c());
         slots[lift::V.0 as usize] = u64::from(flags.v());
         slots[PC.0 as usize] = BASE;
+        // The read-only system-register slots, from the same file the oracle
+        // starts from. Unstated, nothing reads them.
+        if let Some(sys) = &case.sys {
+            lift::publish_sysregs(sys, &mut slots);
+        }
         Host {
             slots,
             space,

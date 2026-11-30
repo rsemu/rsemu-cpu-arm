@@ -28,6 +28,8 @@
 //! * `B`, `BL`, `B.cond`, `CBZ`/`CBNZ`, `TBZ`/`TBNZ`, `BR`, `BLR`, `RET`, the
 //!   hints the interpreter retires as no-ops, and the data barriers `DSB` and
 //!   `DMB`, which lift to one [`Opcode::FENCE`] each — `ISB` stays a hint.
+//! * **`MRS` of ten system registers**, where the [`World`] states the
+//!   exception level — see "Reading a system register" below.
 //!
 //! Deliberately **not** lifted, each ending the block with a terminator that
 //! hands the PC back to the interpreter:
@@ -53,9 +55,9 @@
 //!   per instruction and [`MemOp`] has nowhere to carry it. A kernel's
 //!   `copy_to_user` is built out of these, so this is a real gap and it is
 //!   named rather than approximated.
-//! * `SVC`, `BRK`, `HVC`, `SMC`, `HLT`, `ERET`, `WFI`, `CLREX`, `MRS`, `MSR`,
-//!   `SYS`/`SYSL`, the `CRC32` family, and every encoding the configured
-//!   part's [`Features`] do not allow.
+//! * `SVC`, `BRK`, `HVC`, `SMC`, `HLT`, `ERET`, `WFI`, `CLREX`, `MSR`,
+//!   `SYS`/`SYSL`, the `CRC32` family, every `MRS` not named below, and every
+//!   encoding the configured part's [`Features`] do not allow.
 //!
 //! # Ticks, and where the block has to end
 //!
@@ -271,6 +273,75 @@
 //! [`PC`] is bound only at a block's **exit** boundary; at every other
 //! boundary it is [`InsnStart::pc`], a constant.
 //!
+//! | Slot | State |
+//! | --- | --- |
+//! | `38` | `SP_EL0`, while it is **not** the selected stack pointer ([`SP_EL0`]) |
+//! | `39` | `PSTATE.DAIF`, as `MRS DAIF` reads it ([`DAIF`]) |
+//! | `40` | `TCR_EL1` ([`TCR_EL1`]) |
+//! | `41` | `TPIDR_EL1` ([`TPIDR_EL1`]) |
+//! | `42` | `TPIDR_EL0` ([`TPIDR_EL0`]) |
+//! | `43` | `TPIDRRO_EL0` ([`TPIDRRO_EL0`]) |
+//!
+//! Slots 38 and up are **read-only**: a block reads them and never binds
+//! one, so they appear in no boundary's live mapping and a host fills them
+//! when a run starts and never reads them back ([`publish_sysregs`]).
+//!
+//! # Reading a system register
+//!
+//! `MRS` was outside the subset, and on the guest this core exists for that
+//! was most of what the interpreter still ran: of 1 799 938 interpreted
+//! instructions in the first 200 ms of an arm64 Linux boot, **1 024 761 were
+//! `MRS`** — `SP_EL0` 645 329 (the kernel's `current`), `DAIF` 112 435,
+//! `TCR_EL1` 102 593, `CTR_EL0` 101 871, `ID_AA64ISAR0_EL1` 38 346,
+//! `CNTVCT_EL0` 19 188, `TPIDR_EL1` 3 355, `DCZID_EL0` 1 554 and 90 of
+//! everything else. Each one ended a block and cost a trip through the run
+//! loop to copy one doubleword.
+//!
+//! Two things make a register liftable, and the list is exactly the registers
+//! that have both:
+//!
+//! * **Its value cannot change inside a run of blocks.** Every `MSR`, every
+//!   exception entry and every `ERET` is outside the subset, so a register
+//!   only those write is constant from one interpreted instruction to the
+//!   next — which is what lets it be a slot the host fills once. That
+//!   excludes the counters (`CNTVCT_EL0` is a function of the ticks the
+//!   block itself charges) and `NZCV`, which this frontend keeps as four
+//!   temporaries rather than as a word.
+//! * **Reading it has no effect and no condition but the exception level.**
+//!   That excludes `FPCR`/`FPSR`, which `CPACR_EL1` can trap.
+//!
+//! What is left is [`SP_EL0`], [`DAIF`], [`TCR_EL1`], [`TPIDR_EL1`],
+//! [`TPIDR_EL0`], [`TPIDRRO_EL0`] as slots, and `CTR_EL0`, `DCZID_EL0`,
+//! `ID_AA64ISAR0_EL1` and `CurrentEL` as **constants** — the first two are
+//! fixed by this core, the third is a function of the part's [`Features`],
+//! which are already in the key, and the last is the level itself.
+//!
+//! ## The guard: the exception level is in the block key
+//!
+//! Whether an `MRS` is a read or an `UNDEFINED` exception depends on the
+//! exception level (`TPIDR_EL1` at EL0), and what `SP_EL0` *is* depends on
+//! `PSTATE.SP` — with `SPSel` clear at EL1 it is the selected stack pointer,
+//! which lives in [`SP`] and moves inside a block. Neither was part of a
+//! block's identity: the same bytes lifted the same way at either level.
+//!
+//! So [`World::mode`] carries the pair, and [`key`] folds it into
+//! [`Block::key`] — a block lifted at EL1h is not found by a lookup at EL0,
+//! and the other way round. A run-time check inside the block would have
+//! been the alternative; it would cost an instruction per `MRS` to re-decide
+//! something that cannot change while a block runs, and it would need a side
+//! exit that re-enters the interpreter mid-block. The key costs nothing at
+//! run time, and nothing in cache occupancy either, because the physical
+//! page is already in the key and no operating system executes one physical
+//! page at two exception levels as a matter of course.
+//!
+//! [`Mode::Unstated`] is the answer for a caller that has no register file to
+//! describe: no `MRS` is lifted and blocks key as they did.
+//!
+//! At **EL0** only `TPIDR_EL0` and `TPIDRRO_EL0` are lifted. `DAIF` and
+//! `CTR_EL0` are readable there only when `SCTLR_EL1.UMA`/`.UCT` say so, and
+//! `SCTLR_EL1` is not in the key; the rest are `UNDEFINED` at EL0 and are the
+//! interpreter's to raise.
+//!
 //! # How this is known to be right
 //!
 //! It is not, on its own: CLAUDE.md's "CPU cores" rule makes the interpreter
@@ -299,6 +370,7 @@ use crate::ir::{
 
 use super::isa::{self, Cond, Features, Fmt, LsAccess, Op, ShiftKind};
 use super::mmu::PAGE_MASK;
+use super::sysreg::{self, El, SysReg, SysRegs};
 
 // ---------------------------------------------------------------------------
 // The slot numbering
@@ -343,8 +415,46 @@ pub const EXCLUSIVE: RegSlot = RegSlot(36);
 /// [`InsnStart::pc`] and a temporary for it would be a second source of truth.
 pub const PC: RegSlot = RegSlot(37);
 
+/// The slot holding `SP_EL0` **while `PSTATE.SP` selects `SP_EL1`**.
+///
+/// Read-only, like every slot from here up: a block reads it and never binds
+/// it. Under any other [`Mode`] the EL0 stack pointer is the *selected* one,
+/// which is [`SP`] and moves inside a block — so this slot is stale there and
+/// nothing reads it: an `MRS SP_EL0` at EL1t lifts to a read of [`SP`].
+pub const SP_EL0: RegSlot = RegSlot(38);
+/// The slot holding `PSTATE.DAIF`, as `MRS DAIF` reads it: bits 9:6.
+pub const DAIF: RegSlot = RegSlot(39);
+/// The slot holding `TCR_EL1`.
+pub const TCR_EL1: RegSlot = RegSlot(40);
+/// The slot holding `TPIDR_EL1`.
+pub const TPIDR_EL1: RegSlot = RegSlot(41);
+/// The slot holding `TPIDR_EL0`.
+pub const TPIDR_EL0: RegSlot = RegSlot(42);
+/// The slot holding `TPIDRRO_EL0`.
+pub const TPIDRRO_EL0: RegSlot = RegSlot(43);
+
+/// The first of the read-only system-register slots.
+const SYS_BASE: u16 = SP_EL0.0;
+
 /// One past the highest slot this frontend numbers.
-pub const SLOT_COUNT: u16 = 38;
+pub const SLOT_COUNT: u16 = 44;
+
+/// Fill the read-only system-register slots from a register file.
+///
+/// What a host owes this frontend before it runs a block lifted under a
+/// stated [`Mode`], and owes again whenever anything outside a block may
+/// have written one of them — in practice, at the start of every run. One
+/// function for every host so that which field feeds which slot is written
+/// once; the differential harness then holds that mapping against the
+/// interpreter's own `MRS`.
+pub fn publish_sysregs(sys: &SysRegs, slots: &mut [u64; SLOT_COUNT as usize]) {
+    slots[SP_EL0.0 as usize] = sys.sp_el0;
+    slots[DAIF.0 as usize] = sys.daif;
+    slots[TCR_EL1.0 as usize] = sys.tcr;
+    slots[TPIDR_EL1.0 as usize] = sys.tpidr_el1;
+    slots[TPIDR_EL0.0 as usize] = sys.tpidr_el0;
+    slots[TPIDRRO_EL0.0 as usize] = sys.tpidrro_el0;
+}
 
 /// The four flag slots, in `NZCV` order, so a host can loop over them.
 pub const FLAG_SLOTS: [RegSlot; 4] = [N, Z, C, V];
@@ -499,16 +609,69 @@ pub enum Origin {
 impl Origin {
     /// This origin's contribution to [`Block::key`].
     ///
-    /// Bit 8 separates the two worlds, so a physical lift and a virtual lift
+    /// Bit 10 separates the two worlds, so a physical lift and a virtual lift
     /// of the same number never collide; above it sits the generation, exact
-    /// until it passes 2^55. It was bit 7 until [`Smc`] needed one below it,
-    /// and moving the whole field up is what keeps the key a partition rather
-    /// than a set of overlapping claims on the same bits.
+    /// until it passes 2^53. It was bit 7 until [`Smc`] needed one below it
+    /// and bit 8 until [`Mode`] needed two, and moving the whole field up
+    /// each time is what keeps the key a partition rather than a set of
+    /// overlapping claims on the same bits.
     const fn key_bits(self) -> u64 {
         match self {
             Origin::Bare => 0,
-            Origin::Paged { generation } => (1 << 8) | generation.wrapping_shl(9),
+            Origin::Paged { generation } => (1 << 10) | generation.wrapping_shl(11),
         }
+    }
+}
+
+/// The exception level and stack-pointer selection a block was lifted under.
+///
+/// The names are the architecture's own for `PSTATE.M[3:0]` (DDI 0487
+/// C5.2.18): the digit is the level and the letter is whether `SP` is
+/// `SP_EL0` (`t`) or the level's own (`h`). In the [`World`], and so in
+/// [`Block::key`], because an `MRS` means different things under each — the
+/// module docs' "Reading a system register" has the argument.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Mode {
+    /// The caller has not said. No `MRS` is lifted, which is always correct.
+    #[default]
+    Unstated,
+    /// EL0. `SP` is `SP_EL0`.
+    El0t,
+    /// EL1 with `PSTATE.SP` clear: `SP` is `SP_EL0`.
+    El1t,
+    /// EL1 with `PSTATE.SP` set: `SP` is `SP_EL1`, and `SP_EL0` is a register
+    /// only `MSR` writes.
+    El1h,
+}
+
+impl Mode {
+    /// The mode a register file is in.
+    #[must_use]
+    pub const fn of(sys: &SysRegs) -> Mode {
+        match (sys.el, sys.spsel) {
+            (El::El0, _) => Mode::El0t,
+            (El::El1, false) => Mode::El1t,
+            (El::El1, true) => Mode::El1h,
+        }
+    }
+
+    /// The exception level, where one was stated.
+    const fn el(self) -> Option<El> {
+        match self {
+            Mode::Unstated => None,
+            Mode::El0t => Some(El::El0),
+            Mode::El1t | Mode::El1h => Some(El::El1),
+        }
+    }
+
+    /// This mode's contribution to [`Block::key`]: bits 9:8.
+    const fn key_bits(self) -> u64 {
+        (match self {
+            Mode::Unstated => 0,
+            Mode::El0t => 1,
+            Mode::El1t => 2,
+            Mode::El1h => 3,
+        }) << 8
     }
 }
 
@@ -586,6 +749,9 @@ pub struct World {
     /// reads `SCTLR_EL1` live on every access — so this field decides what a
     /// **backend** may assume, never what the guest observes.
     pub strict_align: bool,
+    /// The exception level and stack-pointer selection, which decide what an
+    /// `MRS` means. [`Mode::Unstated`] lifts none.
+    pub mode: Mode,
 }
 
 /// A lifted block, and what is true about it.
@@ -773,7 +939,7 @@ pub fn key(world: &World, shape: Shape, smc: Smc) -> u64 {
     if world.strict_align {
         key |= 16;
     }
-    key | shape.key_bits() | smc.key_bits() | world.origin.key_bits()
+    key | shape.key_bits() | smc.key_bits() | world.mode.key_bits() | world.origin.key_bits()
 }
 
 // ---------------------------------------------------------------------------
@@ -837,8 +1003,13 @@ enum Plan {
     Nop,
     /// A data barrier — `DSB`, `DMB` — as one [`Opcode::FENCE`].
     Fence,
-    /// `Rd = <constant>` at 64 bits — `ADR` and `ADRP`.
+    /// `Rd = <constant>` at 64 bits — `ADR` and `ADRP`, and an `MRS` of a
+    /// register whose value the [`World`] fixes.
     Konst(u64),
+    /// `Xt = <a read-only slot>` — an `MRS` of a register only `MSR` writes.
+    SysSlot(RegSlot),
+    /// `Xt = SP` — `MRS SP_EL0` while `SP_EL0` is the selected stack pointer.
+    SysSp,
     /// `Rd|SP = Rn|SP +/- <immediate>`.
     AddSubImm {
         /// The already-shifted immediate.
@@ -1262,6 +1433,9 @@ fn classify(world: &World, op: Op, fmt: Fmt, word: u32, pc: u64) -> Option<Plan>
         // guest asked for.
         Op::Dsb | Op::Dmb => Plan::Fence,
 
+        // -- system register reads -------------------------------------
+        Op::Mrs => classify_mrs(world, word)?,
+
         // -- literal loads ---------------------------------------------
         Op::LdrLitW | Op::LdrLitX | Op::LdrswLit => {
             let (bytes, signed) = match op {
@@ -1398,8 +1572,71 @@ fn classify(world: &World, op: Op, fmt: Fmt, word: u32, pc: u64) -> Option<Plan>
 
         _ => return None,
     };
-    let _ = world;
     Some(plan)
+}
+
+/// Decide what an `MRS` means under `world`, or that it is the interpreter's.
+///
+/// `Exec::read_sysreg` is the oracle and this is the part of it that can be
+/// decided at lift time. In its order: the encoding has to name a register
+/// (`sysreg::lookup`), the register has to be readable at this exception
+/// level, and none of its three run-time gates may apply — `CPACR_EL1` for
+/// the floating-point pair, `CNTKCTL_EL1` for the counters, `SCTLR_EL1` for
+/// `DAIF` and `CTR_EL0` at EL0. Anything that fails one of those is not
+/// lifted, so the trap is raised by the code that knows its syndrome.
+///
+/// What is left is listed by name rather than by exclusion: a register this
+/// does not name is the interpreter's, including every one added after this
+/// was written. That is also why `Access::readable_at` is not asked here —
+/// each register below is named *with* the level it is lifted at, and
+/// `the_mrs_encodings_this_file_spells_are_the_tables` holds every such pair
+/// against the table's own access column.
+fn classify_mrs(world: &World, word: u32) -> Option<Plan> {
+    let el = world.mode.el()?;
+    let spec = sysreg::lookup(isa::field(word, 20, 5) as u16)?;
+    let el1 = matches!(el, El::El1);
+    Some(match spec.reg {
+        // Readable at every level, with no gate.
+        SysReg::TpidrEl0 => Plan::SysSlot(TPIDR_EL0),
+        SysReg::TpidrroEl0 => Plan::SysSlot(TPIDRRO_EL0),
+        // The rest are lifted at EL1 only. Most are `UNDEFINED` at EL0;
+        // `DAIF`, `CTR_EL0` and `DCZID_EL0` are readable there, the first two
+        // behind an `SCTLR_EL1` bit that is not in the key.
+        _ if !el1 => return None,
+        // `SP_EL0` is a register of its own only while `SP` is not it.
+        SysReg::SpEl0 if matches!(world.mode, Mode::El1h) => Plan::SysSlot(SP_EL0),
+        SysReg::SpEl0 => Plan::SysSp,
+        SysReg::DaifReg => Plan::SysSlot(DAIF),
+        SysReg::Tcr => Plan::SysSlot(TCR_EL1),
+        SysReg::TpidrEl1 => Plan::SysSlot(TPIDR_EL1),
+        SysReg::Ctr => Plan::Konst(super::Config::CTR),
+        SysReg::Dczid => Plan::Konst(DCZID),
+        SysReg::IdAa64Isar0 => Plan::Konst(id_aa64isar0(world.features)),
+        SysReg::CurrentEl => Plan::Konst(el.bits() << 2),
+        _ => return None,
+    })
+}
+
+/// `DCZID_EL0` as this core reports it: `DZP` set, because `DC ZVA` is not
+/// implemented. `Exec::read_sysreg` has the same literal, and the
+/// differential harness is what holds the two together.
+const DCZID: u64 = 0x10;
+
+/// `ID_AA64ISAR0_EL1` for a feature set: `Config::id_aa64isar0`, which takes
+/// a whole `Config` this frontend is never given.
+///
+/// A second copy of two fields, and `the_lifted_isar0_is_the_configs` is
+/// what stops it being a second opinion: it holds this against that method
+/// for every combination of features.
+const fn id_aa64isar0(features: Features) -> u64 {
+    let mut value = 0u64;
+    if features.crc32 {
+        value |= 1 << 16;
+    }
+    if features.lse {
+        value |= 2 << 20;
+    }
+    value
 }
 
 /// Decide what a load or store encoding means, from its format.
@@ -1523,6 +1760,12 @@ struct Lifter<'a> {
     flags: [Option<Temp>; 4],
     /// The block's shared zeroes: `[i32, i64]`.
     zero: [Option<Temp>; 2],
+    /// Which temporary holds each read-only system-register slot, from
+    /// [`SP_EL0`] up, where one has been read.
+    ///
+    /// Never in a live mapping: nothing binds these slots, so a temporary
+    /// here is a cached read rather than a pending write.
+    sys: [Option<Temp>; (SLOT_COUNT - SYS_BASE) as usize],
     /// Ticks charged so far, counted from block entry.
     ticks: u64,
     /// The temporary holding the exit PC, once a transfer has set one.
@@ -1548,6 +1791,7 @@ impl<'a> Lifter<'a> {
             sp: None,
             flags: [None; 4],
             zero: [None; 2],
+            sys: [None; (SLOT_COUNT - SYS_BASE) as usize],
             ticks: 0,
             pc_out: None,
             static_exit: None,
@@ -1610,6 +1854,22 @@ impl<'a> Lifter<'a> {
             None => {
                 let t = self.b.get_slot(Type::I64, x_slot(n));
                 self.x[n as usize] = Some(t);
+                t
+            }
+        }
+    }
+
+    /// Read one of the read-only system-register slots, once per block.
+    ///
+    /// Once is enough for the reason these registers are liftable at all:
+    /// nothing inside a run of blocks can write one.
+    fn read_sys(&mut self, slot: RegSlot) -> Temp {
+        let i = usize::from(slot.0 - SYS_BASE);
+        match self.sys[i] {
+            Some(t) => t,
+            None => {
+                let t = self.b.get_slot(Type::I64, slot);
+                self.sys[i] = Some(t);
                 t
             }
         }
@@ -2049,6 +2309,18 @@ impl<'a> Lifter<'a> {
 
             Plan::Konst(value) => {
                 let t = self.konst(64, value);
+                self.write_x(d, false, t);
+            }
+
+            // `Rt` of an `MRS` is never the stack pointer: register 31 is
+            // `XZR`, and the read is discarded.
+            Plan::SysSlot(slot) => {
+                let t = self.read_sys(slot);
+                self.write_x(d, false, t);
+            }
+
+            Plan::SysSp => {
+                let t = self.read_x(31, true);
                 self.write_x(d, false, t);
             }
 
@@ -2682,6 +2954,7 @@ impl<'a> Lifter<'a> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::differential;
     use super::*;
     use crate::ir::verify;
     use alloc::vec;
@@ -2694,6 +2967,7 @@ mod tests {
             features: Features::ALL,
             origin: Origin::Bare,
             strict_align: false,
+            mode: Mode::Unstated,
         }
     }
 
@@ -3164,5 +3438,455 @@ mod tests {
         let out = lifted(&[0x9400_0002, 0xd503_201f, 0xd503_201f]);
         let exit = out.block.marks().last().expect("an exit");
         assert!(exit.live.iter().any(|&(s, _)| s == x_slot(30)));
+    }
+
+    // -- MRS ------------------------------------------------------------
+
+    /// `mrs x<rt>, <register>`, from the register's five encoding fields.
+    ///
+    /// DDI 0487 C5.1.3: `1101 0101 0011` then `o0`, `op1`, `CRn`, `CRm`,
+    /// `op2` and `Rt`, with `op0 = 2 + o0` — so the two bits at 20:19 are
+    /// `op0` whole.
+    const fn mrs(op0: u32, op1: u32, crn: u32, crm: u32, op2: u32, rt: u32) -> u32 {
+        0xd520_0000 | (op0 << 19) | (op1 << 16) | (crn << 12) | (crm << 8) | (op2 << 5) | rt
+    }
+
+    const fn mrs_sp_el0(rt: u32) -> u32 {
+        mrs(3, 0, 4, 1, 0, rt)
+    }
+
+    /// Every register this frontend lifts an `MRS` of, by encoding, with the
+    /// modes it is lifted under: `[El0t, El1t, El1h]`.
+    const LIFTED: [(&str, u32, [bool; 3]); 10] = [
+        ("sp_el0", mrs_sp_el0(0), [false, true, true]),
+        ("daif", mrs(3, 3, 4, 2, 1, 0), [false, true, true]),
+        ("tcr_el1", mrs(3, 0, 2, 0, 2, 0), [false, true, true]),
+        ("tpidr_el1", mrs(3, 0, 13, 0, 4, 0), [false, true, true]),
+        ("tpidr_el0", mrs(3, 3, 13, 0, 2, 0), [true, true, true]),
+        ("tpidrro_el0", mrs(3, 3, 13, 0, 3, 0), [true, true, true]),
+        ("ctr_el0", mrs(3, 3, 0, 0, 1, 0), [false, true, true]),
+        ("dczid_el0", mrs(3, 3, 0, 0, 7, 0), [false, true, true]),
+        (
+            "id_aa64isar0_el1",
+            mrs(3, 0, 0, 6, 0, 0),
+            [false, true, true],
+        ),
+        ("currentel", mrs(3, 0, 4, 2, 2, 0), [false, true, true]),
+    ];
+
+    /// Registers an `MRS` of is **not** lifted, each for a reason the module
+    /// docs give: a counter, a view of state this frontend keeps unpacked, a
+    /// register `CPACR_EL1` can trap, and three ordinary ones nobody reads
+    /// often enough to have a slot.
+    const NOT_LIFTED: [(&str, u32); 7] = [
+        ("cntvct_el0", mrs(3, 3, 14, 0, 2, 0)),
+        ("cntpct_el0", mrs(3, 3, 14, 0, 1, 0)),
+        ("nzcv", mrs(3, 3, 4, 2, 0, 0)),
+        ("fpcr", mrs(3, 3, 4, 4, 0, 0)),
+        ("sctlr_el1", mrs(3, 0, 1, 0, 0, 0)),
+        ("ttbr0_el1", mrs(3, 0, 2, 0, 0, 0)),
+        ("midr_el1", mrs(3, 0, 0, 0, 0, 0)),
+    ];
+
+    const MODES: [Mode; 3] = [Mode::El0t, Mode::El1t, Mode::El1h];
+
+    fn world_in(mode: Mode) -> World {
+        World { mode, ..world() }
+    }
+
+    #[test]
+    fn the_mrs_encodings_this_file_spells_are_the_tables() {
+        // The tests below are only about the registers they name if the
+        // encodings are right, and a wrong one would quietly test the
+        // "outside the subset" arm instead. Three are pinned to words an
+        // assembler produces; all of them are pinned to the register the
+        // interpreter's own table resolves them to.
+        assert_eq!(mrs(3, 0, 1, 0, 0, 0), 0xd538_1000, "mrs x0, sctlr_el1");
+        assert_eq!(mrs(3, 3, 13, 0, 2, 0), 0xd53b_d040, "mrs x0, tpidr_el0");
+        assert_eq!(mrs_sp_el0(5), 0xd538_4105, "mrs x5, sp_el0");
+        let reg = |word: u32| {
+            sysreg::lookup(isa::field(word, 20, 5) as u16)
+                .expect("a register the table knows")
+                .reg
+        };
+        let want = [
+            SysReg::SpEl0,
+            SysReg::DaifReg,
+            SysReg::Tcr,
+            SysReg::TpidrEl1,
+            SysReg::TpidrEl0,
+            SysReg::TpidrroEl0,
+            SysReg::Ctr,
+            SysReg::Dczid,
+            SysReg::IdAa64Isar0,
+            SysReg::CurrentEl,
+        ];
+        for ((name, word, modes), want) in LIFTED.iter().zip(want) {
+            assert_eq!(reg(*word), want, "{name}");
+            // And readable wherever it is lifted, which `classify_mrs` relies
+            // on the list for rather than asking.
+            let spec = sysreg::lookup(isa::field(*word, 20, 5) as u16).expect("known");
+            for (mode, lifts) in MODES.into_iter().zip(modes) {
+                let el = mode.el().expect("a stated mode");
+                assert!(
+                    !lifts || spec.access.readable_at(el),
+                    "{name} is lifted under {mode:?}, where it is not readable"
+                );
+                assert!(
+                    !lifts || el == El::El1 || spec.el0_gate == 0,
+                    "{name} is lifted at EL0, where `CNTKCTL_EL1` gates it"
+                );
+            }
+            assert!(
+                isa::decode(*word, Features::ALL).is_some_and(|row| row.op == Op::Mrs),
+                "{name} does not decode as an MRS"
+            );
+        }
+        let want = [
+            SysReg::Cntvct,
+            SysReg::Cntpct,
+            SysReg::NzcvReg,
+            SysReg::Fpcr,
+            SysReg::Sctlr,
+            SysReg::Ttbr0,
+            SysReg::Midr,
+        ];
+        for ((name, word), want) in NOT_LIFTED.iter().zip(want) {
+            assert_eq!(reg(*word), want, "{name}");
+        }
+    }
+
+    #[test]
+    fn no_mrs_is_lifted_for_a_world_that_does_not_state_its_mode() {
+        for (name, word, _) in LIFTED {
+            let out = lift_at(&world(), AT, &[word], Shape::Trace);
+            assert_eq!(out.insns, 0, "{name} was lifted with the mode unstated");
+            assert_eq!(out.stop, Stop::Unsupported);
+        }
+    }
+
+    #[test]
+    fn an_mrs_is_lifted_exactly_where_the_table_above_says() {
+        for (name, word, modes) in LIFTED {
+            for (mode, lifts) in MODES.into_iter().zip(modes) {
+                let out = lift_at(&world_in(mode), AT, &[word], Shape::Trace);
+                assert_eq!(out.insns, usize::from(lifts), "{name} under {mode:?}");
+            }
+        }
+        for (name, word) in NOT_LIFTED {
+            for mode in MODES {
+                let out = lift_at(&world_in(mode), AT, &[word], Shape::Trace);
+                assert_eq!(out.insns, 0, "{name} was lifted under {mode:?}");
+                assert_eq!(out.stop, Stop::Unsupported);
+            }
+        }
+    }
+
+    /// The slot a block's one `GET_SLOT` reads, where it has exactly one.
+    fn slot_read(block: &Block) -> Option<RegSlot> {
+        let mut reads = block.insts().iter().filter(|i| i.op == Opcode::GET_SLOT);
+        let one = reads.next()?;
+        reads.next().is_none().then_some(RegSlot(one.aux as u16))
+    }
+
+    #[test]
+    fn sp_el0_is_a_slot_of_its_own_only_while_it_is_not_the_stack_pointer() {
+        // EL1h: `SP` is `SP_EL1`, and `SP_EL0` is a register only `MSR`
+        // writes — the read-only slot.
+        let h = lift_at(&world_in(Mode::El1h), AT, &[mrs_sp_el0(0)], Shape::Trace);
+        assert_eq!(slot_read(&h.block), Some(SP_EL0));
+        // EL1t: `SP` *is* `SP_EL0`, it moves inside a block, and the slot
+        // that follows it is `SP`.
+        let t = lift_at(&world_in(Mode::El1t), AT, &[mrs_sp_el0(0)], Shape::Trace);
+        assert_eq!(slot_read(&t.block), Some(SP));
+        // So after `add sp, sp, #16` the read is of the temporary the add
+        // produced and no slot is read a second time: one `GET_SLOT`, for
+        // the add's operand.
+        let moved = lift_at(
+            &world_in(Mode::El1t),
+            AT,
+            &[0x9100_43ff, mrs_sp_el0(0)],
+            Shape::Trace,
+        );
+        assert_eq!(moved.insns, 2);
+        assert_eq!(slot_read(&moved.block), Some(SP));
+        let exit = moved.block.marks().last().expect("an exit");
+        let bound = |slot| exit.live.iter().find(|&&(s, _)| s == slot).map(|&(_, t)| t);
+        assert_eq!(
+            bound(x_slot(0)),
+            bound(SP),
+            "x0 is not the stack pointer the block computed"
+        );
+        assert!(bound(SP).is_some());
+    }
+
+    #[test]
+    fn a_read_only_slot_is_read_once_a_block_and_never_bound() {
+        // Three reads of one register and one of another: two `GET_SLOT`s.
+        let tpidr = LIFTED[3].1;
+        let out = lift_at(
+            &world_in(Mode::El1h),
+            AT,
+            &[mrs_sp_el0(0), mrs_sp_el0(1), tpidr | 2, mrs_sp_el0(3)],
+            Shape::Trace,
+        );
+        assert_eq!(out.insns, 4);
+        assert_eq!(count(&out.block, Opcode::GET_SLOT), 2);
+        // No boundary binds a slot from `SP_EL0` up: nothing writes one, so
+        // an exit has nothing to store and a host never reads one back.
+        for mark in out.block.marks() {
+            for (slot, _) in &mark.live {
+                assert!(slot.0 < SYS_BASE || *slot == PC, "{slot:?} was bound");
+            }
+        }
+    }
+
+    #[test]
+    fn an_mrs_into_xzr_retires_and_reads_nothing_back() {
+        // Register 31 is `XZR` for an `MRS`: the instruction retires, charges
+        // its fetch, and binds nothing.
+        let out = lift_at(&world_in(Mode::El1h), AT, &[mrs_sp_el0(31)], Shape::Trace);
+        assert_eq!(out.insns, 1);
+        let exit = out.block.marks().last().expect("an exit");
+        assert!(
+            exit.live.iter().all(|&(s, _)| s == PC),
+            "a discarded read bound {:?}",
+            exit.live
+        );
+    }
+
+    #[test]
+    fn the_constants_an_mrs_lifts_to_are_the_interpreters() {
+        // `CurrentEL` is the level in bits 3:2, and it is only lifted at EL1.
+        let konst = |word: u32, mode: Mode| {
+            let out = lift_at(&world_in(mode), AT, &[word], Shape::Trace);
+            assert_eq!(count(&out.block, Opcode::GET_SLOT), 0, "no slot is read");
+            let exit = out.block.marks().last().expect("an exit");
+            let t = exit
+                .live
+                .iter()
+                .find(|&&(s, _)| s == x_slot(0))
+                .map(|&(_, t)| t)
+                .expect("x0 is bound");
+            out.block
+                .insts()
+                .iter()
+                .find(|i| i.dst == Some(t))
+                .and_then(|i| i.imm)
+                .expect("x0 is an immediate")
+        };
+        let as_u64 = |c: Const| match c {
+            Const::Int(v) => v as u64,
+            other => panic!("not an integer: {other:?}"),
+        };
+        assert_eq!(as_u64(konst(LIFTED[9].1, Mode::El1h)), 1 << 2);
+        assert_eq!(as_u64(konst(LIFTED[9].1, Mode::El1t)), 1 << 2);
+        assert_eq!(
+            as_u64(konst(LIFTED[6].1, Mode::El1h)),
+            super::super::Config::CTR
+        );
+        assert_eq!(as_u64(konst(LIFTED[7].1, Mode::El1h)), DCZID);
+    }
+
+    #[test]
+    fn the_lifted_isar0_is_the_configs() {
+        // Two copies of one register's value, held together over every part
+        // the feature set can describe.
+        for bits in 0..16u32 {
+            let features = Features {
+                lse: bits & 1 != 0,
+                crc32: bits & 2 != 0,
+                fp: bits & 4 != 0,
+                advsimd: bits & 8 != 0,
+            };
+            let mut cfg = super::super::Config::cortex_a53();
+            cfg.features = features;
+            assert_eq!(id_aa64isar0(features), cfg.id_aa64isar0(), "{features:?}");
+        }
+    }
+
+    #[test]
+    fn the_mode_is_in_the_block_key_and_disjoint_from_everything_else_there() {
+        // Four modes, four keys, in a bare world and in a paged one — and a
+        // paged world's generation does not reach down into the mode's bits,
+        // which is what moving `Origin`'s field up was for.
+        let all = [Mode::Unstated, Mode::El0t, Mode::El1t, Mode::El1h];
+        for origin in [Origin::Bare, Origin::Paged { generation: 1 }] {
+            let keys: Vec<u64> = all
+                .iter()
+                .map(|&mode| {
+                    key(
+                        &World {
+                            mode,
+                            origin,
+                            ..world()
+                        },
+                        Shape::Trace,
+                        Smc::HostGuard,
+                    )
+                })
+                .collect();
+            for (i, a) in keys.iter().enumerate() {
+                for b in &keys[i + 1..] {
+                    assert_ne!(a, b, "two modes share a key under {origin:?}");
+                }
+            }
+        }
+        let low = |generation| {
+            key(
+                &World {
+                    mode: Mode::Unstated,
+                    origin: Origin::Paged { generation },
+                    ..world()
+                },
+                Shape::BasicBlock,
+                Smc::EndBlock,
+            )
+        };
+        assert_eq!(
+            low(u64::MAX) & Mode::El1h.key_bits(),
+            0,
+            "a generation spilled into the mode's field"
+        );
+        assert_ne!(low(1), low(2));
+    }
+
+    /// The register file the differential cases below start from: every
+    /// register an `MRS` can be lifted to read holds a value no other one
+    /// does, so a slot fed from the wrong field is a wrong answer rather
+    /// than a coincidence.
+    fn stated(mode: Mode) -> SysRegs {
+        let mut sys = SysRegs::new();
+        (sys.el, sys.spsel) = match mode {
+            Mode::El0t => (El::El0, false),
+            Mode::El1t => (El::El1, false),
+            Mode::El1h | Mode::Unstated => (El::El1, true),
+        };
+        sys.sp_el0 = 0x5050_0000_0000_e100;
+        sys.sp_el1 = 0x5151_0000_0000_e110;
+        // `I` and `F` masked, `D` and `A` not: neither all nor none.
+        sys.daif = sysreg::daif::I | sysreg::daif::F;
+        // The MMU is off, so this is a doubleword and nothing more.
+        sys.tcr = 0x7c7c_0000_b510_3510;
+        sys.tpidr_el1 = 0x1d1d_0000_0000_e111;
+        sys.tpidr_el0 = 0x0d0d_0000_0000_e000;
+        sys.tpidrro_el0 = 0x0e0e_0000_0000_e001;
+        assert_eq!(
+            Mode::of(&sys),
+            if mode == Mode::Unstated {
+                Mode::El1h
+            } else {
+                mode
+            }
+        );
+        sys
+    }
+
+    /// Compare one program against the interpreter under every engine this
+    /// build has, and return how many instructions the block retired.
+    fn agree(case: &differential::Case) -> usize {
+        use differential::Verdict;
+        let insns = |verdict| match verdict {
+            Verdict::Agreed { insns, .. } => insns,
+            Verdict::Nothing => 0,
+            Verdict::Trapped { insns } => panic!("an MRS trapped after {insns}"),
+        };
+        let direct = insns(differential::compare(case).unwrap_or_else(|d| panic!("{d}")));
+        #[cfg(feature = "jit")]
+        {
+            let cached = differential::compare_cached(case, 4).unwrap_or_else(|d| panic!("{d}"));
+            assert_eq!(
+                insns(cached),
+                direct,
+                "the block cache retired a different run"
+            );
+        }
+        #[cfg(any(
+            all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
+            all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+        ))]
+        {
+            let run = differential::measure_compiled(case, 4).unwrap_or_else(|d| panic!("{d}"));
+            assert_eq!(
+                insns(run.verdict.clone()),
+                direct,
+                "host code retired a different run"
+            );
+            if direct > 0 {
+                assert!(run.compiled > 0, "the block was not compiled: {run:?}");
+            }
+        }
+        direct
+    }
+
+    #[test]
+    fn every_lifted_mrs_agrees_with_the_interpreter_in_every_mode() {
+        // The oracle is `Exec::read_sysreg`. Each register, into each of
+        // four destinations — `x0`, a register the synthesizer's corpus
+        // writes, the link register and `xzr` — under each mode, on the IR
+        // interpreter, through the block cache and as host code.
+        let mut lifted = 0;
+        for (name, word, modes) in LIFTED {
+            for (mode, lifts) in MODES.into_iter().zip(modes) {
+                for rt in [0u32, 7, 30, 31] {
+                    let case = differential::Case::new(vec![word | rt]).with_sys(stated(mode));
+                    let insns = agree(&case);
+                    assert_eq!(
+                        insns,
+                        usize::from(lifts),
+                        "{name} into x{rt} under {mode:?}"
+                    );
+                    lifted += insns;
+                }
+            }
+        }
+        assert_eq!(
+            lifted,
+            4 * (8 * 2 + 2 * 3),
+            "the corpus is the size it claims"
+        );
+    }
+
+    #[test]
+    fn a_block_of_nothing_but_system_reads_agrees_with_the_interpreter() {
+        // All ten at once, each into its own register, with the stack
+        // pointer moved first — so at EL1t `SP_EL0` has to be the moved
+        // value, and at EL1h it has to be the one that did not move — and a
+        // second read of each after an add that depends on the first.
+        let mut program = vec![0x9100_43ff]; // add sp, sp, #16
+        for (i, (_, word, _)) in LIFTED.iter().enumerate() {
+            program.push(word | (i as u32 + 5));
+        }
+        for (i, (_, word, _)) in LIFTED.iter().enumerate() {
+            let rt = i as u32 + 5;
+            program.push(0x8b00_0000 | (rt << 16) | (rt << 5) | rt); // add xt, xt, xt
+            program.push(word | (rt + 10));
+        }
+        for mode in [Mode::El1t, Mode::El1h] {
+            let case = differential::Case::new(program.clone()).with_sys(stated(mode));
+            assert_eq!(agree(&case), program.len(), "under {mode:?}");
+        }
+    }
+
+    #[test]
+    fn a_register_outside_the_list_is_left_to_the_interpreter_in_every_mode() {
+        for (name, word) in NOT_LIFTED {
+            for mode in MODES {
+                let case = differential::Case::new(vec![word]).with_sys(stated(mode));
+                assert_eq!(agree(&case), 0, "{name} under {mode:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_mrs_the_level_forbids_ends_the_block_in_front_of_it() {
+        // `mrs x0, tpidr_el0` is everyone's; `mrs x1, tpidr_el1` at EL0 is
+        // UNDEFINED, and the trap is the interpreter's to raise with the
+        // syndrome it knows. So the block retires one instruction and stops.
+        let program = vec![LIFTED[4].1, LIFTED[3].1 | 1];
+        let case = differential::Case::new(program.clone()).with_sys(stated(Mode::El0t));
+        assert_eq!(agree(&case), 1);
+        let case = differential::Case::new(program).with_sys(stated(Mode::El1h));
+        assert_eq!(agree(&case), 2);
     }
 }
