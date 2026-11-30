@@ -1630,3 +1630,87 @@ fn a_load_after_a_remap_comes_from_where_the_space_now_says() {
     assert_eq!(m.rerun(), 0xdd, "a load from a hole aborts");
     assert_eq!(m.cpu.bus_faults().0, faults + 1);
 }
+
+#[test]
+fn a_fetch_after_a_remap_comes_from_where_the_space_now_says() {
+    // The fetches' twin of the two tests above: code run from a mapping of
+    // its own, which each block then replaces.
+    let program = arm(&[
+        0xe3a0_1801, //    mov   r1, #0x10000
+        0xe1a0_f001, //    mov   pc, r1
+    ]);
+    let mut m = Split::new(Config::ARM926EJS_MMU, &program);
+    // The prefetch-abort vector: `mov r0, #0xdd ; b .`, by way of a stub.
+    for (at, word) in [(0x0c, 0xea00_0013), (0x60, mov_r0(0xdd)), (0x64, SPIN)] {
+        m.space
+            .write(at, Width::U32, u64::from(word), MemAttrs::DEBUG)
+            .expect("ram");
+    }
+    let remap = |m: &mut Split, region: Option<(Region, Perms)>| {
+        let mut topo = m.space.topology();
+        topo.unmap(m.mapping).expect("was mapped");
+        if let Some((region, perms)) = region {
+            m.mapping = topo
+                .map_with_perms(region, u64::from(DATA), perms)
+                .expect("maps");
+        }
+    };
+    // `mov r0, #n ; b .`
+    let code = |n: u32| {
+        let mut bytes = alloc::vec![0u8; DATA as usize];
+        bytes[0..4].copy_from_slice(&mov_r0(n).to_le_bytes());
+        bytes[4..8].copy_from_slice(&SPIN.to_le_bytes());
+        bytes
+    };
+    let holding = |n: u32| {
+        let store = Arc::new(RamStore::new(u64::from(DATA)));
+        store.write_at(0, &code(n)).expect("fits");
+        store
+    };
+
+    m.data.write_at(0, &code(1)).expect("fits");
+    assert_eq!(settle(&m.cpu), 1);
+    // The remembered way holds no copy of the code: what another master
+    // stores over it is what runs next.
+    m.data
+        .write_at(0, &mov_r0(5).to_le_bytes())
+        .expect("in range");
+    assert_eq!(m.rerun(), 5, "the cache is warm, and not a copy");
+
+    // Another store in its place.
+    let second = holding(2);
+    remap(
+        &mut m,
+        Some((Region::ram("second", Arc::clone(&second)), Perms::RWX)),
+    );
+    assert_eq!(m.rerun(), 2, "the fetch came from the new store");
+
+    // The same store, mapped without execute permission: a prefetch abort.
+    remap(
+        &mut m,
+        Some((Region::ram("second", Arc::clone(&second)), Perms::RW)),
+    );
+    let faults = m.cpu.bus_faults().0;
+    assert_eq!(m.rerun(), 0xdd, "the fetch aborted");
+    assert_eq!(m.cpu.mode(), Mode::ABORT);
+    assert_eq!(m.cpu.bus_faults(), (faults + 1, 0x1_0000));
+
+    // A device: every fetch is a read of it.
+    let device = Arc::new(DeviceRam(sync::Mutex::with_rank(LockRank::DEVICE, code(3))));
+    remap(
+        &mut m,
+        Some((
+            Region::io("device", u64::from(DATA), device.clone()),
+            Perms::RWX,
+        )),
+    );
+    assert_eq!(m.rerun(), 3);
+    device.0.lock()[0] = 4;
+    assert_eq!(m.rerun(), 4, "and again, from the device as it is");
+
+    // Nothing at all.
+    remap(&mut m, None);
+    let faults = m.cpu.bus_faults().0;
+    assert_eq!(m.rerun(), 0xdd, "a fetch from a hole aborts");
+    assert_eq!(m.cpu.bus_faults().0, faults + 1);
+}

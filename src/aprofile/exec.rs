@@ -92,7 +92,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::Cell;
 
-use crate::core::space::{AccessCache, AccessPurpose, AddressSpace, MemAttrs, ReadCache};
+use crate::core::space::{AccessCache, AccessPurpose, AddressSpace, MemAttrs};
 use crate::core::sync::{AtomicU64, Ordering};
 use crate::core::value::{Endian, Width};
 
@@ -370,28 +370,31 @@ impl<T: Copy> Memo<T> {
 ///
 /// # The address space
 ///
-/// `mem` is an [`AccessCache`], the core's own way to the space's plain
-/// stores for loads and stores: a load through it is [`AddressSpace::read`]
+/// `mem` and `fetch` are each an [`AccessCache`], the core's own way to the
+/// space's plain stores: a read through one is [`AddressSpace::read`]
 /// exactly and a store to plain RAM is [`AddressSpace::write`] exactly — the
 /// same value, the same bytes, the same dirty page, the same two calls to
 /// the space's exclusive monitor, the same error — without the topology
-/// guard, and an access to anything else *is* that call. It checks the
+/// guard, and an access to anything else *is* that call. Each checks the
 /// topology generation and which space it is looking at on every access, and
-/// it remembers *where* a region's bytes live, never the bytes, so neither a
+/// remembers *where* a region's bytes live, never the bytes, so neither a
 /// remap nor a store can leave it stale.
 ///
-/// `fetch` is a [`ReadCache`], the page-keyed form that only reads, with the
-/// same guarantee. Fetches keep it because a slot is keyed on the permission
-/// it was resolved for as well as the page, and a fetch asks for execute
-/// where a load asks for read.
+/// `mem` serves the loads and the stores and `fetch` the fetches, which the
+/// one cache would do — it keeps the span each kind of access hit last
+/// apart. Two because of what a cache remembers about the addresses it does
+/// *not* serve: one stretch of the map that is not plain memory, and only
+/// one, so code fetched through a device model and a peripheral polled from
+/// it would each forget the other's stretch on every instruction.
 ///
-/// Loads were on a `ReadCache` of their own until the `AccessCache` learned
-/// to remember the span each kind of access hit last. Before that a hit in
-/// it was a bucket lookup, and all three kinds of access through it measured
-/// about forty host instructions an access slower than the page caches;
-/// with the memo a load is one compare and a read of the store, written
-/// into the caller, where the page cache was a set lookup, two compares and
-/// a call (`benches/arm32_dispatch.rs`: 118 host instructions a load to 98).
+/// All three kinds of access were on page-keyed `ReadCache`s until the
+/// `AccessCache` learned to remember the span an access hit last. Before
+/// that a hit in it was a bucket lookup, and every workload measured about
+/// forty host instructions an access slower through it; with the memo a
+/// read is one compare and a read of the store, written into the caller,
+/// where the page cache was a set lookup, two compares and a call
+/// (`benches/arm32_dispatch.rs`: 118 host instructions a load to 98, and
+/// four to eleven fewer an instruction for the fetch).
 ///
 /// # The decoders
 ///
@@ -400,8 +403,8 @@ impl<T: Copy> Memo<T> {
 /// `Exec::step_thumb`.
 #[derive(Debug, Default)]
 pub(super) struct Derived {
-    /// Pages instructions were fetched from.
-    fetch: ReadCache,
+    /// The space's plain memory, for instruction fetches.
+    fetch: AccessCache,
     /// The space's plain memory, for loads and stores.
     mem: AccessCache,
     /// A32 words.
