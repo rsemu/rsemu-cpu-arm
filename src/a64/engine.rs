@@ -1762,6 +1762,16 @@ impl FastMem for Host<'_, '_> {
         self.exec.mem_plan(Access::Store)
     }
 
+    /// Both, from one synchronisation of the shadow: the level, the
+    /// generation and the epoch are read once rather than once per plan.
+    #[inline]
+    fn mem_plans(&mut self) -> (Option<MemPlan>, Option<MemPlan>) {
+        match self.exec.mem_plans() {
+            Some((loads, stores)) => (Some(loads), Some(stores)),
+            None => (None, None),
+        }
+    }
+
     /// The slot array, which is all [`IrHost::read_slot`] reads: a pure index
     /// into it, whatever has been charged or announced.
     fn slot_plan(&mut self) -> Option<crate::jit::SlotPlan> {
@@ -3369,6 +3379,111 @@ mod tests {
                 hits + misses,
                 stats.blocks
             );
+        }
+    }
+
+    /// Whether two plans name the same set under the same tag.
+    fn same_plan(a: Option<MemPlan>, b: Option<MemPlan>) -> bool {
+        match (a, b) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                core::ptr::eq(a.set.base, b.set.base) && a.set.mask == b.set.mask && a.tag == b.tag
+            }
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn both_plans_at_once_are_the_two_plans_asked_one_at_a_time() {
+        // `FastMem::mem_plans` is the pair a backend used to take with two
+        // calls, and "exactly what the two calls would have returned" is the
+        // whole of its contract — so it is held against them in every world
+        // that changes an answer: no shadow at all, bare and paged, each
+        // exception level, and a translation generation that has moved since
+        // the shadow last synchronised, which is the one case where the first
+        // of the two calls does something the second does not.
+        for shadow in [false, true] {
+            for paged in [false, true] {
+                for el in [El::El1, El::El0] {
+                    for bump in [0u64, 1, 1 << crate::jit::STAMP_BITS] {
+                        let cpu = core(Engine::JitHost, &LOOP);
+                        if paged {
+                            enable_mmu(&cpu);
+                        }
+                        let space = cpu.space().expect("the core has a space");
+                        let cfg = cpu.config();
+                        let lines = Lines::default();
+                        let world = |tlb: &mut Tlb| {
+                            let mut state = State::new(&cfg);
+                            state.sys = cpu.sysregs();
+                            state.sys.el = el;
+                            let mut exec = Exec::new(
+                                &mut state,
+                                tlb,
+                                &space,
+                                &cfg,
+                                &lines,
+                                ExitMask::NONE,
+                                None,
+                            );
+                            // One access each way, so the shadow has been
+                            // synchronised once and holds something.
+                            let _ = exec.load(0x1000, 8);
+                            let _ = exec.store(0x1000, 8, 0);
+                            exec.st.sys.translation_gen =
+                                exec.st.sys.translation_gen.wrapping_add(bump);
+                            let mut host = Host::new(&mut exec, 0, 1000, 0);
+                            (host.mem_plans(), host.load_plan(), host.store_plan())
+                        };
+                        let fresh = || {
+                            let mut tlb = Tlb::new();
+                            if shadow {
+                                tlb.attach_shadow(Arc::clone(&space));
+                            }
+                            tlb
+                        };
+                        // Two tables, so that neither question is answered
+                        // from a shadow the other has already synchronised.
+                        let ((loads, stores), _, _) = world(&mut fresh());
+                        let mut apart = fresh();
+                        let (_, load, store) = world(&mut apart);
+                        let what = format!("shadow {shadow}, paged {paged}, {el:?}, bump {bump}");
+                        assert_eq!(loads.is_some(), shadow, "{what}");
+                        assert_eq!(stores.is_some(), shadow, "{what}");
+                        assert_eq!(loads.map(|p| p.tag), load.map(|p| p.tag), "{what}");
+                        assert_eq!(stores.map(|p| p.tag), store.map(|p| p.tag), "{what}");
+                        assert_eq!(loads.map(|p| p.set.mask), load.map(|p| p.set.mask));
+                        assert_eq!(stores.map(|p| p.set.mask), store.map(|p| p.set.mask));
+                        // And on one table, asked back to back, they are the
+                        // same sets as well as the same tags.
+                        let mut state = State::new(&cfg);
+                        state.sys = cpu.sysregs();
+                        state.sys.el = el;
+                        let mut exec = Exec::new(
+                            &mut state,
+                            &mut apart,
+                            &space,
+                            &cfg,
+                            &lines,
+                            ExitMask::NONE,
+                            None,
+                        );
+                        let mut host = Host::new(&mut exec, 0, 1000, 0);
+                        let (loads, stores) = host.mem_plans();
+                        assert!(same_plan(loads, host.load_plan()), "{what}: the load plan");
+                        assert!(
+                            same_plan(stores, host.store_plan()),
+                            "{what}: the store plan"
+                        );
+                        if let (Some(l), Some(s)) = (loads, stores) {
+                            assert!(
+                                !core::ptr::eq(l.set.base, s.set.base),
+                                "{what}: one set was published as both"
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 

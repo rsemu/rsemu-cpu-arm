@@ -994,6 +994,26 @@ impl<'a> Exec<'a> {
         Some(shadow.plan(set, ctx))
     }
 
+    /// [`Exec::mem_plan`] for a load and for a store, in that order, with the
+    /// one resynchronisation the pair needs rather than the two it was
+    /// getting: the context and the epoch are the same for both, so the
+    /// second `sync` was always the no-op.
+    #[cfg(all(feature = "cpu-arm-a64-lift", feature = "jit"))]
+    pub(super) fn mem_plans(&mut self) -> Option<(crate::jit::MemPlan, crate::jit::MemPlan)> {
+        let ctx = crate::jit::Context {
+            level: self.st.sys.el.bits() as u8,
+            translating: self.st.sys.mmu_enabled(),
+        };
+        let generation = self.st.sys.translation_gen;
+        let shadow = self.tlb.shadow_mut()?;
+        let epoch = crate::jit::Epoch {
+            topology: shadow.topology_generation(),
+            translation: generation,
+        };
+        shadow.sync(epoch);
+        Some(shadow.plans(ctx))
+    }
+
     /// Pay what a store the backend served itself still owes.
     ///
     /// `jit::x86` moved `bytes` bytes into guest RAM through the host address
