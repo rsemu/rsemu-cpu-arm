@@ -1147,11 +1147,26 @@ impl<'a> Exec<'a> {
         }
     }
 
+    /// `self.attrs`: what every access of this core's carries before its
+    /// privilege and purpose are filled in.
+    ///
+    /// Built from the constant rather than copied from the field, which
+    /// holds exactly this ([`Exec::new`]): the requester is the one thing in
+    /// it that is not a constant, and with the purpose and the debug flag
+    /// visible the cache's "is this a fetch?" is decided when the access is
+    /// compiled rather than each time it is made.
+    #[inline(always)]
+    fn base_attrs(&self) -> MemAttrs {
+        let attrs = MemAttrs::DEFAULT.with_requester(self.attrs.requester);
+        debug_assert_eq!(attrs, self.attrs);
+        attrs
+    }
+
     fn load(&mut self, va: u32, width: Width, privileged: bool) -> Ex<u32> {
         self.check_alignment(va, width, AccessKind::Read)?;
         let pa = self.translate(va, AccessKind::Read, privileged)?;
         self.cycle(1);
-        let attrs = self.attrs.with_privileged(privileged);
+        let attrs = self.base_attrs().with_privileged(privileged);
         match self
             .derived
             .mem
@@ -1174,7 +1189,7 @@ impl<'a> Exec<'a> {
         self.check_alignment(va, width, AccessKind::Write)?;
         let pa = self.translate(va, AccessKind::Write, privileged)?;
         self.cycle(1);
-        let attrs = self.attrs.with_privileged(privileged);
+        let attrs = self.base_attrs().with_privileged(privileged);
         let value = self.to_cpu_order(pa, width, self.data_order(width, value));
         // Through the cache: see `Derived`. This core keeps nothing keyed on
         // the contents of memory — the decoders are keyed on the encoding
@@ -1398,7 +1413,7 @@ impl<'a> Exec<'a> {
         self.cycle(1);
         // The bus is told this is a fetch, so a mapping without `Perms::EXEC`
         // refuses it and still answers a load of the same bytes.
-        let attrs = self.attrs.with_purpose(AccessPurpose::FETCH);
+        let attrs = self.base_attrs().with_purpose(AccessPurpose::FETCH);
         match self
             .derived
             .fetch
