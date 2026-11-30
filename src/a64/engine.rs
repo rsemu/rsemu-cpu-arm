@@ -1623,7 +1623,13 @@ impl IrHost for Host<'_, '_> {
     }
 
     fn load(&mut self, mem: &MemOp, addr: u64) -> MemResult<u64> {
-        match self.exec.load(addr, mem.size.bytes()) {
+        let done = self.exec.load(addr, mem.size.bytes());
+        // A read that pulsed the reset pin, for the reason
+        // [`IrHost::store`] gives for a write that did.
+        if self.exec.reset_requested() {
+            self.hand_back();
+        }
+        match done {
             Ok(v) => Ok(v),
             Err(trap) => Err(self.fault(trap)),
         }
@@ -1649,6 +1655,12 @@ impl IrHost for Host<'_, '_> {
     /// * **A store that remapped the address space**, which retires the host
     ///   pointers the backend took out of the shadow TLB at block entry. See
     ///   [`Host::topology`].
+    /// * **A reset this store asked for.** The reset pin latches outside the
+    ///   session lock, and the latch becomes state where `Cpu::unit` folds it
+    ///   in: before every instruction under the interpreter, once per chain
+    ///   here. A board's power controller pulses the pin from inside the
+    ///   write that carries its reset command, so without this the rest of
+    ///   the chain ran on a core the interpreter had already reset.
     ///
     /// The cost is only on the path a plan does not cover — a device access, a
     /// misaligned store, a page whose shadow entry has been evicted — and it
@@ -1659,7 +1671,10 @@ impl IrHost for Host<'_, '_> {
     fn store(&mut self, mem: &MemOp, addr: u64, value: u64) -> MemResult {
         let done = self.exec.store(addr, mem.size.bytes(), value);
         self.note_writes();
-        if self.exec.pending_interrupt().is_some() || self.exec.topology() != self.topology {
+        if self.exec.pending_interrupt().is_some()
+            || self.exec.topology() != self.topology
+            || self.exec.reset_requested()
+        {
             self.hand_back();
         }
         match done {
@@ -2405,6 +2420,113 @@ mod tests {
             }
             assert_eq!(interp.cycles(), jit.cycles(), "the cycle counter");
             assert_ne!(interp.x(5), 0, "the patched loop ran at all");
+        }
+    }
+
+    /// A one-register block that pulses this core's reset pin when it is
+    /// written: a board's power controller taking its reset command
+    /// (`wire pwr.reset -> cpu.reset` on `arm64-virt`).
+    #[derive(Debug)]
+    struct ResetOnWrite {
+        cpu: crate::core::sync::Mutex<alloc::sync::Weak<Cpu>>,
+    }
+
+    impl crate::core::space::MemOps for ResetOnWrite {
+        fn read(&self, _offset: u64, dst: &mut [u8], _attrs: MemAttrs) -> MemResult {
+            dst.fill(0);
+            Ok(())
+        }
+
+        fn write(&self, _offset: u64, _src: &[u8], attrs: MemAttrs) -> MemResult {
+            if attrs.debug {
+                return Ok(());
+            }
+            // Cloned out, so the pin is driven with this device's lock
+            // released.
+            let cpu = self.cpu.lock().upgrade();
+            if let Some(cpu) = cpu {
+                cpu.request_reset();
+            }
+            Ok(())
+        }
+    }
+
+    /// Where [`RESETTER`]'s second store lands if it runs.
+    const RESET_MARK: u64 = 0x400;
+
+    /// A store that resets the core, with a store into RAM behind it that a
+    /// reset core never makes. RAM is what survives the reset to say so.
+    const RESETTER: [u32; 6] = [
+        0xd2a0_0087, // movz x7, #0x4, lsl #16 ; the device, just past the RAM
+        0xd280_8006, // movz x6, #0x400
+        0xd280_003c, // movz x28, #1
+        0xf900_00fc, // str  x28, [x7]         ; pulses reset
+        0xf900_00dc, // str  x28, [x6]         ; must not run
+        0x1400_0000, // b    .
+    ];
+
+    /// [`RESETTER`] at zero with [`ResetOnWrite`] mapped just past the RAM.
+    fn resetting_core(engine: Engine) -> (Arc<Cpu>, Arc<RamStore>) {
+        let ram = Arc::new(RamStore::new(RAM));
+        write_words(&ram, 0, &RESETTER);
+        let dev = Arc::new(ResetOnWrite {
+            cpu: crate::core::sync::Mutex::with_rank(
+                crate::core::sync::LockRank::LEAF,
+                alloc::sync::Weak::new(),
+            ),
+        });
+        let space = AddressSpace::new("mem", 64);
+        {
+            let mut topo = space.topology();
+            topo.map_with_perms(Region::ram("ram", Arc::clone(&ram)), 0, Perms::RWX)
+                .expect("nothing else is mapped");
+            topo.map(
+                Region::io(
+                    "resetter",
+                    0x1000,
+                    Arc::clone(&dev) as Arc<dyn crate::core::space::MemOps>,
+                ),
+                RAM,
+            )
+            .expect("it does not overlap the RAM");
+        }
+        let cpu = Arc::new(Cpu::new(Config::cortex_a53().with_reset_vector(0)).with_engine(engine));
+        cpu.attach_space(Arc::new(space));
+        *dev.cpu.lock() = Arc::downgrade(&cpu);
+        (cpu, ram)
+    }
+
+    /// The reset latch is the interpreter's to fold in before every
+    /// instruction, and a translated run folds it in once, before the chain.
+    /// A store that pulses the pin therefore has to end the run at its own
+    /// boundary, or the rest of the chain executes on a core that was reset
+    /// before it.
+    #[test]
+    fn a_store_that_resets_the_core_is_taken_where_the_interpreter_takes_it() {
+        for engine in [Engine::Jit, Engine::JitHost] {
+            let (interp, interp_ram) = resetting_core(Engine::Interp);
+            let (jit, jit_ram) = resetting_core(engine);
+            for n in 0..8 {
+                let a = interp.run_budget(1000);
+                let b = jit.run_budget(1000);
+                assert_eq!(a, b, "quantum {n}: different budgets under {engine:?}");
+                assert_eq!(interp.pc(), jit.pc(), "pc, quantum {n} under {engine:?}");
+                assert_eq!(
+                    interp.cycles(),
+                    jit.cycles(),
+                    "cycles, quantum {n} under {engine:?}"
+                );
+            }
+            assert_eq!(
+                interp_ram.read_u8(RESET_MARK).expect("in range"),
+                0,
+                "the fixture: the interpreter resets before the second store"
+            );
+            assert_eq!(
+                jit_ram.read_u8(RESET_MARK).expect("in range"),
+                0,
+                "{engine:?} ran the store behind the one that reset the core"
+            );
         }
     }
 

@@ -913,6 +913,12 @@ impl Lines {
         self.reset.load(Ordering::Relaxed) && self.reset.swap(false, Ordering::Relaxed)
     }
 
+    /// Whether a reset is latched, without taking it.
+    #[must_use]
+    pub fn reset_requested(&self) -> bool {
+        self.reset.load(Ordering::Relaxed)
+    }
+
     /// Record what a PSCI call asked the board to do.
     ///
     /// The **first** request wins, exactly as it does at the other end of the

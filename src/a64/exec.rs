@@ -601,6 +601,17 @@ impl<'a> Exec<'a> {
         self.space.generation()
     }
 
+    /// Whether the reset pin has latched a request nobody has folded into
+    /// the state yet.
+    ///
+    /// The interpreter folds it in before every instruction and a translated
+    /// run once, before its chain, so an access that pulsed the pin has to
+    /// end the run: see `engine`'s `IrHost::store`.
+    #[cfg(all(feature = "cpu-arm-a64-lift", feature = "jit"))]
+    pub(super) fn reset_requested(&self) -> bool {
+        self.lines.reset_requested()
+    }
+
     /// The cycle count at which this core's timer outputs would next change,
     /// or [`u64::MAX`] when nothing this run can do will change them.
     ///
