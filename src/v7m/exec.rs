@@ -456,48 +456,6 @@ impl State {
     }
 }
 
-/// The core's caches of the RAM and ROM pages it has loaded from lately
-/// (`core::space::ReadCache`), one per eighth of the address space.
-///
-/// One cache would do for correctness; eight is for the shape of the map.
-/// `ReadCache` is direct-mapped on the low six bits of the page number, and
-/// an M-profile part lays its memory out in 512 MiB regions that all start
-/// at a multiple of that (DDI 0403E.b B3.1, "The system address map": code
-/// at `0x0000_0000`, SRAM at `0x2000_0000`, peripherals at `0x4000_0000`…).
-/// So the literal pool a function loads its constants from, the variable in
-/// SRAM it loads next and the status register it polls after that all tend
-/// to land in the same slot — and a slot remembers a device page too, as
-/// "not cacheable" — where a loop touching two of them would refill the
-/// slot on every load. Indexing by the region first keeps them apart.
-#[derive(Debug, Default)]
-pub(super) struct DataReads([ReadCache; 8]);
-
-impl DataReads {
-    /// Empty caches.
-    pub(super) const fn new() -> DataReads {
-        DataReads([const { ReadCache::new() }; 8])
-    }
-
-    /// Forget everything: the core has been attached to another space.
-    pub(super) fn clear(&mut self) {
-        for cache in &mut self.0 {
-            cache.clear();
-        }
-    }
-
-    /// [`AddressSpace::read`], with the same value and the same errors.
-    #[inline]
-    fn read(
-        &mut self,
-        space: &AddressSpace,
-        addr: u32,
-        width: Width,
-        attrs: MemAttrs,
-    ) -> MemResult<u64> {
-        self.0[(addr >> 29) as usize].read(space, u64::from(addr), width, attrs)
-    }
-}
-
 /// What [`decode_for`] answered for the encodings this core has executed
 /// lately.
 ///
@@ -577,45 +535,47 @@ impl Decoded {
 /// and not in the state hash.
 #[derive(Debug, Default)]
 pub(super) struct Caches {
-    /// The pages loaded from lately ([`DataReads`]): the same read with the
-    /// same errors as [`AddressSpace::read`], without the topology guard and
-    /// the dispatch walk for a page that is plain memory.
-    reads: DataReads,
-    /// The same for instruction fetches, and a cache of their own: a fetch
-    /// asks for `Perms::EXEC` where a load asks for `Perms::READ`, and a
-    /// slot answers for one permission at a time, so a function loading from
-    /// the literal pool beside its own code would otherwise refill the slot
-    /// twice an instruction.
+    /// The way to memory for loads and stores (`core::space::AccessCache`):
+    /// the access [`AddressSpace::read`] or [`AddressSpace::write`] would
+    /// make — the same value, the same bytes stored, the same dirty page,
+    /// the same word to the exclusive monitor and the same errors — served
+    /// from the store where the address is plain RAM or ROM and handed to
+    /// the space unchanged where it is anything else. It checks the topology
+    /// generation and which space it is looking at on every access, so a
+    /// remap, a device mapped over RAM and a change of permission are each a
+    /// miss with nothing here to invalidate, and it holds no byte of guest
+    /// memory.
+    data: AccessCache,
+    /// The pages instructions were fetched from lately
+    /// (`core::space::ReadCache`): the same read with the same errors as
+    /// [`AddressSpace::read`], without the topology guard and the dispatch
+    /// walk for a page that is plain memory. A cache of their own, and of
+    /// the other kind, because it was measured: through an `AccessCache` a
+    /// fetch was five host instructions longer where the code is in RAM, and
+    /// where the flash answers through a device model every fetch is a miss
+    /// and the page-keyed "not plain memory" answer here is the cheaper one.
     fetches: ReadCache,
     /// The decoder's memo ([`Decoded`]).
     decoded: Decoded,
-    /// The way to plain RAM for an aligned store (`core::space::AccessCache`):
-    /// [`AddressSpace::write`] with the same bytes stored, the same dirty
-    /// page, the same word to the exclusive monitor and the same errors,
-    /// without the topology guard. Loads stay on [`DataReads`], which
-    /// measured faster for them.
-    stores: AccessCache,
 }
 
 impl Caches {
     /// Empty caches.
     pub(super) const fn new() -> Caches {
         Caches {
-            reads: DataReads::new(),
+            data: AccessCache::new(),
             fetches: ReadCache::new(),
             decoded: Decoded::new(),
-            stores: AccessCache::new(),
         }
     }
 
-    /// The core has been attached to another space: a page resolved against
-    /// the old one says nothing about this one, and two spaces' generations
+    /// The core has been attached to another space: let go of the old one's
+    /// stores, and of pages resolved against it — two spaces' generations
     /// can agree by accident. The decoder's memo is kept — it never looked
     /// at a space.
     pub(super) fn rehome(&mut self) {
-        self.reads.clear();
+        self.data.clear();
         self.fetches.clear();
-        self.stores.clear();
     }
 }
 
@@ -1069,9 +1029,7 @@ impl<'a> Exec<'a> {
             self.idle.load(u64::from(addr), steady);
             self.idle.loaded(u64::from(addr), 4, self.space);
         }
-        self.caches
-            .reads
-            .read(self.space, addr, Width::U32, self.attrs)
+        self.data_read(addr, Width::U32, self.attrs)
             .ok()
             .map(|v| self.to_cpu_order(addr, Width::U32, v as u32))
     }
@@ -1276,6 +1234,17 @@ impl<'a> Exec<'a> {
         Ok(())
     }
 
+    /// [`AddressSpace::read`] of a data address through the core's own way
+    /// to memory ([`Caches`]), for the callers that are not the common load.
+    /// Out of line so the lookup is written into the code once for all of
+    /// them.
+    #[inline(never)]
+    fn data_read(&mut self, addr: u32, width: Width, attrs: MemAttrs) -> MemResult<u64> {
+        self.caches
+            .data
+            .read(self.space, u64::from(addr), width, attrs)
+    }
+
     /// Read `bytes` bytes, honouring the private peripheral bus, the MPU and
     /// unaligned support.
     ///
@@ -1352,7 +1321,10 @@ impl<'a> Exec<'a> {
         self.publish_position();
         if addr.is_multiple_of(bytes) {
             let width = width_of(bytes);
-            let read = self.caches.reads.read(self.space, addr, width, attrs);
+            let read = self
+                .caches
+                .data
+                .read(self.space, u64::from(addr), width, attrs);
             self.settle();
             return match read {
                 Ok(v) => Ok(self.to_cpu_order(addr, width, v as u32)),
@@ -1364,7 +1336,7 @@ impl<'a> Exec<'a> {
         let mut value = 0u32;
         for k in 0..bytes {
             let at = addr.wrapping_add(k);
-            let read = self.caches.reads.read(self.space, at, Width::U8, attrs);
+            let read = self.data_read(at, Width::U8, attrs);
             self.settle();
             let byte = match read {
                 Ok(v) => v as u32,
@@ -1428,13 +1400,10 @@ impl<'a> Exec<'a> {
         if addr.is_multiple_of(bytes) {
             let width = width_of(bytes);
             let value = self.to_cpu_order(addr, width, value);
-            let wrote = self.caches.stores.write(
-                self.space,
-                u64::from(addr),
-                width,
-                u64::from(value),
-                attrs,
-            );
+            let wrote =
+                self.caches
+                    .data
+                    .write(self.space, u64::from(addr), width, u64::from(value), attrs);
             self.settle();
             return match wrote {
                 Ok(()) => Ok(()),
@@ -1505,7 +1474,7 @@ impl<'a> Exec<'a> {
     fn bit_band_word(&mut self, alias: u32, word: u32, privileged: bool) -> Ex<u32> {
         let attrs = self.attrs.with_privileged(privileged);
         self.publish_position();
-        let read = self.caches.reads.read(self.space, word, Width::U32, attrs);
+        let read = self.data_read(word, Width::U32, attrs);
         self.settle();
         match read {
             Ok(v) => Ok(self.to_cpu_order(word, Width::U32, v as u32)),

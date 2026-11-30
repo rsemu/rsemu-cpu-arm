@@ -3832,14 +3832,15 @@ fn a_wide_instruction_is_fetched_across_a_page_and_refused_off_the_end_of_memory
 }
 
 // ---------------------------------------------------------------------------
-// Stores through the access cache
+// Loads and stores through the access cache
 // ---------------------------------------------------------------------------
 //
-// An aligned store to plain RAM does not call `AddressSpace::write`: it
-// reaches the store through the core's own `AccessCache`
-// (`exec::Caches::stores`). That the two store the same bytes is the cache's
-// own claim and is tested with it; what is tested here is that the core's
-// remembered way to a store is given up by everything that makes it wrong.
+// A load from plain memory does not call `AddressSpace::read` and a store to
+// plain RAM does not call `AddressSpace::write`: both reach the store through
+// the core's own `AccessCache` (`exec::Caches::data`). That the cache makes
+// the access the space would is its own claim and is tested with it; what is
+// tested here is that the core's remembered way to a store is given up by
+// everything that makes it wrong.
 
 /// A core over a code store at zero and a separate data mapping at [`SRAM`]
 /// that a test can replace, with one `STR r0, [r1]` to run.
@@ -3865,6 +3866,11 @@ impl Stores {
         ram.write_at(u64::from(STORE_GADGET), &0x6008u16.to_le_bytes())
             .unwrap();
         ram.write_at(u64::from(STORE_GADGET) + 2, &0xe7feu16.to_le_bytes())
+            .unwrap();
+        // `ldr r0, [r1]`, then `b .`.
+        ram.write_at(u64::from(LOAD_GADGET), &0x6808u16.to_le_bytes())
+            .unwrap();
+        ram.write_at(u64::from(LOAD_GADGET) + 2, &0xe7feu16.to_le_bytes())
             .unwrap();
         let space = AddressSpace::new("mem", 32).with_unassigned(UnassignedPolicy::FAULT);
         space.topology().map(Region::ram("ram", ram), 0).unwrap();
@@ -3899,6 +3905,37 @@ impl Stores {
         }
         faulted
     }
+
+    /// Load the word at `addr` with the core's own `LDR`, or `None` if the
+    /// load faulted.
+    fn load(&self, addr: u32) -> Option<u32> {
+        let saved = self.cpu.regs();
+        self.cpu.set_reg(0, 0);
+        self.cpu.set_reg(1, addr);
+        self.cpu.set_pc(LOAD_GADGET);
+        self.cpu.step();
+        let faulted = self.cpu.current_exception() != Exception::THREAD;
+        let value = self.cpu.reg(0);
+        self.cpu.set_regs(saved);
+        if faulted {
+            self.cpu.with_sys(|s| {
+                s.cfsr = 0;
+                s.hfsr = 0;
+                s.active = [0; Exception::COUNT / 32];
+            });
+            return None;
+        }
+        Some(value)
+    }
+}
+
+/// A store of [`SRAM_LEN`] bytes holding `word` in every word.
+fn filled(word: u32) -> Arc<RamStore> {
+    let store = Arc::new(RamStore::new(SRAM_LEN));
+    for at in (0..SRAM_LEN).step_by(4) {
+        store.write_at(at, &word.to_le_bytes()).unwrap();
+    }
+    store
 }
 
 /// The word at offset `at` of `store`.
@@ -4000,4 +4037,123 @@ fn a_core_moved_to_another_space_stores_into_that_space() {
         0xaaaa_aaaa,
         "the space it left is left"
     );
+}
+
+#[test]
+fn a_load_follows_the_mapping_through_every_change_of_what_is_mapped() {
+    let s = Stores::new();
+    let first = filled(0x1111_1111);
+    let mapping = s
+        .space
+        .topology()
+        .map(Region::ram("first", Arc::clone(&first)), u64::from(SRAM))
+        .unwrap();
+
+    // Plain RAM, and again by the remembered way — which holds no copy of
+    // the bytes, so what another master stored since is what is loaded.
+    assert_eq!(s.load(SRAM + 0x10), Some(0x1111_1111));
+    first.write_at(0x10, &0x1212_1212u32.to_le_bytes()).unwrap();
+    assert_eq!(s.load(SRAM + 0x10), Some(0x1212_1212));
+
+    // Another store mapped in its place: the next load is from that one.
+    let second = filled(0x2222_2222);
+    s.space.topology().unmap(mapping).unwrap();
+    let mapping = s
+        .space
+        .topology()
+        .map(Region::ram("second", Arc::clone(&second)), u64::from(SRAM))
+        .unwrap();
+    assert_eq!(s.load(SRAM + 0x10), Some(0x2222_2222));
+
+    // The same store moved: the old address is a hole and faults, with the
+    // fault charged to it, and the new one reaches the store.
+    s.space
+        .topology()
+        .remap(mapping, u64::from(SRAM) + 0x1_0000)
+        .unwrap();
+    let (faults, _) = s.cpu.bus_faults();
+    assert_eq!(s.load(SRAM + 0x10), None);
+    assert_eq!(s.cpu.bus_faults(), (faults + 1, SRAM + 0x10));
+    assert_eq!(s.load(SRAM + 0x1_0010), Some(0x2222_2222));
+
+    // Read permission withdrawn: the remembered way was found under a
+    // permission the mapping no longer grants.
+    s.space
+        .topology()
+        .reprotect(mapping, crate::core::space::Perms::WRITE)
+        .unwrap();
+    let (faults, _) = s.cpu.bus_faults();
+    assert_eq!(s.load(SRAM + 0x1_0010), None);
+    assert_eq!(s.cpu.bus_faults(), (faults + 1, SRAM + 0x1_0010));
+    s.space
+        .topology()
+        .reprotect(mapping, crate::core::space::Perms::RW)
+        .unwrap();
+    assert_eq!(s.load(SRAM + 0x1_0010), Some(0x2222_2222));
+
+    // A device where the RAM was: every load is a read of the device, the
+    // first one after the map and each one after it.
+    let register = Arc::new(CountingRegister::default());
+    register.value.store(0x3333_3333, Ordering::Relaxed);
+    s.space
+        .topology()
+        .map_with_priority(
+            Region::io("register", 4, Arc::clone(&register) as Arc<dyn MemOps>),
+            u64::from(SRAM) + 0x1_0010,
+            1,
+        )
+        .unwrap();
+    for n in 1..=3 {
+        assert_eq!(s.load(SRAM + 0x1_0010), Some(0x3333_3333));
+        assert_eq!(register.reads.load(Ordering::Relaxed), n);
+    }
+    // And the RAM beside it is still RAM.
+    assert_eq!(s.load(SRAM + 0x1_0014), Some(0x2222_2222));
+}
+
+#[test]
+fn a_core_moved_to_another_space_loads_from_that_space() {
+    let s = Stores::new();
+    s.space
+        .topology()
+        .map(Region::ram("old", filled(0xaaaa_aaaa)), u64::from(SRAM))
+        .unwrap();
+    assert_eq!(s.load(SRAM + 0x20), Some(0xaaaa_aaaa));
+
+    // A second space, built the same way and so at the same topology
+    // generation: only the space's identity tells the two apart.
+    let other = Stores::space();
+    other
+        .topology()
+        .map(Region::ram("new", filled(0xbbbb_bbbb)), u64::from(SRAM))
+        .unwrap();
+    assert_eq!(other.generation(), s.space.generation());
+    s.cpu.attach_space(Arc::clone(&other));
+    assert_eq!(s.load(SRAM + 0x20), Some(0xbbbb_bbbb));
+}
+
+#[test]
+fn a_load_sees_what_the_core_has_just_stored_and_a_fetch_sees_stored_code() {
+    let s = Stores::new();
+    let ram = filled(0);
+    s.space
+        .topology()
+        .map(Region::ram("ram", Arc::clone(&ram)), u64::from(SRAM))
+        .unwrap();
+    // A load, a store and a load of one address: both go the remembered
+    // way, and neither keeps a copy of the other's bytes.
+    assert_eq!(s.load(SRAM + 0x40), Some(0));
+    assert!(!s.store(SRAM + 0x40, 0x5a5a_5a5a));
+    assert_eq!(s.load(SRAM + 0x40), Some(0x5a5a_5a5a));
+
+    // Code in RAM, run, rewritten by the core's own store and run again:
+    // `movs r0, #1`, then `movs r0, #2` in its place, each before a `b .`.
+    assert!(!s.store(SRAM + 0x80, 0xe7fe_2001));
+    s.cpu.set_pc(SRAM + 0x80);
+    s.cpu.step();
+    assert_eq!(s.cpu.reg(0), 1);
+    assert!(!s.store(SRAM + 0x80, 0xe7fe_2002));
+    s.cpu.set_pc(SRAM + 0x80);
+    s.cpu.step();
+    assert_eq!(s.cpu.reg(0), 2, "the fetch read the code as it was");
 }
