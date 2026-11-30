@@ -6879,3 +6879,157 @@ fn a_raised_exit_flag_stops_an_interpreted_run_after_one_instruction() {
         "and the whole budget once clear"
     );
 }
+
+/// Memory as a device that answers reads from what it holds, for the tests
+/// that need a load or a fetch to be a call.
+#[derive(Debug)]
+struct ReadLog {
+    bytes: crate::core::sync::Mutex<Vec<u8>>,
+    reads: crate::core::sync::AtomicU64,
+}
+
+impl crate::core::space::MemOps for ReadLog {
+    fn read(
+        &self,
+        offset: u64,
+        dst: &mut [u8],
+        attrs: crate::core::space::MemAttrs,
+    ) -> crate::core::space::MemResult {
+        if !attrs.debug {
+            self.reads
+                .fetch_add(1, crate::core::sync::Ordering::Relaxed);
+        }
+        let bytes = self.bytes.lock();
+        let at = offset as usize;
+        dst.copy_from_slice(&bytes[at..at + dst.len()]);
+        Ok(())
+    }
+
+    fn write(
+        &self,
+        _offset: u64,
+        _src: &[u8],
+        _attrs: crate::core::space::MemAttrs,
+    ) -> crate::core::space::MemResult {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_load_and_a_fetch_after_a_remap_come_from_where_the_space_now_says() {
+    use crate::core::space::Perms;
+
+    // The reads' twin of the store test above. A region of its own above the
+    // harness's RAM holds one instruction, which the program loads as data
+    // and then branches to; each block replaces what is behind the address,
+    // so a load or a fetch that kept the way it found the first time would
+    // read memory the machine no longer has.
+    const AT: u64 = 0x10_0000;
+    let h = Harness::a53(&[
+        ldr_x(1, 0, 0), // 00
+        0xd61f_0000,    // 04: br x0
+    ]);
+    h.cpu.set_x(0, AT);
+    let space = h.cpu.space().expect("the harness mapped RAM");
+    // `movz x3, #n`, then a branch to itself.
+    let code = |n: u32| {
+        let mut bytes = alloc::vec![0u8; 0x1000];
+        bytes[0..4].copy_from_slice(&movz(1, 3, n, 0).to_le_bytes());
+        bytes[4..8].copy_from_slice(&b(0).to_le_bytes());
+        bytes
+    };
+    let holding = |n: u32| {
+        let store = Arc::new(RamStore::new(0x1000));
+        store.write_at(0, &code(n)).expect("fits");
+        store
+    };
+    let low = |n: u32| u64::from(movz(1, 3, n, 0)) | (u64::from(b(0)) << 32);
+    // The load, the branch and the instruction branched to; what was loaded
+    // and what ran.
+    let again = || {
+        h.cpu.set_pc(0);
+        h.cpu.set_x(1, 0);
+        h.cpu.set_x(3, 0);
+        h.steps(3);
+        (h.cpu.x(1), h.cpu.x(3))
+    };
+
+    let first = holding(1);
+    let mut mapped = space
+        .topology()
+        .map(Region::ram("first", Arc::clone(&first)), AT)
+        .unwrap();
+    assert_eq!(again(), (low(1), 1));
+    // The remembered way holds no copy of the bytes: what another master
+    // has stored since is what is loaded and what runs.
+    first.write_at(0, &code(5)).expect("fits");
+    assert_eq!(again(), (low(5), 5), "the cache is warm, and not a copy");
+
+    // Another store in its place.
+    {
+        let mut topology = space.topology();
+        topology.unmap(mapped).unwrap();
+        mapped = topology.map(Region::ram("second", holding(2)), AT).unwrap();
+    }
+    assert_eq!(again(), (low(2), 2), "both came from the new store");
+
+    // The same bytes without execute permission: the load is answered and
+    // the fetch is an external abort.
+    {
+        let mut topology = space.topology();
+        topology.unmap(mapped).unwrap();
+        mapped = topology
+            .map_with_perms(Region::ram("third", holding(3)), AT, Perms::RW)
+            .unwrap();
+    }
+    let faults = h.cpu.bus_faults();
+    assert_eq!(again(), (low(3), 0), "loaded, and not run");
+    assert_eq!(h.cpu.bus_faults(), faults + 1);
+    let sys = h.cpu.sysregs();
+    assert_eq!(sys.esr_el1 >> 26, ec::IABT_SAME);
+    assert_eq!(sys.elr_el1, AT);
+
+    // Without read permission either: the load is the abort.
+    {
+        let mut topology = space.topology();
+        topology.unmap(mapped).unwrap();
+        mapped = topology
+            .map_with_perms(Region::ram("third", holding(3)), AT, Perms::WRITE)
+            .unwrap();
+    }
+    let faults = h.cpu.bus_faults();
+    h.cpu.set_pc(0);
+    h.cpu.step();
+    assert_eq!(h.cpu.bus_faults(), faults + 1);
+    let sys = h.cpu.sysregs();
+    assert_eq!(sys.esr_el1 >> 26, ec::DABT_SAME);
+    assert_eq!(sys.far_el1, AT);
+
+    // A device: the load and the fetch are each a call to it, every time.
+    let device = Arc::new(ReadLog {
+        bytes: crate::core::sync::Mutex::new(code(4)),
+        reads: crate::core::sync::AtomicU64::new(0),
+    });
+    {
+        let mut topology = space.topology();
+        topology.unmap(mapped).unwrap();
+        mapped = topology
+            .map(Region::io("device", 0x1000, device.clone()), AT)
+            .unwrap();
+    }
+    for pass in 1..=3 {
+        assert_eq!(again(), (low(4), 4));
+        assert_eq!(
+            device.reads.load(crate::core::sync::Ordering::Relaxed),
+            2 * pass,
+            "one load and one fetch a pass"
+        );
+    }
+
+    // Nothing at all.
+    space.topology().unmap(mapped).unwrap();
+    let faults = h.cpu.bus_faults();
+    h.cpu.set_pc(0);
+    h.cpu.step();
+    assert_eq!(h.cpu.bus_faults(), faults + 1, "a load from a hole aborts");
+}

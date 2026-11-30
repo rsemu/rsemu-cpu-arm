@@ -533,19 +533,16 @@ pub struct Tlb {
     slots: [[Entry; TLB_ENTRIES]; 3],
     hits: u64,
     misses: u64,
-    /// The physical pages this core has read lately, resolved to the stores
-    /// behind them — the interpreter's half of what the shadow below is for
-    /// compiled code. See [`Tlb::read_phys`].
-    reads: ReadCache,
-    /// The same, for the pages it has fetched from — see
-    /// [`Tlb::fetch_phys`].
+    /// The physical pages this core has fetched from lately, resolved to the
+    /// stores behind them — the interpreter's half of what the shadow below
+    /// is for compiled code. See [`Tlb::fetch_phys`].
     fetches: ReadCache,
     /// The same, for the translation tables a walk reads — see
     /// [`Tlb::read_descriptor`].
     tables: ReadCache,
-    /// The space's plain RAM, for the interpreter's stores — see
-    /// [`Tlb::write_phys`].
-    writes: AccessCache,
+    /// The space's plain memory, for the interpreter's loads and stores —
+    /// see [`Tlb::read_phys`] and [`Tlb::write_phys`].
+    mem: AccessCache,
     /// A [`jit::Tlb`](crate::jit::Tlb) indexed exactly as this table is, so a
     /// compiled access can resolve a guest address to a host one without
     /// calling back. See [`Tlb::attach_shadow`].
@@ -567,10 +564,9 @@ impl Tlb {
             slots: [[Entry::default(); TLB_ENTRIES]; 3],
             hits: 0,
             misses: 0,
-            reads: ReadCache::new(),
             fetches: ReadCache::new(),
             tables: ReadCache::new(),
-            writes: AccessCache::new(),
+            mem: AccessCache::new(),
             #[cfg(feature = "jit")]
             shadow: None,
         }
@@ -580,8 +576,11 @@ impl Tlb {
     /// served from a remembered store where the page is plain memory.
     ///
     /// Every load the interpreter makes ends in one of these, after the
-    /// translation. [`ReadCache`] makes the same read with the same errors;
-    /// what it skips is finding the page in the space again.
+    /// translation. [`AccessCache`] makes the same read with the same errors;
+    /// what it skips is the topology guard and finding the address in the
+    /// space again. It is the cache the stores go through
+    /// ([`Tlb::write_phys`]), which keeps the span the last load hit apart
+    /// from the one the last store hit.
     ///
     /// It lives here because it is per core and derived, and this is the
     /// object that is replaced when the core is attached to another space —
@@ -598,7 +597,7 @@ impl Tlb {
         width: Width,
         attrs: MemAttrs,
     ) -> MemResult<u64> {
-        self.reads.read(space, phys, width, attrs)
+        self.mem.read(space, phys, width, attrs)
     }
 
     /// [`Tlb::read_phys`] for an instruction fetch: the same read, through a
@@ -645,11 +644,11 @@ impl Tlb {
     /// reservation, and record the page for the block cache
     /// (`Exec::note_write`).
     ///
-    /// The reads keep their [`ReadCache`]s although an [`AccessCache`] reads
-    /// too, because that was measured: a hit there is an index and three
-    /// compares where this is a bucket lookup, and with fetches, loads and
-    /// descriptors through it every workload of `benches/a64_dispatch.rs` ran
-    /// seven to eleven percent more host instructions.
+    /// The fetches and the table walks keep their [`ReadCache`]s although
+    /// an [`AccessCache`] reads too. All the reads did, on a measurement
+    /// made when a hit here was a bucket lookup; since the cache remembers
+    /// the span each kind of access hit last, a load through it is one
+    /// compare and a read of the store.
     ///
     /// # Errors
     ///
@@ -663,7 +662,7 @@ impl Tlb {
         value: u64,
         attrs: MemAttrs,
     ) -> MemResult {
-        self.writes.write(space, phys, width, value, attrs)
+        self.mem.write(space, phys, width, value, attrs)
     }
 
     /// Read one translation-table descriptor at a **physical** address:
@@ -701,10 +700,9 @@ impl Tlb {
         // be keeping derived state for no reason. It is also what
         // `Cpu::attach_space` does, which is where a cache of another space's
         // stores has to go.
-        self.reads.clear();
         self.fetches.clear();
         self.tables.clear();
-        self.writes.clear();
+        self.mem.clear();
         // The shadow is only ever as live as this table is, so it goes with
         // it: an entry that promised a hit here must not outlive the entry
         // that made the promise.
