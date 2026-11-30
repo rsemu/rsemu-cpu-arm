@@ -1853,6 +1853,8 @@ mod tests {
     use crate::cpu::arm::a64::mmu::desc;
     use crate::cpu::arm::a64::sysreg::El;
     use crate::cpu::arm::a64::{Cpu, Engine};
+    use alloc::format;
+    use alloc::vec::Vec;
 
     /// How much RAM a test core gets, at address zero.
     const RAM: u64 = 0x4_0000;
