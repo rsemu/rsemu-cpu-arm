@@ -154,9 +154,14 @@
 //! | calls of [`advance`] | 2 323 837 | 1 493 341 |
 //! | host instructions, whole run | 22 282 571 772 | **20 988 159 211** (−5.8%) |
 //!
-//! What the interpreter still takes there is `SYS` 204 552, the exclusives
-//! and the acquire/release accesses about 340 000, and the three ways of
-//! writing `DAIF` about 225 000 between them.
+//! `SYS` was 204 552 of what was left, and half of that has gone the same
+//! way: at EL1 a cache-maintenance operation is a no-op on this core, so
+//! `lift` retires it inside the block (its "Cache maintenance"), and the
+//! interpreter's count for the same span is **692 149**. What it still takes
+//! there is the exclusives and the acquire/release accesses, about 340 000;
+//! the three ways of writing `DAIF`, about 225 000 between them; and 102 249
+//! `TLBI`s, which have to end a run because they move the translation
+//! generation.
 //!
 //! # What is checked at a block boundary rather than at an instruction
 //!

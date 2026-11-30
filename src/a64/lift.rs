@@ -30,6 +30,9 @@
 //!   `DMB`, which lift to one [`Opcode::FENCE`] each — `ISB` stays a hint.
 //! * **`MRS` of ten system registers**, where the [`World`] states the
 //!   exception level — see "Reading a system register" below.
+//! * **`SYS` at EL1 where it is cache maintenance** — `DC CVAU`, `IC IVAU`
+//!   and the rest of `CRn` 7 but `DC ZVA` — which this core, having no
+//!   cache, retires with no effect. See "Cache maintenance" below.
 //!
 //! Deliberately **not** lifted, each ending the block with a terminator that
 //! hands the PC back to the interpreter:
@@ -56,7 +59,8 @@
 //!   `copy_to_user` is built out of these, so this is a real gap and it is
 //!   named rather than approximated.
 //! * `SVC`, `BRK`, `HVC`, `SMC`, `HLT`, `ERET`, `WFI`, `CLREX`, `MSR`,
-//!   `SYS`/`SYSL`, the `CRC32` family, every `MRS` not named below, and every
+//!   `SYSL`, every `SYS` that is not cache maintenance at EL1 (the `TLBI`s
+//!   above all), the `CRC32` family, every `MRS` not named below, and every
 //!   encoding the configured part's [`Features`] do not allow.
 //!
 //! # Ticks, and where the block has to end
@@ -341,6 +345,30 @@
 //! `CTR_EL0` are readable there only when `SCTLR_EL1.UMA`/`.UCT` say so, and
 //! `SCTLR_EL1` is not in the key; the rest are `UNDEFINED` at EL0 and are the
 //! interpreter's to raise.
+//!
+//! ## Cache maintenance
+//!
+//! The same guard pays for half of one more row of that profile. `SYS` was
+//! 204 552 of the interpreted instructions in that boot: 50 883 each of
+//! `DC CVAU` and `IC IVAU` — the pair a kernel owes the architecture after
+//! writing an instruction, once per patched alternative — 537 of other cache
+//! operations, and 102 249 `TLBI`s. This core has no cache, so
+//! `Exec::system_op` retires every `CRn` 7 operation at EL1 with no effect —
+//! except `DC ZVA`, which it reports prohibited in `DCZID_EL0` and raises
+//! `UNDEFINED` for — and so does a block: one boundary, one fetch tick,
+//! nothing else.
+//!
+//! It is the level that makes this liftable and not the operation. At EL0
+//! four of them are permitted when `SCTLR_EL1.UCI` says so and the rest are
+//! `UNDEFINED`, which is the interpreter's to decide; and a `TLBI` (`CRn` 8)
+//! is never lifted at any level, because it moves the translation generation
+//! that an inlined access's tag and a block boundary's shortcut both compare
+//! against — it has to end the run.
+//!
+//! That the *code* a guest has just rewritten is re-lifted has nothing to do
+//! with these instructions: it is the store that invalidates the
+//! translation, exactly as before, and an `IC IVAU` was a no-op in the
+//! interpreter too.
 //!
 //! # How this is known to be right
 //!
@@ -1436,6 +1464,9 @@ fn classify(world: &World, op: Op, fmt: Fmt, word: u32, pc: u64) -> Option<Plan>
         // -- system register reads -------------------------------------
         Op::Mrs => classify_mrs(world, word)?,
 
+        // -- cache maintenance -----------------------------------------
+        Op::Sys if is_cache_maintenance(world, word) => Plan::Nop,
+
         // -- literal loads ---------------------------------------------
         Op::LdrLitW | Op::LdrLitX | Op::LdrswLit => {
             let (bytes, signed) = match op {
@@ -1615,6 +1646,23 @@ fn classify_mrs(world: &World, word: u32) -> Option<Plan> {
         SysReg::CurrentEl => Plan::Konst(el.bits() << 2),
         _ => return None,
     })
+}
+
+/// Whether a `SYS` is one `Exec::system_op` retires with no effect: at EL1,
+/// `CRn` 7, and not `DC ZVA`.
+///
+/// The three tests are that function's, in its order. Everything it does
+/// anything else for stays with it — the EL0 forms and their `SCTLR_EL1.UCI`
+/// gate, the `TLBI`s, and every encoding it raises `UNDEFINED` for.
+fn is_cache_maintenance(world: &World, word: u32) -> bool {
+    if !matches!(world.mode.el(), Some(El::El1)) {
+        return false;
+    }
+    let op1 = isa::field(word, 18, 16);
+    let crn = isa::field(word, 15, 12);
+    let crm = isa::field(word, 11, 8);
+    let op2 = isa::field(word, 7, 5);
+    crn == 7 && !(op1 == 3 && crm == 4 && op2 == 1)
 }
 
 /// `DCZID_EL0` as this core reports it: `DZP` set, because `DC ZVA` is not
@@ -3888,5 +3936,114 @@ mod tests {
         assert_eq!(agree(&case), 1);
         let case = differential::Case::new(program).with_sys(stated(Mode::El1h));
         assert_eq!(agree(&case), 2);
+    }
+
+    // -- SYS ------------------------------------------------------------
+
+    /// `sys #<op1>, c<crn>, c<crm>, #<op2>, x<rt>` (DDI 0487 C5.1.2).
+    const fn sys(op1: u32, crn: u32, crm: u32, op2: u32, rt: u32) -> u32 {
+        0xd508_0000 | (op1 << 16) | (crn << 12) | (crm << 8) | (op2 << 5) | rt
+    }
+
+    const DC_CVAU: u32 = sys(3, 7, 11, 1, 1);
+    const IC_IVAU: u32 = sys(3, 7, 5, 1, 1);
+    const DC_ZVA: u32 = sys(3, 7, 4, 1, 1);
+    const TLBI_VMALLE1: u32 = sys(0, 8, 7, 0, 31);
+
+    /// Cache maintenance as a kernel issues it, and three operations that are
+    /// not EL0's: `DC CVAU`, `IC IVAU`, `DC CIVAC`, then `IC IALLU`,
+    /// `DC ISW` and `AT S1E1R`.
+    const CACHE_OPS: [u32; 6] = [
+        DC_CVAU,
+        IC_IVAU,
+        sys(3, 7, 14, 1, 1),
+        sys(0, 7, 5, 0, 31),
+        sys(0, 7, 6, 2, 1),
+        sys(0, 7, 8, 0, 1),
+    ];
+
+    #[test]
+    fn the_sys_encodings_this_file_spells_decode_as_sys() {
+        assert_eq!(TLBI_VMALLE1, 0xd508_871f, "tlbi vmalle1");
+        assert_eq!(DC_CVAU, 0xd50b_7b21, "dc cvau, x1");
+        assert_eq!(IC_IVAU, 0xd50b_7521, "ic ivau, x1");
+        assert_eq!(DC_ZVA, 0xd50b_7421, "dc zva, x1");
+        for word in CACHE_OPS.into_iter().chain([DC_ZVA, TLBI_VMALLE1]) {
+            assert!(
+                isa::decode(word, Features::ALL).is_some_and(|row| row.op == Op::Sys),
+                "{word:#010x} does not decode as a SYS"
+            );
+        }
+    }
+
+    #[test]
+    fn cache_maintenance_is_lifted_at_el1_and_nowhere_else() {
+        for word in CACHE_OPS {
+            for mode in [Mode::El1t, Mode::El1h] {
+                let out = lift_at(&world_in(mode), AT, &[word], Shape::Trace);
+                assert_eq!(out.insns, 1, "{word:#010x} under {mode:?}");
+                // Nothing but the boundary and the fetch charge: no slot is
+                // read, bound or loaded through.
+                assert_eq!(count(&out.block, Opcode::GET_SLOT), 0);
+                assert_eq!(count(&out.block, Opcode::LD), 0);
+                assert_eq!(count(&out.block, Opcode::CHARGE), 1);
+            }
+            for mode in [Mode::El0t, Mode::Unstated] {
+                let out = lift_at(&world_in(mode), AT, &[word], Shape::Trace);
+                assert_eq!(out.insns, 0, "{word:#010x} was lifted under {mode:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_tlbi_and_a_dc_zva_are_never_lifted() {
+        // A `TLBI` moves the translation generation, which has to end the
+        // run; `DC ZVA` is UNDEFINED on this core; `SYSL` and a `SYS` in
+        // another `CRn` are the interpreter's to refuse.
+        let others = [
+            TLBI_VMALLE1,
+            sys(0, 8, 3, 0, 31),
+            DC_ZVA,
+            sys(0, 9, 0, 0, 1),
+            DC_CVAU | (1 << 21),
+        ];
+        for word in others {
+            for mode in [Mode::Unstated, Mode::El0t, Mode::El1t, Mode::El1h] {
+                let out = lift_at(&world_in(mode), AT, &[word], Shape::Trace);
+                assert_eq!(out.insns, 0, "{word:#010x} was lifted under {mode:?}");
+                assert_eq!(out.stop, Stop::Unsupported);
+            }
+        }
+    }
+
+    #[test]
+    fn cache_maintenance_agrees_with_the_interpreter_in_every_mode() {
+        // The oracle is `Exec::system_op`. `x1` is the address operand, and
+        // it is pointed once at RAM and once at nothing at all: this core
+        // makes no access for any of these, so neither may the block.
+        for x1 in [differential::BASE + differential::DATA, 0xdead_0000_0000] {
+            for mode in MODES {
+                let el1 = mode != Mode::El0t;
+                for word in CACHE_OPS {
+                    let program = vec![0x9100_0421, word, 0x9100_0421]; // add x1, x1, #1
+                    let case = differential::Case::new(program)
+                        .with_reg(1, x1)
+                        .with_sys(stated(mode));
+                    assert_eq!(
+                        agree(&case),
+                        if el1 { 3 } else { 1 },
+                        "{word:#010x} under {mode:?}"
+                    );
+                }
+                // The two that are not no-ops stop the block in front of
+                // them at every level.
+                for word in [DC_ZVA, TLBI_VMALLE1] {
+                    let case = differential::Case::new(vec![0x9100_0421, word])
+                        .with_reg(1, x1)
+                        .with_sys(stated(mode));
+                    assert_eq!(agree(&case), 1, "{word:#010x} under {mode:?}");
+                }
+            }
+        }
     }
 }
