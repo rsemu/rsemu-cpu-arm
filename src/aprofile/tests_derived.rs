@@ -1536,3 +1536,97 @@ fn an_instruction_that_aborts_part_way_leaves_every_register_as_it_found_it() {
 fn program_len(name: &str) -> u32 {
     if name == "thumb-2" { 4 } else { 2 }
 }
+
+#[test]
+fn a_load_after_a_remap_comes_from_where_the_space_now_says() {
+    // The loads' twin of the store test above: a load from plain memory
+    // goes the way the core remembered (`Derived::mem`), and each block
+    // makes that way wrong.
+    let program = arm(&[
+        0xe3a0_1801, //    mov   r1, #0x10000
+        0xe591_0100, //    ldr   r0, [r1, #0x100]
+        SPIN,        //    b     .
+    ]);
+    let mut m = Split::new(Config::ARM926EJS_MMU, &program);
+    // The data-abort vector: `mov r0, #0xdd ; b .`, by way of a stub.
+    for (at, word) in [(0x10, 0xea00_0012), (0x60, mov_r0(0xdd)), (0x64, SPIN)] {
+        m.space
+            .write(at, Width::U32, u64::from(word), MemAttrs::DEBUG)
+            .expect("ram");
+    }
+    let remap = |m: &mut Split, region: Option<(Region, Perms)>| {
+        let mut topo = m.space.topology();
+        topo.unmap(m.mapping).expect("was mapped");
+        if let Some((region, perms)) = region {
+            m.mapping = topo
+                .map_with_perms(region, u64::from(DATA), perms)
+                .expect("maps");
+        }
+    };
+    let holding = |word: u32| {
+        let store = Arc::new(RamStore::new(u64::from(DATA)));
+        store
+            .write_at(0x100, &word.to_le_bytes())
+            .expect("in range");
+        store
+    };
+
+    m.data
+        .write_at(0x100, &0x1111_1111u32.to_le_bytes())
+        .expect("in range");
+    assert_eq!(settle(&m.cpu), 0x1111_1111);
+    // The remembered way holds no copy of the bytes: what another master
+    // has stored since is what the next load reads.
+    m.data
+        .write_at(0x100, &0x1212_1212u32.to_le_bytes())
+        .expect("in range");
+    assert_eq!(m.rerun(), 0x1212_1212, "the cache is warm, and not a copy");
+
+    // Another store in its place.
+    let second = holding(0x2222_2222);
+    remap(
+        &mut m,
+        Some((Region::ram("second", Arc::clone(&second)), Perms::RWX)),
+    );
+    assert_eq!(m.rerun(), 0x2222_2222, "the load came from the new store");
+
+    // The same store, mapped without read permission: an external abort
+    // charged to the address.
+    remap(
+        &mut m,
+        Some((Region::ram("second", Arc::clone(&second)), Perms::WRITE)),
+    );
+    let faults = m.cpu.bus_faults().0;
+    assert_eq!(m.rerun(), 0xdd, "the load aborted");
+    assert_eq!(m.cpu.mode(), Mode::ABORT);
+    assert_eq!(m.cpu.bus_faults(), (faults + 1, 0x1_0100));
+
+    // A device: every load is a read of it, the first after the map and
+    // the ones after.
+    let bytes = {
+        let mut bytes = alloc::vec![0u8; DATA as usize];
+        bytes[0x100..0x104].copy_from_slice(&0x3333_3333u32.to_le_bytes());
+        bytes
+    };
+    let device = Arc::new(DeviceRam(sync::Mutex::with_rank(LockRank::DEVICE, bytes)));
+    remap(
+        &mut m,
+        Some((
+            Region::io("device", u64::from(DATA), device.clone()),
+            Perms::RWX,
+        )),
+    );
+    assert_eq!(m.rerun(), 0x3333_3333);
+    device.0.lock()[0x100] = 0x34;
+    assert_eq!(
+        m.rerun(),
+        0x3333_3334,
+        "and again, from the device as it is"
+    );
+
+    // Nothing at all.
+    remap(&mut m, None);
+    let faults = m.cpu.bus_faults().0;
+    assert_eq!(m.rerun(), 0xdd, "a load from a hole aborts");
+    assert_eq!(m.cpu.bus_faults().0, faults + 1);
+}

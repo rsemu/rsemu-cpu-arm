@@ -370,29 +370,28 @@ impl<T: Copy> Memo<T> {
 ///
 /// # The address space
 ///
-/// Each of `fetch` and `data` is a [`ReadCache`] — the page's backing store
-/// resolved once and reused for as long as the space's topology generation
-/// stands — so a read through it is [`AddressSpace::read`] exactly, errors
-/// included, and a page that is not plain memory still goes to the space
-/// every time. Neither can go stale by a store: it remembers *where* a page's
-/// bytes live, never the bytes.
+/// `mem` is an [`AccessCache`], the core's own way to the space's plain
+/// stores for loads and stores: a load through it is [`AddressSpace::read`]
+/// exactly and a store to plain RAM is [`AddressSpace::write`] exactly — the
+/// same value, the same bytes, the same dirty page, the same two calls to
+/// the space's exclusive monitor, the same error — without the topology
+/// guard, and an access to anything else *is* that call. It checks the
+/// topology generation and which space it is looking at on every access, and
+/// it remembers *where* a region's bytes live, never the bytes, so neither a
+/// remap nor a store can leave it stale.
 ///
-/// Two caches rather than one because a slot is keyed on the permission it
-/// was resolved for as well as the page, and a fetch asks for execute where a
-/// load asks for read: sharing one would have a literal pool and the code
-/// beside it evict each other on every instruction.
+/// `fetch` is a [`ReadCache`], the page-keyed form that only reads, with the
+/// same guarantee. Fetches keep it because a slot is keyed on the permission
+/// it was resolved for as well as the page, and a fetch asks for execute
+/// where a load asks for read.
 ///
-/// `stores` is an [`AccessCache`], the form that also writes: a store to
-/// plain RAM through it is [`AddressSpace::write`] exactly — the same bytes,
-/// the same dirty page, the same two calls to the space's exclusive monitor,
-/// the same error — without the topology guard, and a store to anything else
-/// *is* that call. It could serve the fetches and loads as well, and does
-/// not, because it was measured: a hit in a [`ReadCache`] is an index and
-/// three compares where this is a bucket lookup, and with all three kinds of
-/// access through it every workload in `benches/arm32_dispatch.rs` ran about
-/// forty host instructions an access *slower* than with the two page caches
-/// (`mem` 31.6 MIPS against 33.1, where stores alone through it give 36.6).
-/// The stores are where the guard was still being paid.
+/// Loads were on a `ReadCache` of their own until the `AccessCache` learned
+/// to remember the span each kind of access hit last. Before that a hit in
+/// it was a bucket lookup, and all three kinds of access through it measured
+/// about forty host instructions an access slower than the page caches;
+/// with the memo a load is one compare and a read of the store, written
+/// into the caller, where the page cache was a set lookup, two compares and
+/// a call (`benches/arm32_dispatch.rs`: 118 host instructions a load to 98).
 ///
 /// # The decoders
 ///
@@ -403,10 +402,8 @@ impl<T: Copy> Memo<T> {
 pub(super) struct Derived {
     /// Pages instructions were fetched from.
     fetch: ReadCache,
-    /// Pages data was loaded from.
-    data: ReadCache,
-    /// The space's plain RAM, for stores.
-    stores: AccessCache,
+    /// The space's plain memory, for loads and stores.
+    mem: AccessCache,
     /// A32 words.
     arm: Memo<Decoded>,
     /// 32-bit Thumb-2 instructions, keyed `hw1:hw2`.
@@ -421,8 +418,7 @@ impl Derived {
     /// The decoders' answers are not about the space and are kept.
     pub(super) fn clear(&mut self) {
         self.fetch.clear();
-        self.data.clear();
-        self.stores.clear();
+        self.mem.clear();
     }
 }
 
@@ -1155,7 +1151,7 @@ impl<'a> Exec<'a> {
         let attrs = self.attrs.with_privileged(privileged);
         match self
             .derived
-            .data
+            .mem
             .read(self.space, u64::from(pa), width, attrs)
         {
             Ok(v) => Ok(self.data_order(width, self.to_cpu_order(pa, width, v as u32))),
@@ -1183,7 +1179,7 @@ impl<'a> Exec<'a> {
         // and what it owes the machine's other observers is below.
         match self
             .derived
-            .stores
+            .mem
             .write(self.space, u64::from(pa), width, u64::from(value), attrs)
         {
             Ok(()) => {
