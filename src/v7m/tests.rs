@@ -3830,3 +3830,174 @@ fn a_wide_instruction_is_fetched_across_a_page_and_refused_off_the_end_of_memory
     );
     assert_eq!(h.cpu.reg(0), 0, "and the instruction did not run");
 }
+
+// ---------------------------------------------------------------------------
+// Stores through the access cache
+// ---------------------------------------------------------------------------
+//
+// An aligned store to plain RAM does not call `AddressSpace::write`: it
+// reaches the store through the core's own `AccessCache`
+// (`exec::Caches::stores`). That the two store the same bytes is the cache's
+// own claim and is tested with it; what is tested here is that the core's
+// remembered way to a store is given up by everything that makes it wrong.
+
+/// A core over a code store at zero and a separate data mapping at [`SRAM`]
+/// that a test can replace, with one `STR r0, [r1]` to run.
+struct Stores {
+    cpu: Arc<ArmV7m>,
+    space: Arc<AddressSpace>,
+}
+
+impl Stores {
+    /// A space holding the vectors and the store gadget, with nothing at
+    /// [`SRAM`] yet.
+    fn space() -> Arc<AddressSpace> {
+        let ram = Arc::new(RamStore::new(RAM));
+        ram.write_at(u64::from(VECTORS), &STACK.to_le_bytes())
+            .unwrap();
+        ram.write_at(u64::from(VECTORS) + 4, &(ENTRY | 1).to_le_bytes())
+            .unwrap();
+        ram.write_at(0x100, &0xe7feu16.to_le_bytes()).unwrap();
+        for n in 2..48u64 {
+            ram.write_at(n * 4, &0x101u32.to_le_bytes()).unwrap();
+        }
+        // `str r0, [r1]`, then `b .`.
+        ram.write_at(u64::from(STORE_GADGET), &0x6008u16.to_le_bytes())
+            .unwrap();
+        ram.write_at(u64::from(STORE_GADGET) + 2, &0xe7feu16.to_le_bytes())
+            .unwrap();
+        let space = AddressSpace::new("mem", 32).with_unassigned(UnassignedPolicy::FAULT);
+        space.topology().map(Region::ram("ram", ram), 0).unwrap();
+        Arc::new(space)
+    }
+
+    fn new() -> Stores {
+        let space = Stores::space();
+        let cpu = Arc::new(ArmV7m::new(Config::CORTEX_M4));
+        cpu.attach_space(Arc::clone(&space));
+        // Consume the reset sequence.
+        cpu.step();
+        Stores { cpu, space }
+    }
+
+    /// Store `value` at `addr` with the core's own `STR`, and say whether it
+    /// faulted.
+    fn store(&self, addr: u32, value: u32) -> bool {
+        let saved = self.cpu.regs();
+        self.cpu.set_reg(0, value);
+        self.cpu.set_reg(1, addr);
+        self.cpu.set_pc(STORE_GADGET);
+        self.cpu.step();
+        let faulted = self.cpu.current_exception() != Exception::THREAD;
+        self.cpu.set_regs(saved);
+        if faulted {
+            self.cpu.with_sys(|s| {
+                s.cfsr = 0;
+                s.hfsr = 0;
+                s.active = [0; Exception::COUNT / 32];
+            });
+        }
+        faulted
+    }
+}
+
+/// The word at offset `at` of `store`.
+fn word_in(store: &RamStore, at: u64) -> u32 {
+    let mut b = [0u8; 4];
+    store.read_at(at, &mut b).unwrap();
+    u32::from_le_bytes(b)
+}
+
+/// The dirty pages of `store`.
+fn dirty(store: &RamStore) -> Vec<u64> {
+    let mut pages = Vec::new();
+    store.for_each_dirty_page(|p| pages.push(p));
+    pages
+}
+
+#[test]
+fn a_store_follows_the_mapping_through_every_change_of_what_is_mapped() {
+    let s = Stores::new();
+    let first = Arc::new(RamStore::new(SRAM_LEN));
+    let mapping = s
+        .space
+        .topology()
+        .map(Region::ram("first", Arc::clone(&first)), u64::from(SRAM))
+        .unwrap();
+
+    // Plain RAM: the store lands, and the page it lands in is dirty.
+    assert!(!s.store(SRAM + 0x10, 0x1111_1111));
+    assert_eq!(word_in(&first, 0x10), 0x1111_1111);
+    assert_eq!(dirty(&first), [0]);
+    // And again, by the remembered way.
+    assert!(!s.store(SRAM + 0x14, 0x2222_2222));
+    assert_eq!(word_in(&first, 0x14), 0x2222_2222);
+
+    // Another store mapped in its place: the next store goes to that one.
+    let second = Arc::new(RamStore::new(SRAM_LEN));
+    s.space.topology().unmap(mapping).unwrap();
+    let mapping = s
+        .space
+        .topology()
+        .map(Region::ram("second", Arc::clone(&second)), u64::from(SRAM))
+        .unwrap();
+    assert!(!s.store(SRAM + 0x10, 0x3333_3333));
+    assert_eq!(word_in(&second, 0x10), 0x3333_3333);
+    assert_eq!(word_in(&first, 0x10), 0x1111_1111, "the old store is left");
+
+    // The same store moved: the old address is a hole and faults, and the
+    // new one reaches it.
+    s.space
+        .topology()
+        .remap(mapping, u64::from(SRAM) + 0x1_0000)
+        .unwrap();
+    let (faults, _) = s.cpu.bus_faults();
+    assert!(s.store(SRAM + 0x10, 0x4444_4444));
+    assert_eq!(s.cpu.bus_faults(), (faults + 1, SRAM + 0x10));
+    assert_eq!(word_in(&second, 0x10), 0x3333_3333, "nothing was stored");
+    assert!(!s.store(SRAM + 0x1_0010, 0x5555_5555));
+    assert_eq!(word_in(&second, 0x10), 0x5555_5555);
+
+    // A device where the RAM was: the store is the device's to take.
+    let register = Arc::new(CountingRegister::default());
+    s.space
+        .topology()
+        .map(
+            Region::io("register", 4, Arc::clone(&register) as Arc<dyn MemOps>),
+            u64::from(SRAM) + 0x10,
+        )
+        .unwrap();
+    assert!(!s.store(SRAM + 0x10, 0x6666_6666));
+    assert_eq!(register.writes.load(Ordering::Relaxed), 1);
+    assert_eq!(register.value.load(Ordering::Relaxed), 0x6666_6666);
+}
+
+#[test]
+fn a_core_moved_to_another_space_stores_into_that_space() {
+    let s = Stores::new();
+    let old = Arc::new(RamStore::new(SRAM_LEN));
+    s.space
+        .topology()
+        .map(Region::ram("old", Arc::clone(&old)), u64::from(SRAM))
+        .unwrap();
+    assert!(!s.store(SRAM + 0x20, 0xaaaa_aaaa));
+    assert_eq!(word_in(&old, 0x20), 0xaaaa_aaaa);
+
+    // A second space, built the same way and so at the same topology
+    // generation: only the space's identity tells the two apart.
+    let other = Stores::space();
+    let new = Arc::new(RamStore::new(SRAM_LEN));
+    other
+        .topology()
+        .map(Region::ram("new", Arc::clone(&new)), u64::from(SRAM))
+        .unwrap();
+    assert_eq!(other.generation(), s.space.generation());
+    s.cpu.attach_space(Arc::clone(&other));
+    assert!(!s.store(SRAM + 0x20, 0xbbbb_bbbb));
+    assert_eq!(word_in(&new, 0x20), 0xbbbb_bbbb);
+    assert_eq!(
+        word_in(&old, 0x20),
+        0xaaaa_aaaa,
+        "the space it left is left"
+    );
+}

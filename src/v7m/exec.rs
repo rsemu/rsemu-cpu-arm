@@ -47,7 +47,7 @@ use alloc::vec::Vec;
 use crate::core::idle;
 use crate::core::sched::{Stops, TickCursor};
 use crate::core::space::{
-    AccessPurpose, AddressSpace, MemAttrs, MemResult, Perms, ReadCache, RequesterId,
+    AccessCache, AccessPurpose, AddressSpace, MemAttrs, MemResult, Perms, ReadCache, RequesterId,
 };
 use crate::core::spin::Watch;
 use crate::core::trace::Exceptions;
@@ -589,6 +589,12 @@ pub(super) struct Caches {
     fetches: ReadCache,
     /// The decoder's memo ([`Decoded`]).
     decoded: Decoded,
+    /// The way to plain RAM for an aligned store (`core::space::AccessCache`):
+    /// [`AddressSpace::write`] with the same bytes stored, the same dirty
+    /// page, the same word to the exclusive monitor and the same errors,
+    /// without the topology guard. Loads stay on [`DataReads`], which
+    /// measured faster for them.
+    stores: AccessCache,
 }
 
 impl Caches {
@@ -598,6 +604,7 @@ impl Caches {
             reads: DataReads::new(),
             fetches: ReadCache::new(),
             decoded: Decoded::new(),
+            stores: AccessCache::new(),
         }
     }
 
@@ -608,6 +615,7 @@ impl Caches {
     pub(super) fn rehome(&mut self) {
         self.reads.clear();
         self.fetches.clear();
+        self.stores.clear();
     }
 }
 
@@ -1420,9 +1428,13 @@ impl<'a> Exec<'a> {
         if addr.is_multiple_of(bytes) {
             let width = width_of(bytes);
             let value = self.to_cpu_order(addr, width, value);
-            let wrote = self
-                .space
-                .write(u64::from(addr), width, u64::from(value), attrs);
+            let wrote = self.caches.stores.write(
+                self.space,
+                u64::from(addr),
+                width,
+                u64::from(value),
+                attrs,
+            );
             self.settle();
             return match wrote {
                 Ok(()) => Ok(()),
