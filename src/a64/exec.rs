@@ -1098,6 +1098,21 @@ impl<'a> Exec<'a> {
         })
     }
 
+    /// `self.attrs`: what every access of this core's carries before a
+    /// purpose is filled in.
+    ///
+    /// Built from the constant rather than copied from the field, which
+    /// holds exactly this ([`Exec::new`]): the requester is the one thing in
+    /// it that is not a constant, and with the purpose and the debug flag
+    /// visible a cache's "is this a fetch?" is decided when the access is
+    /// compiled rather than each time it is made.
+    #[inline(always)]
+    fn base_attrs(&self) -> MemAttrs {
+        let attrs = MemAttrs::DEFAULT.with_requester(self.attrs.requester);
+        debug_assert_eq!(attrs, self.attrs);
+        attrs
+    }
+
     /// The other half: one read of an already translated address.
     fn read_at(&mut self, va: u64, pa: u64, width: Width, kind: Access) -> Result<u64, Trap> {
         self.charge();
@@ -1106,10 +1121,10 @@ impl<'a> Exec<'a> {
         // and each has a cache of its own, for `Tlb::fetch_phys`'s reason.
         let read = match kind {
             Access::Fetch => {
-                let attrs = self.attrs.with_purpose(AccessPurpose::FETCH);
+                let attrs = self.base_attrs().with_purpose(AccessPurpose::FETCH);
                 self.tlb.fetch_phys(self.space, pa, width, attrs)
             }
-            _ => self.tlb.read_phys(self.space, pa, width, self.attrs),
+            _ => self.tlb.read_phys(self.space, pa, width, self.base_attrs()),
         };
         match read {
             Ok(v) => Ok(v),
@@ -1137,7 +1152,7 @@ impl<'a> Exec<'a> {
         self.note_write(pa);
         match self
             .tlb
-            .write_phys(self.space, pa, width, value, self.attrs)
+            .write_phys(self.space, pa, width, value, self.base_attrs())
         {
             Ok(()) => Ok(()),
             Err(_) => {
@@ -1372,7 +1387,7 @@ impl<'a> Exec<'a> {
             Err(fault) => return Err(self.insn_abort(pc, fault)),
         };
         self.charge();
-        let attrs = self.attrs.with_purpose(AccessPurpose::FETCH);
+        let attrs = self.base_attrs().with_purpose(AccessPurpose::FETCH);
         match self.tlb.fetch_phys(self.space, pa, Width::U32, attrs) {
             Ok(word) => Ok(word as u32),
             Err(_) => {
