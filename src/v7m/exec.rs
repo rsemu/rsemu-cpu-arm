@@ -1138,10 +1138,21 @@ impl<'a> Exec<'a> {
     // -----------------------------------------------------------------
 
     /// The byte order to present a multi-byte value in.
+    ///
+    /// A little-endian core — every one but a part built big-endian — is
+    /// answered here, in the caller; the rest is [`Exec::to_big_order`].
+    #[inline(always)]
     fn to_cpu_order(&self, addr: u32, width: Width, value: u32) -> u32 {
-        if self.cfg.endian == Endian::Little
-            || self.space.endian_at(u64::from(addr)) == self.cfg.endian
-        {
+        if self.cfg.endian == Endian::Little {
+            return value;
+        }
+        self.to_big_order(addr, width, value)
+    }
+
+    /// [`Exec::to_cpu_order`] for a big-endian core.
+    #[inline(never)]
+    fn to_big_order(&self, addr: u32, width: Width, value: u32) -> u32 {
+        if self.space.endian_at(u64::from(addr)) == self.cfg.endian {
             return value;
         }
         match width {
@@ -1222,7 +1233,7 @@ impl<'a> Exec<'a> {
     /// instruction is one the architecture never allows to be unaligned.
     fn check_alignment(&self, addr: u32, bytes: u32, always: bool) -> Ex {
         if bytes > 1
-            && !addr.is_multiple_of(bytes)
+            && !aligned(addr, bytes)
             && (always || self.state.sys.ccr & ccr::UNALIGN_TRP != 0)
         {
             return Err(Trap {
@@ -1232,6 +1243,32 @@ impl<'a> Exec<'a> {
             });
         }
         Ok(())
+    }
+
+    /// Whether an access of `bytes` bytes at `addr` is one the core has
+    /// nothing of its own to say about: naturally aligned, with the MPU off,
+    /// outside the private peripheral bus and outside the bit-band aliases.
+    /// What is left of such an access is the bus's, RAM or device alike.
+    #[inline]
+    fn plain(&self, addr: u32, bytes: u32) -> bool {
+        aligned(addr, bytes)
+            && !self.state.sys.mpu_enabled()
+            && !in_ppb(addr)
+            && self.bit_band(addr).is_none()
+    }
+
+    /// `self.attrs.with_privileged(privileged)`: what a data access carries.
+    ///
+    /// Built from the constant rather than copied from the field, which
+    /// holds exactly this ([`Exec::new`], [`Exec::with_requester`]): the
+    /// requester is the one thing in it that is not a constant, and with the
+    /// purpose and the debug flag visible the cache's "is this a fetch?" is
+    /// decided when this is compiled rather than on every load.
+    #[inline(always)]
+    fn data_attrs(&self, privileged: bool) -> MemAttrs {
+        let attrs = MemAttrs::DEFAULT.with_requester(self.attrs.requester);
+        debug_assert_eq!(attrs, self.attrs);
+        attrs.with_privileged(privileged)
     }
 
     /// [`AddressSpace::read`] of a data address through the core's own way
@@ -1249,13 +1286,63 @@ impl<'a> Exec<'a> {
     /// unaligned support.
     ///
     /// **The core's single data-read choke point**, and therefore where the
-    /// spin detector's load hook goes. It wraps [`Exec::read_data`] rather than
-    /// being it, because that one returns from four places — the PPB, the
-    /// bit-band alias, the aligned path and the byte-by-byte path — and a hook
-    /// repeated four times is a hook that will eventually be four different
-    /// hooks. A fault reports nothing: the guest did not get a value, so there
-    /// is no value for a streak to be made of.
+    /// spin detector's load hook goes.
+    ///
+    /// Nearly every load is an aligned one with the MPU off, to an address
+    /// the bus decodes, with no idle loop being recorded; that one is made
+    /// here, and it is [`Exec::read_mem_checked`] with every branch that
+    /// load does not take left out — the same steps in the same order: the
+    /// cycle, the position published, the read, the scheduler asked, the
+    /// value put in the core's byte order, the spin hook. Everything else
+    /// goes to that function.
     fn read_mem(&mut self, addr: u32, bytes: u32, privileged: bool) -> Ex<u32> {
+        self.load_mem(addr, bytes, privileged)
+    }
+
+    /// [`Exec::read_mem`], written into its caller: for the load instruction
+    /// itself, where the call, the frame and the result handed back through
+    /// memory were a sixth of the load.
+    #[inline(always)]
+    fn load_mem(&mut self, addr: u32, bytes: u32, privileged: bool) -> Ex<u32> {
+        if self.idle.recording() || !self.plain(addr, bytes) {
+            return self.read_mem_checked(addr, bytes, privileged);
+        }
+        self.cycle(1);
+        let attrs = self.data_attrs(privileged);
+        self.publish_position();
+        let width = width_of(bytes);
+        let read = self
+            .caches
+            .data
+            .read(self.space, u64::from(addr), width, attrs);
+        self.settle();
+        match read {
+            Ok(v) => {
+                let value = self.to_cpu_order(addr, width, v as u32);
+                self.spin.load(
+                    self.space,
+                    u64::from(self.insn_addr),
+                    u64::from(addr),
+                    u64::from(addr),
+                    u64::from(value),
+                );
+                Ok(value)
+            }
+            Err(_) => Err(self.bus_fault(addr, Access::Read)),
+        }
+    }
+
+    /// [`Exec::read_mem`] in full: every load the short form above does not
+    /// make itself.
+    ///
+    /// It wraps [`Exec::read_data`] rather than being it, because that one
+    /// returns from four places — the PPB, the bit-band alias, the aligned
+    /// path and the byte-by-byte path — and a hook repeated four times is a
+    /// hook that will eventually be four different hooks. A fault reports
+    /// nothing: the guest did not get a value, so there is no value for a
+    /// streak to be made of.
+    #[inline(never)]
+    fn read_mem_checked(&mut self, addr: u32, bytes: u32, privileged: bool) -> Ex<u32> {
         let tracked = self.idle.recording();
         if tracked {
             // Asked before the read, which is when a side effect would
@@ -1263,7 +1350,7 @@ impl<'a> Exec<'a> {
             // so it is steady when each of its bytes is.
             let steady = !in_ppb(addr)
                 && self.bit_band(addr).is_none()
-                && if addr.is_multiple_of(bytes) {
+                && if aligned(addr, bytes) {
                     self.space.steady_read(u64::from(addr), width_of(bytes))
                 } else {
                     (0..bytes).all(|k| {
@@ -1276,7 +1363,7 @@ impl<'a> Exec<'a> {
         let value = self.read_data(addr, bytes, privileged)?;
         if tracked {
             // And what it read, after the read: a device is caught up by it.
-            if addr.is_multiple_of(bytes) {
+            if aligned(addr, bytes) {
                 self.idle.loaded(u64::from(addr), bytes as u8, self.space);
             } else {
                 for k in 0..bytes {
@@ -1298,7 +1385,7 @@ impl<'a> Exec<'a> {
         Ok(value)
     }
 
-    /// [`Exec::read_mem`] without the diagnostic hook.
+    /// [`Exec::read_mem_checked`] without the diagnostic hook.
     fn read_data(&mut self, addr: u32, bytes: u32, privileged: bool) -> Ex<u32> {
         self.cycle(1);
         if in_ppb(addr) {
@@ -1319,12 +1406,9 @@ impl<'a> Exec<'a> {
         }
         let attrs = self.attrs.with_privileged(privileged);
         self.publish_position();
-        if addr.is_multiple_of(bytes) {
+        if aligned(addr, bytes) {
             let width = width_of(bytes);
-            let read = self
-                .caches
-                .data
-                .read(self.space, u64::from(addr), width, attrs);
+            let read = self.data_read(addr, width, attrs);
             self.settle();
             return match read {
                 Ok(v) => Ok(self.to_cpu_order(addr, width, v as u32)),
@@ -1354,18 +1438,52 @@ impl<'a> Exec<'a> {
 
     /// Write `bytes` bytes, honouring the private peripheral bus, the MPU and
     /// unaligned support.
+    ///
+    /// As [`Exec::read_mem`]: the common store — aligned, the MPU off, an
+    /// address the bus decodes, no idle tracker watching — is made here, and
+    /// is [`Exec::write_mem_checked`] less the branches it does not take.
     fn write_mem(&mut self, addr: u32, bytes: u32, value: u32, privileged: bool) -> Ex {
+        self.store_mem(addr, bytes, value, privileged)
+    }
+
+    /// [`Exec::write_mem`], written into its caller: for the store
+    /// instruction itself, as [`Exec::load_mem`] is for the load.
+    #[inline(always)]
+    fn store_mem(&mut self, addr: u32, bytes: u32, value: u32, privileged: bool) -> Ex {
         // A store of this core's ends any load streak, whether or not it
         // completes: a loop that got as far as issuing one is a loop that is
         // doing something (`core::spin`).
         self.spin.store();
+        if self.idle.watching_stores() || !self.plain(addr, bytes) {
+            return self.write_mem_checked(addr, bytes, value, privileged);
+        }
+        self.cycle(1);
+        let attrs = self.data_attrs(privileged);
+        self.publish_position();
+        let width = width_of(bytes);
+        let value = self.to_cpu_order(addr, width, value);
+        let wrote =
+            self.caches
+                .data
+                .write(self.space, u64::from(addr), width, u64::from(value), attrs);
+        self.settle();
+        match wrote {
+            Ok(()) => Ok(()),
+            Err(_) => Err(self.bus_fault(addr, Access::Write)),
+        }
+    }
+
+    /// [`Exec::write_mem`] in full, after the spin hook: every store the
+    /// short form above does not make itself.
+    #[inline(never)]
+    fn write_mem_checked(&mut self, addr: u32, bytes: u32, value: u32, privileged: bool) -> Ex {
         if self.idle.watching_stores() {
             // Asked before the write, so the tracker can keep what the
             // location held (`core::idle`: an iteration must put back what
             // it wrote).
             let kind = if in_ppb(addr) || self.bit_band(addr).is_some() {
                 idle::StoreKind::Other
-            } else if addr.is_multiple_of(bytes) {
+            } else if aligned(addr, bytes) {
                 self.space.store_kind(u64::from(addr), width_of(bytes))
             } else if (0..bytes).all(|k| {
                 self.space
@@ -1397,7 +1515,7 @@ impl<'a> Exec<'a> {
         }
         let attrs = self.attrs.with_privileged(privileged);
         self.publish_position();
-        if addr.is_multiple_of(bytes) {
+        if aligned(addr, bytes) {
             let width = width_of(bytes);
             let value = self.to_cpu_order(addr, width, value);
             let wrote =
@@ -3011,7 +3129,7 @@ impl<'a> Exec<'a> {
             self.check_sp_writeback(rn, offset_addr)?;
         }
         if load {
-            let raw = self.read_mem(addr, size.bytes(), privileged)?;
+            let raw = self.load_mem(addr, size.bytes(), privileged)?;
             let value = extend(raw, size, signed);
             if wback {
                 self.set_reg(rn, offset_addr);
@@ -3022,7 +3140,7 @@ impl<'a> Exec<'a> {
             self.set_reg(rt, value);
         } else {
             let value = self.reg(rt);
-            self.write_mem(addr, size.bytes(), value, privileged)?;
+            self.store_mem(addr, size.bytes(), value, privileged)?;
             if wback {
                 self.set_reg(rn, offset_addr);
             }
@@ -3073,7 +3191,7 @@ impl<'a> Exec<'a> {
                 continue;
             }
             let access = if load {
-                self.read_mem(addr, 4, privileged).map(|value| {
+                self.load_mem(addr, 4, privileged).map(|value| {
                     if index == 15 {
                         pc_value = Some(value);
                     } else {
@@ -3082,7 +3200,7 @@ impl<'a> Exec<'a> {
                 })
             } else {
                 let value = self.reg(index);
-                self.write_mem(addr, 4, value, privileged)
+                self.store_mem(addr, 4, value, privileged)
             };
             if let Err(trap) = access {
                 // DDI 0403E.b B1.5.10, "Load Multiple and Store Multiple base
@@ -4227,6 +4345,17 @@ impl Exec<'_> {
 // ---------------------------------------------------------------------------
 // Free helpers
 // ---------------------------------------------------------------------------
+
+/// Whether an access of `bytes` bytes at `addr` is naturally aligned.
+///
+/// `bytes` is one, two or four — the sizes a load or store instruction has
+/// (`Size::bytes`) — so this is a mask, where `addr % bytes` with a size the
+/// compiler cannot see was a division on every access.
+#[inline]
+const fn aligned(addr: u32, bytes: u32) -> bool {
+    debug_assert!(bytes.is_power_of_two());
+    addr & (bytes - 1) == 0
+}
 
 /// The `Width` a byte count names.
 const fn width_of(bytes: u32) -> Width {

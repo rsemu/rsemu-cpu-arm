@@ -4157,3 +4157,104 @@ fn a_load_sees_what_the_core_has_just_stored_and_a_fetch_sees_stored_code() {
     s.cpu.step();
     assert_eq!(s.cpu.reg(0), 2, "the fetch read the code as it was");
 }
+
+#[test]
+fn the_short_load_and_store_are_the_full_ones() {
+    // `Exec::load_mem` and `Exec::store_mem` make the common access
+    // themselves and hand the rest to `read_mem_checked` and
+    // `write_mem_checked`. An enabled MPU is one of the things that sends an
+    // access to the full form, and a region granting everything to everyone
+    // refuses nothing — so a core with one and a core without make the same
+    // accesses by the two routes, and must leave the same machine behind:
+    // the value, the cycles, the fault and where it is charged, what the
+    // device saw and what is in memory.
+    //
+    // Each gadget is one access and a `b .`.
+    let code = [
+        0x6808, 0xe7fe, // ldr  r0, [r1]
+        0x8808, 0xe7fe, // ldrh r0, [r1]
+        0x7808, 0xe7fe, // ldrb r0, [r1]
+        0x6008, 0xe7fe, // str  r0, [r1]
+        0x8008, 0xe7fe, // strh r0, [r1]
+        0x7008, 0xe7fe, // strb r0, [r1]
+    ];
+    let short = Harness::with_counter(Config::CORTEX_M4, &code);
+    let full = Harness::with_counter(Config::CORTEX_M4, &code);
+    full.cpu.with_sys(|s| {
+        // Region 0: the whole address space, read/write for both levels.
+        s.mpu_rbar[0] = 0;
+        s.mpu_rasr[0] = (0b011 << 24) | (31 << 1) | 1;
+        s.mpu_ctrl = 0b101; // ENABLE | PRIVDEFENA
+    });
+    let top = SRAM + SRAM_LEN as u32;
+    let addresses = [
+        SRAM + 0x10, // RAM, aligned
+        SRAM + 0x11, // RAM, unaligned for a word and a halfword
+        SRAM + 0x12, // RAM, unaligned for a word
+        top - 2,     // a word that runs off the end
+        top,         // a hole
+        COUNTER,     // a device
+        COUNTER + 1, // the same, at an offset it refuses
+        0x2200_0204, // a bit-band alias
+        0xe000_ed08, // the PPB: VTOR
+        0x0000_0100, // the RAM the code is in
+    ];
+    let probe = |h: &Harness, gadget: u32, addr: u32, value: u32| {
+        let saved = h.cpu.regs();
+        let before = h.cpu.cycles();
+        h.cpu.set_reg(0, value);
+        h.cpu.set_reg(1, addr);
+        h.cpu.set_pc(ENTRY + gadget * 4);
+        let charged = h.cpu.step();
+        let seen = (
+            h.cpu.reg(0),
+            h.cpu.pc(),
+            charged,
+            h.cpu.cycles() - before,
+            h.cpu.current_exception(),
+            h.cpu.bus_faults(),
+            h.cpu
+                .with_sys(|s| (s.cfsr, s.hfsr, s.bfar, s.mmfar, s.vtor)),
+            h.counter.as_ref().map(|c| {
+                (
+                    c.value.load(Ordering::Relaxed),
+                    c.reads.load(Ordering::Relaxed),
+                    c.writes.load(Ordering::Relaxed),
+                )
+            }),
+            h.word(SRAM + 0x10),
+            h.word(top - 4),
+            h.word(0x100),
+        );
+        h.cpu.set_regs(saved);
+        h.cpu.with_sys(|s| {
+            s.cfsr = 0;
+            s.hfsr = 0;
+            s.active = [0; Exception::COUNT / 32];
+            s.vtor = 0;
+        });
+        seen
+    };
+    let mut accesses = 0;
+    for round in 0..2u32 {
+        for (n, &addr) in addresses.iter().enumerate() {
+            for gadget in 0..6u32 {
+                let value = 0x8182_8384u32
+                    .wrapping_mul(round + 1)
+                    .wrapping_add(n as u32 * 0x0101_0101 + gadget);
+                assert_eq!(
+                    probe(&short, gadget, addr, value),
+                    probe(&full, gadget, addr, value),
+                    "gadget {gadget} at {addr:#x}, round {round}"
+                );
+                accesses += 1;
+            }
+        }
+    }
+    assert_eq!(accesses, 120);
+    // And the accesses were made: the device was reached, RAM was written.
+    let counter = short.counter.as_ref().unwrap();
+    assert!(counter.reads.load(Ordering::Relaxed) > 0);
+    assert!(counter.writes.load(Ordering::Relaxed) > 0);
+    assert_ne!(short.word(SRAM + 0x10), 0);
+}
