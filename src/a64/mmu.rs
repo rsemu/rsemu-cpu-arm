@@ -533,12 +533,11 @@ pub struct Tlb {
     slots: [[Entry; TLB_ENTRIES]; 3],
     hits: u64,
     misses: u64,
-    /// The physical pages this core has fetched from lately, resolved to the
-    /// stores behind them — the interpreter's half of what the shadow below
-    /// is for compiled code. See [`Tlb::fetch_phys`].
-    fetches: ReadCache,
-    /// The same, for the translation tables a walk reads — see
-    /// [`Tlb::read_descriptor`].
+    /// The space's plain memory, for the interpreter's fetches — its half of
+    /// what the shadow below is for compiled code. See [`Tlb::fetch_phys`].
+    fetches: AccessCache,
+    /// The physical pages of the translation tables a walk has read lately,
+    /// resolved to the stores behind them — see [`Tlb::read_descriptor`].
     tables: ReadCache,
     /// The space's plain memory, for the interpreter's loads and stores —
     /// see [`Tlb::read_phys`] and [`Tlb::write_phys`].
@@ -564,7 +563,7 @@ impl Tlb {
             slots: [[Entry::default(); TLB_ENTRIES]; 3],
             hits: 0,
             misses: 0,
-            fetches: ReadCache::new(),
+            fetches: AccessCache::new(),
             tables: ReadCache::new(),
             mem: AccessCache::new(),
             #[cfg(feature = "jit")]
@@ -603,15 +602,14 @@ impl Tlb {
     /// [`Tlb::read_phys`] for an instruction fetch: the same read, through a
     /// cache the loads do not share.
     ///
-    /// A [`ReadCache`] slot is filled for one page *and one permission*, and
-    /// a fetch asks for execute where a load asks for read. A64 code loads
-    /// its constants and addresses PC-relative, from a literal pool on the
-    /// page it is running from, so with one cache for both that page's slot
-    /// was refilled — a guarded probe of the space — on every such load and
-    /// again on the fetch after it: `benches/a64_dispatch.rs`'s `literal`
-    /// row ran at 27 Mi/s against 45 with a cache each. It also keeps a page
-    /// of code and a page of data that share an index, sixty-four pages
-    /// apart, from evicting each other.
+    /// An [`AccessCache`] of the fetches' own. The one the loads and stores
+    /// use would serve — it keeps the span each kind of access hit last
+    /// apart, so a literal pool and the code beside it do not evict each
+    /// other as they did in a page cache keyed on one permission a slot —
+    /// but it remembers a single stretch of addresses that is *not* plain
+    /// memory, and code that answers through a device model and a peripheral
+    /// polled from it would each drop the other's stretch on every
+    /// instruction.
     ///
     /// Which cache serves a read is not observable: either makes
     /// [`AddressSpace::read`]'s read or hands it to the space.
@@ -644,11 +642,11 @@ impl Tlb {
     /// reservation, and record the page for the block cache
     /// (`Exec::note_write`).
     ///
-    /// The fetches and the table walks keep their [`ReadCache`]s although
-    /// an [`AccessCache`] reads too. All the reads did, on a measurement
-    /// made when a hit here was a bucket lookup; since the cache remembers
-    /// the span each kind of access hit last, a load through it is one
-    /// compare and a read of the store.
+    /// The table walks keep their [`ReadCache`] although an
+    /// [`AccessCache`] reads too. All the reads were on one, on a
+    /// measurement made when a hit here was a bucket lookup; since the cache
+    /// remembers the span each kind of access hit last, a load or a fetch
+    /// through it is one compare and a read of the store.
     ///
     /// # Errors
     ///
