@@ -343,8 +343,9 @@
 //!
 //! At **EL0** only `TPIDR_EL0` and `TPIDRRO_EL0` are lifted. `DAIF` and
 //! `CTR_EL0` are readable there only when `SCTLR_EL1.UMA`/`.UCT` say so, and
-//! `SCTLR_EL1` is not in the key; the rest are `UNDEFINED` at EL0 and are the
-//! interpreter's to raise.
+//! `SCTLR_EL1` is not in the key; `DCZID_EL0` is readable there and has not
+//! been seen read there often enough to be given a rule; and the rest are
+//! `UNDEFINED` at EL0, which is the interpreter's to raise.
 //!
 //! ## Cache maintenance
 //!
