@@ -554,6 +554,49 @@ pub struct Sys {
     #[cfg_attr(docsrs, doc(cfg(feature = "cpu-arm-v8m")))]
     pub mpu_mair: [u32; 2],
 
+    /// Whether the part implements the Security Extension and stays in
+    /// Secure state ([`Security::SecureOnly`](super::Security::SecureOnly)).
+    /// Configuration, set by [`Sys::with_security`].
+    #[cfg(feature = "cpu-arm-v8m")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "cpu-arm-v8m")))]
+    pub secure: bool,
+    /// How many SAU regions the part has (`SAU_TYPE.SREGION`), at most
+    /// [`SAU_SLOTS`]; zero leaves the SAU's registers read-as-zero and
+    /// write-ignored. Configuration.
+    #[cfg(feature = "cpu-arm-v8m")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "cpu-arm-v8m")))]
+    pub sau_regions: u8,
+    /// The SoC's IDAU. Configuration.
+    #[cfg(feature = "cpu-arm-v8m")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "cpu-arm-v8m")))]
+    pub idau: Idau,
+    /// `SAU_CTRL`: `ENABLE` and `ALLNS`.
+    #[cfg(feature = "cpu-arm-v8m")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "cpu-arm-v8m")))]
+    pub sau_ctrl: u32,
+    /// `SAU_RNR`.
+    #[cfg(feature = "cpu-arm-v8m")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "cpu-arm-v8m")))]
+    pub sau_rnr: u32,
+    /// `SAU_RBAR` for each region.
+    #[cfg(feature = "cpu-arm-v8m")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "cpu-arm-v8m")))]
+    pub sau_rbar: [u32; SAU_SLOTS],
+    /// `SAU_RLAR` for each region.
+    #[cfg(feature = "cpu-arm-v8m")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "cpu-arm-v8m")))]
+    pub sau_rlar: [u32; SAU_SLOTS],
+    /// `NSACR`: which coprocessors Non-secure state may use. Storage on a
+    /// Secure-only part, where nothing reads it back but software.
+    #[cfg(feature = "cpu-arm-v8m")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "cpu-arm-v8m")))]
+    pub nsacr: u32,
+
+    /// Which of `CP0`-`CP7` the SoC attached a coprocessor to, one bit each
+    /// (`super::coproc`). It decides which `CPACR` fields exist: the field of
+    /// an absent coprocessor is RAZ/WI. Configuration.
+    pub cp_mask: u8,
+
     /// Whether this is an ARMv6-M part's system block: the v6-M register
     /// subset, a read-only `CCR`, 32 external interrupts, PMSAv6. See
     /// `super::v6m`.
@@ -568,6 +611,142 @@ pub struct Sys {
 /// How many MPU regions a core has unless its configuration says otherwise.
 /// Eight is the Cortex-M4 and M7 default.
 pub const MPU_REGIONS: usize = 8;
+
+/// The most SAU regions a core can have here. A Cortex-M33 is configured
+/// with 0, 4 or 8 (Cortex-M33 TRM, "Security Attribution and Memory
+/// Protection"); the architecture's `SAU_TYPE.SREGION` allows more.
+pub const SAU_SLOTS: usize = 8;
+
+/// What an IDAU says about an address (DDI 0553, `IDAUCheck`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IdauAttr {
+    /// Exempt from security attribution: the address has the security of
+    /// whatever state the PE is in, and neither the SAU nor an IDAU region
+    /// number applies to it.
+    Exempt,
+    /// Non-secure, so the SAU decides.
+    NonSecure,
+    /// Secure and Non-secure-callable: the address is NSC unless the SAU
+    /// marks it Secure outright.
+    SecureNsc,
+    /// Secure, whatever the SAU says.
+    Secure,
+}
+
+/// One row of an IDAU's address decode.
+///
+/// An address matches when `addr & mask` is within `base..=limit`. The mask
+/// is what lets one row describe a decode that ignores address bits — a ROM
+/// whose attribution repeats every 32 KiB — and is all-ones for a plain
+/// range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct IdauRegion {
+    /// The address bits the decode looks at.
+    pub mask: u32,
+    /// First address, after masking.
+    pub base: u32,
+    /// Last address, after masking.
+    pub limit: u32,
+    /// The attribution.
+    pub attr: IdauAttr,
+    /// The region number `TT` reports as `IREGION`, or `None` for a row with
+    /// no valid number (`IRVALID` clear).
+    pub region: Option<u8>,
+}
+
+/// An Implementation Defined Attribution Unit: the SoC's hard-wired half of
+/// security attribution, beside the programmable SAU (DDI 0553,
+/// "Security attribution").
+///
+/// A table rather than a callback so that a [`Config`](super::Config) stays
+/// plain data. Rows are tried in order and the first match wins; an address
+/// no row covers is Non-secure with no region number, which is also the
+/// architecture's answer when there is no IDAU at all ([`Idau::NONE`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Idau {
+    /// The name the `idau` property selects it by.
+    pub name: &'static str,
+    /// The decode.
+    pub regions: &'static [IdauRegion],
+}
+
+impl Idau {
+    /// No IDAU: every address is the SAU's to decide.
+    pub const NONE: Idau = Idau {
+        name: "none",
+        regions: &[],
+    };
+
+    /// The RP2350's IDAU, as `TT` and a load or store see it (RP2350
+    /// datasheet §10.2.2, "IDAU address map", Table 943).
+    ///
+    /// | Addresses | Attribute | Region |
+    /// | --- | --- | --- |
+    /// | `0x00000000`-`0x00007DFF`, repeating every 32 KiB to `0x0FFFFFFF` | Exempt | — |
+    /// | `0x00007E00`-`0x00007FFF`, likewise | Secure, NSC | 2 |
+    /// | `0x40000000`-`0x5FFFFFFF`, `0xD0000000`-`0xDFFFFFFF` | Exempt | — |
+    /// | everything else (XIP, SRAM, the undecoded rest) | Non-secure | — |
+    ///
+    /// Three things in that table need saying. The datasheet makes the part
+    /// of the ROM from `0x4300` Non-secure **for instruction fetch only** and
+    /// says the load/store query, which is the one `TT` makes, does not see
+    /// that region; this core does not enforce attribution on fetches, so
+    /// the load/store view is the whole table. The datasheet does not give
+    /// the IDAU's region numbers: 2 for the secure-gateway region is what
+    /// the RP2350 boot ROM (BSD-3-Clause) requires `TT` to return for it,
+    /// and the other rows report no valid number because no source in hand
+    /// states one. And the unlisted addresses below `0x10000000` are the
+    /// ROM's map mirrored, which is what the mask is for.
+    pub const RP2350: Idau = Idau {
+        name: "rp2350",
+        regions: &[
+            IdauRegion {
+                mask: 0xf000_7fff,
+                base: 0x0000_7e00,
+                limit: 0x0000_7fff,
+                attr: IdauAttr::SecureNsc,
+                region: Some(2),
+            },
+            IdauRegion {
+                mask: 0xf000_0000,
+                base: 0,
+                limit: 0,
+                attr: IdauAttr::Exempt,
+                region: None,
+            },
+            IdauRegion {
+                mask: 0xe000_0000,
+                base: 0x4000_0000,
+                limit: 0x4000_0000,
+                attr: IdauAttr::Exempt,
+                region: None,
+            },
+            IdauRegion {
+                mask: 0xf000_0000,
+                base: 0xd000_0000,
+                limit: 0xd000_0000,
+                attr: IdauAttr::Exempt,
+                region: None,
+            },
+        ],
+    };
+
+    /// Every IDAU the `idau` property can name.
+    pub const ALL: &'static [Idau] = &[Idau::NONE, Idau::RP2350];
+
+    /// What this IDAU says about `addr`: the attribute, and the region
+    /// number if the matching row has a valid one.
+    #[must_use]
+    pub fn check(&self, addr: u32) -> (IdauAttr, Option<u8>) {
+        for row in self.regions {
+            let a = addr & row.mask;
+            if a >= row.base && a <= row.limit {
+                return (row.attr, row.region);
+            }
+        }
+        (IdauAttr::NonSecure, None)
+    }
+}
 
 /// The most MPU regions a core can have: an Armv8-M MPU implements up to 16
 /// per security state (DDI 0553, `MPU_TYPE.DREGION`; the Cortex-M33 and
@@ -641,6 +820,23 @@ impl Sys {
             v8m: false,
             #[cfg(feature = "cpu-arm-v8m")]
             mpu_mair: [0; 2],
+            #[cfg(feature = "cpu-arm-v8m")]
+            secure: false,
+            #[cfg(feature = "cpu-arm-v8m")]
+            sau_regions: 0,
+            #[cfg(feature = "cpu-arm-v8m")]
+            idau: Idau::NONE,
+            #[cfg(feature = "cpu-arm-v8m")]
+            sau_ctrl: 0,
+            #[cfg(feature = "cpu-arm-v8m")]
+            sau_rnr: 0,
+            #[cfg(feature = "cpu-arm-v8m")]
+            sau_rbar: [0; SAU_SLOTS],
+            #[cfg(feature = "cpu-arm-v8m")]
+            sau_rlar: [0; SAU_SLOTS],
+            #[cfg(feature = "cpu-arm-v8m")]
+            nsacr: 0,
+            cp_mask: 0,
             #[cfg(feature = "cpu-arm-v6m")]
             v6m: false,
         };
@@ -690,6 +886,47 @@ impl Sys {
             return false;
         }
         match (self.cpacr >> 20) & 3 {
+            0b01 => privileged,
+            0b11 => true,
+            _ => false,
+        }
+    }
+
+    /// The same block with coprocessors attached to the numbers `mask` has
+    /// set (`super::coproc`), which makes their `CPACR` fields writable.
+    #[must_use]
+    pub fn with_coprocessors(mut self, mask: u8) -> Sys {
+        self.cp_mask = mask;
+        self
+    }
+
+    /// The `CPACR` bits this part implements: `CP10`/`CP11` with a
+    /// floating-point unit, and two bits for each attached coprocessor.
+    /// Every other field is RAZ/WI — a part cannot be told to enable a
+    /// coprocessor it does not have (DDI 0403E B3.2.20, DDI 0553 `CPACR`).
+    #[must_use]
+    pub const fn cpacr_mask(&self) -> u32 {
+        let mut mask = if self.fp_present() { 0x00f0_0000 } else { 0 };
+        let mut n = 0;
+        while n < 8 {
+            if self.cp_mask & (1 << n) != 0 {
+                mask |= 3 << (2 * n);
+            }
+            n += 1;
+        }
+        mask
+    }
+
+    /// Whether `CPACR` currently grants the caller access to coprocessor
+    /// `cp` (0-7): `0b01` privileged only, `0b11` both, anything else
+    /// denied. Always `false` for a number nothing is attached to, whose
+    /// field cannot be written.
+    #[must_use]
+    pub const fn cp_enabled(&self, cp: u8, privileged: bool) -> bool {
+        if cp >= 8 || self.cp_mask & (1 << cp) == 0 {
+            return false;
+        }
+        match (self.cpacr >> (2 * cp)) & 3 {
             0b01 => privileged,
             0b11 => true,
             _ => false,
@@ -1261,14 +1498,10 @@ impl Sys {
             0xe000_ed34 => self.mmfar = value,
             0xe000_ed38 => self.bfar = value,
             0xe000_ed3c => self.afsr = value,
-            // `CPACR.CP10`/`CP11` are the only bits this core implements, and
-            // they are RAZ/WI without an FPU: a part with no coprocessor
+            // `CPACR.CP10`/`CP11`, and the field of each coprocessor the SoC
+            // attached. The rest are RAZ/WI: a part with no coprocessor
             // cannot be told to enable one.
-            0xe000_ed88 => {
-                if self.fp_present() {
-                    self.cpacr = value & 0x00f0_0000;
-                }
-            }
+            0xe000_ed88 => self.cpacr = value & self.cpacr_mask(),
 
             // The floating-point block, write-ignored without an FPU.
             0xe000_ef34 if self.fp_present() => self.fpccr = value & fpccr::WRITABLE,

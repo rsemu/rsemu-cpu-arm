@@ -134,6 +134,30 @@ secondary reference for the exception model.
   v7-M part, and the v7-M suite runs unchanged with the feature on.
   `src/cpu/arm/v7m/v8m.rs`'s documentation is the precise statement, and
   `tests/conformance/ledgers/cpu-arm-v8m.txt` the list of what is absent.
+- **A Secure-only part can have the attribution machinery without the
+  Non-secure world.** `security = "secure-only"` is a part that implements
+  the extension and never leaves Secure state. A TrustZone boot ROM programs
+  the SAU and asks `TT` whether it took long before it branches anywhere, so
+  such a part can be given `sau-regions = 8` (the SAU's registers become
+  storage, with their RES0 bits) and `idau = "rp2350"` (the SoC's hard-wired
+  attribution table), and `TT` then computes the security half of `TT_RESP`
+  as DDI 0553 `SecurityCheck` does. Nothing is enforced and there is still
+  no Non-secure state: `NSACR` is storage, the Non-secure SCS alias at
+  `0xE002E000` is RAZ/WI. `mpu-regions` sets the MPU's region count. All of
+  it is off by default, so an STM32U5 is as it was.
+- **`CP0`–`CP7` belong to the SoC, through one seam.**
+  `src/cpu/arm/v7m/coproc.rs` is the Cortex-M coprocessor interface: a device
+  implements `Coprocessor`, the core's `cp<n>` property names it, and `MCR`,
+  `MRC` (to a register or to `APSR_nzcv`), `MCRR`, `MRRC`, `CDP` and their
+  `2` forms reach it once `CPACR.CPn` allows — `NOCP` otherwise, and `CPACR`'s
+  field exists only for a coprocessor that is attached. A coprocessor may
+  *stall*, which holds the instruction without stopping time. The RP2350's
+  redundancy coprocessor (`rp.rcp`, `src/dev/rp2/rcp.rs`) is the first user:
+  one device for both cores' instances, because core 0 writes core 1's salt.
+- **`SEV` crosses cores on a wire.** The core's `txev` output pulses on
+  `SEV` and its `rxev` input sets the Event Register and ends a `WFE` sleep;
+  a two-core machine cross-wires them, which is what the processors' `TXEV`
+  and `RXEV` pins are for.
 - **The Cortex-M35P is a Cortex-M33 preset, not an architecture.**
   `Config::CORTEX_M35P` / `CORTEX_M35PF` (`part = "cortex-m35p"` /
   `"cortex-m35pf"`, under `cpu-arm-v8m`) are the M33's options with a

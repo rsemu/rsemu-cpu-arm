@@ -44,8 +44,47 @@
 //! requires them. A return to Non-secure state (`S` clear), a Non-secure
 //! exception (`ES` clear) or a frame carrying the callee-saved registers
 //! (`DCRS` clear) needs the Non-secure world, which is not modelled, and is
-//! `INVPC`. Everything listed above for the SAU, the `_NS` aliases and
-//! `TTA`/`BXNS`/`BLXNS` is as without the extension.
+//! `INVPC`. Everything listed above for the `_NS` aliases and
+//! `TTA`/`BXNS`/`BLXNS` is as without the extension, and so is the SAU
+//! unless the part is given one:
+//!
+//! # Security attribution on a Secure-only part
+//!
+//! A boot ROM written for a TrustZone part programs the SAU and then asks
+//! `TT` whether it took, before it has any intention of leaving Secure
+//! state. So a Secure-only part can be given the attribution *machinery*
+//! without the Non-secure world it describes — two configuration items,
+//! both off in every preset:
+//!
+//! - [`Config::sau_regions`](super::Config::sau_regions) (`sau-regions`):
+//!   that many SAU regions, at most [`SAU_SLOTS`]. `SAU_CTRL` keeps `ENABLE`
+//!   and `ALLNS`; `SAU_TYPE` reads the count; `SAU_RNR` keeps the bits that
+//!   index it; `SAU_RBAR[4:0]` and `SAU_RLAR[4:2]` are RES0, `RLAR` keeping
+//!   `NSC` and `ENABLE`. **Storage that feeds `TT`, and nothing else**:
+//!   no access is checked against it, no SecureFault is raised, and `SFSR`
+//!   and `SFAR` still read as zero.
+//! - [`Config::idau`](super::Config::idau) (`idau`): the SoC's hard-wired
+//!   attribution table ([`Idau`]).
+//!
+//! With either set, `TT` fills in the security half of `TT_RESP` as DDI 0553
+//! `SecurityCheck` and `TTResp` compute it for a PE in Secure state:
+//! `IREGION`/`IRVALID` from the IDAU, `SREGION`/`SRVALID` from the one
+//! enabled SAU region the address is in (none when two match, or when the
+//! address is exempt), and `S` set unless the combination comes out
+//! Non-secure, in which case `NSR`/`NSRW` repeat `R`/`RW`. The
+//! architecture's own exempt ranges — the System Control Space, its
+//! Non-secure alias and the debug blocks of the PPB — are exempt whatever
+//! the IDAU says. An exempt address has the PE's security, so on this part it
+//! reads `S` set with neither region valid: `0x004C0000` for privileged code
+//! with the MPU off. With both items at their defaults the security half of
+//! `TT_RESP` stays zero, as it was before either existed.
+//!
+//! `NSACR` is storage on a Secure-only part that has SoC coprocessors
+//! (`super::coproc`), for the coprocessors it has, and read-as-zero on any
+//! other. The Non-secure alias of the System Control Space at `0xE002E000`
+//! reads as zero and ignores writes — the Non-secure banks it would reach
+//! (`CPACR_NS` among them) belong to a world that is not modelled, and a
+//! boot ROM that configures them on its way through must not fault.
 //!
 //! # What is added
 //!
@@ -55,6 +94,7 @@
 //! | The v8-M `EXC_RETURN` | [`decode_exc_return`]; `0xFFFFFFBC` and friends |
 //! | `LDA*`, `STL*`, `LDAEX*`, `STLEX*` | [`Insn::AcqRel`](super::isa::Insn::AcqRel) |
 //! | `TT`, `TTT` | [`Sys::tt_response`] |
+//! | The SAU's registers and an IDAU, for `TT` | [`Sys::security_attribution`]; Secure-only parts given either |
 //! | `SG`, `CSDB`, `SSBB`, `PSSBB` | `NOP`s, decoded so they disassemble |
 //! | PMSAv8 | [`Sys::mpu_permits_v8`] and the register map below |
 //! | `CCR` | `STKOFHFNMIGN`; `NONBASETHRDENA` and `STKALIGN` RES1 |
@@ -102,8 +142,8 @@
 //! The ID registers (`ID_PFR0` … `ID_ISAR5` at `0xE000ED40`) read as zero, as
 //! they do on this core's v7-M parts: no source in hand gives the Cortex-M33's
 //! values, and a guessed feature word is worse than an honest zero. The
-//! Cortex-M33's `ACTLR` bits, its optional coprocessor interface and the
-//! custom datapath extension are not modelled, and nor is the Armv8.1-M
+//! Cortex-M33's `ACTLR` bits and the custom datapath extension are not
+//! modelled (its coprocessor interface is: `super::coproc`), and nor is the Armv8.1-M
 //! (Cortex-M55/M85) material — MVE, `PXN`, low-overhead loops.
 //!
 //! # Sources
@@ -117,6 +157,8 @@
 //! §1).
 
 use super::sys::{Access, MPU_SLOTS, Sys, ccr, exc_return, fpccr};
+
+pub use super::sys::{Idau, IdauAttr, IdauRegion, SAU_SLOTS};
 
 /// `CPUID` for a Arm Cortex-M33 r0p4: implementer `0x41`, variant 0,
 /// architecture `0xF`, part number `0xD21`, revision 4.
@@ -164,6 +206,62 @@ const MPU_MAIR0: u32 = 0xe000_edc0;
 const MPU_MAIR1: u32 = 0xe000_edc4;
 const CCR: u32 = 0xe000_ed14;
 const FPCCR: u32 = 0xe000_ef34;
+const NSACR: u32 = 0xe000_ed8c;
+/// `SAU_CTRL` .. `SAU_RLAR`.
+const SAU_CTRL: u32 = 0xe000_edd0;
+const SAU_TYPE: u32 = 0xe000_edd4;
+const SAU_RNR: u32 = 0xe000_edd8;
+const SAU_RBAR: u32 = 0xe000_eddc;
+const SAU_RLAR: u32 = 0xe000_ede0;
+
+/// `TT_RESP` fields (DDI 0553, `TT_RESP`).
+pub mod tt_resp {
+    /// `MRVALID`: `MREGION` (bits 7:0) names an MPU region.
+    pub const MRVALID: u32 = 1 << 16;
+    /// `SRVALID`: `SREGION` (bits 15:8) names an SAU region.
+    pub const SRVALID: u32 = 1 << 17;
+    /// `R`: readable at the queried privilege.
+    pub const R: u32 = 1 << 18;
+    /// `RW`: readable and writable.
+    pub const RW: u32 = 1 << 19;
+    /// `NSR`: `R`, and the address is Non-secure.
+    pub const NSR: u32 = 1 << 20;
+    /// `NSRW`: `RW`, and the address is Non-secure.
+    pub const NSRW: u32 = 1 << 21;
+    /// `S`: the address is Secure.
+    pub const S: u32 = 1 << 22;
+    /// `IRVALID`: `IREGION` (bits 31:24) names an IDAU region.
+    pub const IRVALID: u32 = 1 << 23;
+}
+
+/// What security attribution says about an address (DDI 0553,
+/// `SecurityCheck`'s `SAttributes`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Attribution {
+    /// The address is Non-secure.
+    pub ns: bool,
+    /// The address is Secure and Non-secure-callable.
+    pub nsc: bool,
+    /// The one SAU region the address is in.
+    pub sregion: Option<u8>,
+    /// The IDAU region the address is in, where the IDAU numbers it.
+    pub iregion: Option<u8>,
+}
+
+/// Whether an address is one the architecture exempts from attribution
+/// whatever the SAU and IDAU say (DDI 0553, `SecurityCheck`): the ITM, DWT
+/// and FPB, the System Control Space and its Non-secure alias, the TPIU and
+/// ETM, and the ROM table.
+const fn arch_exempt(addr: u32) -> bool {
+    matches!(
+        addr,
+        0xe000_0000..=0xe000_2fff
+            | 0xe000_e000..=0xe000_efff
+            | 0xe002_e000..=0xe002_efff
+            | 0xe004_0000..=0xe004_1fff
+            | 0xe00f_f000..=0xe00f_ffff
+    )
+}
 
 /// What an `EXC_RETURN` value asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -269,6 +367,12 @@ impl Sys {
         Some(match word {
             CCR => self.ccr,
             FPCCR => self.fpccr,
+            NSACR if self.has_nsacr() => self.nsacr,
+            SAU_CTRL if self.sau_regions != 0 => self.sau_ctrl,
+            SAU_TYPE if self.sau_regions != 0 => u32::from(self.sau_regions),
+            SAU_RNR if self.sau_regions != 0 => self.sau_rnr,
+            SAU_RBAR if self.sau_regions != 0 => self.sau_slot().map_or(0, |n| self.sau_rbar[n]),
+            SAU_RLAR if self.sau_regions != 0 => self.sau_slot().map_or(0, |n| self.sau_rlar[n]),
             MPU_TYPE..=MPU_MAIR1 if self.mpu_regions == 0 => 0,
             MPU_TYPE => u32::from(self.mpu_regions) << 8,
             MPU_CTRL => self.mpu_ctrl,
@@ -297,10 +401,33 @@ impl Sys {
                     self.fpccr = value & FPCCR_WRITABLE;
                 }
             }
+            // `CP0`-`CP7`, `CP10` and `CP11`, for the coprocessors there are.
+            NSACR if self.has_nsacr() => {
+                let fp = if self.fp_present() { 0xc00 } else { 0 };
+                self.nsacr = value & (u32::from(self.cp_mask) | fp);
+            }
+            SAU_CTRL if self.sau_regions != 0 => self.sau_ctrl = value & 3,
+            SAU_TYPE if self.sau_regions != 0 => {}
+            SAU_RNR if self.sau_regions != 0 => {
+                self.sau_rnr = value & (u32::from(self.sau_regions).next_power_of_two() - 1) & 0xff;
+            }
+            SAU_RBAR if self.sau_regions != 0 => {
+                if let Some(n) = self.sau_slot() {
+                    self.sau_rbar[n] = value & !0x1f;
+                }
+            }
+            SAU_RLAR if self.sau_regions != 0 => {
+                if let Some(n) = self.sau_slot() {
+                    self.sau_rlar[n] = value & !0x1c;
+                }
+            }
             MPU_TYPE..=MPU_MAIR1 if self.mpu_regions == 0 => {}
             MPU_TYPE => {}
             MPU_CTRL => self.mpu_ctrl = value & 0x7,
-            MPU_RNR => self.mpu_rnr = value & 0xff,
+            // `REGION` is as wide as the region count needs and the rest of
+            // the register is RES0 (DDI 0553, `MPU_RNR`): an eight-region
+            // part reads `0xF0` back as zero.
+            MPU_RNR => self.mpu_rnr = self.mpu_slot(value as usize) as u32,
             MPU_RBAR..=MPU_RLAR_A3 => {
                 let (n, limit) = self.mpu_alias(word);
                 if limit {
@@ -317,6 +444,103 @@ impl Sys {
             _ => return false,
         }
         true
+    }
+
+    /// The same block on a part with the Security Extension that stays in
+    /// Secure state, with `sau_regions` SAU regions (zero for none, which
+    /// leaves the SAU read-as-zero) and the SoC's `idau`.
+    #[must_use]
+    pub fn with_security(mut self, sau_regions: u8, idau: Idau) -> Sys {
+        self.secure = true;
+        self.sau_regions = if sau_regions as usize > SAU_SLOTS {
+            SAU_SLOTS as u8
+        } else {
+            sau_regions
+        };
+        self.idau = idau;
+        self
+    }
+
+    /// Whether `NSACR` is storage: a Secure-only part the SoC attached
+    /// coprocessors to. On any other part it reads as zero and ignores
+    /// writes, as it always has.
+    #[must_use]
+    pub const fn has_nsacr(&self) -> bool {
+        self.secure && self.cp_mask != 0
+    }
+
+    /// The SAU region `SAU_RNR` selects, or `None` for a number past the
+    /// last region of a part whose count is not a power of two.
+    fn sau_slot(&self) -> Option<usize> {
+        let n = self.sau_rnr as usize;
+        (n < usize::from(self.sau_regions)).then_some(n)
+    }
+
+    /// Whether `TT` reports security attribution: a Secure-only part that
+    /// was given an SAU or an IDAU. See the module documentation.
+    #[must_use]
+    pub fn attributes_security(&self) -> bool {
+        self.secure && (self.sau_regions != 0 || !self.idau.regions.is_empty())
+    }
+
+    /// DDI 0553 `SecurityCheck` for a data address, with the PE in Secure
+    /// state.
+    #[must_use]
+    pub fn security_attribution(&self, addr: u32) -> Attribution {
+        let mut out = Attribution {
+            ns: false,
+            nsc: false,
+            sregion: None,
+            iregion: None,
+        };
+        // The IDAU is asked about the 32-byte granule, as the SAU's regions
+        // are aligned.
+        let (idau, iregion) = self.idau.check(addr & !0x1f);
+        if idau == IdauAttr::Exempt || arch_exempt(addr) {
+            // Exempt: the PE's own security, which is Secure, and no region
+            // of either unit.
+            return out;
+        }
+        out.iregion = iregion;
+        if self.sau_ctrl & 1 != 0 {
+            let mut multiple = false;
+            for n in 0..usize::from(self.sau_regions) {
+                let rlar = self.sau_rlar[n];
+                if rlar & 1 == 0 {
+                    continue;
+                }
+                if addr < self.sau_rbar[n] || addr > (rlar | 0x1f) {
+                    continue;
+                }
+                if out.sregion.is_some() {
+                    multiple = true;
+                } else {
+                    out.nsc = rlar & 2 != 0;
+                    out.ns = !out.nsc;
+                    out.sregion = Some(n as u8);
+                }
+            }
+            if multiple {
+                // Two regions: Secure, not callable, and neither is named.
+                out.ns = false;
+                out.nsc = false;
+                out.sregion = None;
+            }
+        } else if self.sau_ctrl & 2 != 0 {
+            // `ALLNS` with the SAU off.
+            out.ns = true;
+        }
+        // The IDAU can only make an address more secure than the SAU did.
+        let (idau_ns, idau_nsc) = match idau {
+            IdauAttr::NonSecure | IdauAttr::Exempt => (true, true),
+            IdauAttr::SecureNsc => (false, true),
+            IdauAttr::Secure => (false, false),
+        };
+        if !idau_ns && (out.ns || (!idau_nsc && out.nsc)) {
+            out.ns = false;
+            out.nsc = idau_nsc;
+        }
+        out
     }
 
     /// Which region an `RBAR`/`RLAR` address (or alias) names, and whether it
@@ -396,9 +620,11 @@ impl Sys {
     /// region matches, and the instruction ran privileged, so unprivileged
     /// code cannot map out the MPU. `R` and `RW` (bits 18 and 19) say whether
     /// a read, and a read and a write, at the queried privilege would be
-    /// permitted. Every security field — `SREGION`, `SRVALID`, `NSR`, `NSRW`,
-    /// `S`, `IRVALID`, `IREGION` — is zero, there being no Security
-    /// Extension.
+    /// permitted. The security fields — `SREGION`, `SRVALID`, `NSR`, `NSRW`,
+    /// `S`, `IRVALID`, `IREGION` — are zero on a part without the Security
+    /// Extension, and on a Secure-only part come from
+    /// [`Sys::security_attribution`] once it has an SAU or an IDAU
+    /// ([`Sys::attributes_security`]).
     #[must_use]
     pub fn tt_response(
         &self,
@@ -419,10 +645,29 @@ impl Sys {
         let r = self.mpu_permits_v8(addr, Access::Read, as_privileged, priority);
         let w = self.mpu_permits_v8(addr, Access::Write, as_privileged, priority);
         if r {
-            resp |= 1 << 18;
+            resp |= tt_resp::R;
         }
         if r && w {
-            resp |= 1 << 19;
+            resp |= tt_resp::RW;
+        }
+        if self.attributes_security() {
+            let attr = self.security_attribution(addr);
+            if let Some(n) = attr.sregion {
+                resp |= (u32::from(n) << 8) | tt_resp::SRVALID;
+            }
+            if let Some(n) = attr.iregion {
+                resp |= (u32::from(n) << 24) | tt_resp::IRVALID;
+            }
+            if attr.ns {
+                if r {
+                    resp |= tt_resp::NSR;
+                }
+                if r && w {
+                    resp |= tt_resp::NSRW;
+                }
+            } else {
+                resp |= tt_resp::S;
+            }
         }
         resp
     }

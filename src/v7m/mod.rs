@@ -106,10 +106,31 @@
 //! | [`sys`] | exception numbers, priorities, and the register map at `0xE000E000` |
 //! | `fp` | the floating-point register file, `FPSCR`, and the Arm rules over [`crate::float`] |
 //! | `fpisa` | the floating-point encodings, and their disassembly |
-//! | `v8m` | Armv8-M Mainline: PMSAv8, the v8-M register map, `EXC_RETURN`, `TT` |
+//! | `v8m` | Armv8-M Mainline: PMSAv8, the v8-M register map, `EXC_RETURN`, `TT`, the SAU and IDAU |
+//! | [`coproc`] | the coprocessor interface: what a SoC attaches to `CP0`–`CP7` |
 //! | `v6m` | ARMv6-M: the decode gate, the v6-M register map, PMSAv6's differences |
 //! | `dsp` (private) | the SIMD and extending-move semantics |
 //! | `exec` (private) | the interpreter and its timing model |
+//!
+//! # Coprocessors, and two cores
+//!
+//! `CP0`–`CP7` are the SoC's. A device that implements [`Coprocessor`]
+//! attaches to a number — `cp7 = rcp` in a machine file,
+//! [`ArmV7m::attach_coprocessor`] in code — and from then on `MCR`, `MRC`,
+//! `MCRR`, `MRRC` and `CDP` to that number reach it once `CPACR` allows;
+//! [`coproc`] has the rules. A number nothing is attached to is `NOCP`, as
+//! every one of them was before the interface existed.
+//!
+//! The Event Register is the processor's, and `SEV` on one core of a pair
+//! has to end `WFE` on the other. The two pins that do it on hardware are
+//! here as ports: `txev` pulses when the core executes `SEV`, and a rising
+//! edge on `rxev` sets the Event Register and ends a `WFE` sleep
+//! ([`RxevPin`]). Cross-wire them — `wire cpu0.txev -> cpu1.rxev` and the
+//! reverse. The model does not record whether a sleeping core is in `WFE` or
+//! `WFI`, so an `rxev` edge also wakes a `WFI` whose Event Register was
+//! clear; the architecture leaves `WFI` wake-up events IMPLEMENTATION
+//! DEFINED and firmware loops on its condition either way, and a core with
+//! `rxev` unwired never sees one.
 //!
 //! # Unimplemented, stated plainly
 //!
@@ -147,6 +168,7 @@
 //! instruction timings. No emulator source of any licence was consulted
 //! (`ROADMAP.md` §1).
 
+pub mod coproc;
 pub mod isa;
 pub mod sys;
 
@@ -220,7 +242,9 @@ use crate::machine::validate::port_index;
 use exec::{Exec, State};
 use sys::{Exception, Sys};
 
+pub use coproc::{COPROCESSOR, Coprocessor, CoprocessorPort};
 pub use sys::{CPUID_CORTEX_M4, CPUID_CORTEX_M7, CPUID_SC300, SYST_CALIB_UNKNOWN};
+pub use sys::{Idau, IdauAttr, IdauRegion};
 
 #[cfg(feature = "cpu-arm-v8m")]
 pub use v8m::{CPUID_CORTEX_M33, CPUID_CORTEX_M35P};
@@ -333,8 +357,11 @@ pub enum Security {
     /// with `S` and `ES` set; exception return takes those values. The
     /// Non-secure world itself is not modelled — a return to Non-secure state
     /// (`S` clear) or through a frame with the callee-saved registers
-    /// (`DCRS` clear) is `INVPC`, and the SAU, the `_NS` banks and
-    /// `BXNS`/`BLXNS` behave as on a part without the extension.
+    /// (`DCRS` clear) is `INVPC`, and the `_NS` banks and `BXNS`/`BLXNS`
+    /// behave as on a part without the extension. So does the SAU, unless
+    /// the part is given regions ([`Config::sau_regions`]) or an IDAU
+    /// ([`Config::idau`]): then its registers are storage and `TT` reports
+    /// security attribution, with nothing enforced — see `v8m`.
     SecureOnly,
 }
 
@@ -612,6 +639,19 @@ pub struct Config {
     /// has an MPU: eight in every preset, up to sixteen on an Armv8-M part
     /// (see [`Config::with_mpu_regions`]).
     pub mpu_regions: u8,
+    /// How many SAU regions a [`Security::SecureOnly`] part has: zero in
+    /// every preset, which leaves the SAU's registers read-as-zero and
+    /// write-ignored; at most [`sys::SAU_SLOTS`]. With any, the registers
+    /// are storage and feed `TT` — nothing is enforced (see `v8m`).
+    pub sau_regions: u8,
+    /// The SoC's IDAU, for a [`Security::SecureOnly`] part's `TT`:
+    /// [`Idau::NONE`] in every preset.
+    pub idau: Idau,
+    /// Which of `CP0`-`CP7` the SoC attached a coprocessor to, one bit each
+    /// ([`coproc`]): none in every preset. A set bit makes that
+    /// coprocessor's `CPACR` field writable; the coprocessor itself arrives
+    /// through [`ArmV7m::attach_coprocessor`] or a `cp<n>` property.
+    pub coprocessors: u8,
 }
 
 impl Config {
@@ -629,6 +669,9 @@ impl Config {
         vtor_mask: 0xffff_ff80,
         syst_calib: SYST_CALIB_UNKNOWN,
         mpu_regions: sys::MPU_REGIONS as u8,
+        sau_regions: 0,
+        idau: Idau::NONE,
+        coprocessors: 0,
     };
 
     /// A Cortex-M7: the same architecture, a different `CPUID`, and four
@@ -736,6 +779,9 @@ impl Config {
         vtor_mask: 0,
         syst_calib: SYST_CALIB_UNKNOWN,
         mpu_regions: sys::MPU_REGIONS as u8,
+        sau_regions: 0,
+        idau: Idau::NONE,
+        coprocessors: 0,
     };
 
     /// A Cortex-M0+ r0p1 with every option a part usually ships: `VTOR`
@@ -920,6 +966,34 @@ impl Config {
         self
     }
 
+    /// Same configuration, with `regions` SAU regions — see
+    /// [`Config::sau_regions`]. Clamped to [`sys::SAU_SLOTS`]; meaningful
+    /// only with [`Security::SecureOnly`].
+    #[must_use]
+    pub const fn with_sau_regions(mut self, regions: u8) -> Config {
+        self.sau_regions = if regions as usize > sys::SAU_SLOTS {
+            sys::SAU_SLOTS as u8
+        } else {
+            regions
+        };
+        self
+    }
+
+    /// Same configuration, with the SoC's IDAU — see [`Config::idau`].
+    #[must_use]
+    pub const fn with_idau(mut self, idau: Idau) -> Config {
+        self.idau = idau;
+        self
+    }
+
+    /// Same configuration, with coprocessors on the numbers `mask` has set
+    /// (bit *n* for `CP`*n*, 0-7) — see [`Config::coprocessors`].
+    #[must_use]
+    pub const fn with_coprocessors(mut self, mask: u8) -> Config {
+        self.coprocessors = mask;
+        self
+    }
+
     /// Same configuration, with a different number of implemented priority
     /// bits. Clamped to `1..=8`.
     #[must_use]
@@ -953,6 +1027,13 @@ impl Default for Config {
 /// `cortex-m35p` and `cortex-m35pf`.
 /// The `security` property's values (see [`Security`]).
 const SECURITY: &[&str] = &["absent", "secure-only"];
+
+/// The `idau` property's values: [`Idau::ALL`] by name.
+const IDAUS: &[&str] = &[Idau::NONE.name, Idau::RP2350.name];
+
+/// The properties that attach a coprocessor, by coprocessor number.
+const CP_PROPS: [&str; coproc::COPROCESSORS] =
+    ["cp0", "cp1", "cp2", "cp3", "cp4", "cp5", "cp6", "cp7"];
 
 const PARTS: &[&str] = &[
     #[cfg(feature = "cpu-arm-v6m")]
@@ -1093,6 +1174,8 @@ pub struct Lines {
     reset: AtomicBool,
     /// The `hold` input: the core's supply is off and it runs nothing.
     hold: AtomicBool,
+    /// The `rxev` input pulsed and the core has not yet taken the event.
+    rxev: AtomicBool,
     /// How many times any input above has been written, modulo 2³².
     ///
     /// The run loop reads every input before every instruction, and between
@@ -1110,6 +1193,7 @@ impl Default for Lines {
             nmi: AtomicBool::new(false),
             reset: AtomicBool::new(false),
             hold: AtomicBool::new(false),
+            rxev: AtomicBool::new(false),
             version: AtomicU32::new(0),
         }
     }
@@ -1176,6 +1260,18 @@ impl Lines {
             self.reset.store(true, Ordering::Release);
             self.touch();
         }
+    }
+
+    /// Latch an event on the `rxev` input.
+    fn set_rxev(&self) {
+        self.rxev.store(true, Ordering::Release);
+        self.touch();
+    }
+
+    /// Take the latched `rxev` event, if there is one. Shaped as
+    /// [`Lines::take_reset`] is, and for its reason.
+    fn take_rxev(&self) -> bool {
+        self.rxev.load(Ordering::Acquire) && self.rxev.swap(false, Ordering::AcqRel)
     }
 
     /// Take the latched reset request, if there is one.
@@ -1260,6 +1356,7 @@ struct Pins {
     nmi: Option<Arc<NmiPin>>,
     reset: Option<Arc<ResetPin>>,
     hold: Option<Arc<HoldPin>>,
+    rxev: Option<Arc<RxevPin>>,
 }
 
 /// `SCR.SLEEPDEEP` (DDI 0403E.b B3.2.7): the sleep `WFI`/`WFE` enters is the
@@ -1267,7 +1364,7 @@ struct Pins {
 /// SoC's power controller.
 const SCR_SLEEPDEEP: u32 = 1 << 2;
 
-/// The core's two outputs, `sysresetreq` and `sleepdeep`.
+/// The core's outputs: `sysresetreq`, `sleepdeep` and `txev`.
 ///
 /// A step notes what it left behind in two atomics while it holds the session
 /// lock, and [`Outputs::flush`] drives the wires once the lock is released —
@@ -1288,6 +1385,12 @@ struct Outputs {
     deep: AtomicBool,
     /// The level `sleepdeep` was last driven to.
     deep_driven: AtomicBool,
+    txev: sync::Mutex<Option<WireSource>>,
+    /// Whether `txev` is connected; a `SEV` is otherwise nobody's business
+    /// but the core's own.
+    txev_wired: AtomicBool,
+    /// A `SEV` not yet pulsed on `txev`.
+    txev_due: AtomicBool,
 }
 
 impl Outputs {
@@ -1300,6 +1403,9 @@ impl Outputs {
             reset_due: AtomicBool::new(false),
             deep: AtomicBool::new(false),
             deep_driven: AtomicBool::new(false),
+            txev: sync::Mutex::with_rank(LockRank::WIRE, None),
+            txev_wired: AtomicBool::new(false),
+            txev_due: AtomicBool::new(false),
         }
     }
 
@@ -1309,9 +1415,12 @@ impl Outputs {
     /// tests it makes itself, so a caller that skips the flush on `false`
     /// skips nothing.
     #[inline]
-    fn note(&self, state: &mut State) -> bool {
+    fn note(&self, state: &mut State, sev: bool) -> bool {
         if !self.wired.load(Ordering::Relaxed) {
             return false;
+        }
+        if sev && self.txev_wired.load(Ordering::Relaxed) {
+            self.txev_due.store(true, Ordering::Relaxed);
         }
         let deep = state.asleep && state.sys.scr & SCR_SLEEPDEEP != 0;
         self.deep.store(deep, Ordering::Relaxed);
@@ -1319,7 +1428,9 @@ impl Outputs {
             state.sys.reset_requested = false;
             self.reset_due.store(true, Ordering::Relaxed);
         }
-        deep != self.deep_driven.load(Ordering::Relaxed) || self.reset_due.load(Ordering::Relaxed)
+        deep != self.deep_driven.load(Ordering::Relaxed)
+            || self.reset_due.load(Ordering::Relaxed)
+            || self.txev_due.load(Ordering::Relaxed)
     }
 
     /// Drive the wires to what was noted. **No lock held.**
@@ -1337,6 +1448,14 @@ impl Outputs {
         if self.reset_due.swap(false, Ordering::Relaxed) {
             // A pulse: the reset controller latches the rising edge.
             let source = self.sysresetreq.lock().clone();
+            if let Some(source) = source {
+                source.set(Level::High);
+                source.set(Level::Low);
+            }
+        }
+        if self.txev_due.swap(false, Ordering::Relaxed) {
+            // `TXEV` is a single-cycle pulse; the far end latches the edge.
+            let source = self.txev.lock().clone();
             if let Some(source) = source {
                 source.set(Level::High);
                 source.set(Level::Low);
@@ -1482,6 +1601,9 @@ struct Session {
     /// [`Config::requester`], or — when that is anonymous — the id the machine
     /// layer assigned this core at realize. Wiring, like `cursor`.
     requester: RequesterId,
+    /// What is attached to `CP0`-`CP7` ([`coproc`]). Wiring: a snapshot
+    /// restore keeps it, and the coprocessor's state is its own device's.
+    coprocessors: exec::Coprocessors,
 }
 
 impl fmt::Debug for Session {
@@ -1513,6 +1635,9 @@ pub struct ArmV7m {
     pins: sync::Mutex<Pins>,
     outs: Outputs,
     session: sync::Mutex<Session>,
+    /// The `cp<n>` properties: the machine-file path of the device on each
+    /// coprocessor number, resolved at bind time.
+    cp_links: [Option<alloc::string::String>; coproc::COPROCESSORS],
 }
 
 impl ArmV7m {
@@ -1563,6 +1688,8 @@ impl ArmV7m {
                 },
                 priority_bits: 2,
                 bit_band: false,
+                // No coprocessor instruction exists on ARMv6-M to reach one.
+                coprocessors: 0,
                 reset_vtor: cfg.reset_vtor & cfg.vtor_mask,
                 ..cfg
             }
@@ -1588,8 +1715,10 @@ impl ArmV7m {
                     live_offset: None,
                     stops: None,
                     requester: cfg.requester,
+                    coprocessors: [const { None }; coproc::COPROCESSORS],
                 },
             ),
+            cp_links: [const { None }; coproc::COPROCESSORS],
         }
     }
 
@@ -1628,6 +1757,30 @@ impl ArmV7m {
         } else {
             Security::Absent
         };
+        let mpu_regions = if props.contains("mpu-regions") {
+            Some(r.or_range("mpu-regions", 0u64, 0..=sys::MPU_SLOTS as u64)? as u8)
+        } else {
+            None
+        };
+        let sau_regions = r.or_range("sau-regions", 0u64, 0..=sys::SAU_SLOTS as u64)? as u8;
+        let idau = if props.contains("idau") {
+            let name = r.require_enum("idau", IDAUS)?;
+            Idau::ALL
+                .iter()
+                .copied()
+                .find(|i| i.name == name)
+                .unwrap_or(Idau::NONE)
+        } else {
+            Idau::NONE
+        };
+        let mut cp_links = [const { None }; coproc::COPROCESSORS];
+        let mut coprocessors = 0u8;
+        for (n, name) in CP_PROPS.iter().enumerate() {
+            if let Some(link) = r.optional_link(name)? {
+                cp_links[n] = Some(alloc::string::String::from(link.as_str()));
+                coprocessors |= 1 << n;
+            }
+        }
         r.finish()?;
         let base = match part {
             #[cfg(feature = "cpu-arm-v6m")]
@@ -1704,7 +1857,47 @@ impl ArmV7m {
         if priority_bits != 0 {
             cfg = cfg.with_priority_bits(priority_bits as u8);
         }
-        Ok(ArmV7m::new(cfg))
+        if let Some(regions) = mpu_regions {
+            cfg = cfg.with_mpu_regions(regions);
+        }
+        if (sau_regions != 0 || !idau.regions.is_empty())
+            && !(cfg.is_v8m() && security == Security::SecureOnly)
+        {
+            // Not silently dropped: a board that asks for an SAU on a part
+            // with no Security Extension would otherwise read zeros from it
+            // with nothing pointing at why.
+            return Err(Error::Property(alloc::format!(
+                "properties `sau-regions` and `idau` need the Security Extension:                  an Armv8-M part with `security = \"secure-only\"` ({part} here)"
+            )));
+        }
+        cfg = cfg
+            .with_sau_regions(sau_regions)
+            .with_idau(idau)
+            .with_coprocessors(coprocessors);
+        let mut cpu = ArmV7m::new(cfg);
+        cpu.cp_links = cp_links;
+        Ok(cpu)
+    }
+
+    /// Put `coprocessor` on coprocessor number `cp` (0-7); see [`coproc`].
+    ///
+    /// The number must be one [`Config::coprocessors`] declares, because
+    /// that is what makes its `CPACR` field exist: attaching to any other
+    /// would leave a coprocessor nothing could ever enable. Returns whether
+    /// it was attached.
+    pub fn attach_coprocessor(&self, cp: u8, coprocessor: Arc<dyn Coprocessor>) -> bool {
+        if cp as usize >= coproc::COPROCESSORS || self.cfg.coprocessors & (1 << cp) == 0 {
+            return false;
+        }
+        self.session.lock().coprocessors[usize::from(cp)] = Some(coprocessor);
+        true
+    }
+
+    /// Pulse the `rxev` input: an event from outside the processor, which
+    /// sets the Event Register and ends a `WFE` sleep. What a wire into the
+    /// `rxev` port does.
+    pub fn signal_event(&self) {
+        self.lines.set_rxev();
     }
 
     /// This core's configuration.
@@ -2196,6 +2389,7 @@ impl ArmV7m {
             live_offset,
             stops,
             requester,
+            coprocessors,
         } = session;
         let Some(space) = space.as_deref() else {
             return Paused::STOP;
@@ -2204,6 +2398,7 @@ impl ArmV7m {
         let live = cursor.as_ref().zip(*live_offset);
         let mut exec = Exec::new(state, space, &self.cfg, spin, caches, idle, exc)
             .with_requester(*requester)
+            .with_coprocessors(coprocessors)
             .with_live(live)
             .with_stops(stops.as_ref(), *allowance, *used);
         // The inputs as last sampled, and the write count they were sampled
@@ -2234,6 +2429,9 @@ impl ArmV7m {
                     asserted = self.lines.sample(&mut levels);
                     nmi = self.lines.nmi();
                     reset = self.lines.take_reset();
+                    if self.lines.take_rxev() {
+                        exec.external_event();
+                    }
                 }
             }
             if held {
@@ -2287,7 +2485,8 @@ impl ArmV7m {
         }
         let before = state.r[15];
         let n = exec.step(external, nmi);
-        let flush = self.outs.note(exec.state_mut());
+        let sev = exec.sev();
+        let flush = self.outs.note(exec.state_mut(), sev);
         if !exec.idle_enabled() {
             return (n, false, flush);
         }
@@ -2700,6 +2899,72 @@ pub static CLASS: DeviceClass = DeviceClass {
             required: false,
             summary: "whether the memory protection unit (PMSAv7, or PMSAv8 on an Armv8-M part) is present",
         },
+        PropertySpec {
+            name: "mpu-regions",
+            kind: ValueKind::Uint,
+            required: false,
+            summary: "how many MPU regions (default 8; up to 16 on an Armv8-M part): MPU_TYPE.DREGION",
+        },
+        PropertySpec {
+            name: "sau-regions",
+            kind: ValueKind::Uint,
+            required: false,
+            summary: "how many SAU regions a secure-only part has, 0-8 (default 0: the SAU reads as zero); storage that feeds TT, nothing is enforced",
+        },
+        PropertySpec {
+            name: "idau",
+            kind: ValueKind::Str,
+            required: false,
+            summary: "the SoC's IDAU for a secure-only part's TT: none (default) or rp2350",
+        },
+        PropertySpec {
+            name: "cp0",
+            kind: ValueKind::Link,
+            required: false,
+            summary: "the device on coprocessor 0 (and cp1-cp7 likewise): it publishes a coprocessor port, and its CPACR field becomes writable",
+        },
+        PropertySpec {
+            name: "cp1",
+            kind: ValueKind::Link,
+            required: false,
+            summary: "the device on coprocessor 1",
+        },
+        PropertySpec {
+            name: "cp2",
+            kind: ValueKind::Link,
+            required: false,
+            summary: "the device on coprocessor 2",
+        },
+        PropertySpec {
+            name: "cp3",
+            kind: ValueKind::Link,
+            required: false,
+            summary: "the device on coprocessor 3",
+        },
+        PropertySpec {
+            name: "cp4",
+            kind: ValueKind::Link,
+            required: false,
+            summary: "the device on coprocessor 4",
+        },
+        PropertySpec {
+            name: "cp5",
+            kind: ValueKind::Link,
+            required: false,
+            summary: "the device on coprocessor 5",
+        },
+        PropertySpec {
+            name: "cp6",
+            kind: ValueKind::Link,
+            required: false,
+            summary: "the device on coprocessor 6",
+        },
+        PropertySpec {
+            name: "cp7",
+            kind: ValueKind::Link,
+            required: false,
+            summary: "the device on coprocessor 7",
+        },
     ],
     construct: |props| Ok(Box::new(ArmV7m::from_props(props)?)),
 };
@@ -2758,10 +3023,15 @@ impl Device for ArmV7m {
                 self.outs.reset_wired.store(true, Ordering::Relaxed);
             }
             "sleepdeep" => *self.outs.sleepdeep.lock() = Some(source),
+            "txev" => {
+                *self.outs.txev.lock() = Some(source);
+                self.outs.txev_wired.store(true, Ordering::Relaxed);
+            }
             _ => {
                 return Err(Error::Config {
                     at: port.to_string(),
-                    message: "an ARMv7-M core drives `sysresetreq` and `sleepdeep`".to_string(),
+                    message: "an ARMv7-M core drives `sysresetreq`, `sleepdeep` and `txev`"
+                        .to_string(),
                 });
             }
         }
@@ -2805,6 +3075,14 @@ impl Device for ArmV7m {
                 pins.hold = Some(Arc::clone(&pin));
                 Some(SinkPin { sink: pin, line: 0 })
             }
+            "rxev" => {
+                let pin = Arc::new(RxevPin {
+                    lines: Arc::clone(&self.lines),
+                    inputs: FanIn::new(sources),
+                });
+                pins.rxev = Some(Arc::clone(&pin));
+                Some(SinkPin { sink: pin, line: 0 })
+            }
             _ => {
                 let irq = port_index(port, "irq", IRQ_LINES)?;
                 let pin = Arc::new(InterruptPin::new(
@@ -2842,6 +3120,7 @@ impl Device for ArmV7m {
             // so the levels are left exactly as the wires left them.
             self.lines.restore(&[0; IRQ_WORDS]);
             self.lines.set_nmi(false);
+            self.lines.take_rxev();
         }
         // Awake again, whichever it was; `hold` is its driver's to release.
         self.outs.deep.store(false, Ordering::Relaxed);
@@ -2850,7 +3129,17 @@ impl Device for ArmV7m {
     }
 
     fn save(&self, w: &mut ChunkWriter<'_>) -> Result<()> {
-        let state = self.session.lock().state.clone();
+        let mut state = self.session.lock().state.clone();
+        // An `rxev` edge the core has not yet taken is written as taken:
+        // the next step would do exactly this before anything else, so the
+        // restored core is where this one is about to be, and the latch
+        // needs no place in the chunk.
+        if self.lines.rxev.load(Ordering::Acquire) {
+            if state.asleep && !state.event {
+                state.asleep = false;
+            }
+            state.event = true;
+        }
         for value in state.r {
             w.write_u32(value)?;
         }
@@ -2880,6 +3169,21 @@ impl Device for ArmV7m {
         if self.cfg.is_v8m() {
             w.write_u32(state.msplim)?;
             w.write_u32(state.psplim)?;
+        }
+        // The SAU and `NSACR`, only on a part that was given them — which
+        // keeps every other snapshot exactly the shape it was.
+        #[cfg(feature = "cpu-arm-v8m")]
+        if state.sys.sau_regions != 0 {
+            w.write_u32(state.sys.sau_ctrl)?;
+            w.write_u32(state.sys.sau_rnr)?;
+            for n in 0..usize::from(state.sys.sau_regions) {
+                w.write_u32(state.sys.sau_rbar[n])?;
+                w.write_u32(state.sys.sau_rlar[n])?;
+            }
+        }
+        #[cfg(feature = "cpu-arm-v8m")]
+        if state.sys.has_nsacr() {
+            w.write_u32(state.sys.nsacr)?;
         }
         // `S0`-`S31` and `FPSCR`, only on a part that has them.
         #[cfg(feature = "cpu-arm-v7m-fp")]
@@ -2929,6 +3233,19 @@ impl Device for ArmV7m {
             state.msplim = r.read_u32()? & !7;
             state.psplim = r.read_u32()? & !7;
         }
+        #[cfg(feature = "cpu-arm-v8m")]
+        if state.sys.sau_regions != 0 {
+            state.sys.sau_ctrl = r.read_u32()? & 3;
+            state.sys.sau_rnr = r.read_u32()?;
+            for n in 0..usize::from(state.sys.sau_regions) {
+                state.sys.sau_rbar[n] = r.read_u32()? & !0x1f;
+                state.sys.sau_rlar[n] = r.read_u32()? & !0x1c;
+            }
+        }
+        #[cfg(feature = "cpu-arm-v8m")]
+        if state.sys.has_nsacr() {
+            state.sys.nsacr = r.read_u32()?;
+        }
         #[cfg(feature = "cpu-arm-v7m-fp")]
         if self.cfg.ext.fp.present() {
             for value in &mut state.fp.s {
@@ -2945,6 +3262,8 @@ impl Device for ArmV7m {
             let mut session = self.session.lock();
             session.state = state;
             session.idle.reset();
+            // Folded into the state by `save`.
+            self.lines.take_rxev();
             self.lines.restore(&lines);
             self.lines.set_nmi(nmi);
             let state = &session.state;
@@ -3119,6 +3438,15 @@ impl crate::machine::Instance for ArmV7m {
                 .to_string(),
         })?;
         self.attach_space(Arc::clone(space));
+        // The coprocessors the machine file named. Every device is built
+        // before any is bound, so the order of the two objects in the file
+        // does not matter.
+        for (n, link) in self.cp_links.iter().enumerate() {
+            if let Some(path) = link {
+                let port = ctx.export_as::<CoprocessorPort>(path, COPROCESSOR)?;
+                self.attach_coprocessor(n as u8, Arc::clone(&port.0));
+            }
+        }
         Ok(())
     }
 }
@@ -3151,13 +3479,26 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
 /// STM32F407, RM0090 Table 62). So it belongs in the `.machine` file, where
 /// the part is chosen, and a device model must never hard-code one.
 ///
-/// `nmi` and `reset` are the two non-numbered inputs. There is no `irq` pin
-/// without a number, and no output pin at all: an M-profile core drives
-/// nothing this model carries.
+/// `nmi`, `reset`, `hold` and `rxev` are the inputs without a number; there
+/// is no `irq` pin without one. The outputs are `sysresetreq`, `sleepdeep`
+/// and `txev`.
+///
+/// # Naming a coprocessor
+///
+/// `cp0`…`cp7` are link-valued: each names the device on that coprocessor
+/// number, which must publish a [`CoprocessorPort`] — `cp7 = rcp`. See
+/// [`coproc`].
 #[must_use]
 pub fn schema() -> crate::machine::validate::ClassSchema {
     use crate::machine::validate::{ClassSchema, PortDir, PropSchema};
-    ClassSchema::new(CLASS.name)
+    let mut schema = ClassSchema::new(CLASS.name);
+    for name in CP_PROPS {
+        schema = schema.prop(PropSchema::new(name, ValueKind::Link));
+    }
+    schema
+        .prop(PropSchema::new("mpu-regions", ValueKind::Uint).range(0, sys::MPU_SLOTS as u64))
+        .prop(PropSchema::new("sau-regions", ValueKind::Uint).range(0, sys::SAU_SLOTS as u64))
+        .prop(PropSchema::new("idau", ValueKind::Str).values(IDAUS))
         .prop(PropSchema::new("part", ValueKind::Str).values(PARTS))
         .prop(PropSchema::new("big-endian", ValueKind::Bool))
         .prop(PropSchema::new("priority-bits", ValueKind::Uint).range(0, 8))
@@ -3178,6 +3519,10 @@ pub fn schema() -> crate::machine::validate::ClassSchema {
         // asleep with `SCR.SLEEPDEEP` set, a level, for its power controller.
         .port("sysresetreq", PortDir::Out)
         .port("sleepdeep", PortDir::Out)
+        // `SEV` and the Event Register, as the processor's `TXEV` and `RXEV`
+        // pins: cross-wire two cores and `SEV` on one ends `WFE` on the other.
+        .port("txev", PortDir::Out)
+        .port("rxev", PortDir::In)
 }
 
 /// One external interrupt input, as something a [`Wire`] can drive.
@@ -3319,6 +3664,31 @@ impl ResetPin {
     #[must_use]
     pub fn inputs(&self) -> &FanIn {
         &self.inputs
+    }
+}
+
+/// The `rxev` input: a rising edge is an external event, which sets the
+/// Event Register and ends a `WFE` sleep.
+///
+/// The processor's `RXEV` pin. Another core's `txev` is the usual driver —
+/// `wire cpu0.txev -> cpu1.rxev` and the reverse is how `SEV` on one core of
+/// a pair wakes the other from `WFE` — and several drivers wire-OR. A latch,
+/// not a level: the event is taken once, at the next instruction boundary.
+#[derive(Debug)]
+pub struct RxevPin {
+    lines: Arc<Lines>,
+    inputs: FanIn,
+}
+
+impl WireSink for RxevPin {
+    fn set_level(&self, src: WireId, _line: u32, level: Level) {
+        // Only a driver going high is an event; one releasing the line while
+        // another still holds it is not a second one.
+        let was = self.inputs.resolve(Resolve::Or).is_high();
+        self.inputs.set(src, level);
+        if !was && self.inputs.resolve(Resolve::Or).is_high() {
+            self.lines.set_rxev();
+        }
     }
 }
 

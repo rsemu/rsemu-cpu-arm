@@ -1100,9 +1100,15 @@ fn the_odd_register_halves_land_in_the_right_place() {
 #[test]
 fn a_coprocessor_encoding_the_fpu_does_not_claim_stays_a_coprocessor_encoding() {
     // Coprocessor fourteen, which nothing here implements.
-    assert!(matches!(decode(0xee00, 0x0e10), Insn::Coproc { cp: 14 }));
+    assert!(matches!(
+        decode(0xee00, 0x0e10),
+        Insn::Coproc { cp: 14, .. }
+    ));
     // Coprocessor eleven: the double-precision half of the FPU, not decoded.
-    assert!(matches!(decode(0xee30, 0x1b01), Insn::Coproc { cp: 11 }));
+    assert!(matches!(
+        decode(0xee30, 0x1b01),
+        Insn::Coproc { cp: 11, .. }
+    ));
 }
 
 #[test]

@@ -493,10 +493,10 @@ fn the_wide_encodings_decode_to_what_they_say() {
     // whatever features are on; coprocessor ten is the FPU, and where that is
     // compiled in it decodes to a real instruction instead.
     let [a, b] = wide(0xee00_0e10);
-    assert!(matches!(decode(a, b), Insn::Coproc { cp: 14 }));
+    assert!(matches!(decode(a, b), Insn::Coproc { cp: 14, .. }));
     let [a, b] = wide(0xeeb0_0a40);
     #[cfg(not(feature = "cpu-arm-v7m-fp"))]
-    assert!(matches!(decode(a, b), Insn::Coproc { cp: 10 }));
+    assert!(matches!(decode(a, b), Insn::Coproc { cp: 10, .. }));
     #[cfg(feature = "cpu-arm-v7m-fp")]
     assert!(matches!(decode(a, b), Insn::Fp(_)));
 }
@@ -2093,7 +2093,7 @@ fn the_schema_and_the_sinks_agree_about_every_pin() {
     let h = Harness::m4(&[0xbf00]);
     let schema = super::schema();
     let src = WireId::new(1);
-    for name in ["irq0", "irq38", "irq239", "nmi", "reset", "hold"] {
+    for name in ["irq0", "irq38", "irq239", "nmi", "reset", "hold", "rxev"] {
         let port = schema
             .port_named(name)
             .unwrap_or_else(|| panic!("the schema should know `{name}`"));
@@ -2110,15 +2110,15 @@ fn the_schema_and_the_sinks_agree_about_every_pin() {
             "{name}"
         );
     }
-    // What it drives is for the SoC around it: the reset request and the
-    // deep-sleep indication, and nothing else.
+    // What it drives is for the SoC around it: the reset request, the
+    // deep-sleep indication and the `SEV` pulse, and nothing else.
     let outs: Vec<&str> = schema
         .ports
         .iter()
         .filter(|p| p.dir == PortDir::Out)
         .map(|p| p.name.as_ref())
         .collect();
-    assert_eq!(outs, ["sysresetreq", "sleepdeep"]);
+    assert_eq!(outs, ["sysresetreq", "sleepdeep", "txev"]);
     for name in outs {
         assert!(
             Device::sink(h.cpu.as_ref(), name, &[src]).is_none(),

@@ -42,6 +42,7 @@
 //! timing tables. No emulator source of any licence was consulted
 //! (`ROADMAP.md` §1).
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::core::idle;
@@ -53,6 +54,7 @@ use crate::core::spin::Watch;
 use crate::core::trace::Exceptions;
 use crate::core::value::{Endian, Width};
 
+use super::coproc::{COPROCESSORS, Coprocessor, CpAccess, CpInsn, CpKind, CpResult};
 use super::isa::{
     BitfieldOp, Cond, DpOp, DualMulOp, ExtendOp, HalfMulOp, HintOp, Insn, MemOffset, MiscOp,
     Operand, SatQOp, Shift, ShiftType, Size, decode_for, is_32bit,
@@ -62,6 +64,12 @@ use super::sys::{
     in_ppb, in_vendor_ppb,
 };
 use super::{Config, xpsr};
+
+/// What is attached to `CP0`-`CP7`.
+pub(super) type Coprocessors = [Option<Arc<dyn Coprocessor>>; COPROCESSORS];
+
+/// Nothing attached: what an [`Exec`] runs with until told otherwise.
+static NO_COPROCESSORS: Coprocessors = [const { None }; COPROCESSORS];
 
 #[cfg(feature = "cpu-arm-v7m-fp")]
 use super::fp;
@@ -201,6 +209,13 @@ impl State {
         };
         #[cfg(feature = "cpu-arm-v8m")]
         let sys = if cfg.is_v8m() { sys.with_v8m() } else { sys };
+        #[cfg(feature = "cpu-arm-v8m")]
+        let sys = if cfg.is_v8m() && cfg.ext.security == super::Security::SecureOnly {
+            sys.with_security(cfg.sau_regions, cfg.idau)
+        } else {
+            sys
+        };
+        let sys = sys.with_coprocessors(cfg.coprocessors);
         #[cfg(feature = "cpu-arm-v6m")]
         let sys = if cfg.is_v6m() { sys.with_v6m() } else { sys };
         let mut sys = sys;
@@ -646,6 +661,11 @@ pub(super) struct Exec<'a> {
     it_settled: bool,
     /// Cycles this step has charged.
     used: u64,
+    /// The coprocessors on `CP0`-`CP7` (`super::coproc`). Wiring, borrowed
+    /// from the session like `spin`.
+    coprocessors: &'a Coprocessors,
+    /// This step executed `SEV`: the core's `txev` output owes a pulse.
+    sev: bool,
     /// An instruction tried to move `SP` below its limit; the step turns
     /// this into a `STKOF` UsageFault once the instruction returns.
     #[cfg(feature = "cpu-arm-v8m")]
@@ -691,6 +711,8 @@ impl<'a> Exec<'a> {
             branched: false,
             it_settled: false,
             used: 0,
+            coprocessors: &NO_COPROCESSORS,
+            sev: false,
             #[cfg(feature = "cpu-arm-v8m")]
             stkof: false,
             #[cfg(feature = "cpu-arm-v8m")]
@@ -702,6 +724,37 @@ impl<'a> Exec<'a> {
     #[inline]
     pub(super) fn state_mut(&mut self) -> &mut State {
         self.state
+    }
+
+    /// Run with these coprocessors on `CP0`-`CP7`.
+    pub(super) fn with_coprocessors(mut self, coprocessors: &'a Coprocessors) -> Exec<'a> {
+        self.coprocessors = coprocessors;
+        self
+    }
+
+    /// Whether the step just made executed `SEV`, which the caller turns
+    /// into a pulse on `txev`.
+    #[inline]
+    pub(super) fn sev(&self) -> bool {
+        self.sev
+    }
+
+    /// The `rxev` input pulsed: an event from outside the processor.
+    ///
+    /// It sets the Event Register, which is what makes the next `WFE` return
+    /// at once, and it ends a `WFE` sleep (DDI 0403E.b B1.5.18, DDI 0553
+    /// "WFE wake-up events"). A core asleep with the register already set is
+    /// in `WFI` — `WFE` never sleeps with it set — and is left asleep. One
+    /// asleep with it clear may be in either, and the model does not record
+    /// which; it wakes, which for `WFI` is a wake-up the architecture leaves
+    /// IMPLEMENTATION DEFINED and firmware must tolerate in any case, and
+    /// only a core whose `rxev` is wired can see it.
+    pub(super) fn external_event(&mut self) {
+        if self.state.asleep && !self.state.event {
+            self.state.asleep = false;
+            self.idle.taint();
+        }
+        self.state.event = true;
     }
 
     /// Whether the idle-loop tracker is on (`core::idle`).
@@ -845,6 +898,7 @@ impl<'a> Exec<'a> {
         nmi: bool,
     ) -> u64 {
         self.used = 0;
+        self.sev = false;
         self.svc_entry = false;
         self.insn_addr = 0;
         self.branched = false;
@@ -2955,7 +3009,10 @@ impl<'a> Exec<'a> {
                             self.state.asleep = true;
                         }
                     }
-                    HintOp::Sev => self.state.event = true,
+                    HintOp::Sev => {
+                        self.state.event = true;
+                        self.sev = true;
+                    }
                     _ => {}
                 }
                 Ok(())
@@ -3011,8 +3068,19 @@ impl<'a> Exec<'a> {
             // *defined-but-absent* instruction — a double-precision `VADD` on
             // a single-precision part, say — and that is UNDEFINED, not
             // `NOCP`.
-            Insn::Coproc { cp } => {
-                if (cp == 10 || cp == 11) && self.state.sys.fp_enabled(self.state.privileged()) {
+            //
+            // Zero to seven are the SoC's (`super::coproc`). `CPACR` is
+            // checked first and its field for a number nothing is attached
+            // to cannot be set, so an absent coprocessor is `NOCP` exactly
+            // as it always was.
+            Insn::Coproc { cp, raw } => {
+                let privileged = self.state.privileged();
+                if cp < 8 {
+                    if !self.state.sys.cp_enabled(cp, privileged) {
+                        return Err(Trap::NOCP);
+                    }
+                    self.coprocessor(cp, raw, privileged)
+                } else if (cp == 10 || cp == 11) && self.state.sys.fp_enabled(privileged) {
                     Err(Trap::UNDEFINED)
                 } else {
                     Err(Trap::NOCP)
@@ -3025,6 +3093,68 @@ impl<'a> Exec<'a> {
                 self.v8m_instruction(insn)
             }
             Insn::Udf { .. } | Insn::Undefined => Err(Trap::UNDEFINED),
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // Coprocessors
+    // -----------------------------------------------------------------
+
+    /// Issue an instruction `CPACR` has let through to the coprocessor on
+    /// `cp` (`super::coproc`, which has the rules).
+    fn coprocessor(&mut self, cp: u8, raw: u32, privileged: bool) -> Ex {
+        // Enabled in `CPACR` and nothing behind it: a core built in code
+        // that declared the coprocessor and never attached it. No
+        // coprocessor answered, which is what `NOCP` says.
+        let Some(target) = self.coprocessors[usize::from(cp)].as_ref() else {
+            return Err(Trap::NOCP);
+        };
+        // `LDC`/`STC` and the unallocated encodings: not on this interface.
+        let Some(insn) = CpInsn::decode(raw) else {
+            return Err(Trap::UNDEFINED);
+        };
+        let data = match insn.kind {
+            CpKind::Mcr => u64::from(self.reg(insn.rt)),
+            CpKind::Mcrr => u64::from(self.reg(insn.rt)) | (u64::from(self.reg(insn.rt2)) << 32),
+            CpKind::Mrc | CpKind::Mrrc | CpKind::Cdp => 0,
+        };
+        let access = CpAccess {
+            insn,
+            data,
+            pc: self.insn_addr,
+            requester: self.attrs.requester,
+            privileged,
+            secure: self.cfg.ext.security == super::Security::SecureOnly,
+        };
+        // Whatever it does is outside what an idle loop may be made of.
+        self.idle.taint();
+        match target.execute(&access) {
+            CpResult::Done(value) => {
+                match insn.kind {
+                    // `Rt = 15` is `APSR_nzcv`: the top four bits go to the
+                    // flags and no register is written.
+                    CpKind::Mrc if insn.rt == 15 => {
+                        let nzcv = xpsr::N | xpsr::Z | xpsr::C | xpsr::V;
+                        self.state.xpsr = (self.state.xpsr & !nzcv) | (value as u32 & nzcv);
+                    }
+                    CpKind::Mrc => self.set_reg(insn.rt, value as u32),
+                    CpKind::Mrrc => {
+                        self.set_reg(insn.rt, value as u32);
+                        self.set_reg(insn.rt2, (value >> 32) as u32);
+                    }
+                    CpKind::Mcr | CpKind::Mcrr | CpKind::Cdp => {}
+                }
+                Ok(())
+            }
+            CpResult::Undefined => Err(Trap::UNDEFINED),
+            CpResult::Stall => {
+                // Not completed: the PC stays on the instruction and
+                // `ITSTATE` where it was, so the next step issues it again.
+                self.state.r[15] = self.insn_addr;
+                self.branched = true;
+                self.it_settled = true;
+                Ok(())
+            }
         }
     }
 

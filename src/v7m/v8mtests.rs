@@ -987,3 +987,832 @@ fn a_warm_reset_clears_the_limits() {
     assert_eq!(h.cpu.stack_limits(), (0, 0));
     assert_eq!(h.cpu.msp(), STACK);
 }
+
+// ---------------------------------------------------------------------------
+// Security attribution on a Secure-only part: the SAU, an IDAU, and TT
+// ---------------------------------------------------------------------------
+
+/// The RP2350's processor: a Secure-only Cortex-M33 with eight SAU regions,
+/// eight MPU regions and the SoC's IDAU.
+const RP2350_M33: Config = Config::CORTEX_M33
+    .with_security(Security::SecureOnly)
+    .with_sau_regions(8)
+    .with_idau(super::Idau::RP2350);
+
+const SAU_CTRL: u32 = 0xe000_edd0;
+const SAU_TYPE: u32 = 0xe000_edd4;
+const SAU_RNR: u32 = 0xe000_edd8;
+const SAU_RBAR: u32 = 0xe000_eddc;
+const SAU_RLAR: u32 = 0xe000_ede0;
+const MPU_CTRL: u32 = 0xe000_ed94;
+const MPU_RNR: u32 = 0xe000_ed98;
+const MPU_RBAR: u32 = 0xe000_ed9c;
+const MPU_RLAR: u32 = 0xe000_eda0;
+
+/// The five words the RP2350 boot ROM stores at `SAU_CTRL` out of reset
+/// (pico-bootrom-rp2350 `arm8_bootrom_rt0.S`): region 7 is
+/// `0x4780`-`0x7FFF`, Non-secure.
+fn rom_sau(h: &Harness) {
+    for (i, word) in [1, 0, 7, 0x4787, 0x7fe1].into_iter().enumerate() {
+        h.ppb_write(SAU_CTRL + 4 * i as u32, word);
+    }
+}
+
+/// The ten words it then stores at `MPU_CTRL`: four read-only, execute-never
+/// regions through `RBAR`/`RLAR` and their three aliases.
+fn rom_mpu(h: &Harness) {
+    let words = [
+        0x5,
+        0x02ce_0700,
+        0x400e_0225,
+        0x400e_0311,
+        0x2000_0005,
+        0x2008_1ff1,
+        0x1000_0005,
+        0x1fff_fff1,
+        0x0000_4785,
+        0x0000_7fd1,
+    ];
+    for (i, word) in words.into_iter().enumerate() {
+        h.ppb_write(MPU_CTRL + 4 * i as u32, word);
+    }
+}
+
+fn tt(h: &Harness, addr: u32) -> u32 {
+    h.cpu.with_sys(|s| s.tt_response(addr, true, false, 0x100))
+}
+
+#[test]
+fn the_sau_registers_are_storage_with_their_res0_bits() {
+    let h = Harness::new(RP2350_M33, &[PARK]);
+    assert_eq!(h.ppb_read(SAU_TYPE), 8);
+    rom_sau(&h);
+    assert_eq!(h.ppb_read(SAU_CTRL), 1);
+    assert_eq!(h.ppb_read(SAU_TYPE), 8, "read-only");
+    assert_eq!(h.ppb_read(SAU_RNR), 7);
+    assert_eq!(h.ppb_read(SAU_RBAR), 0x4780, "bits [4:0] are RES0");
+    assert_eq!(h.ppb_read(SAU_RLAR), 0x7fe1);
+    // `RLAR` keeps `NSC` and `ENABLE` and drops bits [4:2]; `CTRL` keeps
+    // `ALLNS` and `ENABLE`; `RNR` keeps the three bits eight regions need.
+    h.ppb_write(SAU_RNR, 0xf2);
+    assert_eq!(h.ppb_read(SAU_RNR), 2);
+    h.ppb_write(SAU_RLAR, 0xffff_ffff);
+    assert_eq!(h.ppb_read(SAU_RLAR), 0xffff_ffe3);
+    h.ppb_write(SAU_RBAR, 0xffff_ffff);
+    assert_eq!(h.ppb_read(SAU_RBAR), 0xffff_ffe0);
+    h.ppb_write(SAU_CTRL, 0xffff_ffff);
+    assert_eq!(h.ppb_read(SAU_CTRL), 3);
+    // Each region is its own.
+    h.ppb_write(SAU_RNR, 7);
+    assert_eq!(h.ppb_read(SAU_RBAR), 0x4780);
+    // The fault registers are not modelled: nothing is enforced.
+    assert_eq!(h.ppb_read(0xe000_ede4), 0, "SFSR");
+}
+
+#[test]
+fn without_sau_regions_the_sau_reads_as_zero_as_it_always_did() {
+    for cfg in [
+        Config::CORTEX_M33,
+        Config::CORTEX_M33.with_security(Security::SecureOnly),
+        // Regions with no Security Extension to own them are not there.
+        Config::CORTEX_M33.with_sau_regions(8),
+    ] {
+        let h = Harness::new(cfg, &[PARK]);
+        rom_sau(&h);
+        for addr in [SAU_CTRL, SAU_TYPE, SAU_RNR, SAU_RBAR, SAU_RLAR] {
+            assert_eq!(h.ppb_read(addr), 0, "{addr:#x}");
+        }
+        // And TT says nothing about security.
+        assert_eq!(tt(&h, 0), (1 << 18) | (1 << 19));
+    }
+}
+
+#[test]
+fn tt_gives_the_rp2350_boot_roms_fixed_points() {
+    let h = Harness::new(RP2350_M33, &[PARK]);
+    rom_sau(&h);
+    // Before the MPU is on: IREGION 2 and valid, Secure, read/write, SAU
+    // region 7, no MPU region.
+    assert_eq!(tt(&h, 0x7fe1), 0x02ce_0700);
+    rom_mpu(&h);
+    // After: MPU region 3, which is read-only.
+    assert_eq!(tt(&h, 0x7fc1), 0x02c7_0703);
+    assert_eq!(tt(&h, 0x7e00), 0x02c7_0703);
+    // Core 1 moves region 3's base down to `0x260` before it asks.
+    h.ppb_write(MPU_RNR, 3);
+    h.ppb_write(MPU_RBAR, 0x265);
+    assert_eq!(tt(&h, 0x7e00), 0x02c7_0703);
+    // An exempt address has the PE's security and no region of either
+    // unit: `S`, and `R`/`RW` from the privileged background map.
+    assert_eq!(tt(&h, 0), 0x004c_0000);
+    assert_eq!(tt(&h, 0x4000_0000), 0x004c_0000, "APB");
+    assert_eq!(tt(&h, 0xd000_0000), 0x004c_0000, "SIO");
+    assert_eq!(tt(&h, 0xe000_ed00), 0x004c_0000, "the SCS, by architecture");
+    // The ROM below the gateways is exempt even inside SAU region 7.
+    assert_eq!(tt(&h, 0x4800) & 0xff00_ff00, 0, "no IREGION, no SREGION");
+    assert_ne!(tt(&h, 0x4800) & (1 << 22), 0);
+    // The ROM's map repeats every 32 KiB below `0x10000000`.
+    assert_eq!(tt(&h, 0x0fff_fe00) & 0xffc0_0000, 0x02c0_0000);
+}
+
+#[test]
+fn tt_executed_returns_the_same_word() {
+    // TT r2, r5 ; TT r4, r4 ; TT r0, r1
+    let h = Harness::new(RP2350_M33, &code(&[0xe845_f200, 0xe844_f400, 0xe841_f000]));
+    rom_sau(&h);
+    h.cpu.set_reg(5, 0x7fe1);
+    h.cpu.set_reg(4, 0x7fc1);
+    h.cpu.set_reg(1, 0);
+    h.cpu.step();
+    assert_eq!(h.cpu.reg(2), 0x02ce_0700);
+    rom_mpu(&h);
+    // The ROM leaves region 3 covering only `0x4780` up, so this code at
+    // `0x200` runs from the privileged background map.
+    h.steps(2);
+    assert_eq!(h.cpu.reg(4), 0x02c7_0703);
+    assert_eq!(h.cpu.reg(0), 0x004c_0000);
+    assert_eq!(h.cfsr(), 0);
+}
+
+#[test]
+fn the_sau_and_idau_combine_as_security_check_says() {
+    let h = Harness::new(RP2350_M33, &[PARK]);
+    let s = 1 << 22;
+    let ns_rw = (1 << 20) | (1 << 21);
+    // SAU off, ALLNS clear: everything not exempt is Secure, and the IDAU's
+    // region number is still reported.
+    assert_eq!(tt(&h, 0x2000_0000), 0x004c_0000);
+    assert_eq!(tt(&h, 0x7e00), 0x02cc_0000);
+    // SAU off, ALLNS set: Non-secure, except where the IDAU says otherwise.
+    h.ppb_write(SAU_CTRL, 2);
+    assert_eq!(tt(&h, 0x2000_0000), 0x000c_0000 | ns_rw);
+    assert_eq!(tt(&h, 0x7e00) & s, s, "the IDAU's NSC region stays Secure");
+    // SAU on: SRAM in a Non-secure region is Non-secure, outside one Secure.
+    h.ppb_write(SAU_RNR, 0);
+    h.ppb_write(SAU_RBAR, 0x2000_0000);
+    h.ppb_write(SAU_RLAR, 0x2000_ffe1);
+    h.ppb_write(SAU_CTRL, 1);
+    assert_eq!(tt(&h, 0x2000_1234), 0x000e_0000 | ns_rw, "SREGION 0, valid");
+    assert_eq!(tt(&h, 0x2001_0000), 0x004c_0000);
+    // An NSC region is Secure (and callable).
+    h.ppb_write(SAU_RLAR, 0x2000_ffe3);
+    assert_eq!(tt(&h, 0x2000_1234), 0x004e_0000);
+    // Two regions over one address: Secure, and neither is named.
+    h.ppb_write(SAU_RLAR, 0x2000_ffe1);
+    h.ppb_write(SAU_RNR, 1);
+    h.ppb_write(SAU_RBAR, 0x2000_1000);
+    h.ppb_write(SAU_RLAR, 0x2000_1fe1);
+    assert_eq!(tt(&h, 0x2000_1234), 0x004c_0000);
+    assert_eq!(tt(&h, 0x2000_0234), 0x000e_0000 | ns_rw);
+    // A disabled region is not a region.
+    h.ppb_write(SAU_RLAR, 0x2000_1fe0);
+    assert_eq!(tt(&h, 0x2000_1234), 0x000e_0000 | ns_rw);
+}
+
+#[test]
+fn an_idau_alone_is_enough_and_none_is_all_the_saus() {
+    // No SAU regions: the IDAU still attributes.
+    let h = Harness::new(
+        Config::CORTEX_M33
+            .with_security(Security::SecureOnly)
+            .with_idau(super::Idau::RP2350),
+        &[PARK],
+    );
+    assert_eq!(tt(&h, 0x7e00), 0x02cc_0000);
+    // No IDAU: nothing is exempt but the architecture's own ranges.
+    let h = Harness::new(
+        Config::CORTEX_M33
+            .with_security(Security::SecureOnly)
+            .with_sau_regions(4),
+        &[PARK],
+    );
+    assert_eq!(h.ppb_read(SAU_TYPE), 4);
+    h.ppb_write(SAU_RNR, 7);
+    assert_eq!(h.ppb_read(SAU_RNR), 3, "two bits index four regions");
+    h.ppb_write(SAU_CTRL, 2);
+    assert_eq!(tt(&h, 0) & (1 << 22), 0, "ALLNS reaches address zero");
+    assert_ne!(tt(&h, 0xe000_e000) & (1 << 22), 0);
+}
+
+#[test]
+fn the_rp2350s_mpu_registers_read_back_as_the_boot_rom_checks_them() {
+    let h = Harness::new(RP2350_M33, &[PARK]);
+    assert_eq!(h.ppb_read(0xe000_ed90), 0x800, "MPU_TYPE: eight regions");
+    rom_mpu(&h);
+    assert_eq!(h.ppb_read(MPU_CTRL), 5);
+    // The ROM's `RNR` word is `0x02CE0700`: region 0.
+    assert_eq!(h.ppb_read(MPU_RNR), 0);
+    let expect = [
+        (0x400e_0225, 0x400e_0301),
+        (0x2000_0005, 0x2008_1fe1),
+        (0x1000_0005, 0x1fff_ffe1),
+        (0x0000_4785, 0x0000_7fc1),
+    ];
+    // It walks them writing `RNR` from `0xF0` and trusting what reads back.
+    let mut rnr = 0xf0;
+    for (rbar, rlar) in expect {
+        h.ppb_write(MPU_RNR, rnr);
+        let back = h.ppb_read(MPU_RNR);
+        assert_eq!(back, rnr & 7);
+        assert_eq!(h.ppb_read(MPU_RBAR), rbar);
+        assert_eq!(h.ppb_read(MPU_RLAR), rlar, "bit 4 is RES0 on v8.0-M");
+        rnr = back + 1;
+    }
+    // The aliases reach `(RNR & !3) + n`.
+    h.ppb_write(MPU_RNR, 5);
+    h.ppb_write(0xe000_edac, 0x3000_0000); // RBAR_A2 -> region 6
+    h.ppb_write(MPU_RNR, 6);
+    assert_eq!(h.ppb_read(MPU_RBAR), 0x3000_0000);
+    h.ppb_write(MPU_RNR, 2);
+    assert_eq!(h.ppb_read(0xe000_edb4), 0x0000_4785, "RBAR_A3 -> region 3");
+}
+
+#[test]
+fn the_region_counts_are_properties() {
+    let props = Props::new()
+        .with("part", Value::from("cortex-m33"))
+        .with("security", Value::from("secure-only"))
+        .with("mpu-regions", Value::from(4u64))
+        .with("sau-regions", Value::from(8u64))
+        .with("idau", Value::from("rp2350"));
+    let cpu = ArmV7m::from_props(&props).unwrap();
+    assert_eq!(
+        cpu.config(),
+        RP2350_M33.with_mpu_regions(4),
+        "the same part, built from a machine file"
+    );
+    assert_eq!(
+        cpu.with_sys(|s| s.read_word(0xe000_ed90, true)),
+        Some(0x400)
+    );
+    assert_eq!(cpu.with_sys(|s| s.read_word(SAU_TYPE, true)), Some(8));
+
+    // Defaults: eight MPU regions, no SAU, no IDAU.
+    let props = Props::new().with("part", Value::from("cortex-m33"));
+    assert_eq!(
+        ArmV7m::from_props(&props).unwrap().config(),
+        Config::CORTEX_M33
+    );
+
+    // An SAU or an IDAU with no Security Extension is refused, not dropped.
+    for (name, value) in [
+        ("sau-regions", Value::from(8u64)),
+        ("idau", Value::from("rp2350")),
+    ] {
+        let props = Props::new()
+            .with("part", Value::from("cortex-m33"))
+            .with(name, value);
+        assert!(ArmV7m::from_props(&props).is_err(), "{name}");
+    }
+    let props = Props::new()
+        .with("part", Value::from("cortex-m33"))
+        .with("security", Value::from("secure-only"))
+        .with("idau", Value::from("stm32"));
+    assert!(ArmV7m::from_props(&props).is_err());
+    let props = Props::new()
+        .with("part", Value::from("cortex-m33"))
+        .with("sau-regions", Value::from(9u64));
+    assert!(ArmV7m::from_props(&props).is_err());
+}
+
+#[test]
+fn the_sau_round_trips_through_a_snapshot_and_other_parts_keep_their_shape() {
+    let h = Harness::new(RP2350_M33, &[PARK]);
+    rom_sau(&h);
+    rom_mpu(&h);
+    let bytes = snapshot(&h.cpu);
+    let fresh = Harness::new(RP2350_M33, &[PARK]);
+    restore(&fresh.cpu, &bytes);
+    assert_eq!(tt(&fresh, 0x7fc1), 0x02c7_0703);
+    assert_eq!(fresh.ppb_read(SAU_RBAR), 0x4780);
+    assert_eq!(snapshot(&fresh.cpu), bytes, "an identical state hash");
+
+    // `SAU_CTRL`, `SAU_RNR` and eight `RBAR`/`RLAR` pairs, and nothing for
+    // a part without them — Secure-only or not.
+    let plain = ArmV7m::new(Config::CORTEX_M33);
+    let secure = ArmV7m::new(Config::CORTEX_M33.with_security(Security::SecureOnly));
+    assert_eq!(snapshot(&secure).len(), snapshot(&plain).len());
+    assert_eq!(snapshot(&h.cpu).len() - snapshot(&plain).len(), 4 * 18);
+}
+
+#[test]
+fn a_warm_reset_clears_the_sau() {
+    let h = Harness::new(RP2350_M33, &[PARK]);
+    rom_sau(&h);
+    Device::reset(h.cpu.as_ref(), ResetKind::Warm);
+    h.cpu.step();
+    assert_eq!(h.ppb_read(SAU_CTRL), 0);
+    assert_eq!(h.ppb_read(SAU_TYPE), 8, "the part still has them");
+    h.ppb_write(SAU_RNR, 7);
+    assert_eq!(h.ppb_read(SAU_RLAR), 0);
+    assert_eq!(tt(&h, 0x7e00), 0x02cc_0000, "and its IDAU");
+}
+
+// ---------------------------------------------------------------------------
+// The PPB accesses a TrustZone boot ROM makes
+// ---------------------------------------------------------------------------
+
+/// `LDR r0, [pc, #8]` ; `LDR r1, [pc, #12]` ; `STR r1, [r0]` ;
+/// `LDR r2, [r0]` ; `B .` ; `NOP` ; then the two literals.
+fn store_and_load(addr: u32, value: u32) -> Vec<u16> {
+    let mut out = alloc::vec![0x4802, 0x4903, 0x6001, 0x6802, PARK, 0xbf00];
+    out.extend_from_slice(&[addr as u16, (addr >> 16) as u16]);
+    out.extend_from_slice(&[value as u16, (value >> 16) as u16]);
+    out
+}
+
+#[test]
+fn nsacr_is_storage_on_a_secure_only_part_for_the_coprocessors_it_has() {
+    // The RP2350 boot ROM: CP7 to Non-secure.
+    let h = Harness::new(
+        RP2350_M33.with_coprocessors(1 << 7),
+        &store_and_load(0xe000_ed8c, 0xffff_ffff),
+    );
+    h.enable_faults();
+    h.steps(4);
+    assert_eq!(h.cfsr(), 0);
+    assert_eq!(h.cpu.reg(2), 0x80, "only the coprocessor that is there");
+
+    // Without the Security Extension there is no NSACR: RAZ/WI, as before.
+    let h = Harness::new(
+        Config::CORTEX_M33.with_coprocessors(1 << 7),
+        &store_and_load(0xe000_ed8c, 0x80),
+    );
+    h.enable_faults();
+    h.steps(4);
+    assert_eq!((h.cfsr(), h.cpu.reg(2)), (0, 0));
+}
+
+#[test]
+fn the_non_secure_scs_alias_ignores_writes_and_reads_zero() {
+    // `CPACR_NS`, which the boot ROM writes on its way through.
+    for cfg in [RP2350_M33, Config::CORTEX_M33] {
+        let h = Harness::new(cfg, &store_and_load(0xe002_ed88, 0x0000_c000));
+        h.enable_faults();
+        h.steps(4);
+        assert_eq!(h.cfsr(), 0, "no fault");
+        assert_eq!(h.cpu.reg(2), 0);
+        assert_eq!(h.cpu.pc(), ENTRY + 8);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unallocated hints
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_unallocated_sixteen_bit_hints_are_nops() {
+    // `0xBFx0` for x = 5..15: what the RP2350 boot ROM marks functions with.
+    let hints: Vec<u16> = (5..=15u16).map(|x| 0xbf00 | (x << 4)).collect();
+    for &hint in &hints {
+        assert!(
+            matches!(
+                decode(hint, 0),
+                super::isa::Insn::Hint {
+                    op: super::isa::HintOp::Nop
+                }
+            ),
+            "{hint:#06x}"
+        );
+    }
+    let h = Harness::m33(&hints);
+    h.enable_faults();
+    let before = h.cpu.regs();
+    h.steps(hints.len());
+    assert_eq!(h.cfsr(), 0);
+    assert_eq!(h.cpu.pc(), ENTRY + 2 * hints.len() as u32);
+    assert!(!h.cpu.is_asleep());
+    let mut after = h.cpu.regs();
+    after.r[15] = before.r[15];
+    assert_eq!(after, before, "nothing but the PC moved");
+}
+
+// ---------------------------------------------------------------------------
+// SEV and WFE across two cores
+// ---------------------------------------------------------------------------
+
+const WFE: u16 = 0xbf20;
+const WFI: u16 = 0xbf30;
+const SEV: u16 = 0xbf40;
+const NOP: u16 = 0xbf00;
+
+/// `from.txev -> to.rxev`.
+fn wire_event(from: &Harness, to: &Harness) -> Arc<crate::core::wire::Wire> {
+    use crate::core::wire::{Wire, WireIdAllocator, WireSource};
+    let id = WireIdAllocator::new().alloc();
+    let pin = Device::sink(to.cpu.as_ref(), "rxev", &[id]).expect("an rxev pin");
+    let wire = Wire::builder()
+        .source(id)
+        .sink(pin.sink, pin.line)
+        .build_shared();
+    Device::connect(
+        from.cpu.as_ref(),
+        "txev",
+        WireSource::new(Arc::clone(&wire), id),
+    )
+    .unwrap();
+    wire
+}
+
+#[test]
+fn sev_on_one_core_ends_wfe_on_the_other() {
+    // Core 1 as the boot ROM parks it: `WFE` in a loop around a poll.
+    let core1 = Harness::m33(&[WFE, NOP, 0xe7fc]);
+    let core0 = Harness::m33(&[NOP, SEV, PARK]);
+    let _wire = wire_event(&core0, &core1);
+    core1.steps(4);
+    assert!(core1.cpu.is_asleep());
+    assert_eq!(core1.cpu.pc(), ENTRY + 2);
+    core0.cpu.step();
+    core1.steps(4);
+    assert!(core1.cpu.is_asleep(), "a NOP on core 0 is not an event");
+    core0.cpu.step(); // SEV
+    core1.cpu.step(); // awake: the NOP after the WFE
+    assert!(!core1.cpu.is_asleep());
+    assert_eq!(core1.cpu.pc(), ENTRY + 4);
+    // The event is in the register: the next WFE takes it and does not
+    // sleep, and the one after that does.
+    core1.steps(2); // B back, WFE
+    assert!(!core1.cpu.is_asleep());
+    core1.steps(3); // NOP, B, WFE
+    assert!(core1.cpu.is_asleep());
+    // Core 0's own SEV set its own register too, as it always did.
+    assert!(!core0.cpu.is_asleep());
+}
+
+#[test]
+fn an_event_that_arrives_first_is_not_lost() {
+    let core1 = Harness::m33(&[NOP, WFE, PARK]);
+    let core0 = Harness::m33(&[SEV, PARK]);
+    let _wire = wire_event(&core0, &core1);
+    core0.cpu.step();
+    core1.steps(3);
+    assert!(!core1.cpu.is_asleep(), "the WFE found the register set");
+    assert_eq!(core1.cpu.pc(), ENTRY + 4);
+}
+
+#[test]
+fn an_event_leaves_a_wfi_with_the_register_set_asleep() {
+    // SEV sets this core's own register; the WFI after it sleeps anyway,
+    // and an event from outside is then not what it is waiting for.
+    let h = Harness::m33(&[SEV, WFI, PARK]);
+    h.steps(2);
+    assert!(h.cpu.is_asleep());
+    h.cpu.signal_event();
+    h.steps(3);
+    assert!(h.cpu.is_asleep());
+    // An interrupt still is.
+    h.cpu.with_sys(|s| s.set_enable(Exception(16), true));
+    h.cpu.set_irq(0, true);
+    h.cpu.step();
+    assert!(!h.cpu.is_asleep());
+}
+
+#[test]
+fn an_unwired_core_is_as_it_was() {
+    let h = Harness::m33(&[WFE, PARK]);
+    h.steps(5);
+    assert!(h.cpu.is_asleep());
+    let h = Harness::m33(&[SEV, WFE, WFE, PARK]);
+    h.steps(2);
+    assert!(!h.cpu.is_asleep());
+    h.cpu.step();
+    assert!(h.cpu.is_asleep());
+}
+
+// ---------------------------------------------------------------------------
+// The coprocessor interface
+// ---------------------------------------------------------------------------
+
+use super::coproc::{Coprocessor, CpAccess, CpInsn, CpKind, CpResult};
+use crate::core::sync::{LockRank, Mutex};
+
+/// A coprocessor that records what it is asked and answers from a script.
+#[derive(Debug)]
+struct Recorder {
+    seen: Mutex<Vec<CpAccess>>,
+    answer: Mutex<CpResult>,
+}
+
+impl Recorder {
+    fn new(answer: CpResult) -> Arc<Recorder> {
+        Arc::new(Recorder {
+            seen: Mutex::with_rank(LockRank::DEVICE, Vec::new()),
+            answer: Mutex::with_rank(LockRank::DEVICE, answer),
+        })
+    }
+
+    fn seen(&self) -> Vec<CpAccess> {
+        self.seen.lock().clone()
+    }
+}
+
+impl Coprocessor for Recorder {
+    fn execute(&self, access: &CpAccess) -> CpResult {
+        self.seen.lock().push(*access);
+        *self.answer.lock()
+    }
+}
+
+const CPACR: u32 = 0xe000_ed88;
+/// `MCR p3, #1, r2, c4, c5, #6`
+const MCR_P3: u32 = 0xee24_23d5;
+/// `MRC p3, #1, r2, c4, c5, #6`
+const MRC_P3: u32 = 0xee34_23d5;
+/// `MRC p3, #1, APSR_nzcv, c4, c5, #6`
+const MRC_P3_FLAGS: u32 = 0xee34_f3d5;
+/// `MCRR p3, #7, r1, r2, c9`
+const MCRR_P3: u32 = 0xec42_1379;
+/// `MRRC p3, #7, r1, r2, c9`
+const MRRC_P3: u32 = 0xec52_1379;
+/// `CDP p3, #10, c1, c2, c3, #4`
+const CDP_P3: u32 = 0xeea2_1383;
+/// `LDC p3, c0, [r0]`
+const LDC_P3: u32 = 0xed90_0300;
+
+/// An M33 with `recorder` on coprocessor 3, enabled for both privileges.
+fn with_cp3(recorder: &Arc<Recorder>, encodings: &[u32]) -> Harness {
+    let h = Harness::new(
+        Config::CORTEX_M33.with_coprocessors(1 << 3),
+        &code(encodings),
+    );
+    assert!(
+        h.cpu
+            .attach_coprocessor(3, Arc::clone(recorder) as Arc<dyn Coprocessor>)
+    );
+    h.enable_faults();
+    h.ppb_write(CPACR, 0b11 << 6);
+    h
+}
+
+#[test]
+fn the_coprocessor_encodings_decode_to_their_fields() {
+    let mcr = CpInsn::decode(MCR_P3).unwrap();
+    assert_eq!(
+        (
+            mcr.kind, mcr.two, mcr.cp, mcr.opc1, mcr.rt, mcr.crn, mcr.crm, mcr.opc2
+        ),
+        (CpKind::Mcr, false, 3, 1, 2, 4, 5, 6)
+    );
+    assert_eq!(mcr.tag(), 0x45);
+    assert_eq!(CpInsn::decode(MRC_P3).unwrap().kind, CpKind::Mrc);
+    let mcrr = CpInsn::decode(MCRR_P3).unwrap();
+    assert_eq!(
+        (mcrr.kind, mcrr.cp, mcrr.opc1, mcrr.rt, mcrr.rt2, mcrr.crm),
+        (CpKind::Mcrr, 3, 7, 1, 2, 9)
+    );
+    assert_eq!(CpInsn::decode(MRRC_P3).unwrap().kind, CpKind::Mrrc);
+    let cdp = CpInsn::decode(CDP_P3).unwrap();
+    assert_eq!(
+        (cdp.kind, cdp.opc1, cdp.crd, cdp.crn, cdp.crm, cdp.opc2),
+        (CpKind::Cdp, 10, 1, 2, 3, 4)
+    );
+    // The `2` forms differ in bit 28 and nothing else.
+    let two = CpInsn::decode(MCR_P3 | (1 << 28)).unwrap();
+    assert_eq!(two, CpInsn { two: true, ..mcr });
+    assert_eq!(CpInsn::decode(LDC_P3), None, "LDC is not a transfer");
+    assert_eq!(CpInsn::decode(0xe841_f000), None, "nor is TT");
+
+    // The RP2350 boot ROM's own, from its disassembly.
+    let sample = |raw: u32| {
+        let i = CpInsn::decode(raw).unwrap();
+        assert_eq!(i.cp, 7);
+        (i.kind, i.two, i.opc1, i.tag(), i.opc2, i.rt, i.rt2)
+    };
+    assert_eq!(sample(0xfe84_0718), (CpKind::Mcr, true, 4, 0x48, 0, 0, 0));
+    assert_eq!(sample(0xfea4_0738), (CpKind::Mcr, true, 5, 0x48, 1, 0, 0));
+    assert_eq!(sample(0xfe16_373c), (CpKind::Mrc, true, 0, 0x6c, 1, 3, 0));
+    assert_eq!(sample(0xfe30_f710), (CpKind::Mrc, true, 1, 0, 0, 15, 0));
+    assert_eq!(sample(0xfc43_2781), (CpKind::Mcrr, true, 8, 1, 0, 2, 3));
+    assert_eq!(sample(0xee00_0720), (CpKind::Cdp, false, 0, 0, 1, 0, 0));
+
+    assert_eq!(show(MCR_P3), "MCR p3, #1, r2, c4, c5, #6");
+    assert_eq!(show(0xfe30_f710), "MRC2 p7, #1, APSR_nzcv, c0, c0, #0");
+    assert_eq!(show(0xfc43_2781), "MCRR2 p7, #8, r2, r3, c1");
+    assert_eq!(show(0xee00_0720), "CDP p7, #0, c0, c0, c0, #1");
+    // Not a transfer, or not one of the SoC's numbers: as it was.
+    assert_eq!(show(LDC_P3), "<coproc p3>");
+    assert_eq!(show(0xee00_0e10), "<coproc p14>");
+}
+
+#[test]
+fn register_transfers_carry_their_data_both_ways() {
+    let rec = Recorder::new(CpResult::Done(0x1122_3344_5566_7788));
+    let h = with_cp3(
+        &rec,
+        &[MCR_P3, MCRR_P3, MRC_P3, MRRC_P3, CDP_P3 | (1 << 28)],
+    );
+    h.cpu.set_reg(1, 0xaaaa_0001);
+    h.cpu.set_reg(2, 0xbbbb_0002);
+    h.steps(2);
+    let seen = rec.seen();
+    assert_eq!(seen[0].data, 0xbbbb_0002, "MCR: Rt");
+    assert_eq!(seen[1].data, 0xbbbb_0002_aaaa_0001, "MCRR: Rt2:Rt");
+    assert_eq!((h.cpu.reg(1), h.cpu.reg(2)), (0xaaaa_0001, 0xbbbb_0002));
+    h.cpu.step();
+    assert_eq!(h.cpu.reg(2), 0x5566_7788, "MRC: the low word");
+    h.cpu.step();
+    assert_eq!((h.cpu.reg(1), h.cpu.reg(2)), (0x5566_7788, 0x1122_3344));
+    h.cpu.step();
+    let seen = rec.seen();
+    assert_eq!(seen.len(), 5);
+    assert_eq!(seen[2].data, 0);
+    assert_eq!(seen[4].insn.kind, CpKind::Cdp);
+    assert!(seen[4].insn.two);
+    // What the core says about itself: where, who, and in what state.
+    assert_eq!(seen[0].pc, ENTRY);
+    assert_eq!(seen[1].pc, ENTRY + 4);
+    assert!(seen[0].privileged);
+    assert!(!seen[0].secure, "no Security Extension on this part");
+    assert_eq!(h.cfsr(), 0);
+    assert_eq!(h.cpu.pc(), ENTRY + 20);
+}
+
+#[test]
+fn mrc_to_apsr_nzcv_writes_the_flags_and_no_register() {
+    // 0xA500A500: N and C. 0x00C300C3: none.
+    for (value, n, z, c, v) in [
+        (0xa500_a500u64, true, false, true, false),
+        (0x00c3_00c3, false, false, false, false),
+        (0x5fff_ffff, false, true, false, true),
+    ] {
+        let rec = Recorder::new(CpResult::Done(value));
+        let h = with_cp3(&rec, &[MRC_P3_FLAGS]);
+        // The flags start as the opposite of what is coming.
+        let flip = |on: bool, mask: u32| if on { 0 } else { mask };
+        let q = super::xpsr::Q;
+        h.cpu.set_xpsr(
+            h.cpu.xpsr()
+                | q
+                | flip(n, super::xpsr::N)
+                | flip(z, super::xpsr::Z)
+                | flip(c, super::xpsr::C)
+                | flip(v, super::xpsr::V),
+        );
+        let before = h.cpu.regs();
+        h.cpu.step();
+        let x = h.cpu.xpsr();
+        assert_eq!(x & super::xpsr::N != 0, n);
+        assert_eq!(x & super::xpsr::Z != 0, z);
+        assert_eq!(x & super::xpsr::C != 0, c);
+        assert_eq!(x & super::xpsr::V != 0, v);
+        assert_ne!(x & q, 0, "Q is not one of the four");
+        assert_eq!(h.cpu.regs().r[..15], before.r[..15]);
+    }
+}
+
+#[test]
+fn cpacr_gates_a_coprocessor_before_it_sees_anything() {
+    let rec = Recorder::new(CpResult::Done(0));
+    // Disabled out of reset: NOCP.
+    let h = with_cp3(&rec, &[MCR_P3]);
+    h.ppb_write(CPACR, 0);
+    h.cpu.step();
+    assert_eq!(h.cfsr(), fsr::UF_NOCP);
+    assert!(rec.seen().is_empty());
+
+    // 0b01: privileged only.
+    let h = with_cp3(&rec, &[MCR_P3]);
+    h.ppb_write(CPACR, 0b01 << 6);
+    h.cpu.step();
+    assert_eq!(h.cfsr(), 0);
+    assert_eq!(rec.seen().len(), 1);
+    let h = with_cp3(&rec, &[MCR_P3]);
+    h.ppb_write(CPACR, 0b01 << 6);
+    h.cpu.with_sys(|_| ());
+    {
+        let mut regs = h.cpu.regs();
+        regs.control |= control::NPRIV;
+        h.cpu.set_regs(regs);
+    }
+    h.cpu.step();
+    assert_eq!(h.cfsr(), fsr::UF_NOCP);
+    assert_eq!(rec.seen().len(), 1);
+
+    // 0b11: unprivileged too, and the coprocessor is told which it was.
+    let h = with_cp3(&rec, &[MCR_P3]);
+    {
+        let mut regs = h.cpu.regs();
+        regs.control |= control::NPRIV;
+        h.cpu.set_regs(regs);
+    }
+    h.cpu.step();
+    assert_eq!(h.cfsr(), 0);
+    assert!(!rec.seen()[1].privileged);
+
+    // The field exists only for a coprocessor that is there.
+    h.ppb_write(CPACR, 0xffff_ffff);
+    assert_eq!(h.ppb_read(CPACR), 0b11 << 6);
+    let plain = Harness::m33(&code(&[MCR_P3]));
+    plain.enable_faults();
+    plain.ppb_write(CPACR, 0xffff_ffff);
+    assert_eq!(plain.ppb_read(CPACR), 0);
+    plain.cpu.step();
+    assert_eq!(plain.cfsr(), fsr::UF_NOCP, "an absent coprocessor");
+    // Declared and never attached is no coprocessor either.
+    let declared = Harness::new(
+        Config::CORTEX_M33.with_coprocessors(1 << 3),
+        &code(&[MCR_P3]),
+    );
+    declared.enable_faults();
+    declared.ppb_write(CPACR, 0b11 << 6);
+    declared.cpu.step();
+    assert_eq!(declared.cfsr(), fsr::UF_NOCP);
+    // And one cannot be attached where none was declared.
+    assert!(
+        !plain
+            .cpu
+            .attach_coprocessor(3, Arc::clone(&rec) as Arc<dyn Coprocessor>)
+    );
+}
+
+#[test]
+fn what_a_coprocessor_refuses_is_undefined_and_so_is_ldc() {
+    let rec = Recorder::new(CpResult::Undefined);
+    let h = with_cp3(&rec, &[MCR_P3]);
+    h.cpu.step();
+    assert_eq!(h.cfsr(), fsr::UF_UNDEFINSTR);
+    assert_eq!(rec.seen().len(), 1);
+
+    let rec = Recorder::new(CpResult::Done(0));
+    let h = with_cp3(&rec, &[LDC_P3]);
+    h.cpu.step();
+    assert_eq!(h.cfsr(), fsr::UF_UNDEFINSTR);
+    assert!(rec.seen().is_empty(), "never offered to the coprocessor");
+}
+
+#[test]
+fn a_stalled_instruction_is_issued_again_and_an_interrupt_can_abandon_it() {
+    let rec = Recorder::new(CpResult::Stall);
+    let h = with_cp3(&rec, &[MRC_P3, PARK as u32]);
+    h.cpu.set_reg(2, 0x1234);
+    let cycles = h.cpu.cycles();
+    h.steps(3);
+    assert_eq!(h.cpu.pc(), ENTRY, "still on it");
+    assert_eq!(rec.seen().len(), 3);
+    assert_eq!(h.cpu.reg(2), 0x1234, "and nothing was written");
+    assert_eq!(h.cpu.cycles() - cycles, 3, "time passes");
+    // An interrupt is taken between two attempts, returning to it.
+    h.handler(&[BX_LR]);
+    h.cpu.with_sys(|s| s.set_enable(Exception(16), true));
+    h.cpu.pend_irq(0);
+    h.cpu.step();
+    assert_eq!(h.cpu.current_exception(), Exception(16));
+    assert_eq!(
+        h.word(h.cpu.msp() + 24),
+        ENTRY,
+        "the stacked return address"
+    );
+    h.cpu.step(); // BX LR
+    assert_eq!(h.cpu.pc(), ENTRY);
+    // Released, it completes.
+    *rec.answer.lock() = CpResult::Done(7);
+    h.cpu.step();
+    assert_eq!((h.cpu.pc(), h.cpu.reg(2)), (ENTRY + 4, 7));
+}
+
+#[test]
+fn a_stall_inside_an_it_block_keeps_the_block_where_it_was() {
+    // ITT EQ ; MRCEQ p3 ; MOVEQ r0, #1
+    let rec = Recorder::new(CpResult::Stall);
+    let h = with_cp3(&rec, &[0xbf04, MRC_P3, 0x2001, PARK as u32]);
+    h.cpu.set_xpsr(h.cpu.xpsr() | super::xpsr::Z);
+    h.steps(3);
+    assert_eq!(h.cpu.pc(), ENTRY + 2);
+    *rec.answer.lock() = CpResult::Done(9);
+    h.steps(2);
+    assert_eq!((h.cpu.reg(2), h.cpu.reg(0)), (9, 1));
+    assert_eq!(h.cpu.xpsr() & super::xpsr::IT_MASK, 0);
+}
+
+#[test]
+fn a_coprocessor_works_on_a_v7m_part_too() {
+    let rec = Recorder::new(CpResult::Done(0x55));
+    let h = Harness::new(
+        Config::CORTEX_M4.with_coprocessors(1 << 3),
+        &code(&[MRC_P3]),
+    );
+    h.cpu
+        .attach_coprocessor(3, Arc::clone(&rec) as Arc<dyn Coprocessor>);
+    h.enable_faults();
+    h.ppb_write(CPACR, 0b11 << 6);
+    h.cpu.step();
+    assert_eq!((h.cfsr(), h.cpu.reg(2)), (0, 0x55));
+}
+
+#[test]
+fn an_event_not_yet_taken_survives_a_snapshot() {
+    let h = Harness::m33(&[WFE, PARK]);
+    h.cpu.step();
+    assert!(h.cpu.is_asleep());
+    h.cpu.signal_event();
+    let bytes = snapshot(&h.cpu);
+    let fresh = Harness::m33(&[WFE, PARK]);
+    restore(&fresh.cpu, &bytes);
+    assert!(!fresh.cpu.is_asleep());
+    // And the original, stepped, is where the restored one is.
+    h.cpu.step();
+    fresh.cpu.step();
+    assert_eq!(h.cpu.regs(), fresh.cpu.regs());
+    assert_eq!(snapshot(&h.cpu), snapshot(&fresh.cpu));
+}

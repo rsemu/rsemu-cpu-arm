@@ -1251,6 +1251,10 @@ pub enum Insn {
         /// Which coprocessor the encoding names. Ten and eleven are the
         /// floating-point unit.
         cp: u8,
+        /// The whole encoding, first halfword in the high half: what
+        /// [`CpInsn::decode`](super::coproc::CpInsn::decode) takes when a
+        /// SoC has attached a coprocessor to this number (`super::coproc`).
+        raw: u32,
     },
     /// `LDA`, `LDAB`, `LDAH`, `STL`, `STLB`, `STLH` and their exclusive forms
     /// `LDAEX*` / `STLEX*` — the Armv8-M load-acquire and store-release
@@ -1810,9 +1814,10 @@ fn coproc(hw1: u16, hw2: u16, b: u32) -> Insn {
         return Insn::Fp(fp);
     }
     #[cfg(not(feature = "cpu-arm-v7m-fp"))]
-    let _ = (hw1, hw2);
+    let _ = hw2;
     Insn::Coproc {
         cp: field(b, 11, 8) as u8,
+        raw: (u32::from(hw1) << 16) | b,
     }
 }
 
@@ -3419,7 +3424,12 @@ impl fmt::Display for Insn {
             Insn::Bkpt { imm } => write!(f, "BKPT #{imm}"),
             Insn::Svc { imm } => write!(f, "SVC #{imm}"),
             Insn::Udf { imm } => write!(f, "UDF #{imm}"),
-            Insn::Coproc { cp } => write!(f, "<coproc p{cp}>"),
+            // `CP0`-`CP7` are the SoC's, and a register transfer or `CDP`
+            // to one has an assembler spelling whatever is attached there.
+            Insn::Coproc { cp, raw } => match super::coproc::CpInsn::decode(raw) {
+                Some(insn) if cp < 8 => write!(f, "{insn}"),
+                _ => write!(f, "<coproc p{cp}>"),
+            },
             #[cfg(feature = "cpu-arm-v8m")]
             Insn::AcqRel {
                 load,
