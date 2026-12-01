@@ -1800,6 +1800,256 @@ fn a_coprocessor_works_on_a_v7m_part_too() {
     assert_eq!((h.cfsr(), h.cpu.reg(2)), (0, 0x55));
 }
 
+// ---------------------------------------------------------------------------
+// The RP2350's coprocessors on two cores
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "dev-rp2350")]
+mod rp2350 {
+    use super::*;
+    use crate::core::device::Export;
+    use crate::core::space::RequesterId;
+    use crate::cpu::arm::v7m::coproc::{COPROCESSOR, CoprocessorPort};
+    use crate::dev::rp2::rcp::{self, Dcp, Rcp};
+
+    /// `rcp_canary_status` to the flags (`mrc2 p7, #1, APSR_nzcv, c0, c0, #0`).
+    const STATUS_FLAGS: u32 = 0xfe30_f710;
+    /// `rcp_salt_core0 r0, r1`
+    const SALT_CORE0: u32 = 0xfc41_0780;
+    /// `rcp_salt_core1 r2, r3`
+    const SALT_CORE1: u32 = 0xfc43_2781;
+    /// `rcp_count_set 0x48`
+    const COUNT_SET: u32 = 0xfe84_0718;
+    /// `rcp_count_check 0x48`
+    const COUNT_CHECK: u32 = 0xfea4_0738;
+    /// `rcp_canary_get r3, 0x6c`
+    const CANARY_GET: u32 = 0xfe16_373c;
+    /// `rcp_canary_check r2, 0x6c`
+    const CANARY_CHECK: u32 = 0xfe06_273c;
+    /// `rcp_iequal r2, r3`
+    const IEQUAL: u32 = 0xfc43_2770;
+    /// `rcp_random_byte r3`
+    const RANDOM_BYTE: u32 = 0xfe50_3710;
+    /// `rcp_panic`
+    const PANIC: u32 = 0xee00_0720;
+
+    fn port(dev: &dyn Device) -> Arc<dyn Coprocessor> {
+        let Some(Export::Opaque(handle)) = dev.export(COPROCESSOR) else {
+            panic!("a coprocessor port");
+        };
+        Arc::clone(&handle.downcast::<CoprocessorPort>().unwrap().0)
+    }
+
+    /// One RP2350 core: `requester` is how the RCP tells the two apart.
+    fn core(rcp: &Rcp, n: usize, encodings: &[u32]) -> Harness {
+        let requester = RequesterId(10 + n as u32);
+        let cfg = RP2350_M33
+            .with_coprocessors((1 << 7) | (1 << 4))
+            .with_requester(requester);
+        let h = Harness::new(cfg, &code(encodings));
+        assert!(rcp.attach_processor(n, requester));
+        assert!(h.cpu.attach_coprocessor(7, port(rcp)));
+        assert!(h.cpu.attach_coprocessor(4, port(&Dcp)));
+        h.enable_faults();
+        // What the boot ROM writes: CP7, full access.
+        h.ppb_write(CPACR, 0x0000_c000);
+        h
+    }
+
+    fn rcp() -> Rcp {
+        Rcp::new(&Props::new()).unwrap()
+    }
+
+    fn nzcv(h: &Harness) -> u32 {
+        h.cpu.xpsr() >> 28
+    }
+
+    #[test]
+    fn core_0_salts_both_and_core_1_sees_its_own_arrive() {
+        let dev = rcp();
+        let core0 = core(
+            &dev,
+            0,
+            &[STATUS_FLAGS, SALT_CORE0, SALT_CORE1, STATUS_FLAGS],
+        );
+        // Core 1 polls: status to the flags, `BPL` back while N is clear.
+        let core1 = core(&dev, 1, &[STATUS_FLAGS, 0xd5fc, PARK as u32]);
+        core0.cpu.set_xpsr(core0.cpu.xpsr() | 0xf000_0000);
+        core0.cpu.step();
+        assert_eq!(nzcv(&core0), 0, "invalid: every flag clear, V included");
+        core1.steps(4);
+        assert_eq!(core1.cpu.pc(), ENTRY, "still polling");
+        for (r, v) in [
+            (0, 0x89ab_cdef),
+            (1, 0x0123_4567),
+            (2, 0x1111_2222),
+            (3, 0x3333_4444),
+        ] {
+            core0.cpu.set_reg(r, v);
+        }
+        core0.cpu.step();
+        assert!(dev.salted(0) && !dev.salted(1));
+        core1.steps(2);
+        assert_eq!(core1.cpu.pc(), ENTRY, "core 0's salt is not core 1's");
+        core0.steps(2);
+        assert_eq!(nzcv(&core0), 0b1010, "valid: N and C");
+        assert!(dev.salted(1));
+        core1.steps(2);
+        assert_eq!(nzcv(&core1), 0b1010);
+        assert_eq!(core1.cpu.pc(), ENTRY + 6, "through the branch");
+        assert!(dev.fault().is_none());
+        assert_eq!((core0.cfsr(), core1.cfsr()), (0, 0));
+    }
+
+    #[test]
+    fn a_function_prologue_and_epilogue_run_on_the_rcp() {
+        let dev = rcp();
+        // count_set ; canary_get r3 ; mov r2, r3 ; canary_check r2 ;
+        // iequal r2, r3 ; count_check ; random_byte r3
+        let h = core(
+            &dev,
+            0,
+            &[
+                COUNT_SET,
+                CANARY_GET,
+                0x461a,
+                CANARY_CHECK,
+                IEQUAL,
+                COUNT_CHECK,
+                RANDOM_BYTE,
+            ],
+        );
+        dev.execute(0, rcp_salt(0), false, 0x0123_4567_89ab_cdef, true, 0);
+        h.steps(2);
+        assert_eq!(h.cpu.reg(3), rcp::canary(0x0123_4567_89ab_cdef, 0x6c));
+        h.steps(5);
+        assert!(h.cpu.reg(3) <= 0xff);
+        assert_eq!(h.cfsr(), 0);
+        assert!(dev.fault().is_none());
+        assert_eq!(h.cpu.pc(), ENTRY + 26);
+    }
+
+    const fn rcp_salt(core: u8) -> rcp::Encoding {
+        rcp::Encoding {
+            form: rcp::Form::Mcrr,
+            opc1: 8,
+            opc2: 0,
+            crn: 0,
+            crm: core,
+            crd: 0,
+        }
+    }
+
+    /// `rcp.nmi<n> -> cpu.nmi`.
+    fn wire_nmi(dev: &Rcp, n: usize, to: &Harness) -> Arc<crate::core::wire::Wire> {
+        use crate::core::wire::{Wire, WireIdAllocator, WireSource};
+        let id = WireIdAllocator::new().alloc();
+        let pin = Device::sink(to.cpu.as_ref(), "nmi", &[id]).expect("an nmi pin");
+        let wire = Wire::builder()
+            .source(id)
+            .sink(pin.sink, pin.line)
+            .build_shared();
+        let port = if n == 0 { "nmi0" } else { "nmi1" };
+        Device::connect(dev, port, WireSource::new(Arc::clone(&wire), id)).unwrap();
+        wire
+    }
+
+    #[test]
+    fn a_failed_check_takes_both_cores_to_nmi_and_names_the_instruction() {
+        let dev = rcp();
+        // mov r2, #1 ; mov r3, #2 ; iequal r2, r3 ; nop
+        let core0 = core(&dev, 0, &[0x2201, 0x2302, IEQUAL, 0xbf00, PARK as u32]);
+        let core1 = core(&dev, 1, &[0xbf00, 0xbf00, STATUS_FLAGS, PARK as u32]);
+        let _w0 = wire_nmi(&dev, 0, &core0);
+        let _w1 = wire_nmi(&dev, 1, &core1);
+        dev.execute(0, rcp_salt(0), false, 1, true, 0);
+        dev.execute(0, rcp_salt(1), false, 2, true, 0);
+        core0.steps(3);
+        let fault = dev.fault().expect("a fault");
+        assert_eq!((fault.core, fault.pc), (0, ENTRY + 4));
+        assert_eq!(
+            alloc::format!("{fault}"),
+            "RCP fault on core 0 at pc 0x00000204: rcp_iequal failed, \
+             Rt=0x00000001 Rt2=0x00000002"
+        );
+        // The instruction completed; the NMI is taken before the next one.
+        assert_eq!(core0.cpu.pc(), ENTRY + 8);
+        core0.cpu.step();
+        assert_eq!(core0.cpu.current_exception(), Exception::NMI);
+        // Core 1 did nothing wrong and is in NMI as well.
+        assert!(core1.cpu.nmi_asserted());
+        core1.cpu.step();
+        assert_eq!(core1.cpu.current_exception(), Exception::NMI);
+        // A reset of the coprocessor lets both lines go.
+        Device::reset(&dev, ResetKind::Warm);
+        assert!(!core0.cpu.nmi_asserted() && !core1.cpu.nmi_asserted());
+    }
+
+    #[test]
+    fn rcp_panic_never_completes_and_the_core_ends_in_the_boot_roms_dead_loop() {
+        let dev = rcp();
+        let h = core(&dev, 0, &[PANIC, 0xbf00]);
+        let _w = wire_nmi(&dev, 0, &h);
+        // The boot ROM's NMI and HardFault vectors: `BKPT ; rcp_panic`.
+        h.handler(&code(&[0xbe00, PANIC, PANIC]));
+        dev.execute(0, rcp_salt(0), false, 1, true, 0);
+        h.cpu.step();
+        assert_eq!(h.cpu.pc(), ENTRY, "the panic does not complete");
+        assert_eq!(dev.fault().unwrap().cause, rcp::Cause::Panic);
+        assert_eq!(dev.fault().unwrap().pc, ENTRY);
+        h.cpu.step();
+        assert_eq!(h.cpu.current_exception(), Exception::NMI);
+        assert_eq!(h.cpu.pc(), HANDLER);
+        // From there it never comes back: the `BKPT` in the handler is a
+        // HardFault into the same handler until the stack runs out and the
+        // core locks up, and the instruction after the panic is never
+        // reached.
+        h.steps(400);
+        assert!(h.cpu.is_locked_up());
+        assert_ne!(h.cpu.current_exception(), Exception::THREAD);
+        assert_eq!(dev.fault().unwrap().pc, ENTRY, "the first fault is kept");
+    }
+
+    #[test]
+    fn an_unwired_fault_spins_on_the_next_rcp_instruction() {
+        let dev = rcp();
+        let h = core(&dev, 0, &[COUNT_CHECK, 0xbf00, COUNT_SET, PARK as u32]);
+        dev.execute(0, rcp_salt(0), false, 1, true, 0);
+        h.steps(8);
+        assert!(dev.fault().is_some(), "the counter was never 0x48");
+        assert_eq!(h.cpu.pc(), ENTRY + 6, "held at count_set");
+        assert_eq!(h.cfsr(), 0);
+    }
+
+    #[test]
+    fn the_rcp_is_nocp_until_cpacr_enables_it() {
+        let dev = rcp();
+        let h = core(&dev, 0, &[STATUS_FLAGS]);
+        h.ppb_write(CPACR, 0);
+        h.cpu.step();
+        assert_eq!(h.cfsr(), fsr::UF_NOCP);
+    }
+
+    #[test]
+    fn the_dcp_stub_answers_the_sdks_start_up_instruction_and_nothing_else() {
+        let dev = rcp();
+        // mrc p4, #0, r0, c0, c0, #1 ; its `2` twin ; cdp p4, #0, c0, c0, c0, #0
+        let h = core(&dev, 0, &[0xee10_0430, 0xfe10_0430, 0xee00_0400]);
+        // pico-sdk's `runtime_init_per_core_enable_coprocessors` ORs in
+        // CP10, CP4 and CP0; this part has CP4 and CP7 (and no FPU here).
+        h.ppb_write(CPACR, h.ppb_read(CPACR) | 0x0030_0303);
+        assert_eq!(h.ppb_read(CPACR), 0x0000_c300);
+        h.cpu.set_reg(0, 0xdead_beef);
+        h.cpu.step();
+        assert_eq!((h.cfsr(), h.cpu.reg(0)), (0, 0));
+        h.cpu.set_reg(0, 0xdead_beef);
+        h.cpu.step();
+        assert_eq!((h.cfsr(), h.cpu.reg(0)), (0, 0));
+        h.cpu.step();
+        assert_eq!(h.cfsr(), fsr::UF_UNDEFINSTR, "INIT: there is no arithmetic");
+    }
+}
+
 #[test]
 fn an_event_not_yet_taken_survives_a_snapshot() {
     let h = Harness::m33(&[WFE, PARK]);
