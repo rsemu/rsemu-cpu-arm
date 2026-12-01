@@ -2222,11 +2222,15 @@ impl ArmV7m {
             return None;
         }
         let lines = &*self.lines;
-        if lines.held()
-            || lines.nmi()
-            || lines.rxev.load(Ordering::Acquire)
-            || lines.reset.load(Ordering::Acquire)
-        {
+        // A latched `rxev` wakes the core only when the Event Register is
+        // clear (`Exec::external_event`): one asleep with it set is in
+        // `WFI`, takes the edge and sleeps on. That has to be told apart
+        // here, because a snapshot is: `save` writes an untaken edge as
+        // taken, so a restored core has no latch, and a core that answered
+        // differently for having one would take different turns after a
+        // restore than the machine it was saved from.
+        let woken = lines.rxev.load(Ordering::Acquire) && !state.event;
+        if lines.held() || lines.nmi() || woken || lines.reset.load(Ordering::Acquire) {
             return None;
         }
         let sys = &state.sys;
