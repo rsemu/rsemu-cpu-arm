@@ -861,6 +861,31 @@ impl<'a> Exec<'a> {
         }
     }
 
+    /// The core has just gone to sleep: ask the scheduler whether this
+    /// stretch has to end here (`core::sched::Stops::park`).
+    ///
+    /// It does when this core is coupled to another that is awake and has
+    /// not had its turn in this round — the one that will wake this one. A
+    /// core that slept on to the end of the round would be woken there, up
+    /// to a round after the `SEV` or the interrupt that woke it. Not asked
+    /// when something enabled is already pending: that sleep ends on the
+    /// next step, and is no sleep to schedule around.
+    #[cold]
+    #[inline(never)]
+    fn park(&mut self) {
+        let (Some(stops), Some((_, offset))) = (self.stops, self.live) else {
+            return;
+        };
+        if self.state.sys.highest_pending().is_some() {
+            return;
+        }
+        let here = offset.wrapping_add(self.state.cycles);
+        if let Some(at) = stops.park(here) {
+            let used = self.spent.wrapping_add(self.state.cycles);
+            self.room = self.room.min(used.saturating_add(at.saturating_sub(here)));
+        }
+    }
+
     /// Tell the cursor where this core has got to, immediately before a data
     /// access leaves for the address space.
     ///
@@ -3010,6 +3035,7 @@ impl<'a> Exec<'a> {
                     HintOp::Wfi => {
                         self.idle.taint();
                         self.state.asleep = true;
+                        self.park();
                     }
                     HintOp::Wfe => {
                         self.idle.taint();
@@ -3017,6 +3043,7 @@ impl<'a> Exec<'a> {
                             self.state.event = false;
                         } else {
                             self.state.asleep = true;
+                            self.park();
                         }
                     }
                     HintOp::Sev => {
@@ -3138,7 +3165,11 @@ impl<'a> Exec<'a> {
         };
         // Whatever it does is outside what an idle loop may be made of.
         self.idle.taint();
-        match target.execute(&access) {
+        let result = target.execute(&access);
+        // A coprocessor is a device, and what it drove may be another
+        // core's input (`core::sched::TickCursor::hold_input`).
+        self.settle();
+        match result {
             CpResult::Done(value) => {
                 match insn.kind {
                     // `Rt = 15` is `APSR_nzcv`: the top four bits go to the

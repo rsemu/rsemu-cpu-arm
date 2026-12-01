@@ -1184,6 +1184,62 @@ pub struct Lines {
     /// knows what it sampled then is still what is there — one load in place
     /// of eleven. See [`Lines::version`].
     version: AtomicU32,
+    /// Whether the core is coupled to the other runnables on its board
+    /// ([`Lines::couple`]): one load on every write, and all an uncoupled
+    /// core pays.
+    coupled: AtomicBool,
+    /// What a coupled core's inputs are being held back with.
+    gate: sync::Mutex<Gate>,
+    /// For a coupled core that is asleep: the interrupt inputs whose rising
+    /// would wake it — enabled and not active — as of the last time the
+    /// scheduler asked ([`ArmV7m::parked`]). What tells a write that
+    /// matters to the sleeper from one that does not (`Lines::defer`).
+    wakes: [AtomicU32; IRQ_WORDS],
+}
+
+/// A coupled core's way to the scheduler, and the inputs it is holding back.
+///
+/// # Why inputs are held back
+///
+/// The deterministic scheduler runs one runnable at a time, each from where
+/// it stands to the round's end. A wire another core drives part-way through
+/// *its* turn reaches these atomics at once — and this core, whose turn
+/// comes next, would find it from the first instruction of a turn that
+/// starts where the round did: before, in guest time, the other core drove
+/// it. So while this core waits for its turn the scheduler says *hold*
+/// (`TickCursor::hold_input`) and ends the round at the driving
+/// instruction; the write goes to [`Held`] instead, the core executes up to
+/// that instant on the inputs it had, and the scheduler lets the held ones
+/// go as the round closes ([`Lines::release`]).
+///
+/// # Why levels, and not a queue of writes
+///
+/// What is held is where each input *stands*, not the writes that got it
+/// there. A device is not held back with its wire: the waiting core may, in
+/// the turn it then takes, read the register that lowers the line again —
+/// pop the FIFO whose interrupt was on its way — and a queued "raise"
+/// replayed after that would leave the input high with nothing driving it.
+/// So every write lands in [`Held`] for as long as there is one, a write of
+/// the core's own turn lands in both, and letting go copies the levels over:
+/// the inputs end at what their drivers hold them at.
+#[derive(Debug, Default)]
+struct Gate {
+    cursor: Option<TickCursor>,
+    held: Option<Held>,
+}
+
+/// The inputs as their drivers have them, while what the core samples is
+/// behind ([`Gate`]).
+#[derive(Debug)]
+struct Held {
+    level: [u32; IRQ_WORDS],
+    nmi: bool,
+    hold: bool,
+    /// An `rxev` edge to latch. The latch itself is the core's to take, so
+    /// only the edges that arrived are kept here.
+    rxev: bool,
+    /// A reset request to latch, likewise.
+    reset: bool,
 }
 
 impl Default for Lines {
@@ -1195,14 +1251,87 @@ impl Default for Lines {
             hold: AtomicBool::new(false),
             rxev: AtomicBool::new(false),
             version: AtomicU32::new(0),
+            coupled: AtomicBool::new(false),
+            gate: sync::Mutex::with_rank(LockRank::LEAF, Gate::default()),
+            wakes: [const { AtomicU32::new(0) }; IRQ_WORDS],
         }
     }
 }
 
 impl Lines {
+    /// Couple these inputs to the scheduler through `cursor`: from here on a
+    /// write is held back whenever `cursor` says so ([`Gate`]).
+    fn couple(&self, cursor: &TickCursor) {
+        self.gate.lock().cursor = Some(cursor.clone());
+        self.coupled.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether a write to an input is to be kept from the core for now, and
+    /// if there is a [`Held`] to keep it in — one already there, or one
+    /// begun because the scheduler says to hold — put it there with `apply`.
+    ///
+    /// `false` means the caller applies the write to what the core samples,
+    /// which it does for every write of an uncoupled core and for a coupled
+    /// one's whenever the scheduler is not holding its inputs back.
+    ///
+    /// `wakes` is whether the write could end the core's sleep
+    /// (`TickCursor::hold_input`): everything but an interrupt input
+    /// falling, or rising while it is disabled or its handler is active.
+    #[inline]
+    fn defer(&self, wakes: bool, apply: impl FnOnce(&mut Held)) -> bool {
+        if !self.coupled.load(Ordering::Relaxed) {
+            return false;
+        }
+        self.defer_coupled(wakes, apply)
+    }
+
+    fn defer_coupled(&self, wakes: bool, apply: impl FnOnce(&mut Held)) -> bool {
+        let mut gate = self.gate.lock();
+        let hold = gate.cursor.as_ref().is_some_and(|c| c.hold_input(wakes));
+        if gate.held.is_none() {
+            if !hold {
+                return false;
+            }
+            gate.held = Some(Held {
+                level: self.snapshot(),
+                nmi: self.nmi(),
+                hold: self.held(),
+                rxev: false,
+                reset: false,
+            });
+        }
+        if let Some(held) = gate.held.as_mut() {
+            apply(held);
+        }
+        hold
+    }
+
+    /// Show the core the inputs that were held back ([`Gate`]): the
+    /// scheduler's call, as the round they were held in closes.
+    fn release(&self) {
+        let Some(held) = self.gate.lock().held.take() else {
+            return;
+        };
+        for (atomic, value) in self.level.iter().zip(held.level.iter()) {
+            atomic.store(*value, Ordering::Release);
+        }
+        self.nmi.store(held.nmi, Ordering::Release);
+        self.hold.store(held.hold, Ordering::Release);
+        if held.rxev {
+            self.rxev.store(true, Ordering::Release);
+        }
+        if held.reset {
+            self.reset.store(true, Ordering::Release);
+        }
+        self.touch();
+    }
+
     /// Drive the NMI input. Level-sensitive, like the rest of them: NMI is
     /// non-maskable, not edge-triggered (DDI 0403 B1.5.14).
     fn set_nmi(&self, asserted: bool) {
+        if self.defer(asserted, |held| held.nmi = asserted) {
+            return;
+        }
         self.nmi.store(asserted, Ordering::Release);
         self.touch();
     }
@@ -1242,6 +1371,9 @@ impl Lines {
 
     /// Drive the `hold` input.
     fn set_hold(&self, asserted: bool) {
+        if self.defer(true, |held| held.hold = asserted) {
+            return;
+        }
         self.hold.store(asserted, Ordering::Release);
         self.touch();
     }
@@ -1257,6 +1389,9 @@ impl Lines {
     /// method call.
     fn set_reset(&self, asserted: bool) {
         if asserted {
+            if self.defer(true, |held| held.reset = true) {
+                return;
+            }
             self.reset.store(true, Ordering::Release);
             self.touch();
         }
@@ -1264,6 +1399,9 @@ impl Lines {
 
     /// Latch an event on the `rxev` input.
     fn set_rxev(&self) {
+        if self.defer(true, |held| held.rxev = true) {
+            return;
+        }
         self.rxev.store(true, Ordering::Release);
         self.touch();
     }
@@ -1292,6 +1430,16 @@ impl Lines {
             return;
         }
         let bit = 1u32 << (n % 32);
+        let wakes = asserted && self.wakes[n / 32].load(Ordering::Relaxed) & bit != 0;
+        if self.defer(wakes, |held| {
+            if asserted {
+                held.level[n / 32] |= bit;
+            } else {
+                held.level[n / 32] &= !bit;
+            }
+        }) {
+            return;
+        }
         if asserted {
             self.level[n / 32].fetch_or(bit, Ordering::Release);
         } else {
@@ -1326,6 +1474,12 @@ impl Lines {
     }
 
     fn restore(&self, values: &[u32; IRQ_WORDS]) {
+        // The inputs are being replaced wholesale — a power-on reset, a
+        // snapshot — and nothing held back from the ones they replace
+        // survives that.
+        if self.coupled.load(Ordering::Relaxed) {
+            self.gate.lock().held = None;
+        }
         for (atomic, value) in self.level.iter().zip(values.iter()) {
             atomic.store(*value, Ordering::Release);
         }
@@ -1654,6 +1808,9 @@ pub struct ArmV7m {
     /// The `cp<n>` properties: the machine-file path of the device on each
     /// coprocessor number, resolved at bind time.
     cp_links: [Option<alloc::string::String>; coproc::COPROCESSORS],
+    /// The `interleave` property: zero, or the slice in cycles this core is
+    /// coupled to the board's other runnables at ([`ArmV7m::set_interleave`]).
+    interleave: u64,
 }
 
 impl ArmV7m {
@@ -1735,6 +1892,7 @@ impl ArmV7m {
                 },
             ),
             cp_links: [const { None }; coproc::COPROCESSORS],
+            interleave: 0,
         }
     }
 
@@ -1790,6 +1948,7 @@ impl ArmV7m {
             Idau::NONE
         };
         let idle_skip = r.or("idle-skip", false)?;
+        let interleave = r.or_range("interleave", 0u64, 0..=u64::MAX)?;
         let mut cp_links = [const { None }; coproc::COPROCESSORS];
         let mut coprocessors = 0u8;
         for (n, name) in CP_PROPS.iter().enumerate() {
@@ -1894,6 +2053,7 @@ impl ArmV7m {
         let mut cpu = ArmV7m::new(cfg);
         cpu.cp_links = cp_links;
         cpu.set_idle_skip(idle_skip);
+        cpu.set_interleave(interleave);
         Ok(cpu)
     }
 
@@ -1996,7 +2156,106 @@ impl ArmV7m {
         // This core ends a budget at an event a device takes on while it
         // runs (`run_stretch`), so the scheduler builds it the means to ask.
         cursor.stop_at_new_events();
+        if self.interleave != 0 {
+            // Weak, because the cursor is kept by the inputs it lets go of.
+            let lines = Arc::downgrade(&self.lines);
+            cursor.couple(
+                self.interleave,
+                Arc::new(move || {
+                    if let Some(lines) = lines.upgrade() {
+                        lines.release();
+                    }
+                }),
+            );
+            self.lines.couple(cursor);
+        }
         self.session.lock().cursor = Some(cursor.clone());
+    }
+
+    /// Couple this core to the other runnables on its board that ask the
+    /// same, at a slice of `cycles`; zero, the default, leaves it as it was.
+    /// Before the machine layer attaches the scheduler's cursor, which is
+    /// when it takes effect.
+    ///
+    /// A core executes a scheduling round in one turn, and so does the core
+    /// beside it, one after the other. What one does to the other's inputs
+    /// — a `SEV` on `txev` wired to its `rxev`, an inter-processor FIFO's
+    /// interrupt, any interrupt a shared peripheral raises because of a
+    /// register write — therefore reaches it at an end of the round: the
+    /// start, before it was done, or the end, up to a round after. Coupled,
+    /// it reaches it at the instruction that did it
+    /// (`core::sched::TickCursor::couple`, which has the rules and what
+    /// they cost):
+    ///
+    /// * the inputs of a core waiting for its turn are held back, and the
+    ///   core that drove one ends the round there;
+    /// * a core asleep in `WFI`/`WFE` takes its turn last, and one going to
+    ///   sleep ends the round if the other has yet to run — so a sleeper is
+    ///   woken on the cycle of whatever woke it;
+    /// * while two coupled cores are both awake, a round is at most
+    ///   `cycles` long. That bounds what the first two rules cannot reach:
+    ///   a signal to a core that is executing and already ahead, and
+    ///   everything the two see of each other through memory.
+    ///
+    /// Deterministic threading only; a parallel run is as it was.
+    pub fn set_interleave(&mut self, cycles: u64) {
+        self.interleave = cycles;
+    }
+
+    /// Whether the core is asleep with nothing to wake it but an input, and
+    /// for how many cycles from where its clock domain stands
+    /// (`core::sched::Runnable::parked`).
+    ///
+    /// Asleep, and nothing the next step would take or wake on: no reset,
+    /// no latched `rxev`, no NMI, nothing enabled pending, and no external
+    /// input asserted that is enabled and not active — which the next step
+    /// would pend. Decided without pending it here: asking must leave the
+    /// core as it was.
+    ///
+    /// SysTick with its interrupt enabled wakes the core when it wraps, so
+    /// that is how long the answer is good for; with nothing of the core's
+    /// own counting towards an exception it is `u64::MAX`.
+    fn parked(&self) -> Option<u64> {
+        let session = self.session.lock();
+        let state = &session.state;
+        if !state.asleep || state.locked_up || state.reset_pending {
+            return None;
+        }
+        let lines = &*self.lines;
+        if lines.held()
+            || lines.nmi()
+            || lines.rxev.load(Ordering::Acquire)
+            || lines.reset.load(Ordering::Acquire)
+        {
+            return None;
+        }
+        let sys = &state.sys;
+        if sys.highest_pending().is_some() {
+            return None;
+        }
+        // Input `n` is exception `16 + n`: the enabled-and-not-active
+        // bitmap, sixteen bits down.
+        let can = |i: usize| sys.enable.get(i).map_or(0, |e| e & !sys.active[i]);
+        let mut asserted = 0;
+        for (i, (wakes, level)) in lines.wakes.iter().zip(lines.snapshot()).enumerate() {
+            let mask = (can(i) >> 16) | (can(i + 1) << 16);
+            wakes.store(mask, Ordering::Relaxed);
+            asserted |= level & mask;
+        }
+        if asserted != 0 {
+            return None;
+        }
+        // `SYST_CSR`: ENABLE, TICKINT. A counter at zero reloads on its
+        // next clock and wraps a whole period after (`Sys::tick_systick`).
+        let reload = u64::from(sys.syst_rvr & 0x00ff_ffff);
+        if sys.syst_csr & 0b11 != 0b11 || reload == 0 {
+            return Some(u64::MAX);
+        }
+        let wraps = match u64::from(sys.syst_cvr & 0x00ff_ffff) {
+            0 => reload + 1,
+            current => current,
+        };
+        Some(state.debt.saturating_add(wraps))
     }
 
     /// Give the core the address space it executes from.
@@ -2337,6 +2596,19 @@ impl ArmV7m {
                 drop(session);
                 self.outs.flush();
                 session = self.session.lock();
+                // An output is another device's input, and `txev` is
+                // another core's: if that core is coupled and has yet to
+                // take its turn, this one's ends here
+                // (`TickCursor::hold_input`) — asked as a step asks after an
+                // access (`Exec::settle`), with the same answer.
+                if let (Some(stops), Some(offset)) = (&session.stops, session.live_offset)
+                    && stops.touched()
+                {
+                    let here = offset.wrapping_add(session.state.cycles);
+                    if let Some(at) = stops.settle_touched(here) {
+                        allowance = allowance.min(used.saturating_add(at.saturating_sub(here)));
+                    }
+                }
             }
             if paused.stop {
                 break;
@@ -2969,6 +3241,12 @@ pub static CLASS: DeviceClass = DeviceClass {
             summary: "skip the time asleep in WFI/WFE and the iterations of a confirmed idle loop, exactly (core::idle); off by default",
         },
         PropertySpec {
+            name: "interleave",
+            kind: ValueKind::Uint,
+            required: false,
+            summary: "couple this core to the board's other coupled runnables: an input another one changes arrives at the instruction that changed it, a sleeping core is woken on the cycle of its wake-up, and two cores both awake run at most this many cycles apart (deterministic threading; 0, the default, is off)",
+        },
+        PropertySpec {
             name: "cp0",
             kind: ValueKind::Link,
             required: false,
@@ -3329,6 +3607,10 @@ impl Device for ArmV7m {
         true
     }
 
+    fn run_parked(&self) -> Option<u64> {
+        self.parked()
+    }
+
     fn run(&self, budget: Budget) -> Consumed {
         if self.lines.held() {
             // Powered off for the whole budget: the time passes in one piece
@@ -3551,6 +3833,7 @@ pub fn schema() -> crate::machine::validate::ClassSchema {
         .prop(PropSchema::new("sau-regions", ValueKind::Uint).range(0, sys::SAU_SLOTS as u64))
         .prop(PropSchema::new("idau", ValueKind::Str).values(IDAUS))
         .prop(PropSchema::new("idle-skip", ValueKind::Bool))
+        .prop(PropSchema::new("interleave", ValueKind::Uint))
         .prop(PropSchema::new("part", ValueKind::Str).values(PARTS))
         .prop(PropSchema::new("big-endian", ValueKind::Bool))
         .prop(PropSchema::new("priority-bits", ValueKind::Uint).range(0, 8))
