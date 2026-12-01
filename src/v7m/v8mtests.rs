@@ -1810,7 +1810,8 @@ mod rp2350 {
     use crate::core::device::Export;
     use crate::core::space::RequesterId;
     use crate::cpu::arm::v7m::coproc::{COPROCESSOR, CoprocessorPort};
-    use crate::dev::rp2::rcp::{self, Dcp, Rcp};
+    use crate::dev::rp2::dcp::Dcp;
+    use crate::dev::rp2::rcp::{self, Rcp};
 
     /// `rcp_canary_status` to the flags (`mrc2 p7, #1, APSR_nzcv, c0, c0, #0`).
     const STATUS_FLAGS: u32 = 0xfe30_f710;
@@ -1849,7 +1850,8 @@ mod rp2350 {
         let h = Harness::new(cfg, &code(encodings));
         assert!(rcp.attach_processor(n, requester));
         assert!(h.cpu.attach_coprocessor(7, port(rcp)));
-        assert!(h.cpu.attach_coprocessor(4, port(&Dcp)));
+        let dcp = Dcp::new(&Props::new()).unwrap();
+        assert!(h.cpu.attach_coprocessor(4, port(&dcp)));
         h.enable_faults();
         // What the boot ROM writes: CP7, full access.
         h.ppb_write(CPACR, 0x0000_c000);
@@ -2031,14 +2033,16 @@ mod rp2350 {
     }
 
     #[test]
-    fn the_dcp_stub_answers_the_sdks_start_up_instruction_and_nothing_else() {
+    fn the_dcp_answers_the_sdks_start_up_instruction() {
         let dev = rcp();
-        // mrc p4, #0, r0, c0, c0, #1 ; its `2` twin ; cdp p4, #0, c0, c0, c0, #0
-        let h = core(&dev, 0, &[0xee10_0430, 0xfe10_0430, 0xee00_0400]);
+        // mrc p4, #0, r0, c0, c0, #1 ; its `2` twin ; cdp p4, #0, c0, c0, c2, #0
+        let h = core(&dev, 0, &[0xee10_0430, 0xfe10_0430, 0xee00_0402]);
         // pico-sdk's `runtime_init_per_core_enable_coprocessors` ORs in
         // CP10, CP4 and CP0; this part has CP4 and CP7 (and no FPU here).
         h.ppb_write(CPACR, h.ppb_read(CPACR) | 0x0030_0303);
         assert_eq!(h.ppb_read(CPACR), 0x0000_c300);
+        // `RCMP` on a coprocessor nothing has used: not engaged, and the
+        // comparison of nothing with nothing.
         h.cpu.set_reg(0, 0xdead_beef);
         h.cpu.step();
         assert_eq!((h.cfsr(), h.cpu.reg(0)), (0, 0));
@@ -2046,7 +2050,59 @@ mod rp2350 {
         h.cpu.step();
         assert_eq!((h.cfsr(), h.cpu.reg(0)), (0, 0));
         h.cpu.step();
-        assert_eq!(h.cfsr(), fsr::UF_UNDEFINSTR, "INIT: there is no arithmetic");
+        assert_eq!(h.cfsr(), fsr::UF_UNDEFINSTR, "not a DCP instruction");
+    }
+
+    #[test]
+    fn a_double_addition_and_a_comparison_run_on_the_dcp() {
+        let dev = rcp();
+        // The datasheet's table 117, then `dcp_dcmp_m apsr_nzcv, ...`:
+        //   mcrr p4, #1, r0, r1, c0     WXUP r0, r1
+        //   mcrr p4, #1, r2, r3, c1     WYUP r2, r3
+        //   cdp  p4, #0, c0, c0, c1, #0 ADD0
+        //   cdp  p4, #1, c0, c0, c1, #0 ADD1
+        //   cdp  p4, #8, c0, c0, c0, #1 NRDD
+        //   mrrc p4, #1, r0, r1, c0     RDDA r0, r1
+        //   mcrr p4, #1, r0, r1, c0     WXUP r0, r1
+        //   cdp  p4, #0, c0, c0, c1, #0 ADD0
+        //   mrc2 p4, #0, r4, c0, c0, #1 PCMP r4
+        //   mrc  p4, #0, APSR_nzcv, c0, c0, #1
+        let h = core(
+            &dev,
+            0,
+            &[
+                0xec41_0410,
+                0xec43_2411,
+                0xee00_0401,
+                0xee10_0401,
+                0xee80_0420,
+                0xec51_0410,
+                0xec41_0410,
+                0xee00_0401,
+                0xfe10_4430,
+                0xee10_f430,
+            ],
+        );
+        h.ppb_write(CPACR, h.ppb_read(CPACR) | 0x0000_0300);
+        let (x, y) = (0.1f64.to_bits(), 0.2f64.to_bits());
+        h.cpu.set_reg(0, x as u32);
+        h.cpu.set_reg(1, (x >> 32) as u32);
+        h.cpu.set_reg(2, y as u32);
+        h.cpu.set_reg(3, (y >> 32) as u32);
+        for _ in 0..6 {
+            h.cpu.step();
+        }
+        assert_eq!(h.cfsr(), 0);
+        let sum = u64::from(h.cpu.reg(0)) | u64::from(h.cpu.reg(1)) << 32;
+        assert_eq!(sum, 0x3fd3_3333_3333_3334, "0.1 + 0.2, correctly rounded");
+        // 0.30000000000000004 against 0.2: engaged, and greater.
+        for _ in 0..3 {
+            h.cpu.step();
+        }
+        assert_eq!(h.cpu.reg(4), 0xa000_0000, "N: engaged; C: X >= Y");
+        h.cpu.step();
+        assert_eq!(nzcv(&h), 0b1010);
+        assert_eq!(h.cfsr(), 0);
     }
 }
 
