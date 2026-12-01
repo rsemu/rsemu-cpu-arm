@@ -1773,6 +1773,7 @@ impl ArmV7m {
         } else {
             Idau::NONE
         };
+        let idle_skip = r.or("idle-skip", false)?;
         let mut cp_links = [const { None }; coproc::COPROCESSORS];
         let mut coprocessors = 0u8;
         for (n, name) in CP_PROPS.iter().enumerate() {
@@ -1876,6 +1877,7 @@ impl ArmV7m {
             .with_coprocessors(coprocessors);
         let mut cpu = ArmV7m::new(cfg);
         cpu.cp_links = cp_links;
+        cpu.set_idle_skip(idle_skip);
         Ok(cpu)
     }
 
@@ -2918,6 +2920,12 @@ pub static CLASS: DeviceClass = DeviceClass {
             summary: "the SoC's IDAU for a secure-only part's TT: none (default) or rp2350",
         },
         PropertySpec {
+            name: "idle-skip",
+            kind: ValueKind::Bool,
+            required: false,
+            summary: "skip the time asleep in WFI/WFE and the iterations of a confirmed idle loop, exactly (core::idle); off by default",
+        },
+        PropertySpec {
             name: "cp0",
             kind: ValueKind::Link,
             required: false,
@@ -3499,6 +3507,7 @@ pub fn schema() -> crate::machine::validate::ClassSchema {
         .prop(PropSchema::new("mpu-regions", ValueKind::Uint).range(0, sys::MPU_SLOTS as u64))
         .prop(PropSchema::new("sau-regions", ValueKind::Uint).range(0, sys::SAU_SLOTS as u64))
         .prop(PropSchema::new("idau", ValueKind::Str).values(IDAUS))
+        .prop(PropSchema::new("idle-skip", ValueKind::Bool))
         .prop(PropSchema::new("part", ValueKind::Str).values(PARTS))
         .prop(PropSchema::new("big-endian", ValueKind::Bool))
         .prop(PropSchema::new("priority-bits", ValueKind::Uint).range(0, 8))
