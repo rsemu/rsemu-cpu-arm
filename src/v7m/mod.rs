@@ -1526,6 +1526,22 @@ fn exception_row(n: u32) -> (alloc::string::String, bool) {
     }
 }
 
+/// The longest a core that was refused an idle skip goes on stepping before
+/// it asks again, in cycles.
+///
+/// Asking costs a scan of the machine's lazily-advanced devices, each under
+/// its slot's lock, and ends the stretch of steps the core was in. A skip is
+/// refused when there is no room for one — the budget, a SysTick wrap or a
+/// device's event is a cycle or two away — and then the honest thing is to
+/// step up to whatever it is. Usually that takes a cycle. Where it does not
+/// (a device that is looked at every cycle; an event the core stands on
+/// that is delivered when the round closes) a core asking at every cycle
+/// ran several times slower with skipping on than off, so the wait doubles
+/// with each refusal in a row, up to this, and starts over at the first skip
+/// made. What it gives up is a skip that became possible during the wait:
+/// seven microseconds of a 150 MHz core, stepped instead.
+const SKIP_BACKOFF_MAX: u64 = 1024;
+
 /// Why [`ArmV7m::run_stretch`] handed back to its caller.
 #[derive(Debug, Clone, Copy)]
 struct Paused {
@@ -2279,7 +2295,7 @@ impl ArmV7m {
     /// loop behind both doors, so they cannot come to disagree.
     fn step_tracked(&self) -> (u64, bool) {
         let mut used = 0;
-        let paused = self.run_stretch(&mut self.session.lock(), &mut 1, &mut used);
+        let paused = self.run_stretch(&mut self.session.lock(), &mut 1, &mut used, 0);
         if paused.flush {
             self.outs.flush();
         }
@@ -2311,8 +2327,12 @@ impl ArmV7m {
     fn run_steps(&self, mut allowance: u64) -> (u64, u64) {
         let mut used = 0u64;
         let mut session = self.session.lock();
+        // When a skip was last refused, and for how long not to ask again
+        // (`SKIP_BACKOFF_MAX`).
+        let mut ask_from = 0u64;
+        let mut backoff = 1u64;
         while used < allowance {
-            let paused = self.run_stretch(&mut session, &mut allowance, &mut used);
+            let paused = self.run_stretch(&mut session, &mut allowance, &mut used, ask_from);
             if paused.flush {
                 drop(session);
                 self.outs.flush();
@@ -2324,7 +2344,14 @@ impl ArmV7m {
             if paused.idle && used < allowance {
                 let external = self.lines.snapshot();
                 let nmi = self.lines.nmi();
-                used += Self::idle_skip_locked(&mut session, &external, nmi, allowance - used);
+                let n = Self::idle_skip_locked(&mut session, &external, nmi, allowance - used);
+                used += n;
+                if n == 0 {
+                    ask_from = used.saturating_add(backoff);
+                    backoff = (backoff * 2).min(SKIP_BACKOFF_MAX);
+                } else {
+                    backoff = 1;
+                }
             }
         }
         (used, allowance)
@@ -2363,7 +2390,22 @@ impl ArmV7m {
     /// debt. The test that stops the core is the budget test, at an
     /// instruction boundary, which is what would make any other engine of
     /// this core stop on the same instruction.
-    fn run_stretch(&self, session: &mut Session, allowance: &mut u64, used: &mut u64) -> Paused {
+    ///
+    /// # Not asking about a skip that was just refused
+    ///
+    /// A step that leaves the core where a skip can start ends the stretch,
+    /// so that the caller can make one — unless `used` has not passed
+    /// `ask_from`, where the caller says a skip was refused a moment ago
+    /// (`SKIP_BACKOFF_MAX`) and the stretch carries on stepping instead.
+    /// Stepping and skipping come to the same state, so when to ask is a
+    /// question of cost alone.
+    fn run_stretch(
+        &self,
+        session: &mut Session,
+        allowance: &mut u64,
+        used: &mut u64,
+        ask_from: u64,
+    ) -> Paused {
         if session.space.is_none() {
             // Nowhere to run, so the step is refused — but not before it
             // has taken the reset latch, the way every step that is not
@@ -2452,6 +2494,7 @@ impl ArmV7m {
             let (n, idle, flush) = self.step_exec(&mut exec, reset_vtor, external, nmi, reset);
             *used += n;
             let stop = n == 0;
+            let idle = idle && *used > ask_from;
             if stop || flush || idle {
                 break Paused { stop, flush, idle };
             }
