@@ -1805,6 +1805,16 @@ impl<'a> Exec<'a> {
         // XN region and a board that does not sell instructions on that
         // aperture are two different refusals, and both are `BusFault`.
         let attrs = self.fetch_attrs;
+        // A fetch is a read, and one a device answers may have an effect of
+        // its own: the RP2350's flash window counts every access in a
+        // register firmware can read (`CTR_ACC`). An iteration made of such
+        // fetches is not a fixed point — skipping it would leave the count
+        // short — so it is held to what a load is held to. Only this way
+        // round: a fetch `fetch_insn` served from a page of plain memory
+        // never comes here, and plain memory is always steady.
+        if self.idle.recording() && !self.space.steady_read(u64::from(addr), Width::U16) {
+            self.idle.taint();
+        }
         match self
             .caches
             .fetches
