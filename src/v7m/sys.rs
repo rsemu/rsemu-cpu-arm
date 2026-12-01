@@ -370,6 +370,11 @@ pub mod exc_return {
 /// How wide the exception bitmaps are, in `u32` words.
 const WORDS: usize = Exception::COUNT / 32;
 
+/// MemManage, BusFault and UsageFault (exceptions 4, 5 and 6) in the first
+/// word of an exception bitmap: the three whose enables are `SHCSR` bits
+/// rather than bits of [`Sys::enable`] ([`Sys::is_enabled`]).
+const FAULTS_IN_SHCSR: u32 = 0b111 << 4;
+
 /// The default `CPUID` value: an ARM-designed Cortex-M4, revision r0p1.
 ///
 /// Implementer `0x41` ("A" for ARM), variant 0, architecture `0xF` (ARMv7-M),
@@ -1060,9 +1065,28 @@ impl Sys {
     #[must_use]
     #[inline]
     pub fn highest_pending(&self) -> Option<(Exception, i32)> {
-        // Asked before every instruction, and nearly every time nothing is
-        // pending at all: one comparison rather than a walk of the bitmap.
-        if self.pending == [0; WORDS] {
+        // Asked before every instruction, and nearly every time the answer
+        // is that nothing can be taken: a pass over the bitmaps rather than
+        // a walk of the pending bits.
+        //
+        // *Nothing pending* is not the whole of that case. A level-sensitive
+        // input that is asserted pends its interrupt whether or not the
+        // interrupt is enabled (`Exec::merge_external`), and a peripheral
+        // whose line idles high, or one firmware polls instead of enabling,
+        // stays pending for the whole run; the walk below then visited it
+        // before every instruction to find it disabled. Measured on an
+        // RP2350 under pico-sdk, that was two thirds of the host time of a
+        // board with both cores asleep and a quarter of one computing
+        // (`benches/rp2350_realtime.rs`). So the test is
+        // *pending and able to be enabled*, which is what the walk tests bit
+        // by bit: [`Sys::is_enabled`] is the `enable` bitmap for everything
+        // but the three configurable faults, whose enables are in `SHCSR`,
+        // and those are let through here to be asked properly.
+        let mut live = self.pending[0] & (self.enable[0] | FAULTS_IN_SHCSR);
+        for (pending, enable) in self.pending.iter().zip(&self.enable).skip(1) {
+            live |= pending & enable;
+        }
+        if live == 0 {
             return None;
         }
         self.highest_of_pending()

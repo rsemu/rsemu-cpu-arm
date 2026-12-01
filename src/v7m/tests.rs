@@ -1703,6 +1703,45 @@ fn prigroup_masks_the_sub_priority_out_of_a_comparison() {
 }
 
 #[test]
+fn a_pending_exception_that_is_not_enabled_is_never_the_highest() {
+    // `highest_pending` answers without walking the pending bits when none
+    // of them can be enabled. It has to be the walk's answer every time:
+    // every single exception, pending alone and beside a disabled
+    // neighbour, with its enable off and on.
+    let mut sys = Sys::new(CPUID_CORTEX_M4, 8, 8);
+    sys.shcsr = 0;
+    for n in 2..Exception::COUNT as u16 {
+        if n == 200 {
+            continue;
+        }
+        let e = Exception(n);
+        let was = sys.is_enabled(e);
+        sys.set_pending(e, true);
+        sys.set_pending(Exception(200), true);
+        let fault = (4..=6).contains(&n);
+        for on in [false, true] {
+            if fault {
+                // The three whose enables are `SHCSR` bits.
+                sys.shcsr = if on { 1 << (12 + n) } else { 0 };
+            } else {
+                sys.set_enable(e, on);
+            }
+            assert_eq!(sys.is_enabled(e), on, "exception {n}");
+            let highest = sys.highest_pending().map(|(e, _)| e);
+            assert_eq!(highest, on.then_some(e), "exception {n}, enabled {on}");
+        }
+        sys.shcsr = 0;
+        sys.set_enable(e, was);
+        sys.set_pending(e, false);
+    }
+    // Interrupt 184 has been pending and disabled throughout.
+    assert!(sys.is_pending(Exception(200)));
+    assert_eq!(sys.highest_pending(), None);
+    sys.set_enable(Exception(200), true);
+    assert_eq!(sys.highest_pending().map(|(e, _)| e), Some(Exception(200)));
+}
+
+#[test]
 fn smmla_and_smmls_wrap_at_sixty_four_bits_instead_of_panicking() {
     // `SMMLS r0, r1, r2, r3` ; `SMMLA r4, r5, r2, r3`, with the accumulator
     // at `0x80000000`: `SInt(R[a]) << 32` is already the most negative
