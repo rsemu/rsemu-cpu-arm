@@ -1572,6 +1572,12 @@ struct Outputs {
     txev_wired: AtomicBool,
     /// A `SEV` not yet pulsed on `txev`.
     txev_due: AtomicBool,
+    /// Whether any of `deep`, `deep_driven`, `reset_due` and `txev_due` is
+    /// set: the outputs are not all at rest. Worked out again from the four
+    /// by everything that writes one of them ([`Outputs::settle`]), so that
+    /// a step of a core that is awake and asked for nothing can find out
+    /// with one load that it has nothing to note.
+    busy: AtomicBool,
 }
 
 impl Outputs {
@@ -1587,7 +1593,18 @@ impl Outputs {
             txev: sync::Mutex::with_rank(LockRank::WIRE, None),
             txev_wired: AtomicBool::new(false),
             txev_due: AtomicBool::new(false),
+            busy: AtomicBool::new(false),
         }
+    }
+
+    /// Work `busy` out from the four flags it summarises. Called after
+    /// anything has written one of them.
+    fn settle(&self) {
+        let busy = self.deep.load(Ordering::Relaxed)
+            || self.deep_driven.load(Ordering::Relaxed)
+            || self.reset_due.load(Ordering::Relaxed)
+            || self.txev_due.load(Ordering::Relaxed);
+        self.busy.store(busy, Ordering::Relaxed);
     }
 
     /// Record what a step left, under the session lock. No outward call.
@@ -1595,11 +1612,31 @@ impl Outputs {
     /// Returns whether [`Outputs::flush`] now has a wire to drive — the two
     /// tests it makes itself, so a caller that skips the flush on `false`
     /// skips nothing.
+    ///
+    /// Nearly every step is of a core that is awake, executed no `SEV`,
+    /// asked for no reset, and finds the outputs at rest. There is then
+    /// nothing to record and nothing to drive — `deep` is clear and stays
+    /// so, nothing is due, and `sleepdeep` is already low — and that is
+    /// answered first.
     #[inline]
     fn note(&self, state: &mut State, sev: bool) -> bool {
         if !self.wired.load(Ordering::Relaxed) {
             return false;
         }
+        if !sev
+            && !state.asleep
+            && !state.sys.reset_requested
+            && !self.busy.load(Ordering::Relaxed)
+        {
+            return false;
+        }
+        self.note_busy(state, sev)
+    }
+
+    /// [`Outputs::note`] for a step that left something, or that found the
+    /// outputs not at rest.
+    #[inline(never)]
+    fn note_busy(&self, state: &mut State, sev: bool) -> bool {
         if sev && self.txev_wired.load(Ordering::Relaxed) {
             self.txev_due.store(true, Ordering::Relaxed);
         }
@@ -1609,6 +1646,7 @@ impl Outputs {
             state.sys.reset_requested = false;
             self.reset_due.store(true, Ordering::Relaxed);
         }
+        self.settle();
         deep != self.deep_driven.load(Ordering::Relaxed)
             || self.reset_due.load(Ordering::Relaxed)
             || self.txev_due.load(Ordering::Relaxed)
@@ -1616,6 +1654,9 @@ impl Outputs {
 
     /// Drive the wires to what was noted. **No lock held.**
     fn flush(&self) {
+        // Whoever calls this may have written a flag first (a reset, a
+        // snapshot load), wired or not.
+        self.settle();
         if !self.wired.load(Ordering::Relaxed) {
             return;
         }
@@ -1642,6 +1683,7 @@ impl Outputs {
                 source.set(Level::Low);
             }
         }
+        self.settle();
     }
 
     /// Drive `sleepdeep` whatever was last driven: a net that has just been
@@ -1649,6 +1691,7 @@ impl Outputs {
     fn republish(&self) {
         let deep = self.deep.load(Ordering::Relaxed);
         self.deep_driven.store(deep, Ordering::Relaxed);
+        self.settle();
         let source = self.sleepdeep.lock().clone();
         if let Some(source) = source {
             source.set(Level::from_bool(deep));
@@ -3445,6 +3488,7 @@ impl Device for ArmV7m {
             }
         }
         self.outs.wired.store(true, Ordering::Relaxed);
+        self.outs.settle();
         Ok(())
     }
 
