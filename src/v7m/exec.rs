@@ -2091,7 +2091,13 @@ impl<'a> Exec<'a> {
     /// A fetch from anywhere else goes to [`Exec::fetch_insn_slow`], which
     /// asks both and, when the answers allow, makes the run around it the
     /// one fetched from freely.
-    #[inline]
+    ///
+    /// `inline(always)`, as [`Exec::load_mem`] is and for its reason: this
+    /// has one caller, the instruction loop, and out of line the call, the
+    /// frame and the pair handed back through memory were measured at a
+    /// quarter of a compute loop's time. The slow half must not call back
+    /// into it, or the compiler has two callers and stops inlining.
+    #[inline(always)]
     fn fetch_insn(&mut self, pc: u32) -> Ex<(u16, u16)> {
         if pc.wrapping_sub(self.fetch_range.0) >= self.fetch_range.1 {
             return self.fetch_insn_slow(pc);
@@ -2140,14 +2146,14 @@ impl<'a> Exec<'a> {
         };
         // Less the last halfword, so that both halves of an instruction
         // that starts inside the range are inside the run.
-        if let Some((lo, len)) = free
-            && pc.wrapping_sub(lo) < len - 2
-        {
+        let inside = matches!(free, Some((lo, len)) if pc.wrapping_sub(lo) < len - 2);
+        if let (true, Some((lo, len))) = (inside, free) {
+            // This instruction by the halfword — the checks pass, the
+            // range being what says so — and the next ones the short way.
             self.fetch_range = (lo, len - 2);
-            return self.fetch_insn(pc);
         }
         #[cfg(feature = "cpu-arm-v8m")]
-        if self.state.sys.tz {
+        if self.state.sys.tz && !inside {
             return self.fetch_insn_tz(pc);
         }
         let first = self.fetch(pc)?;
