@@ -772,7 +772,7 @@ pub(super) struct Exec<'a> {
     /// one, and again after anything that could change the answer: a write
     /// to the System Control Space, a change of security state, and — for
     /// the privilege an enabled MPU's answer depends on — an exception
-    /// entry, an exception return and a write to a special register.
+    /// entry, an exception return and a write to `CONTROL`.
     fetch_range: (u32, u32),
     /// What an enabled MPU was last found to allow around a program
     /// counter, by privilege and by page ([`Exec::mpu_fetch_run`]): the
@@ -4052,8 +4052,13 @@ impl<'a> Exec<'a> {
     /// Unprivileged code may write the `APSR` forms and nothing else; the
     /// architecture makes every other write a no-op rather than a fault.
     fn write_special(&mut self, sysm: u8, mask: u8, value: u32) {
-        // `CONTROL.nPRIV` is one of these, in either security state.
-        self.fetch_range = NO_RANGE;
+        // `CONTROL` (20, and its Non-secure alias) holds `nPRIV`, the one bit
+        // here an enabled MPU's answer to a fetch depends on. The masks do
+        // not need it: they can only take the execution priority below
+        // zero, where no range is ever established, or bring it back.
+        if sysm & 0x7f == 20 {
+            self.fetch_range = NO_RANGE;
+        }
         let privileged = self.state.privileged();
         let mut value = value;
         #[cfg(feature = "cpu-arm-v8m")]
