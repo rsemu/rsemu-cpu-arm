@@ -1623,10 +1623,7 @@ impl Outputs {
         if !self.wired.load(Ordering::Relaxed) {
             return false;
         }
-        if !sev
-            && !state.asleep
-            && !state.sys.reset_requested
-            && !self.busy.load(Ordering::Relaxed)
+        if !sev && !state.asleep && !state.sys.reset_requested && !self.busy.load(Ordering::Relaxed)
         {
             return false;
         }

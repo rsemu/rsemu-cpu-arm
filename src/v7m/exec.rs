@@ -1191,11 +1191,8 @@ impl<'a> Exec<'a> {
         // peripheral firmware polls instead of enabling — is otherwise
         // walked before every instruction to pend what is already pending.
         let sys = &mut self.state.sys;
-        for ((pending, active), mask) in sys
-            .pending
-            .iter_mut()
-            .zip(&sys.active)
-            .zip(&self.pend_mask)
+        for ((pending, active), mask) in
+            sys.pending.iter_mut().zip(&sys.active).zip(&self.pend_mask)
         {
             *pending |= mask & !active;
         }
