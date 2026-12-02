@@ -2792,7 +2792,6 @@ impl ArmV7m {
         let mut seen = None;
         let mut held = false;
         let mut levels = [0u32; IRQ_WORDS];
-        let mut asserted = false;
         let mut nmi = false;
         // The allowance is the step's to lower (`Exec::settle`), so it is
         // read from there between steps and handed back on the way out.
@@ -2810,7 +2809,10 @@ impl ArmV7m {
                 seen = Some(version);
                 held = self.lines.held();
                 if !held {
-                    asserted = self.lines.sample(&mut levels);
+                    let asserted = self.lines.sample(&mut levels);
+                    // No input asserted is no levels at all, which the step
+                    // reads as it would eight words of zero.
+                    exec.set_levels(asserted.then_some(&levels));
                     nmi = self.lines.nmi();
                     reset = self.lines.take_reset();
                     if self.lines.take_rxev() {
@@ -2828,10 +2830,7 @@ impl ArmV7m {
                 *used += 1;
                 continue;
             }
-            // No input asserted is no levels at all, which the step reads
-            // as it would eight words of zero.
-            let external = asserted.then_some(&levels);
-            let (n, idle, flush) = self.step_exec(&mut exec, reset_vtor, external, nmi, reset);
+            let (n, idle, flush) = self.step_exec(&mut exec, reset_vtor, nmi, reset);
             *used += n;
             let stop = n == 0;
             let idle = idle && *used > ask_from;
@@ -2843,8 +2842,9 @@ impl ArmV7m {
         paused
     }
 
-    /// One step of `exec` with the inputs as sampled — the interrupt levels,
-    /// NMI, and whether a reset request was taken: run it, note the outputs
+    /// One step of `exec` with the inputs as sampled — NMI, and whether a
+    /// reset request was taken; the interrupt levels are the ones `exec` was
+    /// last given (`Exec::set_levels`): run it, note the outputs
     /// and tell the idle tracker. Returns the cycles the step charged,
     /// whether the core now sits where an idle skip can start, and whether
     /// the step left an output for [`Outputs::flush`] to drive once the lock
@@ -2854,7 +2854,6 @@ impl ArmV7m {
         &self,
         exec: &mut Exec<'_>,
         reset_vtor: u32,
-        external: Option<&[u32; IRQ_WORDS]>,
         nmi: bool,
         reset: bool,
     ) -> (u64, bool, bool) {
@@ -2869,7 +2868,7 @@ impl ArmV7m {
             state.sys.vtor = reset_vtor;
         }
         let before = state.r[15];
-        let n = exec.step(external, nmi);
+        let n = exec.step(nmi);
         let sev = exec.sev();
         let flush = self.outs.note(exec.state_mut(), sev);
         if !exec.idle_enabled() {

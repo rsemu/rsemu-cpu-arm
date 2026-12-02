@@ -718,16 +718,23 @@ pub(super) struct Exec<'a> {
     /// What to add to [`State::cycles`] to get the cycles the stretch has
     /// charged so far, in the terms `room` is in.
     spent: u64,
-    /// The external interrupt levels sampled for this step, one bit per
-    /// input. Kept so an exception return can re-pend a level-sensitive
-    /// input that is still asserted (see [`Exec::merge_external`]). A copy,
-    /// not a borrow: the caller samples afresh before every step, into a
-    /// buffer this struct would otherwise hold borrowed across the steps.
+    /// The external interrupt levels as last sampled, one bit per input
+    /// ([`Exec::set_levels`]). Kept so an exception return can re-pend a
+    /// level-sensitive input that is still asserted (see
+    /// [`Exec::merge_external`]). A copy, not a borrow: the caller samples
+    /// into a buffer this struct would otherwise hold borrowed across the
+    /// steps.
     levels: [u32; Exception::COUNT / 32],
-    /// Whether this step was given any levels at all: `None` is how a caller
+    /// Whether the last sample had any levels at all: `None` is how a caller
     /// that already knows no input is asserted says so, and then `levels`
-    /// is stale and not looked at.
+    /// and `pend_mask` are stale and not looked at.
     leveled: bool,
+    /// `levels` as the pending bitmap is laid out — one bit per *exception*,
+    /// so sixteen places up — which is what a step folds into it
+    /// ([`Exec::merge_external`]). Worked out when the levels are sampled
+    /// and not per step: the inputs move far less often than instructions
+    /// execute.
+    pend_mask: [u32; Exception::COUNT / 32],
     attrs: MemAttrs,
     /// `attrs` with the fetch purpose: what every instruction halfword is
     /// read with, worked out once rather than per halfword.
@@ -821,6 +828,7 @@ impl<'a> Exec<'a> {
             spent: 0,
             levels: [0; Exception::COUNT / 32],
             leveled: false,
+            pend_mask: [0; Exception::COUNT / 32],
             attrs,
             fetch_attrs: attrs.with_purpose(AccessPurpose::FETCH),
             fetch_need: attrs.with_purpose(AccessPurpose::FETCH).read_perm(),
@@ -1025,23 +1033,41 @@ impl<'a> Exec<'a> {
         }
     }
 
-    /// Run one reset sequence, one exception entry, or one instruction.
+    /// The external interrupt inputs as just sampled: the level of each, or
+    /// `None` when none is asserted. They stand for every step until the
+    /// next call, which the caller makes whenever an input has been written
+    /// (`Lines::version`).
     ///
-    /// `external` is the level of each external interrupt input and `nmi` the
-    /// level of the non-maskable one, both sampled once outside the lock.
     /// Level-sensitive inputs re-pend for as long as they are asserted, which
     /// is what a peripheral that has not been serviced does; an edge-triggered
     /// source pends itself through `NVIC_ISPR` or `STIR` instead.
+    pub(super) fn set_levels(&mut self, external: Option<&[u32; Exception::COUNT / 32]>) {
+        self.leveled = external.is_some();
+        let Some(levels) = external else {
+            return;
+        };
+        self.levels = *levels;
+        // External interrupt `k` is exception `k + 16`: the same bits,
+        // sixteen places up, the top sixteen of each word carried into the
+        // next. Those of the last word name exceptions past the last one
+        // and fall off, as `n < Exception::COUNT` used to drop them.
+        let mut carry = 0;
+        for (mask, word) in self.pend_mask.iter_mut().zip(levels) {
+            *mask = (word << 16) | carry;
+            carry = word >> 16;
+        }
+    }
+
+    /// Run one reset sequence, one exception entry, or one instruction.
     ///
-    /// A step owes nothing to the one before it: everything this struct
-    /// keeps for the length of a step is put back to what [`Exec::new`] sets
-    /// before anything else happens, so stepping one `Exec` many times is
-    /// stepping many of them once each.
-    pub(super) fn step(
-        &mut self,
-        external: Option<&[u32; Exception::COUNT / 32]>,
-        nmi: bool,
-    ) -> u64 {
+    /// `nmi` is the level of the non-maskable interrupt input; the external
+    /// interrupt inputs are the ones [`Exec::set_levels`] was last given.
+    ///
+    /// Apart from those, a step owes nothing to the one before it:
+    /// everything this struct keeps for the length of a step is put back to
+    /// what [`Exec::new`] sets before anything else happens, so stepping one
+    /// `Exec` many times is stepping many of them once each.
+    pub(super) fn step(&mut self, nmi: bool) -> u64 {
         self.used = 0;
         self.sev = false;
         self.svc_entry = false;
@@ -1052,10 +1078,6 @@ impl<'a> Exec<'a> {
         {
             self.stkof = false;
             self.stack_floor = 0;
-        }
-        self.leveled = external.is_some();
-        if let Some(levels) = external {
-            self.levels = *levels;
         }
         if self.state.reset_pending {
             self.reset_sequence();
@@ -1147,19 +1169,18 @@ impl<'a> Exec<'a> {
         if !self.leveled {
             return;
         }
-        for (i, word) in self.levels.into_iter().enumerate() {
-            if word == 0 {
-                continue;
-            }
-            let mut bits = word;
-            while bits != 0 {
-                let bit = bits.trailing_zeros();
-                bits &= bits - 1;
-                let n = i * 32 + bit as usize + 16;
-                if n < Exception::COUNT && !self.state.sys.is_active(Exception(n as u16)) {
-                    self.state.sys.set_pending(Exception(n as u16), true);
-                }
-            }
+        // A word at a time, which is the bit-by-bit rule above applied to
+        // thirty-two exceptions at once: an input that idles asserted — a
+        // peripheral firmware polls instead of enabling — is otherwise
+        // walked before every instruction to pend what is already pending.
+        let sys = &mut self.state.sys;
+        for ((pending, active), mask) in sys
+            .pending
+            .iter_mut()
+            .zip(&sys.active)
+            .zip(&self.pend_mask)
+        {
+            *pending |= mask & !active;
         }
     }
 
