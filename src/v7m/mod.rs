@@ -26,9 +26,11 @@
 //! `CORTEX_M33F` (`part = "cortex-m33"` / `"cortex-m33f"`): the
 //! `MSPLIM`/`PSPLIM` stack limits with the `STKOF` UsageFault, the v8-M
 //! `EXC_RETURN` format, `LDA`/`STL`/`LDAEX`/`STLEX`, `TT`, the PMSAv8 MPU and
-//! the v8-M `CCR`/`FPCCR` bits — modelled **without the Security Extension**,
-//! which is what an STM32U5 with `TZEN = 0` presents. `v8m`'s own
-//! documentation says exactly what that includes and leaves out. The
+//! the v8-M `CCR`/`FPCCR` bits — modelled **without the Security Extension**
+//! in every preset, which is what an STM32U5 with `TZEN = 0` presents;
+//! `security = "trustzone"` ([`Security::TrustZone`]) adds the whole of it,
+//! Non-secure state included. `v8m`'s own
+//! documentation says exactly what each includes and leaves out. The
 //! **Cortex-M35P** is the same architecture with its own `CPUID`:
 //! [`Config::CORTEX_M35P`] / `CORTEX_M35PF` (`part = "cortex-m35p"` /
 //! `"cortex-m35pf"`), its instruction cache and anti-tampering left out.
@@ -107,6 +109,7 @@
 //! | `fp` | the floating-point register file, `FPSCR`, and the Arm rules over [`crate::float`] |
 //! | `fpisa` | the floating-point encodings, and their disassembly |
 //! | `v8m` | Armv8-M Mainline: PMSAv8, the v8-M register map, `EXC_RETURN`, `TT`, the SAU and IDAU |
+//! | `tz` | the Security Extension with both security states: banking, attribution, what Non-secure state may see |
 //! | [`coproc`] | the coprocessor interface: what a SoC attaches to `CP0`–`CP7` |
 //! | `v6m` | ARMv6-M: the decode gate, the v6-M register map, PMSAv6's differences |
 //! | `dsp` (private) | the SIMD and extending-move semantics |
@@ -2492,7 +2495,7 @@ impl ArmV7m {
 
     /// The whole architectural state, for a test to arrange.
     #[cfg(all(test, feature = "cpu-arm-v8m"))]
-    pub(super) fn with_state<T>(&self, f: impl FnOnce(&mut State) -> T) -> T {
+    fn with_state<T>(&self, f: impl FnOnce(&mut State) -> T) -> T {
         let mut session = self.session.lock();
         let out = f(&mut session.state);
         session.state.sec = exec::tz::SecCache::new();

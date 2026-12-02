@@ -15,12 +15,13 @@
 //!   test of `MPU_CTRL` it made per instruction before. The range is
 //!   established on the slow path from [`SecCache`], which remembers the
 //!   attribution of the runs of memory instructions were fetched from.
-//! - **Data.** The short load and store paths test one flag,
-//!   `Exec::slow_data`, where they tested the bit-band option. It is set in
-//!   Non-secure state, where every access is checked against attribution,
-//!   and in Secure state only once the SAU makes some data address
-//!   Non-secure — when what the access presents to the bus depends on the
-//!   address. Checked accesses look their page up in [`SecCache`].
+//! - **Data.** The short load and store paths compare the address with one
+//!   window, `Exec::sec_window`: the addresses whose access has to be
+//!   attributed. It is everything in Non-secure state, where every access
+//!   is checked; in Secure state it is the hull of the SAU's Non-secure
+//!   regions, the only place where what an access presents to the bus
+//!   depends on the address — on an RP2350 running a normal image, part of
+//!   the boot ROM. Checked accesses look their page up in [`SecCache`].
 //! - **Everything else** — a state transition, an exception — is rare.
 //!
 //! # Deviations, stated
@@ -133,11 +134,11 @@ const fn as_stack_fault(trap: Trap, push: bool) -> Trap {
 /// by a write to the SAU and it is in no snapshot.
 #[derive(Debug, Clone)]
 pub(in super::super) struct SecCache {
-    /// Whether `mixed` has to be worked out again.
+    /// Whether `window` has to be worked out again.
     dirty: bool,
-    /// Whether some data address is Non-secure as Secure state sees it
-    /// (`Sys::secure_sees_nonsecure`).
-    mixed: bool,
+    /// Where a data address may be Non-secure as Secure state sees it
+    /// (`Sys::secure_ns_window`).
+    window: (u32, u64),
     /// For each security state (Secure first), 4 KiB pages of one data
     /// attribution: the page address, bit 0 set for a valid entry and bit 1
     /// for a Non-secure page.
@@ -158,7 +159,7 @@ impl SecCache {
     pub(in super::super) const fn new() -> SecCache {
         SecCache {
             dirty: true,
-            mixed: false,
+            window: (0, 0),
             data: [[0; SecCache::DATA]; 2],
             fetch: [[(0, 0); SecCache::FETCH]; 2],
         }
@@ -171,17 +172,22 @@ impl SecCache {
 }
 
 impl State {
-    /// Whether a data access has to be attributed: in Non-secure state
-    /// always, and in Secure state once some address is Non-secure.
-    pub(in super::super) fn sec_slow(&mut self) -> bool {
+    /// The addresses, as `(first, length)`, at which a data access has to
+    /// be attributed: all of them in Non-secure state, and in Secure state
+    /// those that may be Non-secure.
+    pub(in super::super) fn sec_window(&mut self) -> (u32, u64) {
         if !self.sys.tz {
-            return false;
+            return (0, 0);
         }
         if self.sec.dirty {
             self.sec.dirty = false;
-            self.sec.mixed = self.sys.secure_sees_nonsecure();
+            self.sec.window = self.sys.secure_ns_window();
         }
-        self.ns || self.sec.mixed
+        if self.ns {
+            (0, 1 << 32)
+        } else {
+            self.sec.window
+        }
     }
 
     /// `CONTROL.nPRIV` and `SPSEL` of the given security state.
@@ -327,7 +333,7 @@ impl Exec<'_> {
         let secure = !self.state.ns;
         self.attrs = self.attrs.with_secure(secure);
         self.fetch_attrs = self.fetch_attrs.with_secure(secure);
-        self.slow_data = self.cfg.bit_band || self.state.sec_slow();
+        self.sec_window = self.state.sec_window();
         self.fetch_range = NO_RANGE;
     }
 

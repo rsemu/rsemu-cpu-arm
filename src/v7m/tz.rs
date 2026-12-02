@@ -658,21 +658,26 @@ impl Sys {
         Some(first.ns)
     }
 
-    /// Whether, with the PE in Secure state, some data address may be
-    /// attributed Non-secure — in which case a Secure access has to be
-    /// attributed one address at a time, because what it presents to the
-    /// bus follows the address. `false` is exact; `true` may be
-    /// conservative (an SAU region too large to walk is assumed to reach
-    /// Non-secure memory).
+    /// The addresses that may be attributed Non-secure for a data access
+    /// made in Secure state, as `(first, length)`: everything outside is
+    /// Secure whatever it is, so a Secure access there presents itself as
+    /// Secure with nothing asked. Conservative — the hull of the enabled
+    /// SAU regions that are not Non-secure-callable, which the IDAU can
+    /// only take away from — and `(0, 0)` when there are none.
     #[must_use]
-    pub fn secure_sees_nonsecure(&self) -> bool {
+    pub fn secure_ns_window(&self) -> (u32, u64) {
         if !self.tz {
-            return false;
+            return (0, 0);
         }
         if self.sau_ctrl & 1 == 0 {
             // `ALLNS`: everything the IDAU does not hold back.
-            return self.sau_ctrl & 2 != 0;
+            return if self.sau_ctrl & 2 != 0 {
+                (0, 1 << 32)
+            } else {
+                (0, 0)
+            };
         }
+        let mut hull: Option<(u32, u32)> = None;
         for n in 0..usize::from(self.sau_regions) {
             let rlar = self.sau_rlar[n];
             if rlar & 1 == 0 || rlar & 2 != 0 {
@@ -682,21 +687,12 @@ impl Sys {
             if limit < base {
                 continue;
             }
-            if limit - base > 0x10_0000 {
-                return true;
-            }
-            let mut at = base;
-            loop {
-                if self.attribution(at, false, true).ns {
-                    return true;
-                }
-                if limit - at < 32 {
-                    break;
-                }
-                at += 32;
-            }
+            hull = Some(match hull {
+                None => (base, limit),
+                Some((lo, hi)) => (lo.min(base), hi.max(limit)),
+            });
         }
-        false
+        hull.map_or((0, 0), |(lo, hi)| (lo, u64::from(hi - lo) + 1))
     }
 
     /// DDI 0553 `TTResp`, with the PE in the state [`Sys::ns`] says.

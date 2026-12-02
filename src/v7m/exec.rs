@@ -98,6 +98,8 @@ pub(super) struct Trap {
 
 /// Which security state a fault is taken to (DDI 0553, `CreateException`'s
 /// `forceSecurity`). Only a part with both states looks at it.
+// Only the Security Extension forces a target.
+#[cfg_attr(not(feature = "cpu-arm-v8m"), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Target {
     /// Wherever `ExceptionTargetsSecure` puts the exception, given the
@@ -758,11 +760,10 @@ pub(super) struct Exec<'a> {
     /// otherwise.
     #[cfg(feature = "cpu-arm-v8m")]
     stack_floor: u32,
-    /// A data access cannot take the short path whatever its address: the
-    /// part has the bit-band aliases, or — on a part with both security
-    /// states — an access has to be attributed (`tz::Exec::sec_data`).
-    /// One flag for both so the short path tests one.
-    slow_data: bool,
+    /// The data addresses, as `(first, length)`, that cannot take the short
+    /// path because the access has to be attributed (`tz::Exec::sec_data`).
+    /// Empty on a part without both security states.
+    sec_window: (u32, u64),
     /// The addresses instructions may be fetched from with nothing asked,
     /// as `(first, length)`: the MPU is off, and on a part with both
     /// security states every one of them may be executed in the state the
@@ -787,9 +788,9 @@ impl<'a> Exec<'a> {
         exc: &'a Exceptions,
     ) -> Exec<'a> {
         #[cfg(feature = "cpu-arm-v8m")]
-        let (secure, sec_slow) = (state.sys.tz && !state.ns, state.sec_slow());
+        let (secure, sec_window) = (state.sys.tz && !state.ns, state.sec_window());
         #[cfg(not(feature = "cpu-arm-v8m"))]
-        let (secure, sec_slow) = (false, false);
+        let (secure, sec_window) = (false, (0, 0));
         let attrs = MemAttrs::DEFAULT
             .with_requester(cfg.requester)
             .with_secure(secure);
@@ -821,7 +822,7 @@ impl<'a> Exec<'a> {
             stkof: false,
             #[cfg(feature = "cpu-arm-v8m")]
             stack_floor: 0,
-            slow_data: cfg.bit_band || sec_slow,
+            sec_window,
             fetch_range: NO_RANGE,
         }
     }
@@ -1500,7 +1501,11 @@ impl<'a> Exec<'a> {
     /// What is left of such an access is the bus's, RAM or device alike.
     #[inline]
     fn plain(&self, addr: u32, bytes: u32) -> bool {
-        aligned(addr, bytes) && !self.state.sys.mpu_enabled() && !in_ppb(addr) && !self.slow_data
+        aligned(addr, bytes)
+            && !self.state.sys.mpu_enabled()
+            && !in_ppb(addr)
+            && self.bit_band(addr).is_none()
+            && u64::from(addr.wrapping_sub(self.sec_window.0)) >= self.sec_window.1
     }
 
     /// `self.attrs.with_privileged(privileged)`: what a data access carries.
@@ -2020,8 +2025,11 @@ impl<'a> Exec<'a> {
         // MPU is known to be on: it is the MPU's question, and this is asked
         // for every halfword.
         #[cfg(feature = "cpu-arm-v8m")]
+        // The range leaves out its last halfword (`fetch_insn_slow`), so
+        // the second half of an instruction that starts inside it is free.
         if self.state.sys.tz
-            && addr.wrapping_sub(self.fetch_range.0) >= self.fetch_range.1.wrapping_add(2)
+            && (self.fetch_range.1 == 0
+                || addr.wrapping_sub(self.fetch_range.0) >= self.fetch_range.1 + 2)
         {
             return self.fetch_tz(addr);
         }

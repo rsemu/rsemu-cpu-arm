@@ -86,6 +86,14 @@
 //! (`CPACR_NS` among them) belong to a world that is not modelled, and a
 //! boot ROM that configures them on its way through must not fault.
 //!
+//! # Both security states
+//!
+//! [`Security::TrustZone`](super::Security::TrustZone) is the extension
+//! whole: nothing in the three sections above applies to it. `super::tz`
+//! has the system block's half and says how the two states are kept;
+//! `exec/tz.rs` has the interpreter's and lists where it departs from the
+//! pseudocode.
+//!
 //! # What is added
 //!
 //! | Mechanism | Where |

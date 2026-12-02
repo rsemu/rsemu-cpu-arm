@@ -6,8 +6,10 @@
 //! behaviour is DDI 0553A.d's, by the pseudocode function or register named
 //! beside it.
 
+// Every label of the image is a constant, whether or not a test names it.
 #[path = "tztests_image.rs"]
 #[rustfmt::skip]
+#[allow(dead_code)]
 mod image;
 
 use alloc::sync::Arc;
@@ -18,7 +20,7 @@ use crate::core::space::{AddressSpace, RamStore, Region, UnassignedPolicy};
 use crate::core::state::{MachineShape, Migrations, StateReader, StateWriter};
 
 use super::sys::{Exception, control, fsr, shcsr};
-use super::tz::{aircr, fpccr_s, sfsr};
+use super::tz::{aircr, sfsr};
 use super::v8m::tt_resp;
 use super::{ArmV7m, Config, Regs, Security, xpsr};
 use image::*;
@@ -609,6 +611,7 @@ fn both_states_round_trip_through_a_snapshot() {
 mod fp {
     use super::*;
     use crate::cpu::arm::v7m::sys::fpccr;
+    use crate::cpu::arm::v7m::tz::fpccr_s;
 
     fn m33f() -> Harness {
         let h = Harness::new(Config::CORTEX_M33F);
