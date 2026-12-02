@@ -1081,12 +1081,7 @@ impl Exec<'_> {
         if !to_secure && from_secure {
             // Nothing of the Secure context reaches the Non-secure handler
             // in a register.
-            for n in [0, 1, 2, 3, 12] {
-                self.state.r[n] = 0;
-            }
-            for n in 4..12 {
-                self.state.r[n] = 0;
-            }
+            self.state.r[..13].fill(0);
             self.state.xpsr &= xpsr::EXCEPTION | xpsr::T;
         }
         self.set_ns(!to_secure);

@@ -29,7 +29,7 @@
 //! # What the Non-secure view hides
 //!
 //! Every register description in DDI 0553 says what Non-secure software
-//! sees; [`Sys::read_word_tz`] and [`Sys::write_word_tz`] implement those
+//! sees; `Sys::read_word_tz` and `Sys::write_word_tz` implement those
 //! lines for the registers where the answer differs from the Secure one:
 //! the SAU, `SFSR`/`SFAR`, `NSACR` and `NVIC_ITNS` are RAZ/WI; an interrupt
 //! that targets Secure state is RAZ/WI in every NVIC register; `AIRCR.PRIS`
