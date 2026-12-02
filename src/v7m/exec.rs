@@ -48,7 +48,8 @@ use alloc::vec::Vec;
 use crate::core::idle;
 use crate::core::sched::{Stops, TickCursor};
 use crate::core::space::{
-    AccessCache, AccessPurpose, AddressSpace, MemAttrs, MemResult, Perms, ReadCache, RequesterId,
+    AccessCache, AccessPurpose, AddressSpace, DirectSpan, MemAttrs, MemResult, Perms, ReadCache,
+    RequesterId,
 };
 use crate::core::spin::Watch;
 use crate::core::trace::Exceptions;
@@ -781,6 +782,17 @@ pub(super) struct Exec<'a> {
     /// the privilege an enabled MPU's answer depends on — an exception
     /// entry, an exception return and a write to `CONTROL`.
     fetch_range: (u32, u32),
+    /// The page the last instruction fetched through a span came from, and
+    /// that span: the store behind the page, as the fetch cache resolved it
+    /// (`core::space::DirectSpan`). A copy of the cache's answer, so that
+    /// the instructions that follow on the same page read the store without
+    /// asking the cache which of its pages this is — and good for exactly as
+    /// long as the cache's own entry would be, which is while the space's
+    /// topology generation is the one the span was resolved under. Used
+    /// only for a program counter inside `fetch_range`, so everything that
+    /// ends the range ends this with it. `NO_PAGE` when there is none.
+    fetch_page: u32,
+    fetch_span: Option<DirectSpan>,
     /// What an enabled MPU was last found to allow around a program
     /// counter, by privilege and by page ([`Exec::mpu_fetch_run`]): the
     /// runs `fetch_range` is taken from when execution comes back to a
@@ -794,6 +806,9 @@ const MPU_RUNS: usize = 16;
 
 /// No range: nothing is inside a length of zero.
 const NO_RANGE: (u32, u32) = (0, 0);
+
+/// No page: a page's address has its low twelve bits clear.
+const NO_PAGE: u32 = u32::MAX;
 
 impl<'a> Exec<'a> {
     /// Borrow a core for one step.
@@ -844,6 +859,8 @@ impl<'a> Exec<'a> {
             stack_floor: 0,
             sec_window,
             fetch_range: NO_RANGE,
+            fetch_page: NO_PAGE,
+            fetch_span: None,
             mpu_runs: [[NO_RANGE; MPU_RUNS]; 2],
         }
     }
@@ -2131,15 +2148,53 @@ impl<'a> Exec<'a> {
     /// frame and the pair handed back through memory were measured at a
     /// quarter of a compute loop's time. The slow half must not call back
     /// into it, or the compiler has two callers and stops inlining.
+    ///
+    /// # The page the last instruction came from
+    ///
+    /// Nearly every instruction is on the page the one before it was on. For
+    /// those the span the fetch cache answered with is kept
+    /// (`Exec::fetch_span`) and both halfwords come out of it as one
+    /// four-byte read — the same bytes the two halfword reads return, split
+    /// in the region's byte order — with the second half dropped when the
+    /// first says the instruction is sixteen bits. Reading the two bytes
+    /// after a sixteen-bit instruction has no effect anyone can see: a span
+    /// is plain memory, and the cycle a fetch costs is charged by the
+    /// instruction, not by the read. The last halfword of a page, a change
+    /// of page and a topology change all go the way every fetch used to
+    /// ([`Exec::fetch_insn_paged`]).
     #[inline(always)]
     fn fetch_insn(&mut self, pc: u32) -> Ex<(u16, u16)> {
         if pc.wrapping_sub(self.fetch_range.0) >= self.fetch_range.1 {
             return self.fetch_insn_slow(pc);
         }
+        if pc & !0xfff == self.fetch_page
+            && let Some(span) = &self.fetch_span
+            && span.generation() == self.space.generation()
+            && let Some(word) = span.read_value(u64::from(pc & 0xfff), Width::U32)
+        {
+            let (first, second) = match span.endian() {
+                Endian::Little => (word as u16, (word >> 16) as u16),
+                Endian::Big => ((word >> 16) as u16, word as u16),
+            };
+            return Ok((first, if is_32bit(first) { second } else { 0 }));
+        }
+        self.fetch_insn_paged(pc)
+    }
+
+    /// [`Exec::fetch_insn`] inside the range, for an instruction the kept
+    /// span does not serve: through the fetch cache, a halfword at a time,
+    /// remembering the span it answers with for the instructions that
+    /// follow.
+    #[inline(never)]
+    fn fetch_insn_paged(&mut self, pc: u32) -> Ex<(u16, u16)> {
         {
             let at = u64::from(pc) & (ReadCache::PAGE - 1);
             let need = self.fetch_need;
-            if let Some(span) = self.caches.fetches.span_at(self.space, u64::from(pc), need)
+            let span = self.caches.fetches.span_at(self.space, u64::from(pc), need);
+            // Whatever was kept is of another page or another topology.
+            self.fetch_page = if span.is_some() { pc & !0xfff } else { NO_PAGE };
+            self.fetch_span = span.cloned();
+            if let Some(span) = span
                 && let Some(first) = span.read_value(at, Width::U16)
             {
                 let first = first as u16;
