@@ -2245,6 +2245,15 @@ impl ArmV7m {
     /// that is how long the answer is good for; with nothing of the core's
     /// own counting towards an exception it is `u64::MAX`.
     fn parked(&self) -> Option<u64> {
+        // A held core is parked whatever else is true of it: its supply or
+        // its clock is off, it executes nothing, and nothing ends that but
+        // the `hold` input falling — which is an input, and reaches the
+        // scheduler as any other does. Without this two held cores on one
+        // crystal took turns a slice at a time for as long as they were
+        // held, which is the whole of a board's time in a low-power state.
+        if self.lines.held() {
+            return Some(u64::MAX);
+        }
         let session = self.session.lock();
         let state = &session.state;
         if !state.asleep || state.locked_up || state.reset_pending {
