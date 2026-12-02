@@ -1,0 +1,808 @@
+//! Unit tests for the Security Extension with both security states
+//! (`super::tz`, `super::exec::tz`).
+//!
+//! The guest code is `tztests.s`, assembled by `scripts/gen-tztests.sh` into
+//! `tztests_image.rs`; the assembler is a black box. Every expected
+//! behaviour is DDI 0553A.d's, by the pseudocode function or register named
+//! beside it.
+
+#[path = "tztests_image.rs"]
+#[rustfmt::skip]
+mod image;
+
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+
+use crate::core::device::Device;
+use crate::core::space::{AddressSpace, RamStore, Region, UnassignedPolicy};
+use crate::core::state::{MachineShape, Migrations, StateReader, StateWriter};
+
+use super::sys::{Exception, control, fsr, shcsr};
+use super::tz::{aircr, fpccr_s, sfsr};
+use super::v8m::tt_resp;
+use super::{ArmV7m, Config, Regs, Security, xpsr};
+use image::*;
+
+/// `FNC_RETURN`.
+const FNC_RETURN: u32 = 0xfeff_ffff;
+/// The Secure main stack's reset value, and the Non-secure one's.
+const MSP_S: u32 = 0x7000;
+const MSP_NS: u32 = 0x5800;
+
+struct Harness {
+    cpu: Arc<ArmV7m>,
+    ram: Arc<RamStore>,
+}
+
+impl Harness {
+    fn new(cfg: Config) -> Harness {
+        let ram = Arc::new(RamStore::new(0x8000));
+        for (addr, bytes) in IMAGE {
+            ram.write_at(u64::from(*addr), bytes).unwrap();
+        }
+        let space = AddressSpace::new("mem", 32).with_unassigned(UnassignedPolicy::FAULT);
+        space
+            .topology()
+            .map(Region::ram("ram", Arc::clone(&ram)), 0)
+            .unwrap();
+        let cpu = Arc::new(ArmV7m::new(
+            cfg.with_security(Security::TrustZone).with_sau_regions(8),
+        ));
+        cpu.attach_space(Arc::new(space));
+        cpu.step();
+        let h = Harness { cpu, ram };
+        // The layout `tztests.s` describes: one Non-secure region and one
+        // callable one, everything else Secure.
+        h.ppb_write(0xe000_edd8, 0);
+        h.ppb_write(0xe000_eddc, 0x4000);
+        h.ppb_write(0xe000_ede0, 0x5fe0 | 1);
+        h.ppb_write(0xe000_edd8, 1);
+        h.ppb_write(0xe000_eddc, 0x3000);
+        h.ppb_write(0xe000_ede0, 0x30e0 | 3);
+        h.ppb_write(0xe000_edd0, 1);
+        h.cpu.with_state(|s| {
+            s.sys.bank.vtor = NS_VECTORS;
+            s.other.msp = MSP_NS;
+        });
+        h
+    }
+
+    fn m33() -> Harness {
+        Harness::new(Config::CORTEX_M33)
+    }
+
+    fn ppb_write(&self, addr: u32, value: u32) {
+        assert!(self.cpu.with_sys(|s| s.write_word(addr, value)));
+    }
+
+    fn ppb_read(&self, addr: u32) -> u32 {
+        self.cpu.with_sys(|s| s.read_word(addr, true).unwrap())
+    }
+
+    fn word(&self, addr: u32) -> u32 {
+        let mut v = 0u32;
+        for k in 0..4 {
+            v |= u32::from(self.ram.read_u8(u64::from(addr) + k).unwrap()) << (8 * k);
+        }
+        v
+    }
+
+    fn set_word(&self, addr: u32, value: u32) {
+        self.ram
+            .write_at(u64::from(addr), &value.to_le_bytes())
+            .unwrap();
+    }
+
+    /// Start Secure Thread-mode execution at `pc`.
+    fn go(&self, pc: u32) {
+        let mut regs = self.cpu.regs();
+        regs.r[15] = pc;
+        self.cpu.set_regs(regs);
+    }
+
+    /// Put the PE in Non-secure Thread mode at `pc`, on the Non-secure main
+    /// stack.
+    fn go_ns(&self, pc: u32) {
+        self.cpu.with_state(|s| {
+            if !s.ns {
+                s.switch_security();
+            }
+            s.r[15] = pc;
+        });
+    }
+
+    /// Step until the PC stops moving (a `B .`), or `limit` steps.
+    fn run(&self, limit: usize) -> Regs {
+        let mut last = self.cpu.pc();
+        for _ in 0..limit {
+            self.cpu.step();
+            let pc = self.cpu.pc();
+            if pc == last {
+                break;
+            }
+            last = pc;
+        }
+        self.cpu.regs()
+    }
+
+    fn ipsr(&self) -> u32 {
+        self.cpu.regs().xpsr & xpsr::EXCEPTION
+    }
+
+    fn sfsr(&self) -> u32 {
+        self.cpu.with_sys(|s| s.sfsr)
+    }
+
+    fn enable_secure_fault(&self) {
+        self.cpu.with_sys(|s| s.shcsr |= shcsr::SECUREFAULTENA);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Calls between the states
+// ---------------------------------------------------------------------------
+
+#[test]
+fn blxns_calls_non_secure_code_and_fnc_return_comes_back() {
+    let h = Harness::m33();
+    h.go(S_CALL_NS);
+    h.cpu.step(); // ldr
+    h.cpu.step(); // blxns
+    assert!(h.cpu.non_secure());
+    let regs = h.cpu.regs();
+    assert_eq!(regs.r[15], NS_FUNC);
+    assert_eq!(regs.r[14], FNC_RETURN);
+    assert_eq!(regs.r[13], MSP_NS, "the Non-secure stack is current");
+    // The return address and the partial PSR, on the Secure stack.
+    assert_eq!(h.word(MSP_S - 8), (S_CALL_NS + 4) | 1);
+    assert_eq!(h.word(MSP_S - 4), 0);
+    let regs = h.run(8);
+    assert!(!h.cpu.non_secure());
+    assert_eq!(regs.r[1], 0x11, "the Non-secure function ran");
+    assert_eq!(regs.r[7], 0x55, "and the Secure caller carried on");
+    assert_eq!(regs.r[13], MSP_S, "with its frame popped");
+}
+
+#[test]
+fn a_gateway_admits_non_secure_code_and_bxns_returns_it() {
+    let h = Harness::m33();
+    h.go_ns(NS_CALL_GATEWAY);
+    h.cpu.step(); // ldr
+    h.cpu.step(); // blx
+    assert!(h.cpu.non_secure(), "still Non-secure at the gateway");
+    h.cpu.step(); // sg
+    assert!(!h.cpu.non_secure(), "SG entered Secure state");
+    assert_eq!(h.cpu.regs().r[14] & 1, 0, "and cleared LR[0]");
+    let regs = h.run(8);
+    assert!(h.cpu.non_secure(), "BXNS LR went back");
+    assert_eq!(regs.r[3], 0x22);
+    assert_eq!(regs.r[15], NS_CALL_GATEWAY + 4);
+    assert_eq!(h.sfsr(), 0);
+}
+
+#[test]
+fn a_branch_into_secure_memory_is_invep() {
+    for entry in [NS_CALL_SECURE, NS_CALL_NOT_SG] {
+        let h = Harness::m33();
+        h.enable_secure_fault();
+        h.go_ns(entry);
+        h.run(8);
+        assert_eq!(h.sfsr(), sfsr::INVEP, "from {entry:#x}");
+        assert_eq!(h.ipsr(), 7, "SecureFault");
+        assert!(!h.cpu.non_secure(), "taken to Secure state");
+        assert_eq!(h.cpu.pc(), S_HANDLER);
+    }
+}
+
+#[test]
+fn a_disabled_securefault_escalates_to_the_secure_hardfault() {
+    let h = Harness::m33();
+    h.go_ns(NS_CALL_SECURE);
+    h.run(8);
+    assert_eq!(h.sfsr(), sfsr::INVEP);
+    assert_eq!(h.ipsr(), 3);
+    assert!(!h.cpu.non_secure());
+    assert_ne!(h.cpu.with_sys(|s| s.hfsr) & fsr::HF_FORCED, 0);
+}
+
+#[test]
+fn a_non_secure_load_from_secure_memory_is_auviol() {
+    let h = Harness::m33();
+    h.enable_secure_fault();
+    h.go_ns(NS_READ_SECURE);
+    h.run(8);
+    assert_eq!(h.sfsr(), sfsr::AUVIOL | sfsr::SFARVALID);
+    assert_eq!(h.cpu.with_sys(|s| s.sfar), 0x6000);
+    assert_eq!(h.ipsr(), 7);
+    // The frame is on the Non-secure stack and returns to the load, which
+    // follows a four-byte `MOVW`.
+    assert_eq!(h.word(MSP_NS - 0x20 + 0x18), NS_READ_SECURE + 4);
+    // `S` clear, `ES` set: from Non-secure, taken to Secure.
+    assert_eq!(h.cpu.regs().r[14], 0xffff_ffb9);
+}
+
+#[test]
+fn a_secure_branch_to_non_secure_memory_is_invtran() {
+    let h = Harness::m33();
+    h.enable_secure_fault();
+    h.go(S_JUMP_NS);
+    h.run(8);
+    assert_eq!(h.sfsr(), sfsr::INVTRAN);
+    assert_eq!(h.ipsr(), 7);
+    assert!(!h.cpu.non_secure());
+}
+
+#[test]
+fn non_secure_state_has_no_bxns_tta_or_ns_registers() {
+    for entry in [NS_BXNS, NS_TTA] {
+        let h = Harness::m33();
+        h.cpu.with_sys(|s| s.bank.shcsr |= shcsr::USGFAULTENA);
+        h.go_ns(entry);
+        h.run(4);
+        assert_eq!(h.ipsr(), 6, "UsageFault from {entry:#x}");
+        assert!(h.cpu.non_secure(), "the Non-secure UsageFault");
+        assert_ne!(h.cpu.with_sys(|s| s.cfsr) & fsr::UF_UNDEFINSTR, 0);
+        assert_eq!(h.cpu.pc(), NS_HANDLER);
+    }
+    let h = Harness::m33();
+    h.cpu.with_state(|s| s.control |= 1 << 3);
+    h.go_ns(NS_SPECIALS);
+    let regs = h.run(8);
+    assert_eq!(regs.r[1], 0, "MSP_NS reads as zero from Non-secure state");
+    assert_eq!(regs.r[2] & (1 << 3), 0, "and SFPA is hidden");
+    assert!(h.cpu.non_secure(), "SG in Non-secure memory is a NOP");
+}
+
+#[test]
+fn secure_state_reads_and_writes_the_ns_registers() {
+    let h = Harness::m33();
+    h.cpu.with_state(|s| s.other.control = control::NPRIV);
+    h.go(S_SPECIALS);
+    let regs = h.run(12);
+    assert_eq!(regs.r[1], 0x5800);
+    assert_eq!(regs.r[2], 1);
+    assert_eq!(regs.r[3], control::NPRIV);
+    assert!(!regs.primask, "PRIMASK_S is untouched");
+    assert!(h.cpu.with_state(|s| s.other.primask));
+    // PRIMASK_NS masks Secure interrupts too, at priority 0 (DDI 0553
+    // `ExecutionPriority`), unless `AIRCR.PRIS` moves it down to 0x80.
+    assert_eq!(h.cpu.with_state(|s| s.execution_priority()), 0);
+    h.cpu.with_sys(|s| s.aircr_s = aircr::PRIS);
+    assert_eq!(h.cpu.with_state(|s| s.execution_priority()), 0x80);
+}
+
+#[test]
+fn tt_and_tta_report_attribution_and_the_other_mpu() {
+    let h = Harness::m33();
+    h.go(S_TT);
+    let regs = h.run(16);
+    // 0x4000: SAU region 0, Non-secure, readable and writable.
+    assert_eq!(
+        regs.r[1],
+        tt_resp::SRVALID | tt_resp::R | tt_resp::RW | tt_resp::NSR | tt_resp::NSRW
+    );
+    // The same through the Non-secure MPU, which is off.
+    assert_eq!(regs.r[2], regs.r[1]);
+    // 0x6000: no region, Secure.
+    assert_eq!(regs.r[3], tt_resp::S | tt_resp::R | tt_resp::RW);
+    // 0x3000: region 1, callable, so Secure.
+    assert_eq!(
+        regs.r[4],
+        (1 << 8) | tt_resp::SRVALID | tt_resp::S | tt_resp::R | tt_resp::RW
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Exceptions across the states
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_non_secure_interrupt_hides_the_secure_context() {
+    let h = Harness::m33();
+    h.go(S_SPIN);
+    h.run(8);
+    // Interrupt 3 targets Non-secure state.
+    h.ppb_write(0xe000_e380, 1 << 3);
+    h.ppb_write(0xe000_e100, 1 << 3);
+    h.cpu.pend_irq(3);
+    h.cpu.step();
+    assert!(h.cpu.non_secure());
+    let regs = h.cpu.regs();
+    assert_eq!(regs.r[15], NS_IRQ);
+    assert_eq!(regs.xpsr & xpsr::EXCEPTION, 19);
+    // `S`, `DCRS`, no FP, Thread, `ES` clear.
+    assert_eq!(regs.r[14], 0xffff_fff8);
+    assert_eq!(&regs.r[0..13], &[0; 13], "nothing Secure in a register");
+    assert_eq!(regs.r[13], MSP_NS);
+    // On the Secure stack: the frame, and under it the integrity signature
+    // and R4-R11.
+    let callee = MSP_S - 0x20 - 0x28;
+    assert_eq!(h.word(callee), 0xfefa_125b);
+    assert_eq!(h.word(callee + 8), 0x4444_4444);
+    assert_eq!(h.word(callee + 12), 0x5555_5555);
+    assert_eq!(h.word(callee + 0x24), 0x4444_4444);
+    assert_eq!(h.cpu.with_state(|s| s.other.msp), callee);
+    // And back.
+    let regs = h.run(6);
+    assert!(!h.cpu.non_secure());
+    assert_eq!(regs.r[4], 0x4444_4444);
+    assert_eq!(regs.r[5], 0x5555_5555);
+    assert_eq!(regs.r[11], 0x4444_4444);
+    assert_eq!(regs.r[13], MSP_S);
+    assert_eq!(regs.xpsr & xpsr::EXCEPTION, 0);
+}
+
+#[test]
+fn a_secure_interrupt_preempts_non_secure_code() {
+    let h = Harness::m33();
+    h.ppb_write(0xe000_e100, 1 << 4);
+    h.go_ns(NS_PARK);
+    h.cpu.pend_irq(4);
+    h.cpu.step();
+    assert!(!h.cpu.non_secure());
+    let regs = h.cpu.regs();
+    assert_eq!(regs.r[15], S_IRQ);
+    // `S` clear, `DCRS`, Thread, `ES`.
+    assert_eq!(regs.r[14], 0xffff_ffb9);
+    assert_eq!(regs.r[13], MSP_S);
+    assert_eq!(h.cpu.with_state(|s| s.other.msp), MSP_NS - 0x20);
+    let regs = h.run(6);
+    assert!(h.cpu.non_secure());
+    assert_eq!(regs.r[6], 0x66);
+    assert_eq!(regs.r[13], MSP_NS);
+}
+
+#[test]
+fn a_forged_exc_return_from_non_secure_state_is_inver() {
+    let h = Harness::m33();
+    h.enable_secure_fault();
+    h.set_word(NS_VECTORS + 4 * 19, NS_IRQ_FORGED | 1);
+    h.go(S_SPIN);
+    h.run(8);
+    h.ppb_write(0xe000_e380, 1 << 3);
+    h.ppb_write(0xe000_e100, 1 << 3);
+    h.cpu.pend_irq(3);
+    h.run(8);
+    assert_eq!(h.sfsr(), sfsr::INVER);
+    assert_eq!(h.ipsr(), 7);
+    assert!(!h.cpu.non_secure());
+    // Tail-chained on the frame that is still there, with `ES` forced off.
+    assert_eq!(
+        h.cpu.regs().r[14] & 0x41,
+        0x41,
+        "S from the frame, ES for SecureFault"
+    );
+}
+
+#[test]
+fn a_damaged_integrity_signature_is_invis() {
+    let h = Harness::m33();
+    h.enable_secure_fault();
+    h.set_word(NS_VECTORS + 4 * 19, NS_IRQ_PLAIN | 1);
+    h.go(S_SPIN);
+    h.run(8);
+    h.ppb_write(0xe000_e380, 1 << 3);
+    h.ppb_write(0xe000_e100, 1 << 3);
+    h.cpu.pend_irq(3);
+    h.cpu.step();
+    assert!(h.cpu.non_secure());
+    h.set_word(MSP_S - 0x48, 0xfefa_125a);
+    h.run(4);
+    assert_eq!(h.sfsr(), sfsr::INVIS);
+    assert_eq!(h.ipsr(), 7);
+    assert!(!h.cpu.non_secure());
+}
+
+#[test]
+fn svc_is_banked_and_taken_in_the_state_that_made_it() {
+    let h = Harness::m33();
+    h.go_ns(NS_SVC_CALL);
+    h.cpu.step();
+    assert!(h.cpu.non_secure());
+    assert_eq!(h.cpu.pc(), NS_SVC);
+    assert_eq!(h.cpu.with_sys(|s| (s.ns_active, s.active[0])), (1 << 11, 0));
+    let regs = h.run(6);
+    assert_eq!(regs.r[6], 0x88);
+    assert_eq!(h.cpu.with_sys(|s| s.ns_active), 0);
+}
+
+#[test]
+fn itns_hides_secure_interrupts_from_the_non_secure_nvic() {
+    let h = Harness::m33();
+    h.ppb_write(0xe000_e380, 0b0101);
+    h.ppb_write(0xe000_e100, 0b1111);
+    h.ppb_write(0xe000_e400, 0x4030_2010);
+    // Through the alias, as Secure software sees the Non-secure view.
+    let ns = |addr: u32| {
+        h.cpu.with_sys(|s| {
+            s.swap_bank();
+            let v = s.read_word(addr, true).unwrap();
+            s.swap_bank();
+            v
+        })
+    };
+    assert_eq!(ns(0xe000_e100), 0b0101);
+    assert_eq!(ns(0xe000_e400), 0x0030_0010 & 0xe0e0_e0e0);
+    assert_eq!(ns(0xe000_e380), 0, "ITNS itself is RAZ");
+    // A Non-secure write cannot enable or pend a Secure interrupt.
+    h.ppb_write(0xe000_e180, 0b1111);
+    h.cpu.with_sys(|s| {
+        s.swap_bank();
+        assert!(s.write_word(0xe000_e100, 0b1111));
+        assert!(s.write_word(0xe000_e200, 0b1111));
+        s.swap_bank();
+    });
+    assert_eq!(h.ppb_read(0xe000_e100), 0b0101);
+    assert_eq!(h.ppb_read(0xe000_e200), 0b0101);
+}
+
+#[test]
+fn the_banked_registers_have_two_copies_and_the_secure_ones_are_hidden() {
+    let h = Harness::m33();
+    h.ppb_write(0xe000_ed08, 0x1000);
+    h.ppb_write(
+        0xe000_ed0c,
+        0x05fa_0000 | aircr::PRIS | aircr::SYSRESETREQS | (3 << 8),
+    );
+    h.ppb_write(0xe000_ed24, shcsr::SECUREFAULTENA | shcsr::USGFAULTENA);
+    h.ppb_write(0xe000_ed20, 0x4000_0000); // SysTick priority, Secure
+    h.cpu.with_sys(|s| {
+        s.sfsr = sfsr::INVEP;
+        s.swap_bank();
+        // The Non-secure view.
+        assert_eq!(s.read_word(0xe000_ed08, true), Some(NS_VECTORS));
+        assert_eq!(s.read_word(0xe000_ed0c, true), Some(0xfa05_0000));
+        assert_eq!(s.read_word(0xe000_ed24, true), Some(0));
+        assert_eq!(s.read_word(0xe000_ed20, true), Some(0));
+        assert_eq!(s.read_word(0xe000_ede4, true), Some(0), "SFSR");
+        assert_eq!(s.read_word(0xe000_edd0, true), Some(0), "SAU_CTRL");
+        assert!(s.write_word(0xe000_edd0, 0));
+        assert!(
+            s.write_word(0xe000_ed0c, 0x05fa_0004),
+            "SYSRESETREQ, refused"
+        );
+        assert!(!s.reset_requested);
+        assert!(s.write_word(0xe000_ed24, shcsr::SECUREFAULTENA | shcsr::MEMFAULTENA));
+        assert!(s.write_word(0xe000_ed20, 0x8000_0000));
+        s.swap_bank();
+        assert_eq!(s.sau_ctrl, 1);
+        assert_eq!(s.shcsr, shcsr::SECUREFAULTENA | shcsr::USGFAULTENA);
+        assert_eq!(s.bank.shcsr, shcsr::MEMFAULTENA);
+        assert_eq!(s.priority[15], 0x40);
+        assert_eq!(s.ns_priority[15], 0x80);
+        // PRIS: the Non-secure priority 0x80 is 0xC0 against Secure ones.
+        assert_eq!(s.priority_for(Exception::SYSTICK, false, true), 0xc0);
+        assert_eq!(s.priority_for(Exception::SYSTICK, true, true), 0x40);
+    });
+}
+
+#[test]
+fn bfhfnmins_moves_busfault_and_opens_its_status() {
+    let h = Harness::m33();
+    h.cpu.with_sys(|s| {
+        s.cfsr = fsr::BF_PRECISERR | fsr::UF_UNDEFINSTR;
+        s.hfsr = fsr::HF_FORCED;
+        assert!(s.targets_secure(Exception::BUS_FAULT, false));
+        assert!(s.targets_secure(Exception::HARD_FAULT, false));
+        s.swap_bank();
+        assert_eq!(s.read_word(0xe000_ed28, true), Some(0), "BFSR hidden");
+        assert_eq!(s.read_word(0xe000_ed2c, true), Some(0), "HFSR hidden");
+        s.swap_bank();
+        s.aircr_s = aircr::BFHFNMINS;
+        assert!(!s.targets_secure(Exception::BUS_FAULT, true));
+        assert!(!s.targets_secure(Exception::HARD_FAULT, false));
+        assert!(s.targets_secure(Exception::HARD_FAULT, true));
+        assert_eq!(s.priority_for(Exception::HARD_FAULT, true, true), -3);
+        s.swap_bank();
+        assert_eq!(s.read_word(0xe000_ed28, true), Some(fsr::BF_PRECISERR));
+        assert_eq!(s.read_word(0xe000_ed2c, true), Some(fsr::HF_FORCED));
+        s.swap_bank();
+    });
+}
+
+#[test]
+fn each_state_has_its_own_systick() {
+    let h = Harness::m33();
+    h.cpu.with_sys(|s| {
+        s.bank.syst_rvr = 5;
+        s.bank.syst_csr = 0b011;
+    });
+    h.go(S_PARK);
+    for _ in 0..8 {
+        h.cpu.step();
+        if h.cpu.non_secure() {
+            break;
+        }
+    }
+    assert!(
+        h.cpu.non_secure(),
+        "the Non-secure SysTick preempted Secure code"
+    );
+    assert_eq!(h.ipsr(), 15);
+    assert_eq!(h.cpu.pc(), NS_HANDLER);
+}
+
+// ---------------------------------------------------------------------------
+// Snapshots
+// ---------------------------------------------------------------------------
+
+fn snapshot(cpu: &ArmV7m) -> Vec<u8> {
+    let mut shape = MachineShape::new();
+    shape.add_device("cpu", super::CLASS.name).unwrap();
+    let mut writer = StateWriter::new(shape);
+    {
+        let mut chunk = writer
+            .chunk("cpu", super::CLASS.name, super::CLASS.version)
+            .unwrap();
+        Device::save(cpu, &mut chunk).unwrap();
+    }
+    writer.to_vec().unwrap()
+}
+
+fn restore(cpu: &ArmV7m, bytes: &[u8]) {
+    let reader = StateReader::new(bytes).unwrap();
+    let migrations = Migrations::new();
+    let chunk = reader
+        .load("cpu", super::CLASS.name, super::CLASS.version, &migrations)
+        .unwrap();
+    Device::load(cpu, &mut chunk.reader()).unwrap();
+}
+
+#[test]
+fn both_states_round_trip_through_a_snapshot() {
+    let h = Harness::m33();
+    h.ppb_write(0xe000_e380, 0xf0);
+    h.ppb_write(0xe000_ed0c, 0x05fa_0000 | aircr::BFHFNMINS);
+    h.cpu.with_sys(|s| {
+        s.sfsr = sfsr::AUVIOL;
+        s.sfar = 0x1234;
+        s.bank.mpu_rbar[3] = 0x4000;
+        s.bank.syst_rvr = 99;
+        s.ns_priority[14] = 0xe0;
+        s.ns_pending = 1 << 14;
+        s.nsacr = 0;
+    });
+    h.cpu.with_state(|s| {
+        s.other.psplim = 0x5000;
+        s.other.basepri = 0x20;
+    });
+    // Mid-call: Non-secure, with the Secure registers in the bank.
+    h.go(S_CALL_NS);
+    h.cpu.step();
+    h.cpu.step();
+    assert!(h.cpu.non_secure());
+    let bytes = snapshot(&h.cpu);
+    let other = Harness::m33();
+    restore(&other.cpu, &bytes);
+    assert_eq!(snapshot(&other.cpu), bytes, "identical after a round trip");
+    assert!(other.cpu.non_secure());
+    assert_eq!(other.cpu.regs(), h.cpu.regs());
+    let pick = |c: &ArmV7m| {
+        c.with_state(|s| {
+            (
+                s.other,
+                s.sys.bank.clone(),
+                s.sys.itns,
+                s.sys.sfsr,
+                s.sys.sfar,
+            )
+        })
+    };
+    assert_eq!(pick(&other.cpu), pick(&h.cpu));
+    // And it runs on: the function returns to the Secure caller.
+    for (addr, bytes) in [
+        (MSP_S - 8, h.word(MSP_S - 8)),
+        (MSP_S - 4, h.word(MSP_S - 4)),
+    ] {
+        other.set_word(addr, bytes);
+    }
+    let regs = other.run(8);
+    assert!(!other.cpu.non_secure());
+    assert_eq!(regs.r[7], 0x55);
+}
+
+// ---------------------------------------------------------------------------
+// Floating point
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "cpu-arm-v7m-fp")]
+mod fp {
+    use super::*;
+    use crate::cpu::arm::v7m::sys::fpccr;
+
+    fn m33f() -> Harness {
+        let h = Harness::new(Config::CORTEX_M33F);
+        h.cpu.with_sys(|s| {
+            s.cpacr = 0xf << 20;
+            s.bank.cpacr = 0xf << 20;
+        });
+        h
+    }
+
+    #[test]
+    fn nsacr_keeps_non_secure_code_off_the_fpu() {
+        let h = m33f();
+        h.cpu.with_sys(|s| s.shcsr |= shcsr::USGFAULTENA);
+        h.go_ns(NS_FP);
+        h.run(4);
+        assert_eq!(h.ipsr(), 6);
+        assert!(
+            !h.cpu.non_secure(),
+            "NOCP for NSACR is the Secure UsageFault"
+        );
+        assert_ne!(h.cpu.with_sys(|s| s.cfsr) & fsr::UF_NOCP, 0);
+        assert_eq!(h.cpu.with_sys(|s| s.bank.cfsr), 0);
+
+        let h = m33f();
+        h.ppb_write(0xe000_ed8c, 0xc00);
+        h.go_ns(NS_FP);
+        let mut regs = h.cpu.regs();
+        regs.r[1] = 0x4040_0000;
+        regs.r[14] = NS_PARK | 1;
+        h.cpu.set_regs(regs);
+        h.run(4);
+        assert_eq!(h.ipsr(), 0);
+        assert_eq!(h.cpu.with_state(|s| s.fp.s(1)), 0x4040_0000);
+        assert_eq!(
+            h.cpu.regs().control & 0b1100,
+            control::FPCA,
+            "FPCA, not SFPA"
+        );
+        assert_eq!(h.cpu.with_sys(|s| s.fpccr) & fpccr_s::S, 0);
+    }
+
+    #[test]
+    fn cppwr_takes_a_coprocessor_away() {
+        let h = m33f();
+        h.ppb_write(0xe000_ed8c, 0xc00);
+        h.ppb_write(0xe000_e00c, 0b11 << 20);
+        h.cpu.with_sys(|s| s.shcsr |= shcsr::USGFAULTENA);
+        h.go_ns(NS_FP);
+        h.run(4);
+        assert_eq!(h.ipsr(), 6);
+        assert!(!h.cpu.non_secure(), "SUS sends the fault to Secure state");
+        // And Non-secure state cannot clear what SUS covers.
+        h.cpu.with_sys(|s| {
+            s.swap_bank();
+            assert_eq!(s.read_word(0xe000_e00c, true), Some(0));
+            assert!(s.write_word(0xe000_e00c, 0));
+            s.swap_bank();
+            assert_eq!(s.cppwr, 0b11 << 20);
+        });
+    }
+
+    #[test]
+    fn secure_fp_state_is_marked_and_survives_a_call_out() {
+        let h = m33f();
+        h.ppb_write(0xe000_ed8c, 0xc00);
+        h.go(S_FP_CALL);
+        let mut regs = h.cpu.regs();
+        regs.r[1] = 0x3f80_0000;
+        h.cpu.set_regs(regs);
+        h.cpu.step();
+        assert_eq!(
+            h.cpu.regs().control & 0b1100,
+            0b1100,
+            "FPCA and SFPA after a Secure FP instruction"
+        );
+        assert_ne!(h.cpu.with_sys(|s| s.fpccr) & fpccr_s::S, 0);
+        h.cpu.step(); // vmov s16
+        h.cpu.step(); // ldr
+        h.cpu.step(); // blxns
+        assert!(h.cpu.non_secure());
+        assert_eq!(
+            h.cpu.regs().control & (1 << 3),
+            0,
+            "SFPA cleared on the way out"
+        );
+        assert_ne!(
+            h.word(MSP_S - 4) & (1 << 20),
+            0,
+            "and kept in the saved PSR"
+        );
+        h.run(6);
+        assert!(!h.cpu.non_secure());
+        assert_eq!(h.cpu.regs().control & 0b1100, 0b1100, "SFPA restored");
+    }
+
+    #[test]
+    fn vlstm_reserves_and_vlldm_releases() {
+        let h = m33f();
+        h.go(S_VLSTM);
+        let mut regs = h.cpu.regs();
+        regs.r[1] = 0x4000_0000;
+        regs.r[2] = 0x6100;
+        h.cpu.set_regs(regs);
+        h.cpu.step(); // vmov
+        h.cpu.step(); // vlstm
+        let (word, fpcar) = h.cpu.with_sys(|s| (s.fpccr, s.fpcar));
+        assert_ne!(word & fpccr::LSPACT, 0, "lazily: reserved, not written");
+        assert_ne!(word & fpccr_s::S, 0);
+        assert_eq!(fpcar, 0x6100);
+        assert_eq!(h.cpu.regs().control & control::FPCA, 0);
+        assert_eq!(h.word(0x6100), 0);
+        h.cpu.step(); // vlldm
+        assert_eq!(h.cpu.with_sys(|s| s.fpccr) & fpccr::LSPACT, 0);
+        assert_ne!(h.cpu.regs().control & control::FPCA, 0);
+        assert_eq!(h.cpu.with_state(|s| s.fp.s(0)), 0x4000_0000);
+
+        // With lazy preservation off the registers are written at once.
+        let h = m33f();
+        h.cpu.with_sys(|s| s.fpccr &= !fpccr::LSPEN);
+        h.go(S_VLSTM);
+        let mut regs = h.cpu.regs();
+        regs.r[1] = 0x4000_0000;
+        regs.r[2] = 0x6100;
+        h.cpu.set_regs(regs);
+        h.cpu.step();
+        h.cpu.step();
+        assert_eq!(h.word(0x6100), 0x4000_0000);
+    }
+
+    #[test]
+    fn vlstm_with_a_push_still_owed_is_lserr() {
+        let h = m33f();
+        h.enable_secure_fault();
+        h.go(S_VLSTM);
+        let mut regs = h.cpu.regs();
+        regs.r[2] = 0x6100;
+        h.cpu.set_regs(regs);
+        h.cpu.step(); // vmov: FPCA and SFPA
+        h.cpu.with_sys(|s| s.fpccr |= fpccr::LSPACT);
+        h.cpu.step(); // vlstm
+        assert_eq!(h.sfsr(), sfsr::LSERR);
+        assert_eq!(h.ipsr(), 7);
+    }
+
+    #[test]
+    fn a_lazy_push_into_secure_memory_for_non_secure_state_is_lsperr() {
+        let h = m33f();
+        h.enable_secure_fault();
+        h.ppb_write(0xe000_ed8c, 0xc00);
+        // A Non-secure frame reserved at a Secure address.
+        h.cpu.with_sys(|s| {
+            s.bank.fpccr |= fpccr::LSPACT;
+            s.bank.fpcar = 0x6200;
+            s.fpccr &= !fpccr_s::S;
+        });
+        h.go(S_VLSTM);
+        h.cpu.step(); // vmov, in Secure state, owes the Non-secure push
+        assert_eq!(h.sfsr(), sfsr::LSPERR | sfsr::SFARVALID);
+        assert_eq!(h.cpu.with_sys(|s| s.sfar), 0x6200);
+        assert_eq!(h.ipsr(), 7);
+        assert_eq!(h.word(0x6200), 0, "nothing was written");
+    }
+
+    #[test]
+    fn a_secure_fp_context_is_stacked_whole_with_ts() {
+        let h = m33f();
+        h.cpu.with_sys(|s| {
+            s.fpccr |= fpccr_s::TS;
+            s.fpccr &= !fpccr::LSPEN;
+        });
+        h.go(S_FP_CALL);
+        let mut regs = h.cpu.regs();
+        regs.r[1] = 0x3f80_0000;
+        h.cpu.set_regs(regs);
+        h.cpu.step();
+        h.cpu.step();
+        h.ppb_write(0xe000_e100, 1 << 4);
+        h.cpu.pend_irq(4);
+        h.cpu.step();
+        // 0xA8 bytes: the basic frame, S0-S15 and FPSCR, then S16-S31.
+        let frame = MSP_S - 0xa8;
+        assert_eq!(h.cpu.regs().r[13], frame);
+        assert_eq!(h.word(frame + 0x20), 0x3f80_0000, "S0");
+        assert_eq!(h.word(frame + 0x68), 0x3f80_0000, "S16");
+        assert_eq!(
+            h.cpu.with_state(|s| s.fp.s(16)),
+            0,
+            "and the registers are cleared"
+        );
+        assert_ne!(h.word(frame + 0x1c) & (1 << 20), 0, "RETPSR.SFPA");
+        h.cpu.step();
+        h.cpu.step();
+        assert_eq!(h.cpu.regs().r[13], MSP_S);
+        assert_eq!(h.cpu.with_state(|s| s.fp.s(16)), 0x3f80_0000);
+    }
+}

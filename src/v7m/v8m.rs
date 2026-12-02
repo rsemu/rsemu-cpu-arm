@@ -183,18 +183,18 @@ pub const CPUID_CORTEX_M33: u32 = 0x410f_d214;
 pub const CPUID_CORTEX_M35P: u32 = 0x411f_0001;
 
 /// The `CCR` bits a v8-M part without caches lets software write.
-const CCR_WRITABLE: u32 =
+pub(super) const CCR_WRITABLE: u32 =
     ccr::USERSETMPEND | ccr::UNALIGN_TRP | ccr::DIV_0_TRP | ccr::BFHFNMIGN | ccr::STKOFHFNMIGN;
 
 /// The `CCR` bits that read as one whatever is written: `STKALIGN`, and
 /// `NONBASETHRDENA`, which Armv8-M made RES1 — a return to Thread mode with
 /// exceptions still active is always permitted. That gives the Cortex-M33
 /// TRM's reset value of `0x00000201`.
-const CCR_RES1: u32 = ccr::STKALIGN | ccr::NONBASETHRDENA;
+pub(super) const CCR_RES1: u32 = ccr::STKALIGN | ccr::NONBASETHRDENA;
 
 /// The `FPCCR` bits a v8-M part without the Security Extension implements:
 /// ARMv7-M's, plus `UFRDY` and `SPLIMVIOL`.
-const FPCCR_WRITABLE: u32 = fpccr::WRITABLE | fpccr::UFRDY | fpccr::SPLIMVIOL;
+pub(super) const FPCCR_WRITABLE: u32 = fpccr::WRITABLE | fpccr::UFRDY | fpccr::SPLIMVIOL;
 
 /// `MPU_TYPE` .. `MPU_MAIR1`.
 const MPU_TYPE: u32 = 0xe000_ed90;
@@ -252,7 +252,7 @@ pub struct Attribution {
 /// whatever the SAU and IDAU say (DDI 0553, `SecurityCheck`): the ITM, DWT
 /// and FPB, the System Control Space and its Non-secure alias, the TPIU and
 /// ETM, and the ROM table.
-const fn arch_exempt(addr: u32) -> bool {
+pub(super) const fn arch_exempt(addr: u32) -> bool {
     matches!(
         addr,
         0xe000_0000..=0xe000_2fff

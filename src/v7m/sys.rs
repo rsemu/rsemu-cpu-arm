@@ -80,6 +80,10 @@ impl Exception {
     /// unaligned access with `CCR.UNALIGN_TRP`, or a coprocessor that is not
     /// there.
     pub const USAGE_FAULT: Exception = Exception(6);
+    /// SecureFault, Armv8-M with the Security Extension only: a violation
+    /// of security attribution or of the rules for crossing between the two
+    /// security states. Always taken to Secure state.
+    pub const SECURE_FAULT: Exception = Exception(7);
     /// `SVC`.
     pub const SVCALL: Exception = Exception(11);
     /// The debug monitor. Not implemented; the exception number is reserved
@@ -123,6 +127,7 @@ impl Exception {
             4 => "memmanage",
             5 => "busfault",
             6 => "usagefault",
+            7 => "securefault",
             11 => "svcall",
             12 => "debugmon",
             14 => "pendsv",
@@ -231,6 +236,8 @@ pub mod shcsr {
     pub const BUSFAULTENA: u32 = 1 << 17;
     /// UsageFault is enabled.
     pub const USGFAULTENA: u32 = 1 << 18;
+    /// SecureFault is enabled (Armv8-M with the Security Extension).
+    pub const SECUREFAULTENA: u32 = 1 << 19;
 }
 
 /// `CONTROL` bit names (DDI 0403 B1.4.4).
@@ -368,12 +375,12 @@ pub mod exc_return {
 // ---------------------------------------------------------------------------
 
 /// How wide the exception bitmaps are, in `u32` words.
-const WORDS: usize = Exception::COUNT / 32;
+pub(super) const WORDS: usize = Exception::COUNT / 32;
 
-/// MemManage, BusFault and UsageFault (exceptions 4, 5 and 6) in the first
-/// word of an exception bitmap: the three whose enables are `SHCSR` bits
+/// MemManage, BusFault, UsageFault and SecureFault (exceptions 4 to 7) in the
+/// first word of an exception bitmap: the ones whose enables are `SHCSR` bits
 /// rather than bits of [`Sys::enable`] ([`Sys::is_enabled`]).
-const FAULTS_IN_SHCSR: u32 = 0b111 << 4;
+const FAULTS_IN_SHCSR: u32 = 0b1111 << 4;
 
 /// The default `CPUID` value: an ARM-designed Cortex-M4, revision r0p1.
 ///
@@ -597,6 +604,62 @@ pub struct Sys {
     #[cfg_attr(docsrs, doc(cfg(feature = "cpu-arm-v8m")))]
     pub nsacr: u32,
 
+    /// Whether the part implements both security states
+    /// ([`Security::TrustZone`](super::Security::TrustZone)). Configuration,
+    /// set by [`Sys::with_trustzone`]. Implies [`Sys::secure`].
+    #[cfg(feature = "cpu-arm-v8m")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "cpu-arm-v8m")))]
+    pub tz: bool,
+    /// Whether the banked registers above are the **Non-secure** ones: the
+    /// PE is in Non-secure state, or Secure software is looking through the
+    /// alias at `0xE002E000`. Always `false` without [`Sys::tz`]. See
+    /// [`SysBank`].
+    #[cfg(feature = "cpu-arm-v8m")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "cpu-arm-v8m")))]
+    pub ns: bool,
+    /// The banked registers of the security state that is not live.
+    #[cfg(feature = "cpu-arm-v8m")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "cpu-arm-v8m")))]
+    pub bank: SysBank,
+    /// Pending bits of the Non-secure instances of the banked exceptions
+    /// (HardFault, MemManage, UsageFault, SVCall, PendSV, SysTick), by
+    /// exception number. [`Sys::pending`] holds the Secure instances and
+    /// everything that is not banked.
+    #[cfg(feature = "cpu-arm-v8m")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "cpu-arm-v8m")))]
+    pub ns_pending: u32,
+    /// Active bits of the Non-secure instances of the banked exceptions.
+    #[cfg(feature = "cpu-arm-v8m")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "cpu-arm-v8m")))]
+    pub ns_active: u32,
+    /// Priorities of the Non-secure instances of the banked exceptions
+    /// (`SHPR1_NS`-`SHPR3_NS`), by exception number.
+    #[cfg(feature = "cpu-arm-v8m")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "cpu-arm-v8m")))]
+    pub ns_priority: [u8; 16],
+    /// `NVIC_ITNS`, indexed by exception number like the other bitmaps: a
+    /// set bit makes the interrupt target Non-secure state.
+    #[cfg(feature = "cpu-arm-v8m")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "cpu-arm-v8m")))]
+    pub itns: [u32; WORDS],
+    /// The `AIRCR` bits that are not banked and belong to Secure state:
+    /// `PRIS`, `BFHFNMINS` and `SYSRESETREQS`, at their register positions.
+    #[cfg(feature = "cpu-arm-v8m")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "cpu-arm-v8m")))]
+    pub aircr_s: u32,
+    /// `SFSR`.
+    #[cfg(feature = "cpu-arm-v8m")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "cpu-arm-v8m")))]
+    pub sfsr: u32,
+    /// `SFAR`.
+    #[cfg(feature = "cpu-arm-v8m")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "cpu-arm-v8m")))]
+    pub sfar: u32,
+    /// `CPPWR`: the `SU`/`SUS` pairs of the coprocessors the part has.
+    #[cfg(feature = "cpu-arm-v8m")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "cpu-arm-v8m")))]
+    pub cppwr: u32,
+
     /// Which of `CP0`-`CP7` the SoC attached a coprocessor to, one bit each
     /// (`super::coproc`). It decides which `CPACR` fields exist: the field of
     /// an absent coprocessor is RAZ/WI. Configuration.
@@ -611,6 +674,98 @@ pub struct Sys {
     #[cfg(feature = "cpu-arm-v6m")]
     #[cfg_attr(docsrs, doc(cfg(feature = "cpu-arm-v6m")))]
     pub v6m: bool,
+}
+
+/// The System Control Space registers that are banked between the two
+/// security states (DDI 0553, the "banked between Security states" line of
+/// each register description).
+///
+/// [`Sys`] keeps the registers of the state the PE is in — or, for the
+/// length of one access through the `0xE002E000` alias, the Non-secure ones —
+/// in its own fields, where every reader that predates the Security
+/// Extension already looks, and the other state's in one of these.
+/// [`Sys::swap_bank`] exchanges the two. Registers banked "bit by bit" hold
+/// only their banked bits here; the rest stay in [`Sys`] whichever state is
+/// live.
+#[cfg(feature = "cpu-arm-v8m")]
+#[cfg_attr(docsrs, doc(cfg(feature = "cpu-arm-v8m")))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SysBank {
+    /// `VTOR`.
+    pub vtor: u32,
+    /// `AIRCR.PRIGROUP`.
+    pub prigroup: u8,
+    /// `SCR`: `SLEEPONEXIT` and `SEVONPEND`.
+    pub scr: u32,
+    /// `CCR`, less `BFHFNMIGN`.
+    pub ccr: u32,
+    /// `SHCSR`: `MEMFAULTENA` and `USGFAULTENA`.
+    pub shcsr: u32,
+    /// `CFSR`: `MMFSR` and `UFSR`.
+    pub cfsr: u32,
+    /// `MMFAR`.
+    pub mmfar: u32,
+    /// `CPACR`.
+    pub cpacr: u32,
+    /// `FPCCR`: `ASPEN`, `UFRDY`, `SPLIMVIOL`, `MMRDY`, `THREAD`, `USER`
+    /// and `LSPACT`.
+    pub fpccr: u32,
+    /// `FPCAR`.
+    pub fpcar: u32,
+    /// `FPDSCR`.
+    pub fpdscr: u32,
+    /// `SYST_CSR`.
+    pub syst_csr: u32,
+    /// `SYST_RVR`.
+    pub syst_rvr: u32,
+    /// `SYST_CVR`.
+    pub syst_cvr: u32,
+    /// `MPU_CTRL`.
+    pub mpu_ctrl: u32,
+    /// `MPU_RNR`.
+    pub mpu_rnr: u32,
+    /// `MPU_RBAR` for each region.
+    pub mpu_rbar: [u32; MPU_SLOTS],
+    /// `MPU_RLAR` for each region.
+    pub mpu_rasr: [u32; MPU_SLOTS],
+    /// `MPU_MAIR0` and `MPU_MAIR1`.
+    pub mpu_mair: [u32; 2],
+}
+
+#[cfg(feature = "cpu-arm-v8m")]
+impl SysBank {
+    /// All zero: the bank of a part that has no second security state.
+    #[must_use]
+    pub const fn new() -> SysBank {
+        SysBank {
+            vtor: 0,
+            prigroup: 0,
+            scr: 0,
+            ccr: 0,
+            shcsr: 0,
+            cfsr: 0,
+            mmfar: 0,
+            cpacr: 0,
+            fpccr: 0,
+            fpcar: 0,
+            fpdscr: 0,
+            syst_csr: 0,
+            syst_rvr: 0,
+            syst_cvr: 0,
+            mpu_ctrl: 0,
+            mpu_rnr: 0,
+            mpu_rbar: [0; MPU_SLOTS],
+            mpu_rasr: [0; MPU_SLOTS],
+            mpu_mair: [0; 2],
+        }
+    }
+}
+
+#[cfg(feature = "cpu-arm-v8m")]
+impl Default for SysBank {
+    fn default() -> SysBank {
+        SysBank::new()
+    }
 }
 
 /// How many MPU regions a core has unless its configuration says otherwise.
@@ -673,6 +828,10 @@ pub struct Idau {
     pub name: &'static str,
     /// The decode.
     pub regions: &'static [IdauRegion],
+    /// Rows tried **before** [`regions`](Idau::regions) for an instruction
+    /// fetch, for an IDAU that answers a fetch differently from a load or
+    /// store. Empty when it does not.
+    pub fetch: &'static [IdauRegion],
 }
 
 impl Idau {
@@ -680,6 +839,7 @@ impl Idau {
     pub const NONE: Idau = Idau {
         name: "none",
         regions: &[],
+        fetch: &[],
     };
 
     /// The RP2350's IDAU, as `TT` and a load or store see it (RP2350
@@ -693,10 +853,10 @@ impl Idau {
     /// | everything else (XIP, SRAM, the undecoded rest) | Non-secure | — |
     ///
     /// Three things in that table need saying. The datasheet makes the part
-    /// of the ROM from `0x4300` Non-secure **for instruction fetch only** and
-    /// says the load/store query, which is the one `TT` makes, does not see
-    /// that region; this core does not enforce attribution on fetches, so
-    /// the load/store view is the whole table. The datasheet does not give
+    /// of the ROM from `0x4300` to `0x7DFF` Non-secure **for instruction
+    /// fetch only** and says the load/store query, which is the one `TT`
+    /// makes, does not see that region: it is the one row of
+    /// [`fetch`](Idau::fetch). The datasheet does not give
     /// the IDAU's region numbers: 2 for the secure-gateway region is what
     /// the RP2350 boot ROM (BSD-3-Clause) requires `TT` to return for it,
     /// and the other rows report no valid number because no source in hand
@@ -734,6 +894,13 @@ impl Idau {
                 region: None,
             },
         ],
+        fetch: &[IdauRegion {
+            mask: 0xf000_7fff,
+            base: 0x0000_4300,
+            limit: 0x0000_7dff,
+            attr: IdauAttr::NonSecure,
+            region: None,
+        }],
     };
 
     /// Every IDAU the `idau` property can name.
@@ -750,6 +917,19 @@ impl Idau {
             }
         }
         (IdauAttr::NonSecure, None)
+    }
+
+    /// What this IDAU says about an instruction fetch from `addr`: the
+    /// [`fetch`](Idau::fetch) rows, then [`check`](Idau::check).
+    #[must_use]
+    pub fn check_fetch(&self, addr: u32) -> (IdauAttr, Option<u8>) {
+        for row in self.fetch {
+            let a = addr & row.mask;
+            if a >= row.base && a <= row.limit {
+                return (row.attr, row.region);
+            }
+        }
+        self.check(addr)
     }
 }
 
@@ -841,6 +1021,28 @@ impl Sys {
             sau_rlar: [0; SAU_SLOTS],
             #[cfg(feature = "cpu-arm-v8m")]
             nsacr: 0,
+            #[cfg(feature = "cpu-arm-v8m")]
+            tz: false,
+            #[cfg(feature = "cpu-arm-v8m")]
+            ns: false,
+            #[cfg(feature = "cpu-arm-v8m")]
+            bank: SysBank::new(),
+            #[cfg(feature = "cpu-arm-v8m")]
+            ns_pending: 0,
+            #[cfg(feature = "cpu-arm-v8m")]
+            ns_active: 0,
+            #[cfg(feature = "cpu-arm-v8m")]
+            ns_priority: [0; 16],
+            #[cfg(feature = "cpu-arm-v8m")]
+            itns: [0; WORDS],
+            #[cfg(feature = "cpu-arm-v8m")]
+            aircr_s: 0,
+            #[cfg(feature = "cpu-arm-v8m")]
+            sfsr: 0,
+            #[cfg(feature = "cpu-arm-v8m")]
+            sfar: 0,
+            #[cfg(feature = "cpu-arm-v8m")]
+            cppwr: 0,
             cp_mask: 0,
             #[cfg(feature = "cpu-arm-v6m")]
             v6m: false,
@@ -940,14 +1142,14 @@ impl Sys {
 
     /// Read one exception's bit out of a bitmap.
     #[inline]
-    fn get(map: &[u32; WORDS], e: Exception) -> bool {
+    pub(super) fn get(map: &[u32; WORDS], e: Exception) -> bool {
         let n = e.0 as usize;
         n < Exception::COUNT && map[n / 32] & (1 << (n % 32)) != 0
     }
 
     /// Write one exception's bit into a bitmap.
     #[inline]
-    fn set(map: &mut [u32; WORDS], e: Exception, on: bool) {
+    pub(super) fn set(map: &mut [u32; WORDS], e: Exception, on: bool) {
         let n = e.0 as usize;
         if n >= Exception::COUNT {
             return;
@@ -966,6 +1168,8 @@ impl Sys {
             4 => self.shcsr & shcsr::MEMFAULTENA != 0,
             5 => self.shcsr & shcsr::BUSFAULTENA != 0,
             6 => self.shcsr & shcsr::USGFAULTENA != 0,
+            #[cfg(feature = "cpu-arm-v8m")]
+            7 if self.tz => self.shcsr & shcsr::SECUREFAULTENA != 0,
             _ => Sys::get(&self.enable, e),
         }
     }
@@ -1000,13 +1204,20 @@ impl Sys {
     /// Whether any exception at all is active.
     #[must_use]
     pub fn any_active(&self) -> bool {
+        #[cfg(feature = "cpu-arm-v8m")]
+        if self.ns_active != 0 {
+            return true;
+        }
         self.active.iter().any(|w| *w != 0)
     }
 
     /// How many exceptions are active. `ICSR.RETTOBASE` is "exactly one".
     #[must_use]
     pub fn active_count(&self) -> u32 {
-        self.active.iter().map(|w| w.count_ones()).sum()
+        let n: u32 = self.active.iter().map(|w| w.count_ones()).sum();
+        #[cfg(feature = "cpu-arm-v8m")]
+        let n = n + self.ns_active.count_ones();
+        n
     }
 
     /// The mask that drops a priority's sub-priority bits.
@@ -1086,8 +1297,18 @@ impl Sys {
         for (pending, enable) in self.pending.iter().zip(&self.enable).skip(1) {
             live |= pending & enable;
         }
+        // The Non-secure instances of the banked exceptions: zero on every
+        // part without both security states.
+        #[cfg(feature = "cpu-arm-v8m")]
+        {
+            live |= self.ns_pending;
+        }
         if live == 0 {
             return None;
+        }
+        #[cfg(feature = "cpu-arm-v8m")]
+        if self.tz {
+            return self.candidate().map(|c| (c.exc, c.priority));
         }
         self.highest_of_pending()
     }
@@ -1125,6 +1346,10 @@ impl Sys {
     /// the processor is currently executing at before the masks are applied.
     #[must_use]
     pub fn active_priority(&self) -> i32 {
+        #[cfg(feature = "cpu-arm-v8m")]
+        if self.tz {
+            return self.raw_priority_tz();
+        }
         let mut prio = 256;
         for (word_index, word) in self.active.iter().enumerate() {
             let mut bits = *word;
@@ -1300,6 +1525,12 @@ impl Sys {
     pub fn read_word(&mut self, addr: u32, debug: bool) -> Option<u32> {
         let word = addr & !3;
         #[cfg(feature = "cpu-arm-v8m")]
+        if self.tz
+            && let Some(value) = self.read_word_tz(word)
+        {
+            return Some(value);
+        }
+        #[cfg(feature = "cpu-arm-v8m")]
         if self.v8m
             && let Some(value) = self.read_word_v8m(word)
         {
@@ -1420,6 +1651,10 @@ impl Sys {
     #[allow(clippy::too_many_lines)] // One arm per register; splitting hides the map.
     pub fn write_word(&mut self, addr: u32, value: u32) -> bool {
         let word = addr & !3;
+        #[cfg(feature = "cpu-arm-v8m")]
+        if self.tz && self.write_word_tz(word, value) {
+            return true;
+        }
         #[cfg(feature = "cpu-arm-v8m")]
         if self.v8m && self.write_word_v8m(word, value) {
             return true;
@@ -1612,7 +1847,7 @@ impl Sys {
 
     /// One word of an NVIC bitmap, shifted so bit zero is external interrupt
     /// `32 * index`.
-    fn irq_word(&self, map: &[u32; WORDS], offset: u32) -> u32 {
+    pub(super) fn irq_word(&self, map: &[u32; WORDS], offset: u32) -> u32 {
         let first = 16 + (offset / 4) * 32;
         let mut v = 0u32;
         for k in 0..32u32 {

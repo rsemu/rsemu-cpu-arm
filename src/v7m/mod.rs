@@ -187,6 +187,10 @@ mod exec;
 #[cfg_attr(docsrs, doc(cfg(feature = "cpu-arm-v8m")))]
 pub mod v8m;
 
+#[cfg(feature = "cpu-arm-v8m")]
+#[cfg_attr(docsrs, doc(cfg(feature = "cpu-arm-v8m")))]
+pub mod tz;
+
 #[cfg(feature = "cpu-arm-v6m")]
 #[cfg_attr(docsrs, doc(cfg(feature = "cpu-arm-v6m")))]
 pub mod v6m;
@@ -199,6 +203,9 @@ mod tests;
 
 #[cfg(all(test, feature = "cpu-arm-v8m"))]
 mod v8mtests;
+
+#[cfg(all(test, feature = "cpu-arm-v8m"))]
+mod tztests;
 
 #[cfg(all(test, feature = "cpu-arm-v6m"))]
 mod v6mtests;
@@ -363,6 +370,18 @@ pub enum Security {
     /// ([`Config::idau`]): then its registers are storage and `TT` reports
     /// security attribution, with nothing enforced — see `v8m`.
     SecureOnly,
+    /// The whole extension: both security states, every banked register,
+    /// attribution enforced on fetches and data accesses by the SAU
+    /// ([`Config::sau_regions`]) and the IDAU ([`Config::idau`]),
+    /// SecureFault, `SG`/`BXNS`/`BLXNS` and `FNC_RETURN`, the extended
+    /// exception frame, `NVIC_ITNS`, and the Non-secure alias of the System
+    /// Control Space — see [`tz`]. The PE resets into Secure state, and
+    /// firmware that stays there sees what [`Security::SecureOnly`] shows
+    /// it. Accesses carry the security state they are made with in
+    /// [`MemAttrs::secure`].
+    #[cfg(feature = "cpu-arm-v8m")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "cpu-arm-v8m")))]
+    TrustZone,
 }
 
 impl Extensions {
@@ -1026,7 +1045,12 @@ impl Default for Config {
 /// and `cortex-m33f` needs both `cpu-arm-v8m` and the FPU — as do
 /// `cortex-m35p` and `cortex-m35pf`.
 /// The `security` property's values (see [`Security`]).
-const SECURITY: &[&str] = &["absent", "secure-only"];
+const SECURITY: &[&str] = &[
+    "absent",
+    "secure-only",
+    #[cfg(feature = "cpu-arm-v8m")]
+    "trustzone",
+];
 
 /// The `idau` property's values: [`Idau::ALL`] by name.
 const IDAUS: &[&str] = &[Idau::NONE.name, Idau::RP2350.name];
@@ -1926,6 +1950,8 @@ impl ArmV7m {
         let security = if props.contains("security") {
             match r.require_enum("security", SECURITY)? {
                 "secure-only" => Security::SecureOnly,
+                #[cfg(feature = "cpu-arm-v8m")]
+                "trustzone" => Security::TrustZone,
                 _ => Security::Absent,
             }
         } else {
@@ -2037,13 +2063,13 @@ impl ArmV7m {
             cfg = cfg.with_mpu_regions(regions);
         }
         if (sau_regions != 0 || !idau.regions.is_empty())
-            && !(cfg.is_v8m() && security == Security::SecureOnly)
+            && !(cfg.is_v8m() && security != Security::Absent)
         {
             // Not silently dropped: a board that asks for an SAU on a part
             // with no Security Extension would otherwise read zeros from it
             // with nothing pointing at why.
             return Err(Error::Property(alloc::format!(
-                "properties `sau-regions` and `idau` need the Security Extension:                  an Armv8-M part with `security = \"secure-only\"` ({part} here)"
+                "properties `sau-regions` and `idau` need the Security Extension:                  an Armv8-M part with `security = \"secure-only\"` or \"trustzone\" ({part} here)"
             )));
         }
         cfg = cfg
@@ -2444,7 +2470,33 @@ impl ArmV7m {
     /// this is the same state for a debugger, a machine that wants to seed
     /// `VTOR`, or a test.
     pub fn with_sys<T>(&self, f: impl FnOnce(&mut Sys) -> T) -> T {
-        f(&mut self.session.lock().state.sys)
+        let mut session = self.session.lock();
+        let out = f(&mut session.state.sys);
+        // The SAU may have been written: what the interpreter remembers of
+        // security attribution is asked for again.
+        #[cfg(feature = "cpu-arm-v8m")]
+        {
+            session.state.sec = exec::tz::SecCache::new();
+        }
+        out
+    }
+
+    /// Whether the PE is in Non-secure state. Always `false` on a part
+    /// without both security states ([`Security::TrustZone`]).
+    #[cfg(feature = "cpu-arm-v8m")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "cpu-arm-v8m")))]
+    #[must_use]
+    pub fn non_secure(&self) -> bool {
+        self.session.lock().state.ns
+    }
+
+    /// The whole architectural state, for a test to arrange.
+    #[cfg(all(test, feature = "cpu-arm-v8m"))]
+    pub(super) fn with_state<T>(&self, f: impl FnOnce(&mut State) -> T) -> T {
+        let mut session = self.session.lock();
+        let out = f(&mut session.state);
+        session.state.sec = exec::tz::SecCache::new();
+        out
     }
 
     /// Where the vector table is.
@@ -2958,6 +3010,11 @@ impl ArmV7m {
         if sys.syst_csr & 1 != 0 && sys.syst_rvr & 0x00ff_ffff != 0 {
             room = room.min(u64::from(sys.syst_cvr & 0x00ff_ffff).saturating_sub(1));
         }
+        // And the other security state's, on a part with two.
+        #[cfg(feature = "cpu-arm-v8m")]
+        if sys.bank.syst_csr & 1 != 0 && sys.bank.syst_rvr & 0x00ff_ffff != 0 {
+            room = room.min(u64::from(sys.bank.syst_cvr & 0x00ff_ffff).saturating_sub(1));
+        }
         // A lazily-advanced device's own next event is caught up when the
         // core's published position crosses it: stop short.
         if let (Some(cursor), Some(offset)) = (&session.cursor, session.live_offset) {
@@ -2981,6 +3038,14 @@ impl ArmV7m {
         state.sys.tick_cyccnt(n);
         let wrapped = state.sys.tick_systick(n);
         debug_assert!(!wrapped, "an idle skip ran SysTick through its wrap");
+        #[cfg(feature = "cpu-arm-v8m")]
+        {
+            let wrapped = state.sys.tick_other_systick(n);
+            debug_assert!(
+                !wrapped,
+                "an idle skip ran the other SysTick through its wrap"
+            );
+        }
         n
     }
 
@@ -3176,7 +3241,7 @@ pub static CLASS: DeviceClass = DeviceClass {
             name: "security",
             kind: ValueKind::Str,
             required: false,
-            summary: "the Armv8-M Security Extension: absent (default) or secure-only (implemented, the PE stays in Secure state); Armv8-M parts only",
+            summary: "the Armv8-M Security Extension: absent (default), secure-only (implemented, the PE stays in Secure state) or trustzone (both security states, attribution enforced); Armv8-M parts only",
         },
         PropertySpec {
             name: "syst-calib",
@@ -3518,6 +3583,12 @@ impl Device for ArmV7m {
         if state.sys.has_nsacr() {
             w.write_u32(state.sys.nsacr)?;
         }
+        // The second security state, only on a part that has one — which
+        // keeps every other part's chunk the shape it was.
+        #[cfg(feature = "cpu-arm-v8m")]
+        if state.sys.tz {
+            save_security(&state, w)?;
+        }
         // `S0`-`S31` and `FPSCR`, only on a part that has them.
         #[cfg(feature = "cpu-arm-v7m-fp")]
         if self.cfg.ext.fp.present() {
@@ -3578,6 +3649,10 @@ impl Device for ArmV7m {
         #[cfg(feature = "cpu-arm-v8m")]
         if state.sys.has_nsacr() {
             state.sys.nsacr = r.read_u32()?;
+        }
+        #[cfg(feature = "cpu-arm-v8m")]
+        if state.sys.tz {
+            load_security(&mut state, r)?;
         }
         #[cfg(feature = "cpu-arm-v7m-fp")]
         if self.cfg.ext.fp.present() {
@@ -3698,6 +3773,121 @@ fn save_sys(sys: &Sys, w: &mut ChunkWriter<'_>) -> Result<()> {
         w.write_u32(sys.mpu_mair[0])?;
         w.write_u32(sys.mpu_mair[1])?;
     }
+    Ok(())
+}
+
+/// Write what a part with both security states has beyond the rest: which
+/// state the PE is in, the other state's banked registers, and the
+/// registers the Security Extension adds.
+#[cfg(feature = "cpu-arm-v8m")]
+fn save_security(state: &State, w: &mut ChunkWriter<'_>) -> Result<()> {
+    let sys = &state.sys;
+    w.write_bool(state.ns)?;
+    let o = &state.other;
+    for value in [o.msp, o.psp, o.msplim, o.psplim, o.control] {
+        w.write_u32(value)?;
+    }
+    w.write_bool(o.primask)?;
+    w.write_bool(o.faultmask)?;
+    w.write_u8(o.basepri)?;
+    let b = &sys.bank;
+    w.write_u8(b.prigroup)?;
+    for value in [
+        b.vtor,
+        b.scr,
+        b.ccr,
+        b.shcsr,
+        b.cfsr,
+        b.mmfar,
+        b.cpacr,
+        b.fpccr,
+        b.fpcar,
+        b.fpdscr,
+        b.syst_csr,
+        b.syst_rvr,
+        b.syst_cvr,
+        b.mpu_ctrl,
+        b.mpu_rnr,
+        b.mpu_mair[0],
+        b.mpu_mair[1],
+    ] {
+        w.write_u32(value)?;
+    }
+    for value in b.mpu_rbar.iter().chain(&b.mpu_rasr) {
+        w.write_u32(*value)?;
+    }
+    w.write_u32(sys.ns_pending)?;
+    w.write_u32(sys.ns_active)?;
+    for value in sys.ns_priority {
+        w.write_u8(value)?;
+    }
+    for word in sys.itns {
+        w.write_u32(word)?;
+    }
+    for value in [sys.aircr_s, sys.sfsr, sys.sfar, sys.cppwr, sys.nsacr] {
+        w.write_u32(value)?;
+    }
+    Ok(())
+}
+
+/// Read [`save_security`]'s part of a snapshot back.
+#[cfg(feature = "cpu-arm-v8m")]
+fn load_security(state: &mut State, r: &mut ChunkReader<'_>) -> Result<()> {
+    state.ns = r.read_bool()?;
+    state.sys.ns = state.ns;
+    let o = &mut state.other;
+    for value in [
+        &mut o.msp,
+        &mut o.psp,
+        &mut o.msplim,
+        &mut o.psplim,
+        &mut o.control,
+    ] {
+        *value = r.read_u32()?;
+    }
+    o.primask = r.read_bool()?;
+    o.faultmask = r.read_bool()?;
+    o.basepri = r.read_u8()?;
+    let sys = &mut state.sys;
+    let b = &mut sys.bank;
+    b.prigroup = r.read_u8()?;
+    for value in [
+        &mut b.vtor,
+        &mut b.scr,
+        &mut b.ccr,
+        &mut b.shcsr,
+        &mut b.cfsr,
+        &mut b.mmfar,
+        &mut b.cpacr,
+        &mut b.fpccr,
+        &mut b.fpcar,
+        &mut b.fpdscr,
+        &mut b.syst_csr,
+        &mut b.syst_rvr,
+        &mut b.syst_cvr,
+        &mut b.mpu_ctrl,
+        &mut b.mpu_rnr,
+    ] {
+        *value = r.read_u32()?;
+    }
+    b.mpu_mair[0] = r.read_u32()?;
+    b.mpu_mair[1] = r.read_u32()?;
+    for value in b.mpu_rbar.iter_mut().chain(&mut b.mpu_rasr) {
+        *value = r.read_u32()?;
+    }
+    sys.ns_pending = r.read_u32()?;
+    sys.ns_active = r.read_u32()?;
+    for value in &mut sys.ns_priority {
+        *value = r.read_u8()?;
+    }
+    for word in &mut sys.itns {
+        *word = r.read_u32()?;
+    }
+    sys.aircr_s = r.read_u32()?;
+    sys.sfsr = r.read_u32()?;
+    sys.sfar = r.read_u32()?;
+    sys.cppwr = r.read_u32()?;
+    sys.nsacr = r.read_u32()?;
     Ok(())
 }
 

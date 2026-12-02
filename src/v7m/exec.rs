@@ -65,6 +65,10 @@ use super::sys::{
 };
 use super::{Config, xpsr};
 
+#[cfg(feature = "cpu-arm-v8m")]
+#[path = "exec/tz.rs"]
+pub(super) mod tz;
+
 /// What is attached to `CP0`-`CP7`.
 pub(super) type Coprocessors = [Option<Arc<dyn Coprocessor>>; COPROCESSORS];
 
@@ -85,8 +89,24 @@ pub(super) struct Trap {
     pub exc: Exception,
     /// The `CFSR` bits to set.
     pub status: u32,
-    /// The address to put in `MMFAR` or `BFAR`, if the fault has one.
+    /// The address to put in `MMFAR`, `BFAR` or `SFAR`, if the fault has
+    /// one.
     pub far: Option<u32>,
+    /// The security state the fault is taken to, on a part with two.
+    pub to: Target,
+}
+
+/// Which security state a fault is taken to (DDI 0553, `CreateException`'s
+/// `forceSecurity`). Only a part with both states looks at it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Target {
+    /// Wherever `ExceptionTargetsSecure` puts the exception, given the
+    /// state the PE is in.
+    Auto,
+    /// Secure state, whatever state the PE is in.
+    Secure,
+    /// Non-secure state.
+    NonSecure,
 }
 
 impl Trap {
@@ -95,24 +115,28 @@ impl Trap {
         exc: Exception::USAGE_FAULT,
         status: fsr::UF_UNDEFINSTR,
         far: None,
+        to: Target::Auto,
     };
     /// An attempt to execute in a state this architecture does not have.
     const INVSTATE: Trap = Trap {
         exc: Exception::USAGE_FAULT,
         status: fsr::UF_INVSTATE,
         far: None,
+        to: Target::Auto,
     };
     /// An illegal exception return.
     const INVPC: Trap = Trap {
         exc: Exception::USAGE_FAULT,
         status: fsr::UF_INVPC,
         far: None,
+        to: Target::Auto,
     };
     /// A coprocessor instruction with no coprocessor behind it.
     const NOCP: Trap = Trap {
         exc: Exception::USAGE_FAULT,
         status: fsr::UF_NOCP,
         far: None,
+        to: Target::Auto,
     };
     /// An Armv8-M stack-limit violation by an instruction.
     #[cfg(feature = "cpu-arm-v8m")]
@@ -120,6 +144,7 @@ impl Trap {
         exc: Exception::USAGE_FAULT,
         status: fsr::UF_STKOF,
         far: None,
+        to: Target::Auto,
     };
 }
 
@@ -191,6 +216,46 @@ pub(super) struct State {
     /// `PSPLIM`, Armv8-M only.
     #[cfg(feature = "cpu-arm-v8m")]
     pub psplim: u32,
+    /// The PE is in Non-secure state. Always `false` on a part without
+    /// both security states.
+    #[cfg(feature = "cpu-arm-v8m")]
+    pub ns: bool,
+    /// The banked core registers of the security state the PE is **not**
+    /// in. The registers above are the current state's, so nothing that
+    /// reads `MSP` or `PRIMASK` asks which state that is; a transition
+    /// exchanges the two ([`State::switch_security`]).
+    #[cfg(feature = "cpu-arm-v8m")]
+    pub other: Banked,
+    /// What the interpreter remembers about security attribution. Derived:
+    /// in no snapshot, and rebuilt after a reset or a restore because both
+    /// make a new `State`.
+    #[cfg(feature = "cpu-arm-v8m")]
+    pub sec: tz::SecCache,
+}
+
+/// The core registers banked between the security states (DDI 0553,
+/// "Banked registers"): both stack pointers and their limits, `CONTROL`'s
+/// `nPRIV` and `SPSEL`, and the three exception masks.
+#[cfg(feature = "cpu-arm-v8m")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) struct Banked {
+    /// `MSP`.
+    pub msp: u32,
+    /// `PSP`.
+    pub psp: u32,
+    /// `MSPLIM`.
+    pub msplim: u32,
+    /// `PSPLIM`.
+    pub psplim: u32,
+    /// `CONTROL.nPRIV` and `CONTROL.SPSEL`. `FPCA` is not banked and `SFPA`
+    /// exists once, so both stay in [`State::control`].
+    pub control: u32,
+    /// `PRIMASK.PM`.
+    pub primask: bool,
+    /// `FAULTMASK.FM`.
+    pub faultmask: bool,
+    /// `BASEPRI`.
+    pub basepri: u8,
 }
 
 impl State {
@@ -212,6 +277,9 @@ impl State {
         #[cfg(feature = "cpu-arm-v8m")]
         let sys = if cfg.is_v8m() && cfg.ext.security == super::Security::SecureOnly {
             sys.with_security(cfg.sau_regions, cfg.idau)
+        } else if cfg.is_v8m() && cfg.ext.security == super::Security::TrustZone {
+            sys.with_coprocessors(cfg.coprocessors)
+                .with_trustzone(cfg.sau_regions, cfg.idau)
         } else {
             sys
         };
@@ -251,6 +319,12 @@ impl State {
             msplim: 0,
             #[cfg(feature = "cpu-arm-v8m")]
             psplim: 0,
+            #[cfg(feature = "cpu-arm-v8m")]
+            ns: false,
+            #[cfg(feature = "cpu-arm-v8m")]
+            other: Banked::default(),
+            #[cfg(feature = "cpu-arm-v8m")]
+            sec: tz::SecCache::new(),
         }
     }
 
@@ -367,6 +441,10 @@ impl State {
     #[must_use]
     pub(super) fn execution_priority(&self) -> i32 {
         let mut prio = self.sys.active_priority();
+        #[cfg(feature = "cpu-arm-v8m")]
+        if self.sys.tz {
+            return self.execution_priority_tz(prio);
+        }
         if self.faultmask {
             prio = prio.min(-1);
         }
@@ -411,6 +489,9 @@ pub(super) struct IdleSnap {
     fpccr: (u32, u32),
     #[cfg(feature = "cpu-arm-v8m")]
     limits: (u32, u32),
+    /// The security state, and the other state's banked registers.
+    #[cfg(feature = "cpu-arm-v8m")]
+    security: (bool, Banked),
 }
 
 impl State {
@@ -467,6 +548,8 @@ impl State {
             fpccr: (self.sys.fpccr, self.sys.fpcar),
             #[cfg(feature = "cpu-arm-v8m")]
             limits: (self.msplim, self.psplim),
+            #[cfg(feature = "cpu-arm-v8m")]
+            security: (self.ns, self.other),
         }
     }
 }
@@ -675,7 +758,22 @@ pub(super) struct Exec<'a> {
     /// otherwise.
     #[cfg(feature = "cpu-arm-v8m")]
     stack_floor: u32,
+    /// A data access cannot take the short path whatever its address: the
+    /// part has the bit-band aliases, or — on a part with both security
+    /// states — an access has to be attributed (`tz::Exec::sec_data`).
+    /// One flag for both so the short path tests one.
+    slow_data: bool,
+    /// The addresses instructions may be fetched from with nothing asked,
+    /// as `(first, length)`: the MPU is off, and on a part with both
+    /// security states every one of them may be executed in the state the
+    /// PE is in. Within one 4 KiB page. [`NO_RANGE`] until a fetch has
+    /// established one, and again after anything that could change the
+    /// answer.
+    fetch_range: (u32, u32),
 }
+
+/// No range: nothing is inside a length of zero.
+const NO_RANGE: (u32, u32) = (0, 0);
 
 impl<'a> Exec<'a> {
     /// Borrow a core for one step.
@@ -688,7 +786,13 @@ impl<'a> Exec<'a> {
         idle: &'a mut idle::Tracker<IdleSnap>,
         exc: &'a Exceptions,
     ) -> Exec<'a> {
-        let attrs = MemAttrs::DEFAULT.with_requester(cfg.requester);
+        #[cfg(feature = "cpu-arm-v8m")]
+        let (secure, sec_slow) = (state.sys.tz && !state.ns, state.sec_slow());
+        #[cfg(not(feature = "cpu-arm-v8m"))]
+        let (secure, sec_slow) = (false, false);
+        let attrs = MemAttrs::DEFAULT
+            .with_requester(cfg.requester)
+            .with_secure(secure);
         Exec {
             state,
             space,
@@ -717,6 +821,8 @@ impl<'a> Exec<'a> {
             stkof: false,
             #[cfg(feature = "cpu-arm-v8m")]
             stack_floor: 0,
+            slow_data: cfg.bit_band || sec_slow,
+            fetch_range: NO_RANGE,
         }
     }
 
@@ -975,6 +1081,15 @@ impl<'a> Exec<'a> {
             && prio < self.state.execution_priority()
         {
             let ret = self.state.r[15];
+            #[cfg(feature = "cpu-arm-v8m")]
+            if self.state.sys.tz {
+                // The same winner, with the security state it targets.
+                if let Some(c) = self.state.sys.candidate() {
+                    self.tz_entry(c.exc, c.secure, ret);
+                }
+                self.tick_time();
+                return self.used;
+            }
             self.state.sys.set_pending(exc, false);
             self.exception_entry(exc, ret);
             self.tick_time();
@@ -1046,6 +1161,30 @@ impl<'a> Exec<'a> {
     fn tick_time(&mut self) {
         self.state.sys.tick_cyccnt(self.used);
         if self.state.sys.tick_systick(self.used) && self.state.sys.syst_csr & 0b10 != 0 {
+            #[cfg(feature = "cpu-arm-v8m")]
+            let secure = !self.state.ns;
+            #[cfg(not(feature = "cpu-arm-v8m"))]
+            let secure = true;
+            self.pend_systick(secure);
+        }
+        // The other security state's timer, on a part with two.
+        #[cfg(feature = "cpu-arm-v8m")]
+        if self.state.sys.bank.syst_csr & 1 != 0 && self.state.sys.tick_other_systick(self.used) {
+            let secure = self.state.ns;
+            self.pend_systick(secure);
+        }
+    }
+
+    /// Pend the SysTick exception of the timer that just wrapped.
+    #[cold]
+    fn pend_systick(&mut self, secure: bool) {
+        #[cfg(feature = "cpu-arm-v8m")]
+        {
+            self.state.sys.pend(Exception::SYSTICK, secure, true);
+        }
+        #[cfg(not(feature = "cpu-arm-v8m"))]
+        {
+            let _ = secure;
             self.state.sys.set_pending(Exception::SYSTICK, true);
         }
     }
@@ -1080,6 +1219,17 @@ impl<'a> Exec<'a> {
         // VTOR has already been set to the reset value by the caller, and the
         // SYSRESETREQ flag belongs to the machine that will act on it.
         let old = core::mem::replace(&mut self.state.sys, State::new(self.cfg).sys);
+        // A part with both security states resets into Secure state, with
+        // the Non-secure registers at their reset values. The caller wrote
+        // the reset vector table into the live `VTOR`, whichever state's
+        // that was, and it is the Secure one's that boots.
+        #[cfg(feature = "cpu-arm-v8m")]
+        {
+            self.state.ns = false;
+            self.state.other = Banked::default();
+            self.state.sec = tz::SecCache::new();
+        }
+        self.fetch_range = NO_RANGE;
         self.state.sys.vtor = old.vtor;
         self.state.sys.reset_requested = old.reset_requested;
         self.state.sys.demcr = old.demcr;
@@ -1097,6 +1247,8 @@ impl<'a> Exec<'a> {
         if pc & 1 == 0 {
             self.state.xpsr &= !xpsr::T;
         }
+        #[cfg(feature = "cpu-arm-v8m")]
+        self.resync_security();
         self.cycle(2);
     }
 
@@ -1200,6 +1352,20 @@ impl<'a> Exec<'a> {
     /// an exception return instead (DDI 0403 A2.3.1, B1.5.8; DDI 0419E
     /// A2.3.1).
     fn bx_write_pc(&mut self, target: u32) -> Ex {
+        #[cfg(feature = "cpu-arm-v8m")]
+        if target >= tz::FNC_RETURN & !1 && self.state.sys.tz {
+            // `FNC_RETURN`, or an `EXC_RETURN`, which on Armv8-M is the top
+            // byte and not the top nibble.
+            if target | 1 == tz::FNC_RETURN {
+                return self.function_return();
+            }
+            if self.state.in_handler() && target >> 24 == 0xff {
+                return self.exception_return(target);
+            }
+        } else if self.state.in_handler() && exc_return::is_magic(target) {
+            return self.exception_return(target);
+        }
+        #[cfg(not(feature = "cpu-arm-v8m"))]
         if self.state.in_handler() && exc_return::is_magic(target) {
             return self.exception_return(target);
         }
@@ -1254,11 +1420,13 @@ impl<'a> Exec<'a> {
                 exc: Exception::BUS_FAULT,
                 status: fsr::BF_IBUSERR,
                 far: None,
+                to: Target::Auto,
             },
             _ => Trap {
                 exc: Exception::BUS_FAULT,
                 status: fsr::BF_PRECISERR | fsr::BF_BFARVALID,
                 far: Some(addr),
+                to: Target::Auto,
             },
         }
     }
@@ -1277,6 +1445,7 @@ impl<'a> Exec<'a> {
             } else {
                 Some(addr)
             },
+            to: Target::Auto,
         }
     }
 
@@ -1319,6 +1488,7 @@ impl<'a> Exec<'a> {
                 exc: Exception::USAGE_FAULT,
                 status: fsr::UF_UNALIGNED,
                 far: None,
+                to: Target::Auto,
             });
         }
         Ok(())
@@ -1330,10 +1500,7 @@ impl<'a> Exec<'a> {
     /// What is left of such an access is the bus's, RAM or device alike.
     #[inline]
     fn plain(&self, addr: u32, bytes: u32) -> bool {
-        aligned(addr, bytes)
-            && !self.state.sys.mpu_enabled()
-            && !in_ppb(addr)
-            && self.bit_band(addr).is_none()
+        aligned(addr, bytes) && !self.state.sys.mpu_enabled() && !in_ppb(addr) && !self.slow_data
     }
 
     /// `self.attrs.with_privileged(privileged)`: what a data access carries.
@@ -1345,7 +1512,9 @@ impl<'a> Exec<'a> {
     /// decided when this is compiled rather than on every load.
     #[inline(always)]
     fn data_attrs(&self, privileged: bool) -> MemAttrs {
-        let attrs = MemAttrs::DEFAULT.with_requester(self.attrs.requester);
+        let attrs = MemAttrs::DEFAULT
+            .with_requester(self.attrs.requester)
+            .with_secure(self.attrs.secure);
         debug_assert_eq!(attrs, self.attrs);
         attrs.with_privileged(privileged)
     }
@@ -1467,6 +1636,10 @@ impl<'a> Exec<'a> {
     /// [`Exec::read_mem_checked`] without the diagnostic hook.
     fn read_data(&mut self, addr: u32, bytes: u32, privileged: bool) -> Ex<u32> {
         self.cycle(1);
+        // What the access presents to the bus as its security: the PE's
+        // state, unless attribution says the address is Non-secure.
+        #[allow(unused_mut)]
+        let mut secure = self.attrs.secure;
         if in_ppb(addr) {
             // Before the vendor split: the v6-M rule covers the whole PPB,
             // the board's window included.
@@ -1478,12 +1651,16 @@ impl<'a> Exec<'a> {
             // MPU is skipped because it does not cover the PPB at all (DDI
             // 0403 B3.5), and there is no bit-band alias up here.
         } else {
+            #[cfg(feature = "cpu-arm-v8m")]
+            {
+                secure = self.sec_data(addr, bytes)?;
+            }
             self.check_mpu(addr, bytes, Access::Read, privileged)?;
             if let Some(target) = self.bit_band(addr) {
                 return self.read_bit_band(addr, target, privileged);
             }
         }
-        let attrs = self.attrs.with_privileged(privileged);
+        let attrs = self.attrs.with_privileged(privileged).with_secure(secure);
         self.publish_position();
         if aligned(addr, bytes) {
             let width = width_of(bytes);
@@ -1578,6 +1755,8 @@ impl<'a> Exec<'a> {
                 .store(u64::from(addr), bytes as u8, kind, self.space);
         }
         self.cycle(1);
+        #[allow(unused_mut)]
+        let mut secure = self.attrs.secure;
         if in_ppb(addr) {
             // Before the vendor split: the v6-M rule covers the whole PPB,
             // the board's window included.
@@ -1587,12 +1766,16 @@ impl<'a> Exec<'a> {
             }
             // As `read_mem`: the vendor window is the board's.
         } else {
+            #[cfg(feature = "cpu-arm-v8m")]
+            {
+                secure = self.sec_data(addr, bytes)?;
+            }
             self.check_mpu(addr, bytes, Access::Write, privileged)?;
             if let Some(target) = self.bit_band(addr) {
                 return self.write_bit_band(addr, target, value, privileged);
             }
         }
-        let attrs = self.attrs.with_privileged(privileged);
+        let attrs = self.attrs.with_privileged(privileged).with_secure(secure);
         self.publish_position();
         if aligned(addr, bytes) {
             let width = width_of(bytes);
@@ -1768,6 +1951,10 @@ impl<'a> Exec<'a> {
         if addr & !3 == DWT_PCSR {
             return Ok(extract(self.insn_addr, addr, bytes));
         }
+        #[cfg(feature = "cpu-arm-v8m")]
+        if self.state.sys.tz && tz::in_ns_alias(addr) {
+            return Ok(extract(self.read_ns_alias(addr), addr, bytes));
+        }
         let Some(mut word) = self.state.sys.read_word(addr, self.attrs.debug) else {
             return Err(self.bus_fault(addr, Access::Read));
         };
@@ -1796,6 +1983,15 @@ impl<'a> Exec<'a> {
     /// registers a sub-word write is not architecturally defined and this is
     /// simply one legal answer.
     fn write_ppb(&mut self, addr: u32, bytes: u32, value: u32) -> Ex {
+        #[cfg(feature = "cpu-arm-v8m")]
+        if self.state.sys.tz {
+            return self.write_ppb_tz(addr, bytes, value);
+        }
+        self.write_ppb_word(addr, bytes, value)
+    }
+
+    /// [`Exec::write_ppb`] to the live view of the System Control Space.
+    fn write_ppb_word(&mut self, addr: u32, bytes: u32, value: u32) -> Ex {
         let full = if bytes == 4 {
             value
         } else {
@@ -1805,6 +2001,9 @@ impl<'a> Exec<'a> {
             insert(old, addr, bytes, value)
         };
         if self.state.sys.write_word(addr, full) {
+            // Any register here may be one the fetch path took for granted
+            // (`MPU_CTRL`); the next fetch asks again.
+            self.fetch_range = NO_RANGE;
             Ok(())
         } else {
             Err(self.bus_fault(addr, Access::Write))
@@ -1820,16 +2019,28 @@ impl<'a> Exec<'a> {
         // `check_mpu`, with the privilege level worked out only once the
         // MPU is known to be on: it is the MPU's question, and this is asked
         // for every halfword.
+        #[cfg(feature = "cpu-arm-v8m")]
+        if self.state.sys.tz
+            && addr.wrapping_sub(self.fetch_range.0) >= self.fetch_range.1.wrapping_add(2)
+        {
+            return self.fetch_tz(addr);
+        }
         if self.state.sys.mpu_enabled() {
             let privileged = self.state.privileged();
             self.check_mpu_enabled(addr, 2, Access::Fetch, privileged)?;
         }
+        self.fetch_bus(addr, self.fetch_attrs)
+    }
+
+    /// The bus half of [`Exec::fetch`]: one instruction halfword, read with
+    /// `attrs`, after whatever the core had to say about the address.
+    #[inline]
+    fn fetch_bus(&mut self, addr: u32, attrs: MemAttrs) -> Ex<u16> {
         // The bus is told this is a fetch, so a mapping without `Perms::EXEC`
         // refuses it and still answers a load of the same bytes. This is the
         // *bus* decode, one layer out from the MPU check above — an M-profile
         // XN region and a board that does not sell instructions on that
         // aperture are two different refusals, and both are `BusFault`.
-        let attrs = self.fetch_attrs;
         // A fetch is a read, and one a device answers may have an effect of
         // its own: the RP2350's flash window counts every access in a
         // register firmware can read (`CTR_ACC`). An iteration made of such
@@ -1865,9 +2076,19 @@ impl<'a> Exec<'a> {
     /// and the second halfword is read only once the first has said it
     /// exists. An instruction that straddles a page has its second halfword
     /// fetched the ordinary way.
+    ///
+    /// "The MPU is off" is not asked per instruction either: it is part of
+    /// what `Exec::fetch_range` records about the memory being executed
+    /// from, with — on a part with both security states — its attribution.
+    /// A fetch from anywhere else goes to [`Exec::fetch_insn_slow`], which
+    /// asks both and, when the answers allow, makes the run around it the
+    /// one fetched from freely.
     #[inline]
     fn fetch_insn(&mut self, pc: u32) -> Ex<(u16, u16)> {
-        if !self.state.sys.mpu_enabled() {
+        if pc.wrapping_sub(self.fetch_range.0) >= self.fetch_range.1 {
+            return self.fetch_insn_slow(pc);
+        }
+        {
             let at = u64::from(pc) & (ReadCache::PAGE - 1);
             let need = self.fetch_need;
             if let Some(span) = self.caches.fetches.span_at(self.space, u64::from(pc), need)
@@ -1892,6 +2113,44 @@ impl<'a> Exec<'a> {
         Ok((first, second))
     }
 
+    /// [`Exec::fetch_insn`] from a page nothing is yet known about: decide
+    /// whether fetches from it need the core's checks, remember it if they
+    /// do not, and fetch.
+    #[inline(never)]
+    fn fetch_insn_slow(&mut self, pc: u32) -> Ex<(u16, u16)> {
+        let free = if self.state.sys.mpu_enabled() {
+            None
+        } else {
+            #[cfg(feature = "cpu-arm-v8m")]
+            {
+                self.fetch_free(pc)
+            }
+            #[cfg(not(feature = "cpu-arm-v8m"))]
+            {
+                Some((pc & !0xfff, 0x1000))
+            }
+        };
+        // Less the last halfword, so that both halves of an instruction
+        // that starts inside the range are inside the run.
+        if let Some((lo, len)) = free
+            && pc.wrapping_sub(lo) < len - 2
+        {
+            self.fetch_range = (lo, len - 2);
+            return self.fetch_insn(pc);
+        }
+        #[cfg(feature = "cpu-arm-v8m")]
+        if self.state.sys.tz {
+            return self.fetch_insn_tz(pc);
+        }
+        let first = self.fetch(pc)?;
+        let second = if is_32bit(first) {
+            self.fetch(pc.wrapping_add(2))?
+        } else {
+            0
+        };
+        Ok((first, second))
+    }
+
     // -----------------------------------------------------------------
     // Exceptions
     // -----------------------------------------------------------------
@@ -1899,6 +2158,10 @@ impl<'a> Exec<'a> {
     /// Record a fault's status bits and take it, escalating where the
     /// architecture says to (DDI 0403 B1.5.4).
     fn take_trap(&mut self, trap: Trap, return_address: u32) {
+        #[cfg(feature = "cpu-arm-v8m")]
+        if self.state.sys.tz {
+            return self.tz_take_trap(trap, return_address);
+        }
         self.state.sys.cfsr |= trap.status;
         if let Some(far) = trap.far {
             if trap.exc == Exception::MEM_MANAGE {
@@ -1928,6 +2191,11 @@ impl<'a> Exec<'a> {
 
     /// Push the exception frame and vector to a handler (DDI 0403 B1.5.6).
     fn exception_entry(&mut self, exc: Exception, return_address: u32) {
+        #[cfg(feature = "cpu-arm-v8m")]
+        if self.state.sys.tz {
+            let secure = self.state.sys.targets_secure(exc, !self.state.ns);
+            return self.tz_entry(exc, secure, return_address);
+        }
         // Every entry that pushes a frame comes through here — priority
         // arbitration in `step` (and so every interrupt, and a late arrival,
         // which that arbitration already resolved to the winner), a fault
@@ -2129,6 +2397,10 @@ impl<'a> Exec<'a> {
 
     /// Return from an exception (DDI 0403 B1.5.8).
     fn exception_return(&mut self, magic: u32) -> Ex {
+        #[cfg(feature = "cpu-arm-v8m")]
+        if self.state.sys.tz {
+            return self.tz_exception_return(magic);
+        }
         let returning = self.state.current_exception();
         // ARMv7-M's integrity checks fail *in place*: `ExceptionReturn()`
         // (DDI 0403E.b B1.5.8) answers each of them with
@@ -2436,7 +2708,14 @@ impl<'a> Exec<'a> {
 
         if !self.flag(xpsr::T) {
             // `EPSR.T` clear means the core was asked to enter ARM state,
-            // which this architecture does not have.
+            // which this architecture does not have. From Non-secure state
+            // into Secure memory it is an invalid entry point first
+            // (DDI 0553, `FetchInstr`).
+            #[cfg(feature = "cpu-arm-v8m")]
+            if self.state.ns && !self.state.sys.attribution(pc, true, false).ns {
+                self.take_trap(tz::secure_fault(tz::sfsr::INVEP, None), pc);
+                return;
+            }
             self.take_trap(Trap::INVSTATE, pc);
             return;
         }
@@ -2488,6 +2767,11 @@ impl<'a> Exec<'a> {
                 // and executes as such both inside and outside an IT
                 // instruction block."
                 Insn::Bkpt { .. } => true,
+                // And so is `SG` (DDI 0553, `SG`: "an unconditional
+                // instruction and executes as such both inside and outside
+                // an IT instruction block").
+                #[cfg(feature = "cpu-arm-v8m")]
+                Insn::Sg => true,
                 // A conditional branch carries its own condition; inside an
                 // `IT` block the architecture calls the combination
                 // UNPREDICTABLE, and requiring both is the reading that
@@ -2839,6 +3123,7 @@ impl<'a> Exec<'a> {
                             exc: Exception::USAGE_FAULT,
                             status: fsr::UF_DIVBYZERO,
                             far: None,
+                            to: Target::Auto,
                         });
                     }
                     self.set_reg(rd, 0);
@@ -3084,6 +3369,20 @@ impl<'a> Exec<'a> {
                 // that is escalated to the priority of a HardFault retains the
                 // ReturnAddress() value of the original fault".
                 self.state.it_advance();
+                #[cfg(feature = "cpu-arm-v8m")]
+                if self.state.sys.tz {
+                    // Taken to the state that executed it, or escalated by
+                    // the rule every fault is (`tz_take_trap`).
+                    self.svc_entry = true;
+                    let trap = Trap {
+                        exc: Exception::SVCALL,
+                        status: 0,
+                        far: None,
+                        to: Target::Auto,
+                    };
+                    self.tz_take_trap(trap, ret);
+                    return Ok(());
+                }
                 let prio = self.state.execution_priority();
                 if self.state.sys.priority_of(Exception::SVCALL) >= prio {
                     // An `SVC` that cannot preempt the current priority is a
@@ -3112,6 +3411,10 @@ impl<'a> Exec<'a> {
             // as it always was.
             Insn::Coproc { cp, raw } => {
                 let privileged = self.state.privileged();
+                #[cfg(feature = "cpu-arm-v8m")]
+                if self.state.sys.tz {
+                    return self.coproc_tz(cp, raw, privileged);
+                }
                 if cp < 8 {
                     if !self.state.sys.cp_enabled(cp, privileged) {
                         return Err(Trap::NOCP);
@@ -3161,7 +3464,7 @@ impl<'a> Exec<'a> {
             pc: self.insn_addr,
             requester: self.attrs.requester,
             privileged,
-            secure: self.cfg.ext.security == super::Security::SecureOnly,
+            secure: self.pe_secure(),
         };
         // Whatever it does is outside what an idle loop may be made of.
         self.idle.taint();
@@ -3640,7 +3943,12 @@ impl<'a> Exec<'a> {
                 }
             }
             19 => u32::from(self.state.faultmask && privileged),
+            // `SFPA` is Secure state's.
+            #[cfg(feature = "cpu-arm-v8m")]
+            20 if self.state.ns => self.state.control & 7,
             20 => self.state.control,
+            #[cfg(feature = "cpu-arm-v8m")]
+            0x80..=0xff if self.state.sys.tz => self.read_special_ns(sysm),
             // `MSPLIM` and `PSPLIM`. Everything with `SYSm[7]` set is a
             // Secure-state `_NS` alias, and reads as zero on a part without
             // the Security Extension — the catch-all below.
@@ -3659,6 +3967,10 @@ impl<'a> Exec<'a> {
     fn write_special(&mut self, sysm: u8, mask: u8, value: u32) {
         let privileged = self.state.privileged();
         let mut value = value;
+        #[cfg(feature = "cpu-arm-v8m")]
+        if self.state.sys.tz && (sysm >= 0x80 || sysm == 20) {
+            return self.write_special_tz(sysm, value);
+        }
         if self.cfg.is_v6m() {
             match sysm {
                 // `APSR<31:27> = R[n]<31:27>`, and ARMv6-M's APSR has only
@@ -3750,6 +4062,20 @@ impl<'a> Exec<'a> {
     #[inline]
     fn fp_present(&self) -> bool {
         self.state.sys.fp_present()
+    }
+
+    /// Whether the PE is in Secure state: always on a part that implements
+    /// the Security Extension and stays there, never on one without it.
+    #[inline]
+    fn pe_secure(&self) -> bool {
+        #[cfg(feature = "cpu-arm-v8m")]
+        {
+            self.state.sys.secure && !self.state.ns
+        }
+        #[cfg(not(feature = "cpu-arm-v8m"))]
+        {
+            false
+        }
     }
 
     /// Whether an exception taken now gets the extended, 26-word frame.
@@ -3920,6 +4246,19 @@ impl Exec<'_> {
             }),
             // Every other one is unallocated on ARMv7-M.
             _ if !v8 => Err(Trap::UNDEFINED),
+            // Both security states: the instructions that cross between
+            // them and ask about the other one (`exec/tz.rs`).
+            Insn::Bxns { link, rm } if self.state.sys.tz => self.bxns(link, rm),
+            Insn::Sg if self.state.sys.tz => {
+                self.secure_gateway();
+                Ok(())
+            }
+            Insn::Tt {
+                rd,
+                rn,
+                unpriv,
+                alt,
+            } if self.state.sys.tz => self.test_target(rd, rn, unpriv, alt),
             // No Security Extension: no non-secure branch, no secure gateway
             // to pass through, and no alternate domain to query.
             Insn::Bxns { .. } | Insn::Tt { alt: true, .. } => Err(Trap::UNDEFINED),
@@ -4002,18 +4341,33 @@ impl Exec<'_> {
         // instruction is rejected as absent: the architecture's coprocessor
         // check precedes the decode, so a `VSEL` on a disabled FPv4 part is
         // `NOCP` rather than UNDEFINED.
-        if !self.state.sys.fp_enabled(self.state.privileged()) {
-            return Err(Trap::NOCP);
-        }
-        if insn.needs_v5() && !self.cfg.ext.fp.has_v5() {
-            return Err(Trap::UNDEFINED);
-        }
-        // The rest of `ExecuteFPCheck`: resolve a deferred lazy push, then
-        // claim a floating-point context so an exception taken after this
-        // instruction carries the registers away with it.
-        self.preserve_fp_state()?;
-        if self.state.sys.fpccr & fpccr::ASPEN != 0 {
-            self.state.control |= control::FPCA;
+        #[cfg(feature = "cpu-arm-v8m")]
+        let tz = self.state.sys.tz;
+        #[cfg(not(feature = "cpu-arm-v8m"))]
+        let tz = false;
+        if tz {
+            #[cfg(feature = "cpu-arm-v8m")]
+            {
+                self.cp_check(10)?;
+                if insn.needs_v5() && !self.cfg.ext.fp.has_v5() {
+                    return Err(Trap::UNDEFINED);
+                }
+                self.fp_check_tz()?;
+            }
+        } else {
+            if !self.state.sys.fp_enabled(self.state.privileged()) {
+                return Err(Trap::NOCP);
+            }
+            if insn.needs_v5() && !self.cfg.ext.fp.has_v5() {
+                return Err(Trap::UNDEFINED);
+            }
+            // The rest of `ExecuteFPCheck`: resolve a deferred lazy push,
+            // then claim a floating-point context so an exception taken
+            // after this instruction carries the registers away with it.
+            self.preserve_fp_state()?;
+            if self.state.sys.fpccr & fpccr::ASPEN != 0 {
+                self.state.control |= control::FPCA;
+            }
         }
 
         let env = self.state.fp.env();
