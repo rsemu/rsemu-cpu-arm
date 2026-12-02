@@ -1210,7 +1210,23 @@ impl<'a> Exec<'a> {
     /// lengths or anything resembling a wall clock. That is what makes
     /// `DWT_CYCCNT` deterministic, and it is why there is one clock here and
     /// not two that can disagree.
+    ///
+    /// With none of the counters running there is nothing to advance, and
+    /// that is asked here, in the step, as one test of the three enable
+    /// bits: firmware that keeps time on a peripheral timer — pico-sdk does —
+    /// leaves all of them off, and the call, its frame and the three tests
+    /// one after another were being paid for every instruction.
+    #[inline]
     fn tick_time(&mut self) {
+        if self.state.sys.counters_off() {
+            return;
+        }
+        self.tick_counters();
+    }
+
+    /// [`Exec::tick_time`] with a counter running.
+    #[inline(never)]
+    fn tick_counters(&mut self) {
         self.state.sys.tick_cyccnt(self.used);
         if self.state.sys.tick_systick(self.used) && self.state.sys.syst_csr & 0b10 != 0 {
             #[cfg(feature = "cpu-arm-v8m")]

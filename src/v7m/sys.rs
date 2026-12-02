@@ -1832,6 +1832,21 @@ impl Sys {
         self.demcr & DEMCR_TRCENA != 0 && self.dwt_ctrl & DWT_CTRL_CYCCNTENA != 0
     }
 
+    /// Whether nothing the processor's own clock drives is counting:
+    /// `DWT_CYCCNT` is off and so is SysTick — both of them, on a part with
+    /// two. Then [`Sys::tick_cyccnt`], [`Sys::tick_systick`] and the other
+    /// security state's timer each return having done nothing, since each
+    /// tests its own enable bit first, and a step need call none of them.
+    #[inline]
+    #[must_use]
+    pub const fn counters_off(&self) -> bool {
+        #[cfg(feature = "cpu-arm-v8m")]
+        let other = self.bank.syst_csr;
+        #[cfg(not(feature = "cpu-arm-v8m"))]
+        let other = 0;
+        (self.syst_csr | other) & 1 == 0 && self.dwt_ctrl & DWT_CTRL_CYCCNTENA == 0
+    }
+
     /// Advance `DWT_CYCCNT` by `ticks` processor clocks.
     ///
     /// The same tick [`Sys::tick_systick`] counts, charged per access through
