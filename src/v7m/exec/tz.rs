@@ -58,7 +58,7 @@ use super::super::isa::is_32bit;
 use super::super::sys::{Access, Exception, control, exc_return, fsr};
 use super::super::tz::fpccr_s;
 use super::super::xpsr;
-use super::{Banked, Ex, Exec, NO_RANGE, State, Target, Trap};
+use super::{Banked, Ex, Exec, State, Target, Trap};
 
 pub(in super::super) use super::super::tz::sfsr;
 
@@ -334,7 +334,8 @@ impl Exec<'_> {
         self.attrs = self.attrs.with_secure(secure);
         self.fetch_attrs = self.fetch_attrs.with_secure(secure);
         self.sec_window = self.state.sec_window();
-        self.fetch_range = NO_RANGE;
+        // The other state has its own MPU.
+        self.forget_fetch_runs();
     }
 
     /// Put the PE in Non-secure (`ns`) or Secure state.

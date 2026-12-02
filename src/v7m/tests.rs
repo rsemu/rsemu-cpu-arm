@@ -4297,3 +4297,83 @@ fn the_short_load_and_store_are_the_full_ones() {
     assert!(counter.writes.load(Ordering::Relaxed) > 0);
     assert_ne!(short.word(SRAM + 0x10), 0);
 }
+
+// ---------------------------------------------------------------------------
+// Fetching under an enabled MPU (`Exec::mpu_fetch_run`)
+// ---------------------------------------------------------------------------
+
+/// An enabled MPU is asked about a run of code once, not once an
+/// instruction — and the three things that can change its answer between
+/// two instructions of one `run` are each still seen at the next fetch: the
+/// end of the region, a write to the MPU, and a drop of privilege.
+#[test]
+fn a_fetch_run_under_the_mpu_ends_where_the_mpus_answer_changes() {
+    // `nop` to the end of the granule the code starts in, and on into the
+    // next: the code region covers the first and stops there.
+    let nops = [0xbf00u16; 40];
+    let regions = |s: &mut Sys, code_ap: u32| {
+        // Region 0: the vectors, the handlers and the stack — everything
+        // below the entry point — read/write/execute for everybody.
+        s.mpu_rbar[0] = 0;
+        s.mpu_rasr[0] = (0b011 << 24) | (8 << 1) | 1; // 512 bytes
+        // Region 1: 32 bytes of code at the entry point.
+        s.mpu_rbar[1] = ENTRY;
+        s.mpu_rasr[1] = (code_ap << 24) | (4 << 1) | 1;
+        // Region 2: the stack's page, no execute.
+        s.mpu_rbar[2] = 0x800;
+        s.mpu_rasr[2] = (1 << 28) | (0b011 << 24) | (10 << 1) | 1;
+        s.mpu_ctrl = 0b001; // ENABLE, no background region
+    };
+    let faulted_at = |h: &Harness| {
+        let sys = h.cpu.with_sys(|s| (s.cfsr, s.hfsr));
+        assert_ne!(sys, (0, 0), "a fault was taken");
+        // The stacked return address is the instruction that could not be
+        // fetched.
+        h.word(h.cpu.reg(13) + 24)
+    };
+
+    // 1. Sixteen instructions fit the region; the seventeenth is outside it.
+    let h = Harness::m4(&nops);
+    h.cpu.with_sys(|s| regions(s, 0b011));
+    h.cpu.run(200);
+    assert_eq!(
+        faulted_at(&h),
+        ENTRY + 32,
+        "the first granule past the region"
+    );
+
+    // 2. The code turns its own region off, three instructions in:
+    //    `str r2, [r1]` to MPU_RASR with region 1 selected.
+    let mut code = nops;
+    code[2] = 0x600a;
+    let h = Harness::m4(&code);
+    h.cpu.with_sys(|s| {
+        regions(s, 0b011);
+        s.mpu_rnr = 1;
+    });
+    h.cpu.set_reg(1, 0xe000_eda0);
+    h.cpu.set_reg(2, 0);
+    h.cpu.run(200);
+    assert_eq!(faulted_at(&h), ENTRY + 6, "the instruction after the store");
+
+    // 3. The region is privileged-only and the code drops privilege:
+    //    `msr control, r0` with nPRIV set, a 32-bit instruction at ENTRY+4.
+    let mut code = nops;
+    code[2] = 0xf380;
+    code[3] = 0x8814;
+    let h = Harness::m4(&code);
+    h.cpu.with_sys(|s| regions(s, 0b001));
+    h.cpu.set_reg(0, 1); // CONTROL.nPRIV
+    h.cpu.run(200);
+    assert_eq!(faulted_at(&h), ENTRY + 8, "the first unprivileged fetch");
+
+    // And with nothing to change the answer, a loop inside the region runs
+    // its whole budget: `b .-6` at the end of four instructions.
+    let mut code = nops;
+    code[3] = 0xe7fc;
+    let h = Harness::m4(&code);
+    h.cpu.with_sys(|s| regions(s, 0b011));
+    h.cpu.run(2000);
+    assert_eq!(h.cpu.with_sys(|s| (s.cfsr, s.hfsr)), (0, 0));
+    assert!((ENTRY..ENTRY + 8).contains(&h.cpu.pc()));
+}

@@ -765,13 +765,25 @@ pub(super) struct Exec<'a> {
     /// Empty on a part without both security states.
     sec_window: (u32, u64),
     /// The addresses instructions may be fetched from with nothing asked,
-    /// as `(first, length)`: the MPU is off, and on a part with both
-    /// security states every one of them may be executed in the state the
-    /// PE is in. Within one 4 KiB page. [`NO_RANGE`] until a fetch has
-    /// established one, and again after anything that could change the
-    /// answer.
+    /// as `(first, length)`: the MPU is off or lets the PE, at the privilege
+    /// it has, execute every one of them, and on a part with both security
+    /// states every one of them may be executed in the state the PE is in.
+    /// Within one 4 KiB page. [`NO_RANGE`] until a fetch has established
+    /// one, and again after anything that could change the answer: a write
+    /// to the System Control Space, a change of security state, and — for
+    /// the privilege an enabled MPU's answer depends on — an exception
+    /// entry, an exception return and a write to a special register.
     fetch_range: (u32, u32),
+    /// What an enabled MPU was last found to allow around a program
+    /// counter, by privilege and by page ([`Exec::mpu_fetch_run`]): the
+    /// runs `fetch_range` is taken from when execution comes back to a
+    /// page. Emptied by a write to the System Control Space and by a change
+    /// of security state.
+    mpu_runs: [[(u32, u32); MPU_RUNS]; 2],
 }
+
+/// How many pages' worth of [`Exec::mpu_runs`] are kept per privilege level.
+const MPU_RUNS: usize = 16;
 
 /// No range: nothing is inside a length of zero.
 const NO_RANGE: (u32, u32) = (0, 0);
@@ -824,6 +836,7 @@ impl<'a> Exec<'a> {
             stack_floor: 0,
             sec_window,
             fetch_range: NO_RANGE,
+            mpu_runs: [[NO_RANGE; MPU_RUNS]; 2],
         }
     }
 
@@ -1230,7 +1243,7 @@ impl<'a> Exec<'a> {
             self.state.other = Banked::default();
             self.state.sec = tz::SecCache::new();
         }
-        self.fetch_range = NO_RANGE;
+        self.forget_fetch_runs();
         self.state.sys.vtor = old.vtor;
         self.state.sys.reset_requested = old.reset_requested;
         self.state.sys.demcr = old.demcr;
@@ -2007,8 +2020,8 @@ impl<'a> Exec<'a> {
         };
         if self.state.sys.write_word(addr, full) {
             // Any register here may be one the fetch path took for granted
-            // (`MPU_CTRL`); the next fetch asks again.
-            self.fetch_range = NO_RANGE;
+            // (`MPU_CTRL`, a region); the next fetch asks again.
+            self.forget_fetch_runs();
             Ok(())
         } else {
             Err(self.bus_fault(addr, Access::Write))
@@ -2132,17 +2145,17 @@ impl<'a> Exec<'a> {
     /// do not, and fetch.
     #[inline(never)]
     fn fetch_insn_slow(&mut self, pc: u32) -> Ex<(u16, u16)> {
-        let free = if self.state.sys.mpu_enabled() {
-            None
-        } else {
-            #[cfg(feature = "cpu-arm-v8m")]
-            {
-                self.fetch_free(pc)
-            }
-            #[cfg(not(feature = "cpu-arm-v8m"))]
-            {
-                Some((pc & !0xfff, 0x1000))
-            }
+        #[cfg(feature = "cpu-arm-v8m")]
+        let free = self.fetch_free(pc);
+        #[cfg(not(feature = "cpu-arm-v8m"))]
+        let free = Some((pc & !0xfff, 0x1000));
+        // With the MPU on, what is free is what it also allows. Firmware
+        // that keeps its MPU enabled — the RP2350's boot ROM does, from its
+        // first instructions — would otherwise come here for every
+        // instruction it executes.
+        let free = match free {
+            Some(run) if self.state.sys.mpu_enabled() => self.mpu_fetch_run(pc, run),
+            free => free,
         };
         // Less the last halfword, so that both halves of an instruction
         // that starts inside the range are inside the run.
@@ -2163,6 +2176,61 @@ impl<'a> Exec<'a> {
             0
         };
         Ok((first, second))
+    }
+
+    /// The run around `pc`, inside `run`, that an enabled MPU lets the PE
+    /// execute at its present privilege, or `None` if it does not allow `pc`
+    /// itself or the question cannot be settled once.
+    ///
+    /// Regions are made of 32-byte granules in both PMSAv7 (DDI 0403 B3.5.9:
+    /// the smallest region, and the smallest subregion) and PMSAv8 (DDI 0553
+    /// B8), so the run is found by asking for one address in each granule
+    /// outward from `pc`. That is a few hundred questions for a page, which
+    /// is why the answer is kept per page and per privilege level
+    /// (`Exec::mpu_runs`): code that calls between pages asks once for
+    /// each.
+    ///
+    /// Not while the execution priority is negative. `MPU_CTRL.HFNMIENA`
+    /// decides whether the MPU applies there at all, so a run found there
+    /// could be wider than the one that holds a moment later; a handler at
+    /// that priority fetches the long way, as every fetch under an enabled
+    /// MPU used to.
+    fn mpu_fetch_run(&mut self, pc: u32, run: (u32, u32)) -> Option<(u32, u32)> {
+        let prio = self.state.execution_priority();
+        if prio < 0 {
+            return None;
+        }
+        let privileged = self.state.privileged();
+        let slot = (pc >> 12) as usize & (MPU_RUNS - 1);
+        let kept = self.mpu_runs[usize::from(privileged)][slot];
+        if pc.wrapping_sub(kept.0) < kept.1 {
+            return Some(kept);
+        }
+        let sys = &self.state.sys;
+        let ok = |at: u32| sys.mpu_permits(at, Access::Fetch, privileged, prio);
+        if !ok(pc) {
+            return None;
+        }
+        // In 64 bits: a run may end at the top of the address space.
+        let (first, end) = (u64::from(run.0), u64::from(run.0) + u64::from(run.1));
+        let mut lo = u64::from(pc & !0x1f).max(first);
+        let mut hi = (u64::from(pc & !0x1f) + 0x20).min(end);
+        while lo > first && ok((lo - 1) as u32) {
+            lo = (lo - 0x20).max(first);
+        }
+        while hi < end && ok(hi as u32) {
+            hi = (hi + 0x20).min(end);
+        }
+        let found = (lo as u32, (hi - lo) as u32);
+        self.mpu_runs[usize::from(privileged)][slot] = found;
+        Some(found)
+    }
+
+    /// Forget everything the fetch path took for granted about the System
+    /// Control Space: the range, and what the MPU was found to allow.
+    pub(super) fn forget_fetch_runs(&mut self) {
+        self.fetch_range = NO_RANGE;
+        self.mpu_runs = [[NO_RANGE; MPU_RUNS]; 2];
     }
 
     // -----------------------------------------------------------------
@@ -2205,6 +2273,9 @@ impl<'a> Exec<'a> {
 
     /// Push the exception frame and vector to a handler (DDI 0403 B1.5.6).
     fn exception_entry(&mut self, exc: Exception, return_address: u32) {
+        // Handler mode is privileged whatever Thread mode was: what an
+        // enabled MPU lets the PE fetch may be about to change.
+        self.fetch_range = NO_RANGE;
         #[cfg(feature = "cpu-arm-v8m")]
         if self.state.sys.tz {
             let secure = self.state.sys.targets_secure(exc, !self.state.ns);
@@ -2411,6 +2482,8 @@ impl<'a> Exec<'a> {
 
     /// Return from an exception (DDI 0403 B1.5.8).
     fn exception_return(&mut self, magic: u32) -> Ex {
+        // And back, to whatever privilege the mode returned to has.
+        self.fetch_range = NO_RANGE;
         #[cfg(feature = "cpu-arm-v8m")]
         if self.state.sys.tz {
             return self.tz_exception_return(magic);
@@ -3979,6 +4052,8 @@ impl<'a> Exec<'a> {
     /// Unprivileged code may write the `APSR` forms and nothing else; the
     /// architecture makes every other write a no-op rather than a fault.
     fn write_special(&mut self, sysm: u8, mask: u8, value: u32) {
+        // `CONTROL.nPRIV` is one of these, in either security state.
+        self.fetch_range = NO_RANGE;
         let privileged = self.state.privileged();
         let mut value = value;
         #[cfg(feature = "cpu-arm-v8m")]
