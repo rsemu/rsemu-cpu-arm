@@ -822,7 +822,13 @@ impl<'a> Exec<'a> {
         exc: &'a Exceptions,
     ) -> Exec<'a> {
         #[cfg(feature = "cpu-arm-v8m")]
-        let (secure, sec_window) = (state.sys.tz && !state.ns, state.sec_window());
+        // A Secure-only part never leaves Secure state, and its accesses
+        // say so on the bus as a TrustZone part's Secure ones do: a block
+        // that banks on security (the RP2350's SIO) answers them as Secure.
+        let (secure, sec_window) = (
+            (state.sys.tz && !state.ns) || cfg.ext.security == super::Security::SecureOnly,
+            state.sec_window(),
+        );
         #[cfg(not(feature = "cpu-arm-v8m"))]
         let (secure, sec_window) = (false, (0, 0));
         let attrs = MemAttrs::DEFAULT
