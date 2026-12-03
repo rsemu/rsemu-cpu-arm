@@ -1982,6 +1982,49 @@ fn the_state_round_trips_through_a_snapshot() {
 }
 
 #[test]
+fn a_reset_latched_on_the_pin_and_not_yet_taken_survives_a_snapshot() {
+    let snapshot = |cpu: &ArmV7m| {
+        let mut shape = MachineShape::new();
+        shape.add_device("cpu", CLASS.name).unwrap();
+        let mut writer = StateWriter::new(shape);
+        {
+            let mut chunk = writer.chunk("cpu", CLASS.name, CLASS.version).unwrap();
+            Device::save(cpu, &mut chunk).unwrap();
+        }
+        writer.to_vec().unwrap()
+    };
+    let restore = |cpu: &ArmV7m, bytes: &[u8]| {
+        let reader = StateReader::new(bytes).unwrap();
+        let migrations = Migrations::new();
+        let chunk = reader
+            .load("cpu", CLASS.name, CLASS.version, &migrations)
+            .unwrap();
+        Device::load(cpu, &mut chunk.reader()).unwrap();
+    };
+    let h = Harness::m4(&[0x2042, 0x2043]);
+    h.cpu.step();
+    h.cpu.step();
+    let quiet = snapshot(&h.cpu);
+    h.cpu.lines.set_reset(true);
+    let latched = snapshot(&h.cpu);
+    assert_eq!(latched.len(), quiet.len() + 1, "one byte, and only then");
+
+    let other = Harness::m4(&[0x2042, 0x2043]);
+    restore(&other.cpu, &latched);
+    assert!(!other.cpu.reset_pending(), "still only latched");
+    other.cpu.step();
+    assert_eq!(
+        other.cpu.pc(),
+        ENTRY,
+        "the next step ran the reset sequence"
+    );
+    other.cpu.lines.set_reset(true);
+    restore(&other.cpu, &quiet);
+    other.cpu.step();
+    assert_ne!(other.cpu.pc(), ENTRY, "the latch was not saved");
+}
+
+#[test]
 fn the_device_surface_is_wired_up() {
     let h = Harness::m4(&[0x2042, 0x2043]);
     assert!(Device::is_runnable(h.cpu.as_ref()));

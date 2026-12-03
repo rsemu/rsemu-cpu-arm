@@ -3655,6 +3655,13 @@ impl Device for ArmV7m {
         // The interrupt inputs are architectural: a restored machine whose
         // peripheral was already asserting must still see it.
         w.write_bool(self.lines.nmi())?;
+        // A reset the input has latched and the core has not yet taken — a
+        // core whose clock is not running takes it only when it next runs.
+        // Written only when there is one, after everything else, so that
+        // every other snapshot, and its hash, is what it always was.
+        if self.lines.reset.load(Ordering::Acquire) {
+            w.write_bool(true)?;
+        }
         Ok(())
     }
 
@@ -3718,6 +3725,7 @@ impl Device for ArmV7m {
             *word = r.read_u32()?;
         }
         let nmi = r.read_bool()?;
+        let reset = r.remaining() > 0 && r.read_bool()?;
         {
             let mut session = self.session.lock();
             session.state = state;
@@ -3726,6 +3734,10 @@ impl Device for ArmV7m {
             self.lines.take_rxev();
             self.lines.restore(&lines);
             self.lines.set_nmi(nmi);
+            // The latch is the saved core's, not this one's: absent, there
+            // was none.
+            self.lines.take_reset();
+            self.lines.set_reset(reset);
             let state = &session.state;
             let deep = state.asleep && state.sys.scr & SCR_SLEEPDEEP != 0;
             self.outs.deep.store(deep, Ordering::Relaxed);
