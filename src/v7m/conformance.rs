@@ -623,7 +623,7 @@ fn run(object: &Object, part: Config) -> Outcome {
             let (cfsr, hfsr) = cpu.with_sys(|s| (s.cfsr, s.hfsr));
             return Outcome::Unhandled {
                 exception: cpu.current_exception(),
-                at: 0xffff_fffe,
+                at: cpu.pc(),
                 cfsr,
                 hfsr,
             };

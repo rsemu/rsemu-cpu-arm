@@ -443,6 +443,21 @@ fn stkofhfnmign_ignores_the_limit_at_negative_priority() {
     assert_eq!(h.cpu.current_exception(), Exception::THREAD);
 }
 
+#[test]
+fn a_locked_up_v8m_core_reads_its_pc_as_the_xn_lockup_address() {
+    // `UDF #0` with its HardFault handler pointed back at it: the second
+    // fault cannot preempt HardFault and the core locks up. "The PC reads as
+    // 0xEFFFFFFE. This is an XN address" (DDI 0553A.d B3.30, RMBTM) — not
+    // ARMv7-M's 0xFFFFFFFE, which `tests.rs` holds a Cortex-M4 to.
+    let h = Harness::m33(&[0xde00]);
+    h.set_word(3 * 4, ENTRY | 1);
+    h.cpu.step();
+    assert_eq!(h.cpu.current_exception(), Exception::HARD_FAULT);
+    h.cpu.step();
+    assert!(h.cpu.is_locked_up());
+    assert_eq!(h.cpu.pc(), 0xefff_fffe);
+}
+
 // ---------------------------------------------------------------------------
 // EXC_RETURN
 // ---------------------------------------------------------------------------

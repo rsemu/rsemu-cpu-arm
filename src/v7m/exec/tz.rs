@@ -877,7 +877,7 @@ impl Exec<'_> {
     fn lockup(&mut self) {
         self.idle.taint();
         self.state.locked_up = true;
-        self.state.r[15] = 0xffff_fffe;
+        self.state.r[15] = self.lockup_address();
         self.branched = true;
     }
 
@@ -1102,7 +1102,7 @@ impl Exec<'_> {
             None => {
                 self.state.sys.hfsr |= fsr::HF_VECTTBL;
                 self.state.locked_up = true;
-                self.state.r[15] = 0xffff_fffe;
+                self.state.r[15] = self.lockup_address();
             }
         }
         self.branched = true;

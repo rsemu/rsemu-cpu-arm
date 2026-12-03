@@ -2359,7 +2359,7 @@ impl<'a> Exec<'a> {
             // A HardFault at a priority HardFault cannot preempt is a lockup.
             self.idle.taint();
             self.state.locked_up = true;
-            self.state.r[15] = 0xffff_fffe;
+            self.state.r[15] = self.lockup_address();
             self.branched = true;
             return;
         }
@@ -2555,7 +2555,7 @@ impl<'a> Exec<'a> {
                 // taken as a HardFault whatever the original exception was.
                 self.state.sys.hfsr |= fsr::HF_VECTTBL;
                 self.state.locked_up = true;
-                self.state.r[15] = 0xffff_fffe;
+                self.state.r[15] = self.lockup_address();
             }
         }
         // ARMv6-M has no fault status register to leave `STKERR` in, so a
@@ -2566,7 +2566,7 @@ impl<'a> Exec<'a> {
         if stack_failed && self.cfg.is_v6m() {
             if preempted <= -1 {
                 self.state.locked_up = true;
-                self.state.r[15] = 0xffff_fffe;
+                self.state.r[15] = self.lockup_address();
             } else {
                 self.state.sys.set_pending(Exception::HARD_FAULT, true);
             }
@@ -2786,7 +2786,7 @@ impl<'a> Exec<'a> {
                 self.state.sys.set_pending(Exception::HARD_FAULT, true);
             } else {
                 self.state.locked_up = true;
-                self.state.r[15] = 0xffff_fffe;
+                self.state.r[15] = self.lockup_address();
             }
         }
         self.branched = true;
@@ -2823,7 +2823,7 @@ impl<'a> Exec<'a> {
         }
         if target == Exception::HARD_FAULT && prio <= -1 {
             self.state.locked_up = true;
-            self.state.r[15] = 0xffff_fffe;
+            self.state.r[15] = self.lockup_address();
             self.branched = true;
             return;
         }
@@ -2869,7 +2869,7 @@ impl<'a> Exec<'a> {
             None => {
                 self.state.sys.hfsr |= fsr::HF_VECTTBL;
                 self.state.locked_up = true;
-                self.state.r[15] = 0xffff_fffe;
+                self.state.r[15] = self.lockup_address();
             }
         }
         self.branched = true;
@@ -4336,6 +4336,20 @@ impl<'a> Exec<'a> {
         self.write_mem(at, 4, value, privileged).is_ok()
     }
 
+    /// What the PC reads in lockup. ARMv6-M and ARMv7-M give `0xFFFFFFFE`
+    /// (DDI 0419E B1.5.15, DDI 0403E.b B1.5.15); Armv8-M moved it to
+    /// `0xEFFFFFFE`, "an XN address" in the System region, so that a return
+    /// to it from a preempting exception or from Debug state faults with
+    /// `IACCVIOL` and locks up again (DDI 0553A.d B3.30, RMBTM, RSPPN).
+    #[inline]
+    fn lockup_address(&self) -> u32 {
+        if self.cfg.is_v8m() {
+            0xefff_fffe
+        } else {
+            0xffff_fffe
+        }
+    }
+
     /// An `SVC` or `BKPT` that would escalate to HardFault while the
     /// execution priority is already −1 or −2 — HardFault or NMI active, or
     /// `FAULTMASK` set — locks the core up instead (DDI 0419E B1.5.15,
@@ -4347,7 +4361,7 @@ impl<'a> Exec<'a> {
         }
         self.idle.taint();
         self.state.locked_up = true;
-        self.state.r[15] = 0xffff_fffe;
+        self.state.r[15] = self.lockup_address();
         self.branched = true;
         true
     }
