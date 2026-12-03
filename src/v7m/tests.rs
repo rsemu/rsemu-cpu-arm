@@ -703,6 +703,21 @@ fn wfi_sleeps_and_an_interrupt_wakes_it() {
 }
 
 #[test]
+fn a_bkpt_in_the_hardfault_handler_locks_the_core_up() {
+    // pico-sdk's `isr_hardfault` is a lone `BKPT`: a program that returns
+    // from `main` reaches it through `exit` and stops there, rather than
+    // stacking frames until it runs off the bottom of RAM.
+    let h = Harness::m4(&[0xbe00]);
+    h.set_word(3 * 4, ENTRY | 1);
+    h.cpu.step();
+    assert_eq!(h.cpu.current_exception(), Exception::HARD_FAULT);
+    let sp = h.cpu.reg(13);
+    h.cpu.step();
+    assert!(h.cpu.is_locked_up());
+    assert_eq!(h.cpu.reg(13), sp, "nothing more was stacked");
+}
+
+#[test]
 fn a_hardfault_inside_a_hardfault_locks_the_core_up() {
     // `UDF #0`, with every configurable fault disabled so it escalates.
     let h = Harness::m4(&[0xde00]);

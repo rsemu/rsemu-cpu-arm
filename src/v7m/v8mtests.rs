@@ -2002,10 +2002,15 @@ mod rp2350 {
         h.cpu.step();
         assert_eq!(h.cpu.current_exception(), Exception::NMI);
         assert_eq!(h.cpu.pc(), HANDLER);
-        // From there it never comes back: the `BKPT` in the handler is a
-        // HardFault into the same handler until the stack runs out and the
-        // core locks up, and the instruction after the panic is never
-        // reached.
+        // From there it never comes back: the `BKPT` in the handler would
+        // escalate to a HardFault that cannot preempt the NMI, so the core
+        // locks up (DDI 0553A.d B3.30.1), and the instruction after the
+        // panic is never reached.
+        h.cpu.step();
+        assert!(
+            h.cpu.is_locked_up(),
+            "at the BKPT, not after the stack ran out"
+        );
         h.steps(400);
         assert!(h.cpu.is_locked_up());
         assert_ne!(h.cpu.current_exception(), Exception::THREAD);

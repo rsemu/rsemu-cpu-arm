@@ -3526,9 +3526,25 @@ impl<'a> Exec<'a> {
                 // exceptions return to the next one). It is what a
                 // semihosting HardFault handler relies on when it reads the
                 // halfword at the stacked PC to find `BKPT 0xAB`.
+                //
+                // At HardFault priority or above it cannot be taken, and the
+                // core locks up (DDI 0553A.d B3.30.1 RVGMR/RQMMB, DDI 0419E
+                // B1.5.15) — which is where pico-sdk's `isr_hardfault`, a
+                // lone `BKPT`, leaves a program that returned from `main`.
                 self.state.sys.hfsr |= fsr::HF_DEBUGEVT;
                 let ret = self.insn_addr;
-                if self.v6m_locks_up() {
+                #[cfg(feature = "cpu-arm-v8m")]
+                if self.state.sys.tz {
+                    let trap = Trap {
+                        exc: Exception::HARD_FAULT,
+                        status: 0,
+                        far: None,
+                        to: Target::Auto,
+                    };
+                    self.tz_take_trap(trap, ret);
+                    return Ok(());
+                }
+                if self.escalation_locks_up() {
                     return Ok(());
                 }
                 self.exception_entry(Exception::HARD_FAULT, ret);
@@ -3564,7 +3580,7 @@ impl<'a> Exec<'a> {
                     // An `SVC` that cannot preempt the current priority is a
                     // HardFault, not a pending SVCall (DDI 0403 B1.5.4).
                     self.state.sys.hfsr |= fsr::HF_FORCED;
-                    if self.v6m_locks_up() {
+                    if self.escalation_locks_up() {
                         return Ok(());
                     }
                     self.exception_entry(Exception::HARD_FAULT, ret);
@@ -4314,14 +4330,16 @@ impl<'a> Exec<'a> {
         self.write_mem(at, 4, value, privileged).is_ok()
     }
 
-    /// On an ARMv6-M part, an `SVC` or `BKPT` that would escalate to
-    /// HardFault while the execution priority is already −1 or −2 locks the
-    /// core up instead (DDI 0419E B1.5.15, Table B1-7). Returns whether it
-    /// did; always `false` on ARMv7-M, which keeps its own behaviour.
-    fn v6m_locks_up(&mut self) -> bool {
-        if !self.cfg.is_v6m() || self.state.execution_priority() > -1 {
+    /// An `SVC` or `BKPT` that would escalate to HardFault while the
+    /// execution priority is already −1 or −2 — HardFault or NMI active, or
+    /// `FAULTMASK` set — locks the core up instead (DDI 0419E B1.5.15,
+    /// Table B1-7; DDI 0403E.b B1.5.15; DDI 0553A.d B3.30.1 RQMMB, RVXXH).
+    /// Returns whether it did.
+    fn escalation_locks_up(&mut self) -> bool {
+        if self.state.execution_priority() > -1 {
             return false;
         }
+        self.idle.taint();
         self.state.locked_up = true;
         self.state.r[15] = 0xffff_fffe;
         self.branched = true;
