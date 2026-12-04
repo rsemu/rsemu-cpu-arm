@@ -1556,6 +1556,11 @@ pub const fn in_ppb(addr: u32) -> bool {
     addr >= PPB_BASE && addr < PPB_END
 }
 
+/// The first address of System space, `address<31:29> == '111'`: the PPB
+/// and the vendor system region, execute-never under any MPU configuration
+/// (DDI 0403E.d B3.1 and B3.5.3; DDI 0553A.k `MPUCheck`).
+pub const SYSTEM_SPACE: u32 = 0xe000_0000;
+
 /// Whether the default memory map makes `addr` execute-never: the
 /// Peripheral region, `0x40000000`-`0x5FFFFFFF`, and everything from
 /// `0xA0000000` up — the two Device regions and the System region
@@ -2154,10 +2159,12 @@ impl Sys {
     ///
     /// Wherever the default memory map is what applies — that bypass, and
     /// the background region — so does its execute-never
-    /// ([`default_map_xn`]). The private peripheral bus always uses the
-    /// default map, whatever region covers it (DDI 0403E B3.5.1), so it is
-    /// never executable. A disabled MPU's `true` leaves the default map to
-    /// the caller: see [`Sys::mpu_enabled`].
+    /// ([`default_map_xn`]). System space, `0xE0000000` up, is execute-never
+    /// whatever region covers it: "An enabled MPU cannot change the XN
+    /// property of the System memory region" (DDI 0403E.d B3.1), and
+    /// `ValidateAddress` forces `perms.xn` for `address<31:29> == '111'`
+    /// after the region walk (B3.5.3). A disabled MPU's `true` leaves the
+    /// default map to the caller: see [`Sys::mpu_enabled`].
     #[must_use]
     pub fn mpu_permits(&self, addr: u32, access: Access, privileged: bool, priority: i32) -> bool {
         #[cfg(feature = "cpu-arm-v8m")]
@@ -2171,7 +2178,7 @@ impl Sys {
         if priority < 0 && self.mpu_ctrl & 0b10 == 0 {
             return !default_xn;
         }
-        if access == Access::Fetch && in_ppb(addr) {
+        if access == Access::Fetch && addr >= SYSTEM_SPACE {
             return false;
         }
         let Some(rasr) = self.mpu_region_rasr(addr) else {

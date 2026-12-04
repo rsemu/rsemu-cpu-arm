@@ -2498,11 +2498,11 @@ impl<'a> Exec<'a> {
     }
 
     /// Whether, with the MPU off, the default memory map refuses to let the
-    /// PE execute from `addr` ([`default_map_xn`]). ARMv6-M and ARMv7-M
-    /// only: Armv8-M's fetch path is its own.
+    /// PE execute from `addr` ([`default_map_xn`]). Armv8-M has the same
+    /// map and the same rule (DDI 0553A.k `DefaultPermissions`, `MPUCheck`).
     #[inline]
     fn default_xn(&self, addr: u32) -> bool {
-        !self.cfg.is_v8m() && default_map_xn(addr)
+        default_map_xn(addr)
     }
 
     /// The bus half of [`Exec::fetch`]: one instruction halfword, read with

@@ -447,6 +447,10 @@ impl Exec<'_> {
             if self.state.sys.mpu_enabled() {
                 let privileged = self.state.privileged();
                 self.check_mpu_enabled(addr, 2, Access::Fetch, privileged)?;
+            } else if self.default_xn(addr) {
+                // The default map's execute-never, as without the Security
+                // Extension (`Exec::fetch`).
+                return Err(self.mpu_fault(addr, Access::Fetch));
             }
         } else {
             // Non-secure code landing on a secure gateway: the Secure MPU,

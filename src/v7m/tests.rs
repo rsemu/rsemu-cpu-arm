@@ -5128,6 +5128,64 @@ fn the_default_map_is_execute_never_for_peripherals_even_with_the_mpu_off() {
 }
 
 #[test]
+fn no_mpu_region_makes_system_space_executable() {
+    // A full-access, executable region over the vendor system region: the
+    // fetch is still refused (DDI 0403E.d B3.1, "An enabled MPU cannot
+    // change the XN property of the System memory region"; B3.5.3
+    // `ValidateAddress`).
+    let target = 0xe010_0000;
+    let h = with_ram_at(&[0x4700, 0xe7fe], &[target]);
+    h.cpu.with_sys(|s| {
+        s.mpu_rbar[0] = 0;
+        s.mpu_rasr[0] = (0b011 << 24) | (13 << 1) | 1; // the code, 16 KiB
+        s.mpu_rbar[1] = target;
+        s.mpu_rasr[1] = (0b011 << 24) | (11 << 1) | 1; // 4 KiB, full access, XN clear
+        s.mpu_ctrl = 0b001;
+        s.shcsr |= shcsr::MEMFAULTENA;
+    });
+    h.cpu.set_reg(0, target | 1);
+    h.cpu.step();
+    h.cpu.step();
+    assert_eq!(h.cpu.current_exception(), Exception::MEM_MANAGE);
+    assert_eq!(h.cpu.with_sys(|s| s.cfsr), fsr::MM_IACCVIOL);
+    assert_eq!(h.word(h.cpu.msp() + 24), target);
+}
+
+#[test]
+fn an_armv8m_core_has_the_same_default_map_execute_never() {
+    // DDI 0553A.k `DefaultPermissions`: the Peripheral, Device and System
+    // regions are XN on Armv8-M too, with the MPU off and as the
+    // `PRIVDEFENA` background region.
+    for mpu in [false, true] {
+        let h = Harness::new(Config::CORTEX_M33, &[0x4700, 0xe7fe]);
+        let periph = Arc::new(RamStore::new(0x1000));
+        periph.write_at(0, &0xe7fe_bf00u32.to_le_bytes()).unwrap();
+        h.cpu
+            .space()
+            .unwrap()
+            .topology()
+            .map(Region::ram("periph", periph), 0x4000_0000)
+            .unwrap();
+        let cpu = &h.cpu;
+        cpu.with_sys(|s| {
+            s.shcsr |= shcsr::MEMFAULTENA;
+            if mpu {
+                // One region over the code (RLAR in `mpu_rasr`), and
+                // `PRIVDEFENA` for the rest.
+                s.mpu_rbar[0] = 0;
+                s.mpu_rasr[0] = 0x3fe0 | 1;
+                s.mpu_ctrl = 0b101;
+            }
+        });
+        cpu.set_reg(0, 0x4000_0001);
+        cpu.step(); // BX
+        cpu.step(); // the fetch
+        assert_eq!(cpu.current_exception(), Exception::MEM_MANAGE, "mpu={mpu}");
+        assert_eq!(cpu.with_sys(|s| s.cfsr), fsr::MM_IACCVIOL, "mpu={mpu}");
+    }
+}
+
+#[test]
 fn privdefena_backs_privileged_code_but_not_with_execute_permission_for_peripherals() {
     // Region 0 covers the harness's code; everything else is the background
     // region, which privileged code may use with PRIVDEFENA — and which is

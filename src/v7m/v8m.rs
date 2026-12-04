@@ -164,7 +164,7 @@
 //! of `CCR`. No emulator source of any licence was consulted (`ROADMAP.md`
 //! §1).
 
-use super::sys::{Access, MPU_SLOTS, Sys, ccr, exc_return, fpccr};
+use super::sys::{Access, MPU_SLOTS, SYSTEM_SPACE, Sys, ccr, default_map_xn, exc_return, fpccr};
 
 pub use super::sys::{Idau, IdauAttr, IdauRegion, SAU_SLOTS};
 
@@ -597,14 +597,23 @@ impl Sys {
         privileged: bool,
         priority: i32,
     ) -> bool {
+        // `MPUCheck` starts from `DefaultPermissions`, whose `xn` stands
+        // wherever the default map is what applies: the MPU off, the
+        // negative-priority bypass and the background region. System space
+        // is execute-never whatever region covers it (DDI 0553A.k
+        // `MPUCheck`, `DefaultPermissions`).
+        let default_xn = access == Access::Fetch && default_map_xn(addr);
         if self.mpu_regions == 0 || self.mpu_ctrl & 1 == 0 {
-            return true;
+            return !default_xn;
         }
         if priority < 0 && self.mpu_ctrl & 0b10 == 0 {
-            return true;
+            return !default_xn;
+        }
+        if access == Access::Fetch && addr >= SYSTEM_SPACE {
+            return false;
         }
         let n = match self.mpu_match_v8(addr) {
-            MpuMatch::None => return privileged && self.mpu_ctrl & 0b100 != 0,
+            MpuMatch::None => return privileged && self.mpu_ctrl & 0b100 != 0 && !default_xn,
             MpuMatch::Overlap => return false,
             MpuMatch::One(n) => usize::from(n),
         };
