@@ -2052,6 +2052,34 @@ fn mpu_with_a_privileged_stack(h: &Harness) {
 }
 
 #[test]
+fn an_nmi_whose_stacking_faults_at_priority_minus_one_locks_up_once() {
+    // FAULTMASK holds Thread mode at -1 and the process stack points at
+    // nothing: only NMI can preempt, and its frame cannot be written. That
+    // is a lockup at 0xFFFFFFFE (DDI 0403E B1.5.15, "BusFault on memory
+    // operation when stacking state on exception entry"), and it must stay
+    // one rather than retry the entry every step a frame lower.
+    let h = thread_on_a_bad_psp();
+    let mut regs = h.cpu.regs();
+    regs.faultmask = true;
+    h.cpu.set_regs(regs);
+    h.cpu.with_sys(|s| s.set_pending(Exception::NMI, true));
+    h.cpu.step();
+    assert!(h.cpu.is_locked_up());
+    assert_eq!(h.cpu.pc(), 0xffff_fffe);
+    let psp = h.cpu.psp();
+    for _ in 0..8 {
+        h.cpu.step();
+    }
+    assert!(h.cpu.is_locked_up());
+    assert_eq!(h.cpu.psp(), psp, "the entry is not retried");
+    // Arbitration took the NMI off pending before its entry faulted, so
+    // nothing is left to end the lockup and retry the entry.
+    assert!(!h.cpu.with_sys(|s| s.is_pending(Exception::NMI)));
+    let cfsr = h.cpu.with_sys(|s| s.cfsr);
+    assert_ne!(cfsr & fsr::BF_STKERR, 0, "STKERR; cfsr={cfsr:#x}");
+}
+
+#[test]
 fn stacking_onto_a_task_stack_the_task_cannot_write_is_mstkerr() {
     // An unprivileged thread on the main stack, inside the privileged-only
     // region: `MSR CONTROL, r1 (nPRIV) ; NOP ; B .`.

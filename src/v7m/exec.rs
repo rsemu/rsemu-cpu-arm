@@ -3021,7 +3021,15 @@ impl<'a> Exec<'a> {
     ///
     /// The comparison is group priority, then exception number, as for any
     /// two pending exceptions [I]: the derived fault takes the frame only if
-    /// it would have won had both been pending together.
+    /// it would have won had both been pending together. The pseudocode
+    /// compares group priority alone, so at equal group priority it takes
+    /// the original exception where this takes the lower-numbered one; both
+    /// are within the architecture, which leaves "exactly what conditions,
+    /// if any, lead to late arrival preemption" IMPLEMENTATION DEFINED
+    /// (DDI 0403E.d B1.5.11). An escalated HardFault is likewise compared
+    /// rather than always taken: an original NMI keeps the frame and the
+    /// HardFault waits, which is the "derived exception becomes pending"
+    /// option the same section allows.
     fn derived_on_entry(
         &mut self,
         exc: Exception,
