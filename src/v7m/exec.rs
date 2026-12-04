@@ -42,6 +42,7 @@
 //! timing tables. No emulator source of any licence was consulted
 //! (`ROADMAP.md` §1).
 
+use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -55,6 +56,7 @@ use crate::core::spin::Watch;
 use crate::core::trace::Exceptions;
 use crate::core::value::{Endian, Width};
 
+use super::cache::{self, CacheMode, DCache};
 use super::coproc::{COPROCESSORS, Coprocessor, CpAccess, CpInsn, CpKind, CpResult};
 use super::isa::{
     BitfieldOp, Cond, DpOp, DualMulOp, ExtendOp, HalfMulOp, HintOp, Insn, MemOffset, MiscOp,
@@ -234,6 +236,11 @@ pub(super) struct State {
     /// make a new `State`.
     #[cfg(feature = "cpu-arm-v8m")]
     pub sec: tz::SecCache,
+    /// The data cache's lines, on a Cortex-M7 whose cache is the
+    /// incoherent model (`super::cache`); `None` everywhere else, which is
+    /// what keeps every other part's load and store paths as they were.
+    /// Guest state: a dirty line exists nowhere else.
+    pub dcache: Option<Box<DCache>>,
 }
 
 /// The core registers banked between the security states (DDI 0553,
@@ -289,7 +296,10 @@ impl State {
         let sys = sys.with_coprocessors(cfg.coprocessors);
         #[cfg(feature = "cpu-arm-v6m")]
         let sys = if cfg.is_v6m() { sys.with_v6m() } else { sys };
-        let mut sys = sys;
+        let mut sys = match cfg.l1 {
+            Some(l1) => sys.with_l1(l1),
+            None => sys,
+        };
         sys.vtor_mask = cfg.vtor_mask;
         sys.vtor = cfg.reset_vtor & cfg.vtor_mask;
         sys.syst_calib = cfg.syst_calib;
@@ -328,7 +338,35 @@ impl State {
             other: Banked::default(),
             #[cfg(feature = "cpu-arm-v8m")]
             sec: tz::SecCache::new(),
+            dcache: match cfg.l1 {
+                Some(l1) if l1.mode == CacheMode::Incoherent && l1.dcache != 0 => {
+                    Some(Box::new(DCache::new(l1.dcache)))
+                }
+                _ => None,
+            },
         }
+    }
+
+    /// Whether data accesses go through the data cache's lines: the part
+    /// holds them and `CCR.DC` is set.
+    #[inline]
+    pub(super) fn dcache_on(&self) -> bool {
+        self.dcache.is_some() && self.sys.ccr & cache::CCR_DC != 0
+    }
+
+    /// The data addresses, as `(first, length)`, that cannot take the short
+    /// load and store paths (`Exec::plain`): every one of them while the data
+    /// cache holds lines, since the cache is on the long path; otherwise
+    /// those that have to be attributed to a security state, which on a part
+    /// without both is none.
+    pub(super) fn slow_window(&mut self) -> (u32, u64) {
+        if self.dcache_on() {
+            return (0, 1 << 32);
+        }
+        #[cfg(feature = "cpu-arm-v8m")]
+        return self.sec_window();
+        #[cfg(not(feature = "cpu-arm-v8m"))]
+        (0, 0)
     }
 
     /// Whether the core is in Handler mode.
@@ -769,8 +807,10 @@ pub(super) struct Exec<'a> {
     #[cfg(feature = "cpu-arm-v8m")]
     stack_floor: u32,
     /// The data addresses, as `(first, length)`, that cannot take the short
-    /// path because the access has to be attributed (`tz::Exec::sec_data`).
-    /// Empty on a part without both security states.
+    /// path because the access has to be attributed (`tz::Exec::sec_data`),
+    /// or — on a Cortex-M7 whose data cache holds lines and is on — every
+    /// address, because the cache is on the long path
+    /// ([`State::slow_window`]). Empty on every other part.
     sec_window: (u32, u64),
     /// The addresses instructions may be fetched from with nothing asked,
     /// as `(first, length)`: the MPU is off or lets the PE, at the privilege
@@ -827,10 +867,10 @@ impl<'a> Exec<'a> {
         // that banks on security (the RP2350's SIO) answers them as Secure.
         let (secure, sec_window) = (
             (state.sys.tz && !state.ns) || cfg.ext.security == super::Security::SecureOnly,
-            state.sec_window(),
+            state.slow_window(),
         );
         #[cfg(not(feature = "cpu-arm-v8m"))]
-        let (secure, sec_window) = (false, (0, 0));
+        let (secure, sec_window) = (false, state.slow_window());
         let attrs = MemAttrs::DEFAULT
             .with_requester(cfg.requester)
             .with_secure(secure);
@@ -1331,7 +1371,15 @@ impl<'a> Exec<'a> {
             self.idle.load(u64::from(addr), steady);
             self.idle.loaded(u64::from(addr), 4, self.space);
         }
-        self.data_read(addr, Width::U32, self.attrs)
+        // A vector read is a data-side read, and on a Cortex-M7 it looks in
+        // the data cache like any other: a table firmware copied into
+        // write-back SRAM is read from the cache until it is cleaned.
+        let read = if self.state.dcache_on() {
+            self.cached_read(addr, Width::U32, self.attrs)
+        } else {
+            None
+        };
+        read.unwrap_or_else(|| self.data_read(addr, Width::U32, self.attrs))
             .ok()
             .map(|v| self.to_cpu_order(addr, Width::U32, v as u32))
     }
@@ -1737,6 +1785,9 @@ impl<'a> Exec<'a> {
         }
         let attrs = self.attrs.with_privileged(privileged).with_secure(secure);
         self.publish_position();
+        if self.state.dcache_on() {
+            return self.read_through_cache(addr, bytes, attrs);
+        }
         if aligned(addr, bytes) {
             let width = width_of(bytes);
             let read = self.data_read(addr, width, attrs);
@@ -1852,6 +1903,9 @@ impl<'a> Exec<'a> {
         }
         let attrs = self.attrs.with_privileged(privileged).with_secure(secure);
         self.publish_position();
+        if self.state.dcache_on() {
+            return self.write_through_cache(addr, bytes, value, attrs);
+        }
         if aligned(addr, bytes) {
             let width = width_of(bytes);
             let value = self.to_cpu_order(addr, width, value);
@@ -1880,6 +1934,130 @@ impl<'a> Exec<'a> {
             }
         }
         Ok(())
+    }
+
+    // -----------------------------------------------------------------
+    // The data cache (`super::cache`), incoherent model only
+    // -----------------------------------------------------------------
+
+    /// A load of `width` at `addr` through the data cache, or `None` when
+    /// the address is not cacheable and the caller goes to the bus.
+    fn cached_read(&mut self, addr: u32, width: Width, attrs: MemAttrs) -> Option<MemResult<u64>> {
+        let priority = self.state.execution_priority();
+        self.state.sys.cache_policy(addr, priority)?;
+        let dcache = self.state.dcache.as_deref_mut()?;
+        Some(dcache.read(self.space, addr, width, attrs))
+    }
+
+    /// [`Exec::read_data`]'s bus access while the data cache holds lines.
+    /// An aligned access never crosses a line; an unaligned one is made a
+    /// byte at a time, as it is without the cache, each byte looked up on
+    /// its own.
+    #[inline(never)]
+    fn read_through_cache(&mut self, addr: u32, bytes: u32, attrs: MemAttrs) -> Ex<u32> {
+        if aligned(addr, bytes) {
+            let width = width_of(bytes);
+            let read = match self.cached_read(addr, width, attrs) {
+                Some(read) => read,
+                None => self.data_read(addr, width, attrs),
+            };
+            self.settle();
+            return match read {
+                Ok(v) => Ok(self.to_cpu_order(addr, width, v as u32)),
+                Err(_) => Err(self.bus_fault(addr, Access::Read)),
+            };
+        }
+        let mut value = 0u32;
+        for k in 0..bytes {
+            let at = addr.wrapping_add(k);
+            let read = match self.cached_read(at, Width::U8, attrs) {
+                Some(read) => read,
+                None => self.data_read(at, Width::U8, attrs),
+            };
+            self.settle();
+            let byte = match read {
+                Ok(v) => v as u32,
+                Err(_) => return Err(self.bus_fault(addr, Access::Read)),
+            };
+            let lane = if self.cfg.endian == Endian::Little {
+                k
+            } else {
+                bytes - 1 - k
+            };
+            value |= byte << (8 * lane);
+        }
+        Ok(value)
+    }
+
+    /// A store of `width` at `addr` through the data cache, or to the bus
+    /// when the address is not cacheable.
+    fn cached_write(&mut self, addr: u32, width: Width, value: u64, attrs: MemAttrs) -> MemResult {
+        let priority = self.state.execution_priority();
+        let policy = self.state.sys.cache_policy(addr, priority);
+        match (policy, self.state.dcache.as_deref_mut()) {
+            (Some(policy), Some(dcache)) => {
+                dcache.write(self.space, addr, width, value, attrs, policy)
+            }
+            _ => self.space.write(u64::from(addr), width, value, attrs),
+        }
+    }
+
+    /// [`Exec::write_mem_checked`]'s bus access while the data cache holds
+    /// lines.
+    #[inline(never)]
+    fn write_through_cache(&mut self, addr: u32, bytes: u32, value: u32, attrs: MemAttrs) -> Ex {
+        if aligned(addr, bytes) {
+            let width = width_of(bytes);
+            let value = self.to_cpu_order(addr, width, value);
+            let wrote = self.cached_write(addr, width, u64::from(value), attrs);
+            self.settle();
+            return match wrote {
+                Ok(()) => Ok(()),
+                Err(_) => Err(self.bus_fault(addr, Access::Write)),
+            };
+        }
+        for k in 0..bytes {
+            let at = addr.wrapping_add(k);
+            let lane = if self.cfg.endian == Endian::Little {
+                k
+            } else {
+                bytes - 1 - k
+            };
+            let byte = u64::from((value >> (8 * lane)) & 0xff);
+            let wrote = self.cached_write(at, Width::U8, byte, attrs);
+            self.settle();
+            if wrote.is_err() {
+                return Err(self.bus_fault(addr, Access::Write));
+            }
+        }
+        Ok(())
+    }
+
+    /// Carry out a data-cache maintenance operation written to `word`, on a
+    /// part whose cache holds lines (DDI 0403E.e B2.2.7). They act whether
+    /// or not `CCR.DC` is set — firmware invalidates the whole cache *before*
+    /// enabling it — and the write-backs a clean makes are privileged data
+    /// writes from this core. Anything else written here is not one, and is
+    /// left to the system block.
+    fn maintain(&mut self, word: u32, operand: u32) {
+        let (by_address, clean, invalidate) = match word {
+            cache::DCIMVAC => (true, false, true),
+            cache::DCCMVAU | cache::DCCMVAC => (true, true, false),
+            cache::DCCIMVAC => (true, true, true),
+            cache::DCISW => (false, false, true),
+            cache::DCCSW => (false, true, false),
+            cache::DCCISW => (false, true, true),
+            _ => return,
+        };
+        let attrs = self.attrs.with_privileged(true);
+        let Some(dcache) = self.state.dcache.as_deref_mut() else {
+            return;
+        };
+        if by_address {
+            dcache.by_address(self.space, operand, clean, invalidate, attrs);
+        } else {
+            dcache.by_set_way(self.space, operand, clean, invalidate, attrs);
+        }
     }
 
     // -----------------------------------------------------------------
@@ -2075,10 +2253,18 @@ impl<'a> Exec<'a> {
             };
             insert(old, addr, bytes, value)
         };
+        if self.state.dcache.is_some() {
+            self.maintain(addr & !3, full);
+        }
         if self.state.sys.write_word(addr, full) {
             // Any register here may be one the fetch path took for granted
             // (`MPU_CTRL`, a region); the next fetch asks again.
             self.forget_fetch_runs();
+            // And `CCR.DC` may have moved the data cache onto or off the
+            // load and store paths.
+            if self.state.dcache.is_some() {
+                self.sec_window = self.state.slow_window();
+            }
             Ok(())
         } else {
             Err(self.bus_fault(addr, Access::Write))

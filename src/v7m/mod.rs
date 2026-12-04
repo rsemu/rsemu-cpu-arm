@@ -106,6 +106,7 @@
 //! | --- | --- |
 //! | [`isa`] | the T32 decoder — both widths — producing one value the interpreter and the disassembler share |
 //! | [`sys`] | exception numbers, priorities, and the register map at `0xE000E000` |
+//! | [`cache`] | the Cortex-M7's caches, their maintenance operations and its TCM registers |
 //! | `fp` | the floating-point register file, `FPSCR`, and the Arm rules over [`crate::float`] |
 //! | `fpisa` | the floating-point encodings, and their disassembly |
 //! | `v8m` | Armv8-M Mainline: PMSAv8, the v8-M register map, `EXC_RETURN`, `TT`, the SAU and IDAU |
@@ -157,8 +158,11 @@
 //!   what a part with no debugger attached does.
 //! - **Imprecise bus faults.** There is no write buffer, so every data abort
 //!   is precise and `BFSR.IMPRECISERR` is never set.
-//! - **Cache and TCM behaviour** on the M7. The core is not the place for it;
-//!   a SoC's memory system is.
+//! - **The Cortex-M7's instruction cache holds nothing**, in either cache
+//!   model: its maintenance operations are accepted and no stale
+//!   instruction is ever fetched. The data cache is modelled — see
+//!   [`cache`] — and so are the TCMs' registers; the TCM memories are the
+//!   board's RAM.
 //!
 //! # Sources
 //!
@@ -171,6 +175,7 @@
 //! instruction timings. No emulator source of any licence was consulted
 //! (`ROADMAP.md` §1).
 
+pub mod cache;
 pub mod coproc;
 pub mod isa;
 pub mod sys;
@@ -203,6 +208,9 @@ mod fptests;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod cachetests;
 
 #[cfg(all(test, feature = "cpu-arm-v8m"))]
 mod v8mtests;
@@ -674,6 +682,10 @@ pub struct Config {
     /// coprocessor's `CPACR` field writable; the coprocessor itself arrives
     /// through [`ArmV7m::attach_coprocessor`] or a `cp<n>` property.
     pub coprocessors: u8,
+    /// The Cortex-M7's level-1 memory system — its caches, how they behave,
+    /// and its TCMs — or `None` for a part with none, which is every preset
+    /// but the M7's ([`cache`]).
+    pub l1: Option<cache::L1>,
 }
 
 impl Config {
@@ -694,13 +706,19 @@ impl Config {
         sau_regions: 0,
         idau: Idau::NONE,
         coprocessors: 0,
+        l1: None,
     };
 
-    /// A Cortex-M7: the same architecture, a different `CPUID`, and four
-    /// priority bits. The caches and TCMs are the SoC's, not the core's.
+    /// A Cortex-M7: the same architecture, a different `CPUID`, four
+    /// priority bits, and a level-1 memory system — 16 KiB instruction and
+    /// data caches on the coherent model and no TCMs
+    /// ([`cache::L1::CORTEX_M7`]). A board states its own sizes and TCMs
+    /// with [`Config::with_l1`] or the `icache`, `dcache`, `itcm`, `dtcm`
+    /// and `cache` properties.
     pub const CORTEX_M7: Config = Config {
         cpuid: CPUID_CORTEX_M7,
         priority_bits: 4,
+        l1: Some(cache::L1::CORTEX_M7),
         // No bit-banding. The M7's bus interfaces are AXI and AHB with
         // caches and TCMs in front of them; ARM dropped the alias rather
         // than make a read-modify-write in the bus matrix coherent with all
@@ -804,6 +822,7 @@ impl Config {
         sau_regions: 0,
         idau: Idau::NONE,
         coprocessors: 0,
+        l1: None,
     };
 
     /// A Cortex-M0+ r0p1 with every option a part usually ships: `VTOR`
@@ -1016,6 +1035,15 @@ impl Config {
         self
     }
 
+    /// Same configuration, with this level-1 memory system — see
+    /// [`cache`]. Only a Cortex-M7 has one; giving one to another part
+    /// models nothing that exists.
+    #[must_use]
+    pub const fn with_l1(mut self, l1: cache::L1) -> Config {
+        self.l1 = Some(l1);
+        self
+    }
+
     /// Same configuration, with a different number of implemented priority
     /// bits. Clamped to `1..=8`.
     #[must_use]
@@ -1057,6 +1085,12 @@ const SECURITY: &[&str] = &[
 
 /// The `idau` property's values: [`Idau::ALL`] by name.
 const IDAUS: &[&str] = &[Idau::NONE.name, Idau::RP2350.name];
+
+/// The `cache` property's values (see [`cache::CacheMode`]).
+const CACHE_MODES: &[&str] = &["coherent", "incoherent"];
+
+/// The properties that describe a Cortex-M7's level-1 memory system.
+const L1_PROPS: &[&str] = &["cache", "icache", "dcache", "itcm", "dtcm"];
 
 /// The properties that attach a coprocessor, by coprocessor number.
 const CP_PROPS: [&str; coproc::COPROCESSORS] =
@@ -2016,6 +2050,28 @@ impl ArmV7m {
         } else {
             Idau::NONE
         };
+        let l1_props = L1_PROPS
+            .iter()
+            .copied()
+            .filter(|name| props.contains(name))
+            .collect::<Vec<_>>();
+        let cache_mode = if props.contains("cache") {
+            match r.require_enum("cache", CACHE_MODES)? {
+                "incoherent" => Some(cache::CacheMode::Incoherent),
+                _ => Some(cache::CacheMode::Coherent),
+            }
+        } else {
+            None
+        };
+        let mut l1_sizes = [None; 4];
+        for (n, name) in ["icache", "dcache", "itcm", "dtcm"].iter().enumerate() {
+            if props.contains(name) {
+                let size = r.or_size(name, 0)?;
+                l1_sizes[n] = Some(u32::try_from(size).map_err(|_| {
+                    Error::Property(alloc::format!("property `{name}`: {size} is too large"))
+                })?);
+            }
+        }
         let idle_skip = r.or("idle-skip", false)?;
         let interleave = r.or_range("interleave", 0u64, 0..=u64::MAX)?;
         let mut cp_links = [const { None }; coproc::COPROCESSORS];
@@ -2114,6 +2170,25 @@ impl ArmV7m {
             return Err(Error::Property(alloc::format!(
                 "properties `sau-regions` and `idau` need the Security Extension:                  an Armv8-M part with `security = \"secure-only\"` or \"trustzone\" ({part} here)"
             )));
+        }
+        if let Some(first) = l1_props.first() {
+            let Some(mut l1) = cfg.l1 else {
+                // Not silently dropped: a board that asks for a cache on a
+                // part without one would get none and never know.
+                return Err(Error::Property(alloc::format!(
+                    "property `{first}`: {part} has no caches or TCMs; only a Cortex-M7 does"
+                )));
+            };
+            if let Some(mode) = cache_mode {
+                l1.mode = mode;
+            }
+            let [icache, dcache, itcm, dtcm] = l1_sizes;
+            l1.icache = icache.unwrap_or(l1.icache);
+            l1.dcache = dcache.unwrap_or(l1.dcache);
+            l1.itcm = itcm.unwrap_or(l1.itcm);
+            l1.dtcm = dtcm.unwrap_or(l1.dtcm);
+            l1.validate()?;
+            cfg = cfg.with_l1(l1);
         }
         cfg = cfg
             .with_sau_regions(sau_regions)
@@ -3355,6 +3430,36 @@ pub static CLASS: DeviceClass = DeviceClass {
             summary: "the SoC's IDAU for a secure-only part's TT: none (default) or rp2350",
         },
         PropertySpec {
+            name: "cache",
+            kind: ValueKind::Str,
+            required: false,
+            summary: "a Cortex-M7's data cache: coherent (default; maintenance is accepted and memory is always current) or incoherent (lines are held, so DMA'd data is stale until invalidated and stores unseen until cleaned)",
+        },
+        PropertySpec {
+            name: "icache",
+            kind: ValueKind::Size,
+            required: false,
+            summary: "a Cortex-M7's instruction cache size: 0, 4K, 8K, 16K (default), 32K or 64K",
+        },
+        PropertySpec {
+            name: "dcache",
+            kind: ValueKind::Size,
+            required: false,
+            summary: "a Cortex-M7's data cache size: 0, 4K, 8K, 16K (default), 32K or 64K",
+        },
+        PropertySpec {
+            name: "itcm",
+            kind: ValueKind::Size,
+            required: false,
+            summary: "a Cortex-M7's ITCM size, at 0x00000000 (default 0, none): reported in ITCMCR and never cached; the board maps the memory",
+        },
+        PropertySpec {
+            name: "dtcm",
+            kind: ValueKind::Size,
+            required: false,
+            summary: "a Cortex-M7's DTCM size, at 0x20000000 (default 0, none): reported in DTCMCR and never cached; the board maps the memory",
+        },
+        PropertySpec {
             name: "idle-skip",
             kind: ValueKind::Bool,
             required: false,
@@ -3649,6 +3754,14 @@ impl Device for ArmV7m {
             }
             w.write_u32(state.fp.fpscr)?;
         }
+        // The level-1 memory system's registers, and the data cache's lines
+        // where it holds any — only on a part that has one.
+        if self.cfg.l1.is_some() {
+            state.sys.l1_regs.save(w)?;
+            if let Some(dcache) = &state.dcache {
+                dcache.save(w)?;
+            }
+        }
         for word in self.lines.snapshot() {
             w.write_u32(word)?;
         }
@@ -3719,6 +3832,12 @@ impl Device for ArmV7m {
                 *value = r.read_u32()?;
             }
             state.fp.fpscr = r.read_u32()?;
+        }
+        if self.cfg.l1.is_some() {
+            state.sys.l1_regs.load(r)?;
+            if let Some(dcache) = &mut state.dcache {
+                dcache.load(r)?;
+            }
         }
         let mut lines = [0u32; IRQ_WORDS];
         for word in &mut lines {
@@ -4102,6 +4221,11 @@ pub fn schema() -> crate::machine::validate::ClassSchema {
         .prop(PropSchema::new("cpuid", ValueKind::Uint).range(0, 0xffff_ffff))
         .prop(PropSchema::new("syst-calib", ValueKind::Uint).range(0, 0xffff_ffff))
         .prop(PropSchema::new("security", ValueKind::Str).values(SECURITY))
+        .prop(PropSchema::new("cache", ValueKind::Str).values(CACHE_MODES))
+        .prop(PropSchema::new("icache", ValueKind::Size))
+        .prop(PropSchema::new("dcache", ValueKind::Size))
+        .prop(PropSchema::new("itcm", ValueKind::Size))
+        .prop(PropSchema::new("dtcm", ValueKind::Size))
         // `irq0`…`irq239` are the NVIC's external lines.
         .port_bank("irq", PortDir::In, IRQ_LINES)
         .port("nmi", PortDir::In)

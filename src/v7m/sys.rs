@@ -674,6 +674,15 @@ pub struct Sys {
     #[cfg(feature = "cpu-arm-v6m")]
     #[cfg_attr(docsrs, doc(cfg(feature = "cpu-arm-v6m")))]
     pub v6m: bool,
+
+    /// The Cortex-M7's level-1 memory system — its caches and TCMs — or
+    /// `None` on a part without one, where every register of it reads as
+    /// zero and `CCR.DC`/`IC` are RAZ/WI (`super::cache`). Configuration,
+    /// set by [`Sys::with_l1`].
+    pub l1: Option<super::cache::L1>,
+    /// The registers that memory system adds: `CSSELR`, `ITCMCR`, `DTCMCR`,
+    /// `AHBPCR`, `CACR`, `AHBSCR`, `ABFSR`. Unused without [`Sys::l1`].
+    pub l1_regs: super::cache::L1Regs,
 }
 
 /// The System Control Space registers that are banked between the two
@@ -1046,6 +1055,8 @@ impl Sys {
             cp_mask: 0,
             #[cfg(feature = "cpu-arm-v6m")]
             v6m: false,
+            l1: None,
+            l1_regs: super::cache::L1Regs::reset(),
         };
         // The exceptions with no enable bit are permanently enabled, so the
         // arbiter never has to special-case them.
@@ -1065,6 +1076,17 @@ impl Sys {
     pub fn with_fp(mut self, mvfr: [u32; 3]) -> Sys {
         self.mvfr = mvfr;
         self.fpccr = fpccr::ASPEN | fpccr::LSPEN;
+        self
+    }
+
+    /// The same block on a Cortex-M7 with this level-1 memory system:
+    /// its registers answer, `CCR.DC`/`IC` become writable where the cache
+    /// exists, and `CCR.BP` reads as one (DDI 0489, "Configuration and
+    /// Control Register": the M7 resets `CCR` to `0x00040200`).
+    #[must_use]
+    pub fn with_l1(mut self, l1: super::cache::L1) -> Sys {
+        self.l1 = Some(l1);
+        self.ccr |= super::cache::CCR_BP;
         self
     }
 
@@ -1542,6 +1564,11 @@ impl Sys {
         {
             return Some(value);
         }
+        if self.l1.is_some()
+            && let Some(value) = self.read_word_l1(word)
+        {
+            return Some(value);
+        }
         Some(match word {
             // SysTick.
             0xe000_e010 => {
@@ -1663,6 +1690,9 @@ impl Sys {
         if self.v6m && self.write_word_v6m(word, value) {
             return true;
         }
+        if self.l1.is_some() && self.write_word_l1(word, value) {
+            return true;
+        }
         match word {
             0xe000_e010 => {
                 // COUNTFLAG is read-only.
@@ -1733,7 +1763,12 @@ impl Sys {
             }
             0xe000_ed10 => self.scr = value & 0x1e,
             // STKALIGN is RAO/WI on this part; the rest are writable.
-            0xe000_ed14 => self.ccr = (value & 0x0000_031b) | ccr::STKALIGN,
+            // So are a Cortex-M7's `DC` and `IC`, and its `BP` is RAO.
+            0xe000_ed14 => {
+                self.ccr = (value & (0x0000_031b | self.ccr_l1_writable()))
+                    | ccr::STKALIGN
+                    | self.ccr_l1_fixed();
+            }
             0xe000_ed18..=0xe000_ed20 => {
                 let first = 4 + (word - 0xe000_ed18);
                 for k in 0..4 {
@@ -2043,6 +2078,38 @@ impl Sys {
         if priority < 0 && self.mpu_ctrl & 0b10 == 0 {
             return true;
         }
+        let Some(rasr) = self.mpu_region_rasr(addr) else {
+            // The background region: the default memory map, available to
+            // privileged code when PRIVDEFENA says so.
+            return privileged && self.mpu_ctrl & 0b100 != 0;
+        };
+        if access == Access::Fetch && rasr & (1 << 28) != 0 {
+            return false;
+        }
+        let ap = (rasr >> 24) & 7;
+        match (ap, privileged, access) {
+            (0b000, _, _) => false,
+            (0b001, true, _) => true,
+            (0b001, false, _) => false,
+            (0b010, true, _) => true,
+            (0b010, false, Access::Write) => false,
+            (0b010, false, _) => true,
+            (0b011, _, _) => true,
+            (0b101, true, Access::Write) => false,
+            (0b101, true, _) => true,
+            (0b101, false, _) => false,
+            (0b110 | 0b111, _, Access::Write) => false,
+            (0b110 | 0b111, _, _) => true,
+            _ => false,
+        }
+    }
+
+    /// The `RASR` of the PMSAv7 region that decides `addr`: the
+    /// *highest-numbered* enabled region containing it, with its disabled
+    /// sub-regions taken out, or `None` when none does (DDI 0403 B3.5.3).
+    /// Whether the MPU is on at all is the caller's question.
+    #[must_use]
+    pub fn mpu_region_rasr(&self, addr: u32) -> Option<u32> {
         let mut decision = None;
         for n in 0..usize::from(self.mpu_regions).min(MPU_SLOTS) {
             let rasr = self.mpu_rasr[n];
@@ -2077,29 +2144,6 @@ impl Sys {
             }
             decision = Some(rasr);
         }
-        let Some(rasr) = decision else {
-            // The background region: the default memory map, available to
-            // privileged code when PRIVDEFENA says so.
-            return privileged && self.mpu_ctrl & 0b100 != 0;
-        };
-        if access == Access::Fetch && rasr & (1 << 28) != 0 {
-            return false;
-        }
-        let ap = (rasr >> 24) & 7;
-        match (ap, privileged, access) {
-            (0b000, _, _) => false,
-            (0b001, true, _) => true,
-            (0b001, false, _) => false,
-            (0b010, true, _) => true,
-            (0b010, false, Access::Write) => false,
-            (0b010, false, _) => true,
-            (0b011, _, _) => true,
-            (0b101, true, Access::Write) => false,
-            (0b101, true, _) => true,
-            (0b101, false, _) => false,
-            (0b110 | 0b111, _, Access::Write) => false,
-            (0b110 | 0b111, _, _) => true,
-            _ => false,
-        }
+        decision
     }
 }
