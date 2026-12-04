@@ -68,6 +68,14 @@ use super::sys::{
 };
 use super::{Config, xpsr};
 
+/// The System Control Space, privileged-only on ARMv7-M but for `STIR`
+/// (DDI 0403E B3.2).
+const SCS_BASE: u32 = 0xe000_e000;
+/// One byte past the System Control Space.
+const SCS_END: u32 = 0xe000_f000;
+/// `STIR`, the one SCS register unprivileged code may reach (B3.4.3).
+const STIR: u32 = 0xe000_ef00;
+
 #[cfg(feature = "cpu-arm-v8m")]
 #[path = "exec/tz.rs"]
 pub(super) mod tz;
@@ -1765,7 +1773,7 @@ impl<'a> Exec<'a> {
         let mut secure = self.attrs.secure;
         if in_ppb(addr) {
             // Before the vendor split: the v6-M rule covers the whole PPB,
-            // the board's window included.
+            // the board's window included. (The v7-M one is the SCS only.)
             self.check_ppb_privilege(addr, Access::Read, privileged)?;
             if !in_vendor_ppb(addr) {
                 return self.read_ppb(addr, bytes);
@@ -1885,7 +1893,7 @@ impl<'a> Exec<'a> {
         let mut secure = self.attrs.secure;
         if in_ppb(addr) {
             // Before the vendor split: the v6-M rule covers the whole PPB,
-            // the board's window included.
+            // the board's window included. (The v7-M one is the SCS only.)
             self.check_ppb_privilege(addr, Access::Write, privileged)?;
             if !in_vendor_ppb(addr) {
                 return self.write_ppb(addr, bytes, value);
@@ -2175,16 +2183,35 @@ impl<'a> Exec<'a> {
         }
     }
 
-    /// Refuse an unprivileged access to the private peripheral bus on an
-    /// ARMv6-M part: "Unprivileged accesses to the PPB generate a HardFault
-    /// error, without causing a PPB access" (DDI 0419E B3.1.1). It is raised
-    /// as the bus fault it escalates from, so the access is never made.
+    /// Refuse an unprivileged access to the private peripheral bus where the
+    /// architecture forbids one. It is raised as a precise bus fault and the
+    /// access is never made.
     ///
-    /// A no-op on ARMv7-M, whose rules for this are per register and are
-    /// not modelled here.
+    /// On ARMv6-M the rule covers the whole PPB: "Unprivileged accesses to
+    /// the PPB generate a HardFault error, without causing a PPB access"
+    /// (DDI 0419E B3.1.1) — the bus fault, which escalates.
+    ///
+    /// On ARMv7-M it covers the System Control Space, `0xE000E000` to
+    /// `0xE000EFFF`: unprivileged access to the PPB is a precise BusFault
+    /// unless a register says otherwise (DDI 0403E B3.1.1), and in the SCS
+    /// only `STIR` says otherwise — unprivileged code may *write* it when
+    /// `CCR.USERSETMPEND` is set (B3.2, B3.4.3). The rest of the internal
+    /// PPB — ITM, DWT, FPB — is debug logic with rules of its own (the ITM
+    /// stimulus ports are opened to unprivileged code by `ITM_TPR`, part C),
+    /// and is left as it was.
     #[inline]
     fn check_ppb_privilege(&mut self, addr: u32, access: Access, privileged: bool) -> Ex {
-        if self.cfg.is_v6m() && !privileged {
+        if privileged {
+            return Ok(());
+        }
+        if self.cfg.is_v6m() {
+            return Err(self.bus_fault(addr, access));
+        }
+        if (SCS_BASE..SCS_END).contains(&addr)
+            && !(access == Access::Write
+                && addr & !3 == STIR
+                && self.state.sys.ccr & ccr::USERSETMPEND != 0)
+        {
             return Err(self.bus_fault(addr, access));
         }
         Ok(())

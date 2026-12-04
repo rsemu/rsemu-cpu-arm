@@ -29,7 +29,7 @@ use super::isa::{
 };
 use super::sys::{
     Access, DEMCR, DEMCR_TRCENA, DWT_CTRL, DWT_CTRL_CYCCNTENA, DWT_CTRL_FIXED, DWT_CYCCNT,
-    DWT_PCSR, Exception, Sys, bit_band_target, ccr, exc_return, fsr, in_ppb, shcsr,
+    DWT_PCSR, Exception, Sys, bit_band_target, ccr, control, exc_return, fsr, in_ppb, shcsr,
 };
 use super::*;
 
@@ -715,6 +715,52 @@ fn a_bkpt_in_the_hardfault_handler_locks_the_core_up() {
     h.cpu.step();
     assert!(h.cpu.is_locked_up());
     assert_eq!(h.cpu.reg(13), sp, "nothing more was stacked");
+}
+
+#[test]
+fn svc_that_cannot_preempt_escalates_to_hardfault() {
+    // `CPSID i` ; `SVC #0` ; `B .`. With PRIMASK set the execution priority
+    // is 0, SVCall's is 0 too, and a synchronous exception that cannot be
+    // taken escalates (DDI 0403E B1.5.4) — it is not left pending.
+    let h = Harness::m4(&[0xb672, 0xdf00, 0xe7fe]);
+    h.cpu.step();
+    h.cpu.step();
+    assert_eq!(h.cpu.current_exception(), Exception::HARD_FAULT);
+    assert!(!h.cpu.with_sys(|s| s.is_pending(Exception::SVCALL)));
+    assert!(h.cpu.with_sys(|s| s.hfsr & fsr::HF_FORCED != 0));
+}
+
+#[test]
+fn svc_from_a_handler_of_equal_priority_escalates() {
+    // IRQ0 and SVCall both at 0x80; the handler's `SVC #0` cannot preempt
+    // its own priority level.
+    let h = Harness::m4(&[0xe7fe]);
+    h.set_word(16 * 4, 0x301);
+    h.set_word(0x300, 0xe7fe_df00); // `SVC #0` ; `B .`
+    h.set_word(0xe000_ed1c, 0x80 << 24); // SHPR2: SVCall
+    h.set_word(0xe000_e400, 0x80); // NVIC_IPR0: IRQ0
+    h.cpu.with_sys(|s| s.set_enable(Exception::IRQ0, true));
+    h.cpu.pend_irq(0);
+    for _ in 0..3 {
+        h.cpu.step();
+    }
+    assert_eq!(h.cpu.current_exception(), Exception::HARD_FAULT);
+    assert!(h.cpu.with_sys(|s| s.hfsr & fsr::HF_FORCED != 0));
+}
+
+#[test]
+fn svc_inside_hardfault_is_lockup_not_a_hang() {
+    // An SVC in the HardFault handler has nowhere to escalate to: lockup
+    // (DDI 0403E B1.5.15), not a pending SVCall that is never taken.
+    let h = Harness::m4(&[0xe7fe]);
+    h.set_word(3 * 4, 0x301);
+    h.set_word(0x300, 0xe7fe_df00); // `SVC #0` ; `B .`
+    h.cpu
+        .with_sys(|s| s.set_pending(Exception::HARD_FAULT, true));
+    h.cpu.step();
+    assert_eq!(h.cpu.current_exception(), Exception::HARD_FAULT);
+    h.cpu.step();
+    assert!(h.cpu.is_locked_up());
 }
 
 #[test]
@@ -1934,6 +1980,82 @@ fn the_private_peripheral_bus_is_reachable_from_guest_memory() {
     h.cpu.set_reg(0, 0xe000_ed00);
     h.cpu.step();
     assert_eq!(h.cpu.reg(1), CPUID_CORTEX_M4);
+}
+
+/// Drop Thread mode to unprivileged, as `MSR CONTROL` with `nPRIV` would.
+fn unprivileged(h: &Harness) {
+    let mut regs = h.cpu.regs();
+    regs.control |= control::NPRIV;
+    h.cpu.set_regs(regs);
+}
+
+#[test]
+fn unprivileged_scs_access_is_a_precise_busfault() {
+    // `LDR r0, [r1]` with `r1 = ICSR`. Every SCS register but `STIR` is
+    // privileged-only on ARMv7-M, and the refusal is a precise BusFault
+    // naming the address (DDI 0403E B3.1.1, B3.2).
+    const ICSR: u32 = 0xe000_ed04;
+    let h = Harness::m4(&[0x6808, 0xe7fe]);
+    h.cpu.with_sys(|s| s.shcsr |= shcsr::BUSFAULTENA);
+    unprivileged(&h);
+    h.cpu.set_reg(1, ICSR);
+    h.cpu.step();
+    assert_eq!(h.cpu.current_exception(), Exception::BUS_FAULT);
+    let cfsr = h.cpu.with_sys(|s| s.cfsr);
+    assert_ne!(cfsr & fsr::BF_PRECISERR, 0, "PRECISERR; cfsr={cfsr:#x}");
+    assert_eq!(h.cpu.with_sys(|s| s.bfar), ICSR);
+
+    // A write is refused the same way, and never reaches the NVIC.
+    // `STR r0, [r1]` with `r1 = NVIC_ISER0`.
+    let h = Harness::m4(&[0x6008, 0xe7fe]);
+    h.cpu.with_sys(|s| s.shcsr |= shcsr::BUSFAULTENA);
+    unprivileged(&h);
+    h.cpu.set_reg(0, 1);
+    h.cpu.set_reg(1, 0xe000_e100);
+    h.cpu.step();
+    assert_eq!(h.cpu.current_exception(), Exception::BUS_FAULT);
+    assert!(!h.cpu.with_sys(|s| s.is_enabled(Exception::IRQ0)));
+
+    // Privileged, the same load is an ordinary read.
+    let h = Harness::m4(&[0x6808, 0xe7fe]);
+    h.cpu.set_reg(1, ICSR);
+    h.cpu.step();
+    assert_eq!(h.cpu.current_exception(), Exception::THREAD);
+}
+
+#[test]
+fn stir_is_open_to_unprivileged_code_only_with_usersetmpend() {
+    // `STR r0, [r1]` with `r1 = STIR`, `r0 = 5`.
+    const STIR: u32 = 0xe000_ef00;
+    let h = Harness::m4(&[0x6008, 0xe7fe]);
+    h.cpu.with_sys(|s| s.shcsr |= shcsr::BUSFAULTENA);
+    unprivileged(&h);
+    h.cpu.set_reg(0, 5);
+    h.cpu.set_reg(1, STIR);
+    h.cpu.step();
+    assert_eq!(h.cpu.current_exception(), Exception::BUS_FAULT);
+    assert!(!h.cpu.with_sys(|s| s.is_pending(Exception(16 + 5))));
+
+    // With `CCR.USERSETMPEND` the write goes through (DDI 0403E B3.4.3).
+    let h = Harness::m4(&[0x6008, 0xe7fe]);
+    h.cpu.with_sys(|s| s.shcsr |= shcsr::BUSFAULTENA);
+    h.set_word(0xe000_ed14, ccr::STKALIGN | ccr::USERSETMPEND);
+    unprivileged(&h);
+    h.cpu.set_reg(0, 5);
+    h.cpu.set_reg(1, STIR);
+    h.cpu.step();
+    assert_eq!(h.cpu.current_exception(), Exception::THREAD);
+    assert!(h.cpu.with_sys(|s| s.is_pending(Exception(16 + 5))));
+
+    // It opens a write to `STIR` and nothing else: a read of it is still
+    // refused. `LDR r0, [r1]`.
+    let h = Harness::m4(&[0x6808, 0xe7fe]);
+    h.cpu.with_sys(|s| s.shcsr |= shcsr::BUSFAULTENA);
+    h.set_word(0xe000_ed14, ccr::STKALIGN | ccr::USERSETMPEND);
+    unprivileged(&h);
+    h.cpu.set_reg(1, STIR);
+    h.cpu.step();
+    assert_eq!(h.cpu.current_exception(), Exception::BUS_FAULT);
 }
 
 // ---------------------------------------------------------------------------
