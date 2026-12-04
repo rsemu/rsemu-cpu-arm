@@ -164,6 +164,26 @@ impl Trap {
 /// `Ok`, or "this instruction faulted; abandon it".
 pub(super) type Ex<T = ()> = core::result::Result<T, Trap>;
 
+/// A fault raised by a stacking (`push`) or unstacking access, with the
+/// status bits such an access reports in place of an ordinary access's:
+/// `MSTKERR`/`MUNSTKERR` for the MPU, `STKERR`/`UNSTKERR` for the bus, and
+/// no fault address either way (DDI 0403E B3.2.15).
+const fn as_stack_fault(trap: Trap, push: bool) -> Trap {
+    let status = match trap.exc.0 {
+        4 if push => fsr::MM_MSTKERR,
+        4 => fsr::MM_MUNSTKERR,
+        5 if push => fsr::BF_STKERR,
+        5 => fsr::BF_UNSTKERR,
+        _ => return trap,
+    };
+    Trap {
+        exc: trap.exc,
+        status,
+        far: None,
+        to: trap.to,
+    }
+}
+
 /// The architectural state one core owns.
 ///
 /// Separate from [`ArmV7m`](super::ArmV7m) because the interrupt *inputs*
@@ -2678,6 +2698,19 @@ impl<'a> Exec<'a> {
         if self.state.sys.tz {
             return self.tz_take_trap(trap, return_address);
         }
+        let prio = self.state.execution_priority();
+        match self.escalate(trap, prio) {
+            Some(target) => self.exception_entry(target, return_address),
+            None => self.lockup(),
+        }
+    }
+
+    /// Record a fault's status bits and fault address, and work out what it
+    /// is taken as against the execution priority `prio`: itself, or a
+    /// forced HardFault where it is disabled or cannot preempt. `None` is a
+    /// HardFault at a priority HardFault cannot preempt — a lockup
+    /// (DDI 0403 B1.5.4, B1.5.15).
+    fn escalate(&mut self, trap: Trap, prio: i32) -> Option<Exception> {
         self.state.sys.cfsr |= trap.status;
         if let Some(far) = trap.far {
             if trap.exc == Exception::MEM_MANAGE {
@@ -2686,7 +2719,6 @@ impl<'a> Exec<'a> {
                 self.state.sys.bfar = far;
             }
         }
-        let prio = self.state.execution_priority();
         let mut target = trap.exc;
         if target.is_configurable_fault()
             && (!self.state.sys.is_enabled(target) || self.state.sys.priority_of(target) >= prio)
@@ -2695,14 +2727,17 @@ impl<'a> Exec<'a> {
             target = Exception::HARD_FAULT;
         }
         if target == Exception::HARD_FAULT && prio <= -1 {
-            // A HardFault at a priority HardFault cannot preempt is a lockup.
-            self.idle.taint();
-            self.state.locked_up = true;
-            self.state.r[15] = self.lockup_address();
-            self.branched = true;
-            return;
+            return None;
         }
-        self.exception_entry(target, return_address);
+        Some(target)
+    }
+
+    /// Lock the PE up at the current priority.
+    fn lockup(&mut self) {
+        self.idle.taint();
+        self.state.locked_up = true;
+        self.state.r[15] = self.lockup_address();
+        self.branched = true;
     }
 
     /// Push the exception frame and vector to a handler (DDI 0403 B1.5.6).
@@ -2715,16 +2750,6 @@ impl<'a> Exec<'a> {
             let secure = self.state.sys.targets_secure(exc, !self.state.ns);
             return self.tz_entry(exc, secure, return_address);
         }
-        // Every entry that pushes a frame comes through here — priority
-        // arbitration in `step` (and so every interrupt, and a late arrival,
-        // which that arbitration already resolved to the winner), a fault
-        // after `take_trap` has escalated it, `SVC`, `BKPT`, and the NMI
-        // that ends a lockup — always with the exception the guest is about
-        // to run. A lockup returns before reaching here and is not counted;
-        // a vector read that fails *after* the frame is pushed and `IPSR`
-        // written still is, because the entry happened (`ExceptionTaken`,
-        // DDI 0403E.b B1.5.6) and only the handler fetch did not.
-        self.exc.count(u32::from(exc.0));
         // Taking an exception ends a `WFI` or `WFE` whether or not the
         // instruction stream ever gets back to it.
         self.state.asleep = false;
@@ -2807,12 +2832,11 @@ impl<'a> Exec<'a> {
             return_address,
             xpsr_stacked | (self.state.xpsr & xpsr::EXCEPTION),
         ];
-        let mut stack_failed = false;
+        // Every word is attempted; the first fault is the one reported.
+        let mut stacked: Ex = Ok(());
         for (k, value) in frame.iter().enumerate() {
             let at = sp.wrapping_add((k as u32) * 4);
-            if !self.stack_write(at, *value, privileged) {
-                stack_failed = true;
-            }
+            stacked = stacked.and(self.stack_write(at, *value, privileged));
         }
         // The floating-point half of the frame: either written now, or
         // reserved with `FPCAR` pointing at it and `LSPACT` set so the first
@@ -2821,7 +2845,7 @@ impl<'a> Exec<'a> {
         // are still current, because `FPCCR.USER`/`THREAD` record them.
         #[cfg(feature = "cpu-arm-v7m-fp")]
         if fp_frame {
-            stack_failed |= self.stack_fp_frame(sp, privileged, preempted);
+            stacked = stacked.and(self.stack_fp_frame(sp, privileged, preempted));
         }
 
         #[cfg(feature = "cpu-arm-v8m")]
@@ -2831,10 +2855,10 @@ impl<'a> Exec<'a> {
                 self.pend_stkof();
             }
         }
-        if stack_failed {
-            // The frame is lost; the architecture reports `STKERR` and the
-            // fault escalates. Reporting it and continuing into the handler
-            // is the behaviour a debugger can act on.
+        let stack_failed = stacked.is_err();
+        if stack_failed && self.cfg.is_v6m() {
+            // ARMv6-M's derived HardFault is pended below, once the entry
+            // is complete.
             self.state.sys.cfsr |= fsr::BF_STKERR;
             self.state.sys.hfsr |= fsr::HF_FORCED;
         }
@@ -2868,6 +2892,39 @@ impl<'a> Exec<'a> {
             lr
         };
         self.state.r[14] = lr;
+
+        // A fault on the stacking writes is a *derived* exception
+        // (DDI 0403E B1.5.6, B1.5.13 `DerivedLateArrival`): `MSTKERR` or
+        // `STKERR`, escalated against the priority of the context being
+        // preempted, and then arbitrated against the exception being taken.
+        // The more urgent of the two is taken on the frame — such as it is —
+        // and the other is left pending. Either way the handler runs on the
+        // main stack, which is what makes a bad process stack recoverable.
+        // ARMv6-M has its own rule (below).
+        let exc = match stacked {
+            Err(trap) if !self.cfg.is_v6m() => {
+                match self.derived_on_entry(exc, as_stack_fault(trap, true), preempted) {
+                    Some(winner) => winner,
+                    None => {
+                        self.lockup();
+                        self.cycle(12);
+                        return;
+                    }
+                }
+            }
+            _ => exc,
+        };
+        // Every entry that pushes a frame comes through here — priority
+        // arbitration in `step` (and so every interrupt, and a late arrival,
+        // which that arbitration already resolved to the winner), a fault
+        // after `take_trap` has escalated it, `SVC`, `BKPT`, and the NMI
+        // that ends a lockup — always with the exception the guest is about
+        // to run, which after a stacking fault is the winner above. A lockup
+        // returns before reaching here and is not counted; a vector read
+        // that fails *after* the frame is pushed and `IPSR` written still
+        // is, because the entry happened (`ExceptionTaken`, DDI 0403E.b
+        // B1.5.6) and only the handler fetch did not.
+        self.exc.count(u32::from(exc.0));
 
         // Handler mode, on the main stack, with `ITSTATE` cleared. The main
         // stack is *architecturally* current, not just in use:
@@ -2912,6 +2969,34 @@ impl<'a> Exec<'a> {
         }
         self.branched = true;
         self.cycle(12);
+    }
+
+    /// `DerivedLateArrival` (DDI 0403E B1.5.13): `trap` was raised while
+    /// stacking the frame for `exc`, over a context running at `preempted`.
+    /// Returns the exception to take on that frame, having pended the
+    /// other, or `None` if the derived fault is a lockup.
+    ///
+    /// The comparison is group priority, then exception number, as for any
+    /// two pending exceptions [I]: the derived fault takes the frame only if
+    /// it would have won had both been pending together.
+    fn derived_on_entry(
+        &mut self,
+        exc: Exception,
+        trap: Trap,
+        preempted: i32,
+    ) -> Option<Exception> {
+        let derived = self.escalate(trap, preempted)?;
+        let sys = &mut self.state.sys;
+        let (take, wait) = if (sys.priority_of(derived), derived.0) < (sys.priority_of(exc), exc.0)
+        {
+            (derived, exc)
+        } else {
+            (exc, derived)
+        };
+        if take != wait {
+            sys.set_pending(wait, true);
+        }
+        Some(take)
     }
 
     /// Return from an exception (DDI 0403 B1.5.8), and with
@@ -3059,14 +3144,28 @@ impl<'a> Exec<'a> {
         let privileged = self.state.privileged();
         let sp = self.state.r[13];
         let mut frame = [0u32; 8];
-        let mut unstack_failed = false;
+        let mut popped: Ex = Ok(());
         for (k, slot) in frame.iter_mut().enumerate() {
             let at = sp.wrapping_add((k as u32) * 4);
             match self.read_mem(at, 4, privileged) {
                 Ok(v) => *slot = v,
-                Err(_) => unstack_failed = true,
+                Err(trap) => popped = popped.and(Err(trap)),
             }
         }
+        // A fault on the unstacking reads is a derived exception too
+        // (DDI 0403E B1.5.8, B1.5.13): `MUNSTKERR` or `UNSTKERR`, escalated
+        // against the priority the return has left, and *tail-chained* — no
+        // register is restored, nothing new is stacked, the stack pointer
+        // stays at the frame, and the fault handler starts on the main
+        // stack with the `EXC_RETURN` that failed in `LR`, so a return that
+        // succeeds later resumes the same context. ARMv6-M's rule is below.
+        if let Err(trap) = popped
+            && !self.cfg.is_v6m()
+        {
+            self.fault_on_frame(as_stack_fault(trap, false), magic);
+            return Ok(());
+        }
+        let unstack_failed = popped.is_err();
         // `ExceptionReturn()` (DDI 0403E.b B1.5.8), after `PopStack()`:
         //
         //   if CurrentMode==Mode_Handler && IPSR<8:0> == '000000000' then
@@ -3097,8 +3196,11 @@ impl<'a> Exec<'a> {
         // interrupted code left there, which is the whole point of the lazy
         // scheme. Clearing `LSPACT` is all the unstack it gets.
         #[cfg(feature = "cpu-arm-v7m-fp")]
-        if fp_frame {
-            unstack_failed |= self.unstack_fp_frame(sp, privileged);
+        if fp_frame && let Err(trap) = self.unstack_fp_frame(sp, privileged) {
+            // No ARMv6-M part has a floating-point unit, so this is always
+            // the derived, tail-chained fault above.
+            self.fault_on_frame(as_stack_fault(trap, false), magic);
+            return Ok(());
         }
         if unstack_failed {
             self.state.sys.cfsr |= fsr::BF_UNSTKERR;
@@ -3178,26 +3280,24 @@ impl<'a> Exec<'a> {
     }
 
     /// `UFSR.INVPC = '1'; LR = '1111':EXC_RETURN; ExceptionTaken(UsageFault)`
-    /// — the tail every failed ARMv7-M integrity check shares. The UsageFault
-    /// escalates to HardFault where it is disabled or cannot preempt, and a
-    /// HardFault that cannot be taken either is a lockup, as for any other
-    /// fault.
+    /// — the tail every failed ARMv7-M integrity check shares.
     fn invpc_on_frame(&mut self, magic: u32) {
-        self.state.sys.cfsr |= fsr::UF_INVPC;
+        self.fault_on_frame(Trap::INVPC, magic);
+    }
+
+    /// Take a fault raised by an exception return on the frame that is
+    /// already on the stack, with `magic` in `LR`. The fault escalates to
+    /// HardFault where it is disabled or cannot preempt, and a HardFault
+    /// that cannot be taken either is a lockup, as for any other fault.
+    fn fault_on_frame(&mut self, trap: Trap, magic: u32) {
         let prio = self.state.execution_priority();
-        let mut target = Exception::USAGE_FAULT;
-        if !self.state.sys.is_enabled(target) || self.state.sys.priority_of(target) >= prio {
-            self.state.sys.hfsr |= fsr::HF_FORCED;
-            target = Exception::HARD_FAULT;
+        match self.escalate(trap, prio) {
+            Some(target) => {
+                self.state.sys.set_active(target, true);
+                self.exception_taken_on_frame(target, magic);
+            }
+            None => self.lockup(),
         }
-        if target == Exception::HARD_FAULT && prio <= -1 {
-            self.state.locked_up = true;
-            self.state.r[15] = self.lockup_address();
-            self.branched = true;
-            return;
-        }
-        self.state.sys.set_active(target, true);
-        self.exception_taken_on_frame(target, magic);
     }
 
     /// Enter `exc`'s handler on a frame that is already on the stack, with
@@ -4694,17 +4794,17 @@ impl<'a> Exec<'a> {
         }
     }
 
-    /// One word of an exception frame, returning whether it was written.
+    /// One word of an exception frame, or the fault that stopped it.
     ///
     /// On Armv8-M, a word below the stack limit is quietly skipped while a
     /// frame that crossed it is being pushed — the limit violation is what
     /// gets reported, not a bus fault for a write the architecture forbade.
-    fn stack_write(&mut self, at: u32, value: u32, privileged: bool) -> bool {
+    fn stack_write(&mut self, at: u32, value: u32, privileged: bool) -> Ex {
         #[cfg(feature = "cpu-arm-v8m")]
         if at < self.stack_floor {
-            return true;
+            return Ok(());
         }
-        self.write_mem(at, 4, value, privileged).is_ok()
+        self.write_mem(at, 4, value, privileged)
     }
 
     /// What the PC reads in lockup. ARMv6-M and ARMv7-M give `0xFFFFFFFE`
@@ -5323,17 +5423,17 @@ impl Exec<'_> {
     /// `preempted` is `ExecutionPriority()` of the context the frame belongs
     /// to — taken before the new handler is made active — which is what the
     /// "ready" bits are measured against.
-    fn stack_fp_frame(&mut self, frame: u32, privileged: bool, preempted: i32) -> bool {
+    fn stack_fp_frame(&mut self, frame: u32, privileged: bool, preempted: i32) -> Ex {
         let base = frame.wrapping_add(exc_return::FP_OFFSET);
         if self.state.sys.fpccr & fpccr::LSPEN == 0 {
-            let mut failed = false;
+            let mut stacked: Ex = Ok(());
             for k in 0..16u32 {
                 let value = self.state.fp.s(k as u8);
-                failed |= !self.stack_write(base.wrapping_add(k * 4), value, privileged);
+                stacked =
+                    stacked.and(self.stack_write(base.wrapping_add(k * 4), value, privileged));
             }
             let fpscr = self.state.fp.fpscr;
-            failed |= !self.stack_write(base.wrapping_add(0x40), fpscr, privileged);
-            return failed;
+            return stacked.and(self.stack_write(base.wrapping_add(0x40), fpscr, privileged));
         }
         self.state.sys.fpcar = base;
         let mut ccr = self.state.sys.fpccr
@@ -5400,7 +5500,7 @@ impl Exec<'_> {
             ccr |= fpccr::BFRDY;
         }
         self.state.sys.fpccr = ccr;
-        false
+        Ok(())
     }
 
     /// Read the floating-point half of an exception frame back.
@@ -5410,24 +5510,24 @@ impl Exec<'_> {
     /// `S0`–`S15` still hold exactly what the interrupted code left in them.
     /// Clearing the bit is the whole of the unstack, and it is also why lazy
     /// stacking is a *latency* optimisation in both directions.
-    fn unstack_fp_frame(&mut self, frame: u32, privileged: bool) -> bool {
+    fn unstack_fp_frame(&mut self, frame: u32, privileged: bool) -> Ex {
         if self.state.sys.fpccr & fpccr::LSPACT != 0 {
             self.state.sys.fpccr &= !fpccr::LSPACT;
-            return false;
+            return Ok(());
         }
         let base = frame.wrapping_add(exc_return::FP_OFFSET);
-        let mut failed = false;
+        let mut popped: Ex = Ok(());
         for k in 0..16u32 {
             match self.read_mem(base.wrapping_add(k * 4), 4, privileged) {
                 Ok(value) => self.state.fp.set_s(k as u8, value),
-                Err(_) => failed = true,
+                Err(trap) => popped = popped.and(Err(trap)),
             }
         }
         match self.read_mem(base.wrapping_add(0x40), 4, privileged) {
             Ok(value) => self.state.fp.fpscr = value & fp::fpscr::WRITABLE,
-            Err(_) => failed = true,
+            Err(trap) => popped = popped.and(Err(trap)),
         }
-        failed
+        popped
     }
 
     /// Perform a deferred lazy push, if one is owed.

@@ -58,7 +58,7 @@ use super::super::isa::is_32bit;
 use super::super::sys::{Access, Exception, control, exc_return, fsr};
 use super::super::tz::fpccr_s;
 use super::super::xpsr;
-use super::{Banked, Ex, Exec, State, Target, Trap};
+use super::{Banked, Ex, Exec, State, Target, Trap, as_stack_fault};
 
 pub(in super::super) use super::super::tz::sfsr;
 
@@ -106,24 +106,6 @@ pub(in super::super) const fn secure_fault(status: u32, far: Option<u32>) -> Tra
         status,
         far,
         to: Target::Secure,
-    }
-}
-
-/// A fault raised by a stacking (`push`) or unstacking access, with the
-/// status bits such an access reports in place of an ordinary access's.
-const fn as_stack_fault(trap: Trap, push: bool) -> Trap {
-    let status = match trap.exc.0 {
-        4 if push => fsr::MM_MSTKERR,
-        4 => fsr::MM_MUNSTKERR,
-        5 if push => fsr::BF_STKERR,
-        5 => fsr::BF_UNSTKERR,
-        _ => return trap,
-    };
-    Trap {
-        exc: trap.exc,
-        status,
-        far: None,
-        to: trap.to,
     }
 }
 
@@ -877,14 +859,6 @@ impl Exec<'_> {
         }
         let lockup = exc == Exception::HARD_FAULT && sys.priority_for(exc, secure, true) >= prio;
         (exc, secure, lockup)
-    }
-
-    /// Lock the PE up at the current priority.
-    fn lockup(&mut self) {
-        self.idle.taint();
-        self.state.locked_up = true;
-        self.state.r[15] = self.lockup_address();
-        self.branched = true;
     }
 
     /// [`Exec::take_trap`] on a part with both security states.

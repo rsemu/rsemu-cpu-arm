@@ -1927,6 +1927,178 @@ fn faultmask_masks_everything_but_nmi() {
 }
 
 // ---------------------------------------------------------------------------
+// Derived faults on exception entry and return (DDI 0403E B1.5.6, B1.5.8,
+// B1.5.13)
+// ---------------------------------------------------------------------------
+
+/// An address the harness maps nothing at, for a process stack pointer that
+/// points at nothing. The frame below it is unmapped too.
+const NOWHERE: u32 = 0x3000_0000;
+
+/// Write Thumb halfwords at `at`, in RAM below [`RAM`].
+fn put_thumb(h: &Harness, at: u32, code: &[u16]) {
+    for (i, half) in code.iter().enumerate() {
+        h.ram
+            .write_at(u64::from(at) + (i as u64) * 2, &half.to_le_bytes())
+            .unwrap();
+    }
+}
+
+/// Thread mode on the process stack, with `PSP` = [`NOWHERE`]:
+/// `MSR PSP, r0 ; MSR CONTROL, r1 (SPSEL) ; NOP ; B .`, two steps in.
+fn thread_on_a_bad_psp() -> Harness {
+    let h = Harness::m4(&[0xf380, 0x8809, 0xf381, 0x8814, 0xbf00, 0xe7fe]);
+    h.cpu.set_reg(0, NOWHERE);
+    h.cpu.set_reg(1, control::SPSEL);
+    h.cpu.step();
+    h.cpu.step();
+    assert_eq!(h.cpu.psp(), NOWHERE);
+    h
+}
+
+#[test]
+fn a_stacking_fault_on_a_bad_psp_enters_the_fault_handler_on_msp() {
+    // The push faults (`STKERR`), and the processor still enters a fault
+    // handler — on the main stack, which is fine. BusFault is disabled, so
+    // the derived fault is a forced HardFault, and it outranks the PendSV
+    // whose entry raised it: PendSV is left pending.
+    let h = thread_on_a_bad_psp();
+    h.cpu.with_sys(|s| s.set_pending(Exception::PEND_SV, true));
+    h.cpu.step();
+    let (cfsr, hfsr) = h.cpu.with_sys(|s| (s.cfsr, s.hfsr));
+    assert_eq!(h.cpu.current_exception(), Exception::HARD_FAULT);
+    assert!(!h.cpu.is_locked_up());
+    assert_ne!(cfsr & fsr::BF_STKERR, 0, "STKERR; cfsr={cfsr:#x}");
+    assert_ne!(hfsr & fsr::HF_FORCED, 0);
+    assert_eq!(
+        h.cpu.msp(),
+        STACK,
+        "the handler runs on MSP, which holds nothing"
+    );
+    assert_eq!(
+        h.cpu.psp(),
+        NOWHERE - 32,
+        "PSP moved, as the architecture says"
+    );
+    assert_eq!(h.cpu.reg(14), exc_return::THREAD_PSP);
+    assert!(
+        h.cpu.with_sys(|s| s.is_pending(Exception::PEND_SV)),
+        "PendSV still waiting"
+    );
+    assert!(!h.cpu.with_sys(|s| s.is_active(Exception::PEND_SV)));
+}
+
+#[test]
+fn a_stacking_fault_with_busfault_enabled_is_taken_as_busfault() {
+    let h = thread_on_a_bad_psp();
+    h.cpu.with_sys(|s| {
+        s.shcsr |= shcsr::BUSFAULTENA;
+        s.priority[usize::from(Exception::PEND_SV.0)] = 0xf0;
+        s.set_pending(Exception::PEND_SV, true);
+    });
+    h.cpu.step();
+    assert_eq!(h.cpu.current_exception(), Exception::BUS_FAULT);
+    assert_eq!(
+        h.cpu.reg(14),
+        exc_return::THREAD_PSP,
+        "the context's EXC_RETURN"
+    );
+    let (cfsr, hfsr) = h.cpu.with_sys(|s| (s.cfsr, s.hfsr));
+    assert_ne!(cfsr & fsr::BF_STKERR, 0, "STKERR; cfsr={cfsr:#x}");
+    assert_eq!(hfsr & fsr::HF_FORCED, 0, "not escalated");
+    assert!(h.cpu.with_sys(|s| s.is_pending(Exception::PEND_SV)));
+}
+
+#[test]
+fn an_unstacking_fault_on_a_bad_psp_is_tail_chained_on_msp() {
+    // A context switch that loads a PSP pointing at nothing, then returns to
+    // it. PendSV: `MSR PSP, r4 ; MVN r0, #2 (0xFFFFFFFD) ; BX r0`.
+    let h = Harness::m4(&[0xbf00, 0xe7fe]);
+    put_thumb(&h, 0x300, &[0xf384, 0x8809, 0xf06f, 0x0002, 0x4700]);
+    h.set_word(u32::from(Exception::PEND_SV.0) * 4, 0x301);
+    h.cpu.set_reg(4, NOWHERE);
+    h.cpu.with_sys(|s| {
+        s.shcsr |= shcsr::BUSFAULTENA;
+        s.set_pending(Exception::PEND_SV, true);
+    });
+    for _ in 0..4 {
+        h.cpu.step();
+    }
+    let cfsr = h.cpu.with_sys(|s| s.cfsr);
+    assert_ne!(cfsr & fsr::BF_UNSTKERR, 0, "UNSTKERR; cfsr={cfsr:#x}");
+    assert_eq!(h.cpu.current_exception(), Exception::BUS_FAULT);
+    assert_eq!(h.cpu.reg(14), exc_return::THREAD_PSP);
+    assert_eq!(
+        h.cpu.msp(),
+        STACK - 32,
+        "on MSP, which still holds only PendSV's own frame: nothing new stacked"
+    );
+    assert_eq!(h.cpu.psp(), NOWHERE, "nothing popped");
+    assert!(!h.cpu.with_sys(|s| s.is_active(Exception::PEND_SV)));
+}
+
+/// An MPU with the harness's code and vectors (`0x0000`-`0x1FFF`) read-only
+/// and executable for everyone, and `0x2000`-`0x3FFF` — the stack —
+/// read-write for privileged code only. `PRIVDEFENA` set.
+fn mpu_with_a_privileged_stack(h: &Harness) {
+    h.cpu.with_sys(|s| {
+        s.mpu_rbar[0] = 0;
+        s.mpu_rasr[0] = (0b110 << 24) | (12 << 1) | 1;
+        s.mpu_rbar[1] = 0x2000;
+        s.mpu_rasr[1] = (1 << 28) | (0b001 << 24) | (12 << 1) | 1;
+        s.mpu_ctrl = 0b101; // ENABLE | PRIVDEFENA
+        s.shcsr |= shcsr::MEMFAULTENA | shcsr::BUSFAULTENA;
+    });
+}
+
+#[test]
+fn stacking_onto_a_task_stack_the_task_cannot_write_is_mstkerr() {
+    // An unprivileged thread on the main stack, inside the privileged-only
+    // region: `MSR CONTROL, r1 (nPRIV) ; NOP ; B .`.
+    let h = Harness::m4(&[0xf381, 0x8814, 0xbf00, 0xe7fe]);
+    mpu_with_a_privileged_stack(&h);
+    h.cpu.set_reg(13, 0x3000);
+    h.cpu.set_reg(1, control::NPRIV);
+    h.cpu.step();
+    h.cpu.with_sys(|s| s.set_pending(Exception::PEND_SV, true));
+    h.cpu.step();
+    let cfsr = h.cpu.with_sys(|s| s.cfsr);
+    assert_ne!(cfsr & fsr::MM_MSTKERR, 0, "MSTKERR; cfsr={cfsr:#x}");
+    assert_eq!(cfsr & fsr::BF_STKERR, 0, "an MPU refusal, not a bus error");
+    assert_eq!(h.cpu.current_exception(), Exception::MEM_MANAGE);
+    assert_eq!(h.cpu.reg(14), exc_return::THREAD_MSP);
+    assert!(h.cpu.with_sys(|s| s.is_pending(Exception::PEND_SV)));
+}
+
+#[test]
+fn unstacking_from_a_stack_the_task_cannot_read_is_munstkerr() {
+    // A privileged thread stacks fine; its PendSV handler drops Thread
+    // mode's privilege (`MSR CONTROL, r1 ; BX lr`), so the return reads the
+    // frame back as unprivileged code.
+    let h = Harness::m4(&[0xbf00, 0xe7fe]);
+    put_thumb(&h, 0x300, &[0xf381, 0x8814, 0x4770]);
+    h.set_word(u32::from(Exception::PEND_SV.0) * 4, 0x301);
+    mpu_with_a_privileged_stack(&h);
+    h.cpu.set_reg(13, 0x3000);
+    h.cpu.set_reg(1, control::NPRIV);
+    h.cpu.with_sys(|s| s.set_pending(Exception::PEND_SV, true));
+    h.cpu.step(); // entry: privileged, stacks fine
+    assert_eq!(h.cpu.current_exception(), Exception::PEND_SV);
+    let frame = h.cpu.msp();
+    h.cpu.step(); // MSR CONTROL
+    h.cpu.step(); // BX lr: the unstack faults
+    let cfsr = h.cpu.with_sys(|s| s.cfsr);
+    assert_ne!(cfsr & fsr::MM_MUNSTKERR, 0, "MUNSTKERR; cfsr={cfsr:#x}");
+    assert_eq!(h.cpu.current_exception(), Exception::MEM_MANAGE);
+    assert_eq!(h.cpu.reg(14), exc_return::THREAD_MSP);
+    assert_eq!(
+        h.cpu.msp(),
+        frame,
+        "tail-chained on the frame, nothing popped"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // The system block
 // ---------------------------------------------------------------------------
 
