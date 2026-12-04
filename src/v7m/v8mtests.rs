@@ -1371,6 +1371,49 @@ fn the_non_secure_scs_alias_ignores_writes_and_reads_zero() {
     }
 }
 
+#[test]
+fn unprivileged_secure_code_cannot_reach_the_non_secure_scs_alias() {
+    // `LDR r0, [r1]` from Secure Thread mode, unprivileged, at `ICSR_NS`.
+    // The alias is PPB like the SCS it mirrors, so the access is a precise
+    // BusFault naming the alias address (DDI 0553: unprivileged access to
+    // the PPB is a BusFault unless the register says otherwise).
+    const ICSR_NS: u32 = 0xe002_ed04;
+    const TZ_M33: Config = Config::CORTEX_M33.with_security(Security::TrustZone);
+    let h = Harness::new(TZ_M33, &[0x6808, PARK]);
+    h.enable_faults();
+    let mut regs = h.cpu.regs();
+    regs.control |= control::NPRIV;
+    regs.r[1] = ICSR_NS;
+    h.cpu.set_regs(regs);
+    h.cpu.step();
+    assert_eq!(h.cpu.current_exception(), Exception::BUS_FAULT);
+    assert_ne!(h.cfsr() & fsr::BF_PRECISERR, 0);
+    assert_eq!(h.cpu.with_sys(|s| s.bfar), ICSR_NS);
+
+    // Privileged, it is the Non-secure view, as before.
+    let h = Harness::new(TZ_M33, &[0x6808, PARK]);
+    h.enable_faults();
+    h.cpu.set_reg(1, ICSR_NS);
+    h.cpu.step();
+    assert_eq!(h.cfsr(), 0);
+    assert_eq!(h.cpu.current_exception(), Exception::THREAD);
+
+    // `STIR_NS` follows `STIR`: open to an unprivileged write when the
+    // accessing state's `CCR.USERSETMPEND` is set.
+    const STIR_NS: u32 = 0xe002_ef00;
+    let h = Harness::new(TZ_M33, &[0x6008, PARK]);
+    h.enable_faults();
+    h.cpu.with_sys(|s| s.ccr |= ccr::USERSETMPEND);
+    let mut regs = h.cpu.regs();
+    regs.control |= control::NPRIV;
+    regs.r[0] = 3;
+    regs.r[1] = STIR_NS;
+    h.cpu.set_regs(regs);
+    h.cpu.step();
+    assert_eq!(h.cfsr(), 0);
+    assert_eq!(h.cpu.current_exception(), Exception::THREAD);
+}
+
 // ---------------------------------------------------------------------------
 // Unallocated hints
 // ---------------------------------------------------------------------------

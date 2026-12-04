@@ -2199,6 +2199,24 @@ impl<'a> Exec<'a> {
     /// PPB — ITM, DWT, FPB — is debug logic with rules of its own (the ITM
     /// stimulus ports are opened to unprivileged code by `ITM_TPR`, part C),
     /// and is left as it was.
+    ///
+    /// On Armv8-M with the Security Extension the Non-secure alias,
+    /// `SCS_NS` at `0xE002E000`, is in the PPB too and takes the same rule
+    /// as the register it aliases, `STIR_NS` included (DDI 0553, the System
+    /// Control Space and its Non-secure alias; unprivileged PPB access is a
+    /// BusFault unless the register says otherwise). Its `USERSETMPEND` is
+    /// the live `CCR`, the accessing state's: the bit governs what that
+    /// state's unprivileged code may do, and only the Secure state sees the
+    /// alias at all (from Non-secure state it is RAZ/WI past this check).
+    ///
+    /// Only the data paths reach this: a debugger reads the system block
+    /// through [`Sys`] directly, never through [`Exec`] (whose attributes are
+    /// never `debug`, [`Exec::data_attrs`]), so a debug access cannot fault
+    /// here. The MPU is not consulted first because it does not cover the
+    /// PPB (DDI 0403E B3.5.1), so this is a BusFault and never a MemManage.
+    /// Privileged code never gets past the first test, and the load and
+    /// store fast paths never call this at all ([`Exec::plain`] sends every
+    /// PPB address to the slow path).
     #[inline]
     fn check_ppb_privilege(&mut self, addr: u32, access: Access, privileged: bool) -> Ex {
         if privileged {
@@ -2207,9 +2225,15 @@ impl<'a> Exec<'a> {
         if self.cfg.is_v6m() {
             return Err(self.bus_fault(addr, access));
         }
-        if (SCS_BASE..SCS_END).contains(&addr)
+        #[allow(unused_mut)]
+        let mut scs = addr;
+        #[cfg(feature = "cpu-arm-v8m")]
+        if self.state.sys.tz && tz::in_ns_alias(addr) {
+            scs = addr - 0x2_0000;
+        }
+        if (SCS_BASE..SCS_END).contains(&scs)
             && !(access == Access::Write
-                && addr & !3 == STIR
+                && scs & !3 == STIR
                 && self.state.sys.ccr & ccr::USERSETMPEND != 0)
         {
             return Err(self.bus_fault(addr, access));

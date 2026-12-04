@@ -2058,6 +2058,44 @@ fn stir_is_open_to_unprivileged_code_only_with_usersetmpend() {
     assert_eq!(h.cpu.current_exception(), Exception::BUS_FAULT);
 }
 
+#[test]
+fn the_cortex_m7_cache_and_tcm_registers_are_privileged_too() {
+    // They sit in the SCS (DDI 0403E B2.2.7 puts the cache maintenance
+    // operations at 0xE000EF50-0xE000EF78; the Cortex-M7's `ITCMCR` is at
+    // 0xE000EF90), so the SCS rule covers them and an unprivileged
+    // `ICIALLU` or `ITCMCR` read is a BusFault, not a cache operation.
+    const ICIALLU: u32 = 0xe000_ef50;
+    const ITCMCR: u32 = 0xe000_ef90;
+    for (insn, addr) in [(0x6008u16, ICIALLU), (0x6808, ITCMCR)] {
+        let h = Harness::new(Config::CORTEX_M7, &[insn, 0xe7fe]);
+        h.cpu.with_sys(|s| s.shcsr |= shcsr::BUSFAULTENA);
+        unprivileged(&h);
+        h.cpu.set_reg(1, addr);
+        h.cpu.step();
+        assert_eq!(h.cpu.current_exception(), Exception::BUS_FAULT, "{addr:#x}");
+        assert_eq!(h.cpu.with_sys(|s| s.bfar), addr);
+
+        // Privileged, the same access is made.
+        let h = Harness::new(Config::CORTEX_M7, &[insn, 0xe7fe]);
+        h.cpu.set_reg(1, addr);
+        h.cpu.step();
+        assert_eq!(h.cpu.current_exception(), Exception::THREAD, "{addr:#x}");
+    }
+}
+
+#[test]
+fn the_rest_of_the_ppb_is_left_to_its_own_rules_on_armv7m() {
+    // `DWT_CYCCNT` is outside the SCS: unprivileged code reaching it is
+    // not this check's business (DDI 0403E B3.1.1 leaves the debug
+    // components' rules to part C), so the load is made.
+    let h = Harness::m4(&[0x6808, 0xe7fe]);
+    h.cpu.with_sys(|s| s.shcsr |= shcsr::BUSFAULTENA);
+    unprivileged(&h);
+    h.cpu.set_reg(1, DWT_CYCCNT);
+    h.cpu.step();
+    assert_eq!(h.cpu.current_exception(), Exception::THREAD);
+}
+
 // ---------------------------------------------------------------------------
 // The device surface
 // ---------------------------------------------------------------------------
