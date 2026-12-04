@@ -299,6 +299,7 @@ impl L1 {
 /// The registers the Cortex-M7's level-1 memory system adds to the System
 /// Control Space. Guest state, saved with the rest of [`Sys`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub struct L1Regs {
     /// `CSSELR`: which cache `CCSIDR` describes. Only `InD` is kept; there
     /// is one level.

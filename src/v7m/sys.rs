@@ -418,6 +418,7 @@ pub const SYST_CALIB_UNKNOWN: u32 = (1 << 31) | (1 << 30);
 /// Everything behind `0xE000E000`, plus the exception bookkeeping the NVIC
 /// and the SCB share.
 #[derive(Debug, Clone)]
+#[doc(hidden)]
 pub struct Sys {
     /// One bit per exception: the handler may be taken.
     ///
@@ -699,6 +700,7 @@ pub struct Sys {
 #[cfg(feature = "cpu-arm-v8m")]
 #[cfg_attr(docsrs, doc(cfg(feature = "cpu-arm-v8m")))]
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[doc(hidden)]
 pub struct SysBank {
     /// `VTOR`.
     pub vtor: u32,
