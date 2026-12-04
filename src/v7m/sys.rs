@@ -1834,6 +1834,22 @@ impl Sys {
             }
             0xe000_ed24 => {
                 self.shcsr = value & (shcsr::MEMFAULTENA | shcsr::BUSFAULTENA | shcsr::USGFAULTENA);
+                // The active bits are read/write as well (DDI 0403E B3.2.13):
+                // an RTOS that switches context by hand rewrites them, and a
+                // write of zero ends the activation the bit records. The
+                // architecture warns that doing so without fixing up the
+                // stacked state can fault later, which is the guest's affair.
+                for (bit, e) in [
+                    (0, Exception::MEM_MANAGE),
+                    (1, Exception::BUS_FAULT),
+                    (3, Exception::USAGE_FAULT),
+                    (7, Exception::SVCALL),
+                    (8, Exception::DEBUG_MONITOR),
+                    (10, Exception::PEND_SV),
+                    (11, Exception::SYSTICK),
+                ] {
+                    self.set_active(e, value & (1 << bit) != 0);
+                }
                 // The pended bits are writable too, and are how a debugger
                 // injects a fault.
                 self.set_pending(Exception::USAGE_FAULT, value & (1 << 12) != 0);

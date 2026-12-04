@@ -2289,6 +2289,47 @@ fn the_configurable_faults_are_enabled_by_shcsr_and_nothing_else() {
 }
 
 #[test]
+fn shcsr_active_and_pended_bits_are_live_both_ways() {
+    // PendSV pended, with a handler that stores `r0` to `[r1]`: the first
+    // step enters it, the second makes the store from inside it.
+    const SHCSR: u32 = 0xe000_ed24;
+    let h = Harness::m4(&[0xbf00, 0xe7fe]);
+    h.set_word(14 * 4, 0x301);
+    h.set_word(0x300, 0xe7fe_6008); // STR r0, [r1] ; B .
+    h.set_word(0xe000_ed04, 1 << 28); // ICSR.PENDSVSET
+    h.cpu.set_reg(0, (1 << 15) | shcsr::USGFAULTENA);
+    h.cpu.set_reg(1, SHCSR);
+    h.cpu.step();
+    assert_eq!(h.cpu.current_exception(), Exception::PEND_SV);
+    let v = h.word(SHCSR);
+    assert_ne!(v & (1 << 10), 0, "PENDSVACT; shcsr={v:#x}");
+
+    // PENDSVACT written clear, SVCALLPENDED and USGFAULTENA set: every one
+    // of them is read/write (DDI 0403E B3.2.13).
+    h.cpu.step();
+    assert!(
+        !h.cpu.with_sys(|s| s.is_active(Exception::PEND_SV)),
+        "writing 0 clears PENDSVACT"
+    );
+    assert!(
+        h.cpu.with_sys(|s| s.is_pending(Exception::SVCALL)),
+        "SVCALLPENDED"
+    );
+    assert!(
+        h.cpu.with_sys(|s| s.is_enabled(Exception::USAGE_FAULT)),
+        "and the enables still work"
+    );
+
+    // And a write of one makes an exception active.
+    h.set_word(SHCSR, 1 << 11);
+    assert!(
+        h.cpu.with_sys(|s| s.is_active(Exception::SYSTICK)),
+        "SYSTICKACT"
+    );
+    assert_eq!(h.word(SHCSR) & (1 << 11), 1 << 11);
+}
+
+#[test]
 fn an_unimplemented_ppb_register_reads_as_zero_rather_than_faulting() {
     let mut sys = Sys::new(CPUID_CORTEX_M4, 8, 8);
     // The ITM's trace enable: firmware probes for it, and a fault would be a
