@@ -136,6 +136,8 @@ const CFSR_BANKED: u32 = 0xffff_00ff;
 const SCR_BANKED: u32 = (1 << 1) | (1 << 4);
 /// `SCR.SLEEPDEEP`.
 const SCR_SLEEPDEEP: u32 = 1 << 2;
+/// `SCR.SEVONPEND`, one of [`SCR_BANKED`].
+const SCR_SEVONPEND: u32 = 1 << 4;
 /// `SCR.SLEEPDEEPS`.
 const SCR_SLEEPDEEPS: u32 = 1 << 3;
 
@@ -371,6 +373,44 @@ impl Sys {
             n if n >= 16 => !Sys::get(&self.itns, e),
             _ => true,
         }
+    }
+
+    /// `SCR.SEVONPEND` with both security states: whether an exception
+    /// newly pending between `before` and `after` is a `WFE` wake-up event,
+    /// which it is only if the `SCR` of the state it targets has the bit
+    /// (DDI 0553A.k D1.2 `SCR`; Arm's Cortex-M33 erratum 1015127 is a part
+    /// whose WIC misses exactly the other-state case). [`Sys::pending`]
+    /// holds the Secure instance of a banked exception, [`Sys::ns_pending`]
+    /// the Non-secure one. Each tuple is `(pending, ns_pending)`.
+    #[must_use]
+    pub fn sevonpend_event_tz(
+        &self,
+        before: &([u32; WORDS], u32),
+        after: &([u32; WORDS], u32),
+    ) -> bool {
+        let (s_scr, ns_scr) = if self.ns {
+            (self.bank.scr, self.scr)
+        } else {
+            (self.scr, self.bank.scr)
+        };
+        let s_on = s_scr & SCR_SEVONPEND != 0;
+        let ns_on = ns_scr & SCR_SEVONPEND != 0;
+        if ns_on && after.1 & !before.1 != 0 {
+            return true;
+        }
+        for (w, (a, b)) in after.0.iter().zip(&before.0).enumerate() {
+            let mut new = a & !b;
+            while new != 0 {
+                let bit = new.trailing_zeros();
+                new &= new - 1;
+                let e = Exception((w * 32 + bit as usize) as u16);
+                let secure = self.is_banked(e) || self.targets_secure(e, true);
+                if (secure && s_on) || (!secure && ns_on) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// DDI 0553 `SetPending`: pend, or stop pending, the instance of `e`

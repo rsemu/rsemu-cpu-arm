@@ -258,8 +258,8 @@ use crate::core::value::{Endian, Width};
 use crate::core::wire::{FanIn, Level, Resolve, WireId, WireSink, WireSource};
 use crate::machine::validate::port_index;
 
-use exec::{Exec, State};
-use sys::{Exception, Sys, scr};
+use exec::{Exec, State, pend_bits, sevonpend_armed, sevonpend_event};
+use sys::{Exception, Sys};
 
 pub use coproc::{COPROCESSOR, Coprocessor, CoprocessorPort};
 pub use sys::{CPUID_CORTEX_M4, CPUID_CORTEX_M7, CPUID_SC300, SYST_CALIB_UNKNOWN};
@@ -2396,7 +2396,7 @@ impl ArmV7m {
         // down. Enabled, too, unless a `WFE` sleeper has `SCR.SEVONPEND`, for
         // which any new pend is an event. Wider than what would wake the core
         // (a masked interrupt does not), which only costs a step.
-        let any = state.wfe && sys.scr & scr::SEVONPEND != 0;
+        let any = state.wfe && sevonpend_armed(sys);
         let can = |i: usize| {
             sys.enable.get(i).map_or(0, |e| {
                 (if any { !0 } else { *e }) & !sys.active[i] & !sys.pending[i]
@@ -2709,13 +2709,16 @@ impl ArmV7m {
     pub fn pend_irq(&self, irq: u16) {
         if usize::from(irq) + 16 < Exception::COUNT {
             let state = &mut self.session.lock().state;
-            let e = Exception(irq + 16);
             // As the write would: with `SCR.SEVONPEND`, an exception that
-            // becomes pending is an event (DDI 0403E B1.5.18).
-            if state.sys.scr & scr::SEVONPEND != 0 && !state.sys.is_pending(e) {
+            // becomes pending is an event (DDI 0403E B1.5.18) — with both
+            // security states, by the `SCR` of the state it targets.
+            let before = sevonpend_armed(&state.sys).then(|| pend_bits(&state.sys));
+            state.sys.set_pending(Exception(irq + 16), true);
+            if let Some(before) = before
+                && sevonpend_event(&state.sys, &before)
+            {
                 state.event = true;
             }
-            state.sys.set_pending(e, true);
         }
     }
 

@@ -552,7 +552,11 @@ impl State {
     ///   is what a tickless idle loop does its bookkeeping in. One that is
     ///   disabled does not end it, and nor — inferred, the text names only
     ///   `PRIMASK` — does one `BASEPRI` holds off: removing `PRIMASK` from
-    ///   the execution priority leaves `BASEPRI` in it.
+    ///   the execution priority leaves `BASEPRI` in it. That is the
+    ///   reading of "would preempt" as the priority model defines
+    ///   preemption, against the execution priority (DDI 0403E.d B1.5.4);
+    ///   DDI 0553A.k B2.1.3 (`RHRMJ`) words the rule the same way and also
+    ///   sets aside only `PRIMASK`.
     #[must_use]
     pub(super) fn sleep_ends(&self) -> bool {
         if self.wfe && self.event {
@@ -567,8 +571,11 @@ impl State {
 
 /// Every pending bit, the Non-secure instances of the banked exceptions
 /// included: what `SCR.SEVONPEND` compares before and after.
+pub(super) type Pends = ([u32; WORDS], u32);
+
+/// The [`Pends`] of `sys` now.
 #[inline]
-fn pend_bits(sys: &Sys) -> ([u32; WORDS], u32) {
+pub(super) fn pend_bits(sys: &Sys) -> Pends {
     #[cfg(feature = "cpu-arm-v8m")]
     let ns = sys.ns_pending;
     #[cfg(not(feature = "cpu-arm-v8m"))]
@@ -576,8 +583,30 @@ fn pend_bits(sys: &Sys) -> ([u32; WORDS], u32) {
     (sys.pending, ns)
 }
 
-/// Whether an exception pending in `after` was not pending in `before`.
-fn gained(before: &([u32; WORDS], u32), after: &([u32; WORDS], u32)) -> bool {
+/// Whether `SCR.SEVONPEND` is set in any `SCR` — on a part with both
+/// security states, in either one's. What decides whether a step pays for
+/// the before-and-after compare at all.
+#[inline]
+pub(super) fn sevonpend_armed(sys: &Sys) -> bool {
+    #[cfg(feature = "cpu-arm-v8m")]
+    if sys.tz {
+        return (sys.scr | sys.bank.scr) & scr::SEVONPEND != 0;
+    }
+    sys.scr & scr::SEVONPEND != 0
+}
+
+/// Whether something has become pending since `before` that `SCR.SEVONPEND`
+/// makes a `WFE` wake-up event. Without the Security Extension any new pend
+/// is one (DDI 0403E B1.5.18). With it, that is decided per exception by
+/// the `SCR` of the state the exception targets: `SEVONPEND` covers "an
+/// interrupt assigned to the same Security state as the SEVONPEND bit"
+/// (DDI 0553A.k D1.2, `SCR`).
+pub(super) fn sevonpend_event(sys: &Sys, before: &Pends) -> bool {
+    let after = pend_bits(sys);
+    #[cfg(feature = "cpu-arm-v8m")]
+    if sys.tz {
+        return sys.sevonpend_event_tz(before, &after);
+    }
     after.1 & !before.1 != 0 || after.0.iter().zip(&before.0).any(|(a, b)| a & !b != 0)
 }
 
@@ -624,7 +653,7 @@ impl State {
     /// and arbitrate. An idle loop with an exception about to be taken is not
     /// idle — skipping its iterations would take the exception late.
     pub(super) fn exception_due(&mut self, external: &[u32], nmi: bool) -> bool {
-        let before = (self.sys.scr & scr::SEVONPEND != 0).then(|| pend_bits(&self.sys));
+        let before = sevonpend_armed(&self.sys).then(|| pend_bits(&self.sys));
         if nmi {
             self.sys.set_pending(Exception::NMI, true);
         }
@@ -642,7 +671,7 @@ impl State {
         // As the step would (`Exec::note_pends`): with `SEVONPEND`, what
         // this pended is an event, and a `WFE` it ends is ended below.
         if let Some(before) = before
-            && gained(&before, &pend_bits(&self.sys))
+            && sevonpend_event(&self.sys, &before)
         {
             self.event = true;
         }
@@ -1278,7 +1307,7 @@ impl<'a> Exec<'a> {
         // `SCR.SEVONPEND`: any exception becoming pending in this step —
         // an input, an NVIC write, a SysTick wrap — sets the event register,
         // enabled or not, maskable or not (DDI 0403E B1.5.18).
-        let pends = (self.state.sys.scr & scr::SEVONPEND != 0).then(|| pend_bits(&self.state.sys));
+        let pends = sevonpend_armed(&self.state.sys).then(|| pend_bits(&self.state.sys));
 
         self.merge_external(nmi);
         self.note_pends(pends.as_ref());
@@ -1332,9 +1361,9 @@ impl<'a> Exec<'a> {
     /// step began), set the event register if anything has become pending
     /// since. A `WFE` asleep on it wakes at the next step.
     #[inline]
-    fn note_pends(&mut self, pends: Option<&([u32; WORDS], u32)>) {
+    fn note_pends(&mut self, pends: Option<&Pends>) {
         if let Some(before) = pends
-            && gained(before, &pend_bits(&self.state.sys))
+            && sevonpend_event(&self.state.sys, before)
         {
             self.state.event = true;
         }

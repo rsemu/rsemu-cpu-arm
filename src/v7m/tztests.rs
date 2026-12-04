@@ -538,6 +538,61 @@ fn each_state_has_its_own_systick() {
 // Snapshots
 // ---------------------------------------------------------------------------
 
+#[test]
+fn sevonpend_is_decided_by_the_scr_of_the_state_an_interrupt_targets() {
+    // `SCR.SEVONPEND` is banked, and each copy covers the interrupts
+    // assigned to its own security state (DDI 0553A.k D1.2 `SCR`). IRQ0 and
+    // IRQ3 target Non-secure state, IRQ1 and IRQ2 Secure. The core is in
+    // Secure state, so `sys.scr` is the Secure copy and `sys.bank.scr` the
+    // Non-secure one.
+    const SEVONPEND: u32 = 1 << 4;
+    let h = Harness::m33();
+    h.ppb_write(0xe000_e380, 0b1001); // NVIC_ITNS0
+    let event = |h: &Harness| h.cpu.with_state(|s| s.event);
+    let clear = |h: &Harness| h.cpu.with_state(|s| s.event = false);
+
+    // Only the Non-secure SCR has it.
+    h.cpu.with_state(|s| s.sys.bank.scr |= SEVONPEND);
+    clear(&h);
+    h.cpu.pend_irq(1);
+    assert!(!event(&h), "a Secure interrupt: SCR_S.SEVONPEND is clear");
+    h.cpu.pend_irq(0);
+    assert!(event(&h), "a Non-secure interrupt: SCR_NS.SEVONPEND is set");
+
+    // Only the Secure SCR has it.
+    h.cpu.with_state(|s| {
+        s.sys.bank.scr &= !SEVONPEND;
+        s.sys.scr |= SEVONPEND;
+    });
+    clear(&h);
+    h.cpu.pend_irq(3);
+    assert!(
+        !event(&h),
+        "a Non-secure interrupt: SCR_NS.SEVONPEND is clear"
+    );
+    h.cpu.pend_irq(2);
+    assert!(event(&h), "a Secure interrupt: SCR_S.SEVONPEND is set");
+
+    // And through an input the step pends, waking a `WFE` sleeper whose own
+    // state's SCR does not have the bit: the Non-secure copy covers a
+    // Non-secure interrupt whatever state the core sleeps in.
+    let h = Harness::m33();
+    h.ppb_write(0xe000_e380, 0b1001);
+    h.cpu.with_state(|s| {
+        s.sys.bank.scr |= SEVONPEND;
+        s.event = false;
+        s.asleep = true;
+        s.wfe = true;
+    });
+    h.cpu.set_irq(1, true); // Secure: no event
+    h.cpu.step();
+    assert!(h.cpu.is_asleep());
+    h.cpu.set_irq(3, true); // Non-secure: an event, and the WFE ends
+    h.cpu.step();
+    h.cpu.step();
+    assert!(!h.cpu.is_asleep());
+}
+
 fn snapshot(cpu: &ArmV7m) -> Vec<u8> {
     let mut shape = MachineShape::new();
     shape.add_device("cpu", super::CLASS.name).unwrap();
