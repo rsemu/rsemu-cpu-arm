@@ -139,8 +139,8 @@ secondary reference for the exception model.
   the extension and never leaves Secure state. A TrustZone boot ROM programs
   the SAU and asks `TT` whether it took long before it branches anywhere, so
   such a part can be given `sau-regions = 8` (the SAU's registers become
-  storage, with their RES0 bits) and `idau = "rp2350"` (the SoC's hard-wired
-  attribution table), and `TT` then computes the security half of `TT_RESP`
+  storage, with their RES0 bits) and `idau = "rp2350"` or `"stm32u5"` (the
+  SoC's hard-wired attribution table), and `TT` then computes the security half of `TT_RESP`
   as DDI 0553 `SecurityCheck` does. Nothing is enforced and there is still
   no Non-secure state: `NSACR` is storage, the Non-secure SCS alias at
   `0xE002E000` is RAZ/WI. `mpu-regions` sets the MPU's region count. All of

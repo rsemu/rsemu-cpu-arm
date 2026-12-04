@@ -1085,7 +1085,7 @@ const SECURITY: &[&str] = &[
 ];
 
 /// The `idau` property's values: [`Idau::ALL`] by name.
-const IDAUS: &[&str] = &[Idau::NONE.name, Idau::RP2350.name];
+const IDAUS: &[&str] = &[Idau::NONE.name, Idau::RP2350.name, Idau::STM32U5.name];
 
 /// The `cache` property's values (see [`cache::CacheMode`]).
 const CACHE_MODES: &[&str] = &["coherent", "incoherent"];

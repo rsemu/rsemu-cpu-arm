@@ -1185,6 +1185,57 @@ fn the_sau_and_idau_combine_as_security_check_says() {
 }
 
 #[test]
+fn the_stm32u5_idau_holds_back_bit_28_below_the_external_memories() {
+    // RM0456 Table 3: the Secure aliases are NSC, everything else Non-secure,
+    // and no row has a region number.
+    let h = Harness::new(
+        Config::CORTEX_M33
+            .with_security(Security::SecureOnly)
+            .with_sau_regions(8)
+            .with_idau(super::Idau::STM32U5),
+        &[PARK],
+    );
+    let s = 1 << 22;
+    let irvalid = 1 << 23;
+    // SAU off, ALLNS clear: all Secure (§2.2.1, "SAU is fully secure after
+    // reset").
+    for addr in [0x0800_0000, 0x2000_0000, 0x4000_0000, 0x6000_0000] {
+        assert_eq!(tt(&h, addr) & s, s, "{addr:#x}");
+    }
+    // ALLNS: the IDAU alone decides.
+    h.ppb_write(SAU_CTRL, 2);
+    for addr in [
+        0x0c00_0000,
+        0x0fff_ffe0,
+        0x3000_0000,
+        0x3803_0000,
+        0x5000_0000,
+    ] {
+        assert_eq!(tt(&h, addr) & (s | irvalid), s, "{addr:#x} is held back");
+    }
+    for addr in [
+        0x0000_0000,
+        0x0800_0000,
+        0x0bfa_0000,
+        0x1c00_0000,
+        0x2000_0000,
+        0x4001_3800,
+        0x6000_0000,
+        0x7000_0000,
+    ] {
+        assert_eq!(tt(&h, addr) & (s | irvalid), 0, "{addr:#x}");
+    }
+    let props = Props::new()
+        .with("part", Value::from("cortex-m33"))
+        .with("security", Value::from("secure-only"))
+        .with("idau", Value::from("stm32u5"));
+    assert_eq!(
+        ArmV7m::from_props(&props).unwrap().config().idau,
+        super::Idau::STM32U5
+    );
+}
+
+#[test]
 fn an_idau_alone_is_enough_and_none_is_all_the_saus() {
     // No SAU regions: the IDAU still attributes.
     let h = Harness::new(

@@ -923,8 +923,53 @@ impl Idau {
         }],
     };
 
+    /// The STM32U5's IDAU, for a part with `TZEN = 1` (RM0456 Rev 7 §2.2,
+    /// Table 3, "Example of memory map security attribution versus SAU
+    /// configuration regions", and §3.5.3, Table 8).
+    ///
+    /// | Addresses | Attribute |
+    /// | --- | --- |
+    /// | `0x0C000000`-`0x0FFFFFFF` (the flash and system memory's Secure alias) | Secure, NSC |
+    /// | `0x30000000`-`0x3FFFFFFF` (the SRAMs' Secure alias) | Secure, NSC |
+    /// | `0x50000000`-`0x5FFFFFFF` (the peripherals' Secure alias) | Secure, NSC |
+    /// | everything else, external memories included | Non-secure |
+    ///
+    /// "IDAU: provides a first memory partition as nonsecure or nonsecure
+    /// callable attributes": the IDAU itself never makes an address Secure
+    /// outright, so the SAU decides between Secure and NSC inside the three
+    /// aliases and between everything outside them (Table 8). Bit 28 is what
+    /// tells an alias apart below `0x6000_0000`; RM0456 numbers none of the
+    /// rows, so `TT` reports `IRVALID` clear for every one of them.
+    pub const STM32U5: Idau = Idau {
+        name: "stm32u5",
+        regions: &[
+            IdauRegion {
+                mask: 0xffff_ffff,
+                base: 0x0c00_0000,
+                limit: 0x0fff_ffff,
+                attr: IdauAttr::SecureNsc,
+                region: None,
+            },
+            IdauRegion {
+                mask: 0xffff_ffff,
+                base: 0x3000_0000,
+                limit: 0x3fff_ffff,
+                attr: IdauAttr::SecureNsc,
+                region: None,
+            },
+            IdauRegion {
+                mask: 0xffff_ffff,
+                base: 0x5000_0000,
+                limit: 0x5fff_ffff,
+                attr: IdauAttr::SecureNsc,
+                region: None,
+            },
+        ],
+        fetch: &[],
+    };
+
     /// Every IDAU the `idau` property can name.
-    pub const ALL: &'static [Idau] = &[Idau::NONE, Idau::RP2350];
+    pub const ALL: &'static [Idau] = &[Idau::NONE, Idau::RP2350, Idau::STM32U5];
 
     /// What this IDAU says about `addr`: the attribute, and the region
     /// number if the matching row has a valid one.
