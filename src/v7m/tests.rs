@@ -2317,6 +2317,32 @@ fn the_configurable_faults_are_enabled_by_shcsr_and_nothing_else() {
 }
 
 #[test]
+fn a_handler_that_clears_its_own_active_bit_fails_its_return_with_invpc() {
+    // The trap DDI 0403E B3.2.13 warns of: PendSV writes `SHCSR` with
+    // `PENDSVACT` clear, then returns. `ExceptionReturn()` finds the
+    // returning exception inactive, which is `INVPC` (B1.5.8), taken on the
+    // frame; UsageFault is disabled, so as a forced HardFault.
+    const SHCSR: u32 = 0xe000_ed24;
+    let h = Harness::m4(&[0xbf00, 0xe7fe]);
+    h.set_word(14 * 4, 0x301);
+    h.set_word(0x300, 0x4770_6008); // STR r0, [r1] ; BX lr
+    h.set_word(0xe000_ed04, 1 << 28); // ICSR.PENDSVSET
+    h.cpu.set_reg(0, 0);
+    h.cpu.set_reg(1, SHCSR);
+    h.cpu.step();
+    assert_eq!(h.cpu.current_exception(), Exception::PEND_SV);
+    let frame = h.cpu.msp();
+    h.cpu.step(); // the store
+    h.cpu.step(); // the return
+    assert_eq!(h.cpu.current_exception(), Exception::HARD_FAULT);
+    let (cfsr, hfsr) = h.cpu.with_sys(|s| (s.cfsr, s.hfsr));
+    assert_ne!(cfsr & fsr::UF_INVPC, 0, "INVPC; cfsr={cfsr:#x}");
+    assert_ne!(hfsr & fsr::HF_FORCED, 0);
+    assert_eq!(h.cpu.msp(), frame, "taken on the frame, nothing popped");
+    assert!(!h.cpu.is_locked_up());
+}
+
+#[test]
 fn shcsr_active_and_pended_bits_are_live_both_ways() {
     // PendSV pended, with a handler that stores `r0` to `[r1]`: the first
     // step enters it, the second makes the store from inside it.

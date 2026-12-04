@@ -593,6 +593,42 @@ fn sevonpend_is_decided_by_the_scr_of_the_state_an_interrupt_targets() {
     assert!(!h.cpu.is_asleep());
 }
 
+#[test]
+fn shcsr_active_bits_are_writable_per_security_state() {
+    // DDI 0553A.k D1.2 `SHCSR`: the active bits "allow modification", the
+    // banked ones for the selected security state's instance.
+    const SHCSR: u32 = 0xe000_ed24;
+    let h = Harness::m33();
+    h.ppb_write(SHCSR, (1 << 10) | (1 << 7));
+    assert!(
+        h.cpu
+            .with_sys(|s| s.is_active_for(Exception::PEND_SV, true))
+    );
+    assert!(h.cpu.with_sys(|s| s.is_active_for(Exception::SVCALL, true)));
+    assert!(
+        !h.cpu
+            .with_sys(|s| s.is_active_for(Exception::PEND_SV, false)),
+        "the Non-secure instance is untouched"
+    );
+    assert_eq!(
+        h.ppb_read(SHCSR) & ((1 << 10) | (1 << 7)),
+        (1 << 10) | (1 << 7)
+    );
+    h.ppb_write(SHCSR, 1 << 7);
+    assert!(
+        !h.cpu
+            .with_sys(|s| s.is_active_for(Exception::PEND_SV, true))
+    );
+    assert!(h.cpu.with_sys(|s| s.is_active_for(Exception::SVCALL, true)));
+    // `HARDFAULTACT` and `NMIACT` ignore a write of one.
+    h.ppb_write(SHCSR, (1 << 2) | (1 << 5));
+    assert!(!h.cpu.with_sys(|s| s.is_active(Exception::NMI)));
+    assert!(
+        !h.cpu
+            .with_sys(|s| s.is_active_for(Exception::HARD_FAULT, true))
+    );
+}
+
 fn snapshot(cpu: &ArmV7m) -> Vec<u8> {
     let mut shape = MachineShape::new();
     shape.add_device("cpu", super::CLASS.name).unwrap();

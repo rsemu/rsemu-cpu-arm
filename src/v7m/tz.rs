@@ -1177,6 +1177,25 @@ impl Sys {
                     writable |= shcsr::SECUREFAULTENA;
                 }
                 self.shcsr = (self.shcsr & !writable) | (value & writable);
+                // The active bits are read/write here too, each for the
+                // instance `shcsr_view` reads it from (DDI 0553A.k D1.2
+                // `SHCSR`). `HARDFAULTACT` and `NMIACT` are left read-only:
+                // their one permitted write is a Secure clear of the
+                // Non-secure bit through the alias, which is not modelled.
+                let on = |bit: u32| value & (1 << bit) != 0;
+                self.activate(Exception::MEM_MANAGE, secure, on(0));
+                if shared {
+                    self.set_active(Exception::BUS_FAULT, on(1));
+                }
+                self.activate(Exception::USAGE_FAULT, secure, on(3));
+                if secure {
+                    self.set_active(Exception::SECURE_FAULT, on(4));
+                }
+                self.activate(Exception::SVCALL, secure, on(7));
+                // `DEMCR.SDME` reads zero, so both states may write it.
+                self.set_active(Exception::DEBUG_MONITOR, on(8));
+                self.activate(Exception::PEND_SV, secure, on(10));
+                self.activate(Exception::SYSTICK, secure, on(11));
                 self.pend(Exception::USAGE_FAULT, secure, value & (1 << 12) != 0);
                 self.pend(Exception::MEM_MANAGE, secure, value & (1 << 13) != 0);
                 if shared {
