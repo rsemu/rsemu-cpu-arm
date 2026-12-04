@@ -2363,7 +2363,7 @@ impl<'a> Exec<'a> {
         // short — so it is held to what a load is held to. Only this way
         // round: a fetch `fetch_insn` served from a page of plain memory
         // never comes here, and plain memory is always steady.
-        if self.idle.recording() && !self.space.steady_read(u64::from(addr), Width::U16) {
+        if self.idle.recording() && !self.space.steady_fetch(u64::from(addr), Width::U16) {
             self.idle.taint();
         }
         match self
