@@ -702,6 +702,211 @@ fn wfi_sleeps_and_an_interrupt_wakes_it() {
     assert!(!h.cpu.is_asleep());
 }
 
+/// The event register (`SEV` sets it, `WFE` consumes it).
+fn event(h: &Harness) -> bool {
+    h.cpu.session.lock().state.event
+}
+
+/// `SCR`, and its two bits the sleep tests set.
+const SCR: u32 = 0xe000_ed10;
+const SLEEPONEXIT: u32 = 1 << 1;
+const SEVONPEND: u32 = 1 << 4;
+/// `NVIC_IPR0`: IRQ0's priority is its low byte.
+const NVIC_IPR0: u32 = 0xe000_e400;
+
+#[test]
+fn wfi_stays_asleep_for_a_disabled_or_basepri_masked_interrupt() {
+    let h = Harness::m4(&[0xbf30, 0xe7fe]); // WFI ; B .
+    h.cpu.step();
+    assert!(h.cpu.is_asleep());
+    // Pending, but not enabled: nothing that could preempt (B1.5.19).
+    h.cpu.pend_irq(0);
+    h.cpu.step();
+    assert!(h.cpu.is_asleep(), "a disabled interrupt does not wake WFI");
+    // Enabled, but below BASEPRI. Only PRIMASK is set aside by the WFI
+    // wake-up test, so BASEPRI still holds it off.
+    h.set_word(NVIC_IPR0, 0x80);
+    let mut regs = h.cpu.regs();
+    regs.basepri = 0x40;
+    h.cpu.set_regs(regs);
+    h.cpu.with_sys(|s| s.set_enable(Exception::IRQ0, true));
+    h.cpu.step();
+    assert!(h.cpu.is_asleep(), "BASEPRI holds off WFI");
+    assert_eq!(h.cpu.current_exception(), Exception::THREAD);
+    // Lift BASEPRI and it is taken.
+    let mut regs = h.cpu.regs();
+    regs.basepri = 0;
+    h.cpu.set_regs(regs);
+    h.cpu.step();
+    assert_eq!(h.cpu.current_exception(), Exception::IRQ0);
+    assert!(!h.cpu.is_asleep());
+}
+
+#[test]
+fn wfi_inside_cpsid_wakes_and_continues_without_taking_the_interrupt() {
+    // CPSID i ; WFI ; MOVS r0,#1 ; CPSIE i ; B . — the tickless-idle shape.
+    let h = Harness::m4(&[0xb672, 0xbf30, 0x2001, 0xb662, 0xe7fe]);
+    h.cpu.with_sys(|s| s.set_enable(Exception::IRQ0, true));
+    h.cpu.step();
+    h.cpu.step();
+    assert!(h.cpu.is_asleep());
+    h.cpu.step();
+    assert!(h.cpu.is_asleep());
+    h.cpu.pend_irq(0);
+    h.cpu.step(); // wakes, and runs the MOVS
+    assert!(!h.cpu.is_asleep());
+    assert_eq!(h.cpu.reg(0), 1);
+    assert_eq!(
+        h.cpu.current_exception(),
+        Exception::THREAD,
+        "masked: not taken yet"
+    );
+    h.cpu.step(); // CPSIE i
+    h.cpu.step(); // and now it is
+    assert_eq!(h.cpu.current_exception(), Exception::IRQ0);
+}
+
+#[test]
+fn wfe_consumes_a_pending_event_and_sev_sets_one() {
+    // SEV ; WFE ; WFE ; B .
+    let h = Harness::m4(&[0xbf40, 0xbf20, 0xbf20, 0xe7fe]);
+    h.cpu.session.lock().state.event = false;
+    h.cpu.step();
+    assert!(event(&h));
+    h.cpu.step(); // returns at once
+    assert!(!event(&h));
+    assert!(!h.cpu.is_asleep());
+    h.cpu.step();
+    assert!(h.cpu.is_asleep(), "the second WFE sleeps");
+}
+
+#[test]
+fn without_sevonpend_a_masked_pend_leaves_wfe_asleep() {
+    // CPSID i ; WFE ; MOVS r0,#1 ; B .
+    let h = Harness::m4(&[0xb672, 0xbf20, 0x2001, 0xe7fe]);
+    h.cpu.session.lock().state.event = false;
+    h.cpu.with_sys(|s| s.set_enable(Exception::IRQ0, true));
+    h.cpu.step();
+    h.cpu.step();
+    assert!(h.cpu.is_asleep());
+    // Enabled, but PRIMASK stops it preempting, and that is all WFE wakes
+    // on besides the event register (B1.5.18).
+    h.cpu.pend_irq(0);
+    h.cpu.step();
+    assert!(h.cpu.is_asleep());
+    assert_ne!(h.cpu.reg(0), 1);
+}
+
+#[test]
+fn sevonpend_makes_even_a_masked_pend_wake_wfe() {
+    // CPSID i ; WFE ; MOVS r0,#1 ; B .
+    let code = [0xb672, 0xbf20, 0x2001, 0xe7fe];
+    let h = Harness::m4(&code);
+    h.cpu.session.lock().state.event = false;
+    h.set_word(SCR, SEVONPEND);
+    h.cpu.step();
+    h.cpu.step();
+    assert!(h.cpu.is_asleep());
+    h.cpu.pend_irq(0); // not even enabled
+    h.cpu.step();
+    assert!(!h.cpu.is_asleep());
+    assert_eq!(h.cpu.reg(0), 1);
+
+    // The same through an interrupt input, which the step itself pends.
+    let h = Harness::m4(&code);
+    h.cpu.session.lock().state.event = false;
+    h.set_word(SCR, SEVONPEND);
+    h.cpu.step();
+    h.cpu.step();
+    assert!(h.cpu.is_asleep());
+    h.cpu.set_irq(3, true);
+    h.cpu.step();
+    assert_eq!(h.cpu.reg(0), 1);
+    assert_eq!(h.cpu.current_exception(), Exception::THREAD);
+
+    // And WFI is not WFE: the event it sets does not end that sleep.
+    let h = Harness::m4(&[0xb672, 0xbf30, 0x2001, 0xe7fe]);
+    h.set_word(SCR, SEVONPEND);
+    h.cpu.step();
+    h.cpu.step();
+    h.cpu.pend_irq(0);
+    h.cpu.step();
+    assert!(event(&h));
+    assert!(h.cpu.is_asleep());
+}
+
+#[test]
+fn an_exception_return_sets_the_event_register() {
+    let h = Harness::m4(&[0xbf00, 0xe7fe]);
+    h.set_word(14 * 4, 0x301); // PendSV
+    h.set_word(0x300, 0x4770); // BX lr
+    h.set_word(0xe000_ed04, 1 << 28); // ICSR.PENDSVSET
+    h.cpu.step();
+    assert_eq!(h.cpu.current_exception(), Exception::PEND_SV);
+    // Entry set it too; clear it, so the return is what is measured.
+    h.cpu.session.lock().state.event = false;
+    h.cpu.step();
+    assert_eq!(h.cpu.current_exception(), Exception::THREAD);
+    assert!(event(&h));
+}
+
+#[test]
+fn sleeponexit_goes_back_to_sleep_after_the_last_handler() {
+    let h = Harness::m4(&[0x2001, 0xe7fe]); // MOVS r0,#1 — must never run
+    h.set_word(SCR, SLEEPONEXIT);
+    h.set_word(16 * 4, 0x301);
+    h.set_word(0x300, 0x4770); // BX lr
+    h.cpu.with_sys(|s| s.set_enable(Exception::IRQ0, true));
+    h.cpu.pend_irq(0);
+    h.cpu.step(); // entry
+    assert_eq!(h.cpu.current_exception(), Exception::IRQ0);
+    h.cpu.step(); // BX lr: back to Thread, and to sleep
+    assert_eq!(h.cpu.current_exception(), Exception::THREAD);
+    assert!(h.cpu.is_asleep());
+    h.cpu.step();
+    assert!(h.cpu.is_asleep());
+    assert_ne!(h.cpu.reg(0), 1);
+    // The next interrupt is still delivered.
+    h.cpu.pend_irq(0);
+    h.cpu.step();
+    assert_eq!(h.cpu.current_exception(), Exception::IRQ0);
+}
+
+#[test]
+fn a_wfe_sleep_survives_a_snapshot_as_a_wfe_sleep() {
+    // CPSID i ; WFE — then an enabled interrupt PRIMASK masks, which ends a
+    // WFI but not a WFE. The restored core has to know which it is in.
+    let h = Harness::m4(&[0xb672, 0xbf20, 0x2001, 0xe7fe]);
+    h.cpu.session.lock().state.event = false;
+    h.cpu.step();
+    h.cpu.step();
+    assert!(h.cpu.is_asleep());
+
+    let mut shape = MachineShape::new();
+    shape.add_device("cpu", CLASS.name).unwrap();
+    let mut writer = StateWriter::new(shape);
+    {
+        let mut chunk = writer.chunk("cpu", CLASS.name, CLASS.version).unwrap();
+        Device::save(h.cpu.as_ref(), &mut chunk).unwrap();
+    }
+    let bytes = writer.to_vec().unwrap();
+    let restored = Harness::m4(&[0xb672, 0xbf20, 0x2001, 0xe7fe]);
+    let reader = StateReader::new(&bytes).unwrap();
+    let chunk = reader
+        .load("cpu", CLASS.name, CLASS.version, &Migrations::new())
+        .unwrap();
+    Device::load(restored.cpu.as_ref(), &mut chunk.reader()).unwrap();
+
+    assert!(restored.cpu.is_asleep());
+    restored
+        .cpu
+        .with_sys(|s| s.set_enable(Exception::IRQ0, true));
+    restored.cpu.pend_irq(0);
+    restored.cpu.step();
+    assert!(restored.cpu.is_asleep(), "still in WFE");
+    assert_ne!(restored.cpu.reg(0), 1);
+}
+
 #[test]
 fn a_bkpt_in_the_hardfault_handler_locks_the_core_up() {
     // pico-sdk's `isr_hardfault` is a lone `BKPT`: a program that returns

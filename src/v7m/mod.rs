@@ -130,11 +130,12 @@
 //! here as ports: `txev` pulses when the core executes `SEV`, and a rising
 //! edge on `rxev` sets the Event Register and ends a `WFE` sleep
 //! ([`RxevPin`]). Cross-wire them — `wire cpu0.txev -> cpu1.rxev` and the
-//! reverse. The model does not record whether a sleeping core is in `WFE` or
-//! `WFI`, so an `rxev` edge also wakes a `WFI` whose Event Register was
+//! reverse. An `rxev` edge also wakes a `WFI` whose Event Register was
 //! clear; the architecture leaves `WFI` wake-up events IMPLEMENTATION
 //! DEFINED and firmware loops on its condition either way, and a core with
-//! `rxev` unwired never sees one.
+//! `rxev` unwired never sees one. What else ends each sleep — and that a
+//! `WFI` inside `CPSID i` wakes without taking the interrupt — is
+//! `State::sleep_ends`.
 //!
 //! # Unimplemented, stated plainly
 //!
@@ -258,7 +259,7 @@ use crate::core::wire::{FanIn, Level, Resolve, WireId, WireSink, WireSource};
 use crate::machine::validate::port_index;
 
 use exec::{Exec, State};
-use sys::{Exception, Sys};
+use sys::{Exception, Sys, scr};
 
 pub use coproc::{COPROCESSOR, Coprocessor, CoprocessorPort};
 pub use sys::{CPUID_CORTEX_M4, CPUID_CORTEX_M7, CPUID_SC300, SYST_CALIB_UNKNOWN};
@@ -2387,12 +2388,20 @@ impl ArmV7m {
             return None;
         }
         let sys = &state.sys;
-        if sys.highest_pending().is_some() {
+        if state.sleep_ends() {
             return None;
         }
-        // Input `n` is exception `16 + n`: the enabled-and-not-active
-        // bitmap, sixteen bits down.
-        let can = |i: usize| sys.enable.get(i).map_or(0, |e| e & !sys.active[i]);
+        // Input `n` is exception `16 + n`: the bitmap of what an input rising
+        // would newly pend — not active, not already pending — sixteen bits
+        // down. Enabled, too, unless a `WFE` sleeper has `SCR.SEVONPEND`, for
+        // which any new pend is an event. Wider than what would wake the core
+        // (a masked interrupt does not), which only costs a step.
+        let any = state.wfe && sys.scr & scr::SEVONPEND != 0;
+        let can = |i: usize| {
+            sys.enable.get(i).map_or(0, |e| {
+                (if any { !0 } else { *e }) & !sys.active[i] & !sys.pending[i]
+            })
+        };
         let mut asserted = 0;
         for (i, (wakes, level)) in lines.wakes.iter().zip(lines.snapshot()).enumerate() {
             let mask = (can(i) >> 16) | (can(i + 1) << 16);
@@ -2699,11 +2708,14 @@ impl ArmV7m {
     /// handler is entered or software clears it, and nothing re-asserts it.
     pub fn pend_irq(&self, irq: u16) {
         if usize::from(irq) + 16 < Exception::COUNT {
-            self.session
-                .lock()
-                .state
-                .sys
-                .set_pending(Exception(irq + 16), true);
+            let state = &mut self.session.lock().state;
+            let e = Exception(irq + 16);
+            // As the write would: with `SCR.SEVONPEND`, an exception that
+            // becomes pending is an event (DDI 0403E B1.5.18).
+            if state.sys.scr & scr::SEVONPEND != 0 && !state.sys.is_pending(e) {
+                state.event = true;
+            }
+            state.sys.set_pending(e, true);
         }
     }
 
@@ -3772,7 +3784,16 @@ impl Device for ArmV7m {
         // core whose clock is not running takes it only when it next runs.
         // Written only when there is one, after everything else, so that
         // every other snapshot, and its hash, is what it always was.
-        if self.lines.reset.load(Ordering::Acquire) {
+        //
+        // After it, on the same terms, whether the core is asleep in `WFE`
+        // rather than `WFI`: it decides what wakes it. An older snapshot has
+        // neither, and its sleeper restores as a `WFI` one.
+        let reset = self.lines.reset.load(Ordering::Acquire);
+        let wfe = state.asleep && state.wfe;
+        if reset || wfe {
+            w.write_bool(reset)?;
+        }
+        if wfe {
             w.write_bool(true)?;
         }
         Ok(())
@@ -3845,6 +3866,7 @@ impl Device for ArmV7m {
         }
         let nmi = r.read_bool()?;
         let reset = r.remaining() > 0 && r.read_bool()?;
+        state.wfe = r.remaining() > 0 && r.read_bool()?;
         {
             let mut session = self.session.lock();
             session.state = state;

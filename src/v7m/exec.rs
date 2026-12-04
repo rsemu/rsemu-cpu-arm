@@ -63,8 +63,8 @@ use super::isa::{
     Operand, SatQOp, Shift, ShiftType, Size, decode_for, is_32bit,
 };
 use super::sys::{
-    Access, BitBand, DWT_PCSR, Exception, Sys, bit_band_target, ccr, control, exc_return, fsr,
-    in_ppb, in_vendor_ppb,
+    Access, BitBand, DWT_PCSR, Exception, Sys, WORDS, bit_band_target, ccr, control, exc_return,
+    fsr, in_ppb, in_vendor_ppb, scr,
 };
 use super::{Config, xpsr};
 
@@ -206,6 +206,10 @@ pub(super) struct State {
     pub debt: u64,
     /// Sleeping in `WFI` or `WFE`.
     pub asleep: bool,
+    /// The sleep is a `WFE`'s rather than a `WFI`'s (or `SLEEPONEXIT`'s),
+    /// which decides what ends it ([`State::sleep_ends`]). Meaningless
+    /// while awake.
+    pub wfe: bool,
     /// The event register `SEV` sets and `WFE` consumes.
     pub event: bool,
     /// A reset sequence is owed.
@@ -328,6 +332,7 @@ impl State {
             cycles: 0,
             debt: 0,
             asleep: false,
+            wfe: false,
             event: false,
             reset_pending: true,
             locked_up: false,
@@ -489,15 +494,23 @@ impl State {
     /// group priority if it is non-zero.
     #[must_use]
     pub(super) fn execution_priority(&self) -> i32 {
+        self.priority_with(true)
+    }
+
+    /// [`State::execution_priority`] with `PRIMASK` counted (`primask`) or
+    /// taken as clear: `WFI` wakes on an exception that would preempt were
+    /// `PRIMASK` clear (DDI 0403E B1.5.19).
+    #[inline]
+    fn priority_with(&self, primask: bool) -> i32 {
         let mut prio = self.sys.active_priority();
         #[cfg(feature = "cpu-arm-v8m")]
         if self.sys.tz {
-            return self.execution_priority_tz(prio);
+            return self.execution_priority_tz(prio, primask);
         }
         if self.faultmask {
             prio = prio.min(-1);
         }
-        if self.primask {
+        if primask && self.primask {
             prio = prio.min(0);
         }
         if self.basepri != 0 {
@@ -505,6 +518,47 @@ impl State {
         }
         prio
     }
+
+    /// Whether the sleep the core is in is over: what the next step asks
+    /// before it executes anything, and what the scheduler and the idle skip
+    /// ask to know whether a sleeping core can be left alone.
+    ///
+    /// * `WFE` ends on the event register, or on an exception that preempts
+    ///   (DDI 0403E B1.5.18) — which arbitration takes before the sleep is
+    ///   looked at, and with it the sleep.
+    /// * `WFI`, and the sleep `SCR.SLEEPONEXIT` returns to, ends on an
+    ///   exception that would preempt were `PRIMASK` clear (B1.5.19). Inside
+    ///   `CPSID i` that wakes the core *without* taking the exception, which
+    ///   is what a tickless idle loop does its bookkeeping in. One that is
+    ///   disabled does not end it, and nor — inferred, the text names only
+    ///   `PRIMASK` — does one `BASEPRI` holds off: removing `PRIMASK` from
+    ///   the execution priority leaves `BASEPRI` in it.
+    #[must_use]
+    pub(super) fn sleep_ends(&self) -> bool {
+        if self.wfe && self.event {
+            return true;
+        }
+        let Some((_, prio)) = self.sys.highest_pending() else {
+            return false;
+        };
+        prio < self.priority_with(self.wfe)
+    }
+}
+
+/// Every pending bit, the Non-secure instances of the banked exceptions
+/// included: what `SCR.SEVONPEND` compares before and after.
+#[inline]
+fn pend_bits(sys: &Sys) -> ([u32; WORDS], u32) {
+    #[cfg(feature = "cpu-arm-v8m")]
+    let ns = sys.ns_pending;
+    #[cfg(not(feature = "cpu-arm-v8m"))]
+    let ns = 0;
+    (sys.pending, ns)
+}
+
+/// Whether an exception pending in `after` was not pending in `before`.
+fn gained(before: &([u32; WORDS], u32), after: &([u32; WORDS], u32)) -> bool {
+    after.1 & !before.1 != 0 || after.0.iter().zip(&before.0).any(|(a, b)| a & !b != 0)
 }
 
 /// The register state an idle loop must leave as it found it
@@ -550,6 +604,7 @@ impl State {
     /// and arbitrate. An idle loop with an exception about to be taken is not
     /// idle — skipping its iterations would take the exception late.
     pub(super) fn exception_due(&mut self, external: &[u32], nmi: bool) -> bool {
+        let before = (self.sys.scr & scr::SEVONPEND != 0).then(|| pend_bits(&self.sys));
         if nmi {
             self.sys.set_pending(Exception::NMI, true);
         }
@@ -564,11 +619,16 @@ impl State {
                 }
             }
         }
+        // As the step would (`Exec::note_pends`): with `SEVONPEND`, what
+        // this pended is an event, and a `WFE` it ends is ended below.
+        if let Some(before) = before
+            && gained(&before, &pend_bits(&self.sys))
+        {
+            self.event = true;
+        }
         match self.sys.highest_pending() {
             Some((_, prio)) if prio < self.execution_priority() => true,
-            // Asleep, any enabled pending exception wakes the core.
-            Some(_) => self.asleep,
-            None => false,
+            _ => self.asleep && self.sleep_ends(),
         }
     }
 
@@ -944,10 +1004,12 @@ impl<'a> Exec<'a> {
     /// at once, and it ends a `WFE` sleep (DDI 0403E.b B1.5.18, DDI 0553
     /// "WFE wake-up events"). A core asleep with the register already set is
     /// in `WFI` — `WFE` never sleeps with it set — and is left asleep. One
-    /// asleep with it clear may be in either, and the model does not record
-    /// which; it wakes, which for `WFI` is a wake-up the architecture leaves
-    /// IMPLEMENTATION DEFINED and firmware must tolerate in any case, and
-    /// only a core whose `rxev` is wired can see it.
+    /// asleep with it clear wakes whichever it is in, which for `WFI` is a
+    /// wake-up the architecture leaves IMPLEMENTATION DEFINED and firmware
+    /// must tolerate in any case, and only a core whose `rxev` is wired can
+    /// see it. (Deciding it from [`State::wfe`] instead would turn a `WFE`
+    /// sleeper restored from a snapshot that predates the flag into a `WFI`
+    /// one that an `rxev` no longer wakes.)
     pub(super) fn external_event(&mut self) {
         if self.state.asleep && !self.state.event {
             self.state.asleep = false;
@@ -975,7 +1037,7 @@ impl<'a> Exec<'a> {
             || state.idle_snap(),
             self.space,
         );
-        let sleeping = state.asleep && !state.locked_up && state.sys.highest_pending().is_none();
+        let sleeping = state.asleep && !state.locked_up && !state.sleep_ends();
         at_head || sleeping
     }
 
@@ -1083,7 +1145,7 @@ impl<'a> Exec<'a> {
     /// not had its turn in this round — the one that will wake this one. A
     /// core that slept on to the end of the round would be woken there, up
     /// to a round after the `SEV` or the interrupt that woke it. Not asked
-    /// when something enabled is already pending: that sleep ends on the
+    /// when what ends the sleep is already there: that sleep ends on the
     /// next step, and is no sleep to schedule around.
     #[cold]
     #[inline(never)]
@@ -1091,7 +1153,7 @@ impl<'a> Exec<'a> {
         let (Some(stops), Some((_, offset))) = (self.stops, self.live) else {
             return;
         };
-        if self.state.sys.highest_pending().is_some() {
+        if self.state.sleep_ends() {
             return;
         }
         let here = offset.wrapping_add(self.state.cycles);
@@ -1193,7 +1255,13 @@ impl<'a> Exec<'a> {
             return self.used;
         }
 
+        // `SCR.SEVONPEND`: any exception becoming pending in this step —
+        // an input, an NVIC write, a SysTick wrap — sets the event register,
+        // enabled or not, maskable or not (DDI 0403E B1.5.18).
+        let pends = (self.state.sys.scr & scr::SEVONPEND != 0).then(|| pend_bits(&self.state.sys));
+
         self.merge_external(nmi);
+        self.note_pends(pends.as_ref());
 
         // Arbitration happens before anything else in the step, so an
         // exception that arrives while a lower-priority one is being taken is
@@ -1220,21 +1288,36 @@ impl<'a> Exec<'a> {
         }
 
         if self.state.asleep {
-            // `WFI` wakes on any *enabled* exception becoming pending, even
-            // one the masks would stop from being taken — the wake-up and the
-            // exception are separate things (DDI 0403 B1.5.17).
-            if self.state.sys.highest_pending().is_some() {
+            // Whatever would have been taken was, above. What is left to
+            // wake on is `WFE`'s event, or for `WFI` an exception that only
+            // `PRIMASK` holds off — the wake-up and the exception are
+            // separate things there (`State::sleep_ends`).
+            if self.state.sleep_ends() {
                 self.state.asleep = false;
             } else {
                 self.cycle(1);
                 self.tick_time();
+                self.note_pends(pends.as_ref());
                 return self.used;
             }
         }
 
         self.execute_one();
         self.tick_time();
+        self.note_pends(pends.as_ref());
         self.used
+    }
+
+    /// With `SCR.SEVONPEND` set (`pends` is then what was pending when the
+    /// step began), set the event register if anything has become pending
+    /// since. A `WFE` asleep on it wakes at the next step.
+    #[inline]
+    fn note_pends(&mut self, pends: Option<&([u32; WORDS], u32)>) {
+        if let Some(before) = pends
+            && gained(before, &pend_bits(&self.state.sys))
+        {
+            self.state.event = true;
+        }
     }
 
     /// Fold the external interrupt levels into the NVIC's pending bits, and
@@ -2831,14 +2914,44 @@ impl<'a> Exec<'a> {
         self.cycle(12);
     }
 
-    /// Return from an exception (DDI 0403 B1.5.8).
+    /// Return from an exception (DDI 0403 B1.5.8), and with
+    /// `SCR.SLEEPONEXIT` set, from the last handler straight back to sleep.
     fn exception_return(&mut self, magic: u32) -> Ex {
         // And back, to whatever privilege the mode returned to has.
         self.fetch_range = NO_RANGE;
         #[cfg(feature = "cpu-arm-v8m")]
         if self.state.sys.tz {
-            return self.tz_exception_return(magic);
+            self.tz_exception_return(magic)?;
+            self.sleep_on_exit();
+            return Ok(());
         }
+        self.return_from_exception(magic)?;
+        self.sleep_on_exit();
+        Ok(())
+    }
+
+    /// `SCR.SLEEPONEXIT`: a return that has just left the last active handler
+    /// for Thread mode goes to sleep as `WFI` would, rather than running
+    /// Thread code an interrupt-driven program has nothing for (DDI 0403E
+    /// B3.2.7). A tail-chain, a failed return and a lockup all
+    /// leave the core somewhere else and so are not it. An exception still
+    /// pending that can be taken is, by the next step, before the sleep is
+    /// looked at.
+    fn sleep_on_exit(&mut self) {
+        if self.state.sys.scr & scr::SLEEPONEXIT != 0
+            && !self.state.locked_up
+            && self.state.current_exception() == Exception::THREAD
+            && !self.state.sys.any_active()
+        {
+            self.idle.taint();
+            self.state.asleep = true;
+            self.state.wfe = false;
+            self.park();
+        }
+    }
+
+    /// [`Exec::exception_return`], without the sleep: the return itself.
+    fn return_from_exception(&mut self, magic: u32) -> Ex {
         let returning = self.state.current_exception();
         // ARMv7-M's integrity checks fail *in place*: `ExceptionReturn()`
         // (DDI 0403E.b B1.5.8) answers each of them with
@@ -3758,6 +3871,7 @@ impl<'a> Exec<'a> {
                     HintOp::Wfi => {
                         self.idle.taint();
                         self.state.asleep = true;
+                        self.state.wfe = false;
                         self.park();
                     }
                     HintOp::Wfe => {
@@ -3766,6 +3880,7 @@ impl<'a> Exec<'a> {
                             self.state.event = false;
                         } else {
                             self.state.asleep = true;
+                            self.state.wfe = true;
                             self.park();
                         }
                     }

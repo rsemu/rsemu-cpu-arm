@@ -278,10 +278,16 @@ impl State {
 
     /// DDI 0553 `ExecutionPriority` on a part with both security states:
     /// `raw` (`RawExecutionPriority`) boosted by the masks of both.
-    pub(super) fn execution_priority_tz(&self, raw: i32) -> i32 {
+    pub(super) fn execution_priority_tz(&self, raw: i32, primask: bool) -> i32 {
         use super::super::tz::PRIS_NS_PRI;
-        let live = (self.primask, self.faultmask, self.basepri);
-        let other = (self.other.primask, self.other.faultmask, self.other.basepri);
+        // `primask` clear asks for the priority with both `PRIMASK`s taken as
+        // clear: the `WFI` wake-up test (`State::sleep_ends`).
+        let live = (self.primask && primask, self.faultmask, self.basepri);
+        let other = (
+            self.other.primask && primask,
+            self.other.faultmask,
+            self.other.basepri,
+        );
         let (s, n) = if self.ns {
             (other, live)
         } else {

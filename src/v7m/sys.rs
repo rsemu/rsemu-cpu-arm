@@ -228,6 +228,15 @@ pub mod ccr {
     pub const STKOFHFNMIGN: u32 = 1 << 10;
 }
 
+/// `SCR` bit names (DDI 0403E B3.2.7).
+pub mod scr {
+    /// Return to sleep, rather than to Thread mode, from the last handler.
+    pub const SLEEPONEXIT: u32 = 1 << 1;
+    /// Any exception becoming pending sets the event register, whether or
+    /// not it is enabled or could be taken.
+    pub const SEVONPEND: u32 = 1 << 4;
+}
+
 /// `SHCSR` bit names (DDI 0403 B3.2.13).
 pub mod shcsr {
     /// MemManage is enabled.
