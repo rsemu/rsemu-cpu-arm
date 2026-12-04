@@ -414,15 +414,19 @@ impl Exec<'_> {
         if !ok(pc) {
             return None;
         }
-        let (mut lo, mut hi) = (pc & !0x1f, (pc & !0x1f) + 0x20);
-        while lo > page && ok(lo - 0x20) {
+        // In 64 bits: the top page's end is 2^32, which a u32 cannot hold,
+        // and a branch to 0xFFFFFFFE (an erased vector) lands there.
+        let page = u64::from(page);
+        let (mut lo, mut hi) = (u64::from(pc & !0x1f), u64::from(pc & !0x1f) + 0x20);
+        while lo > page && ok((lo - 0x20) as u32) {
             lo -= 0x20;
         }
-        while hi < page + 0x1000 && ok(hi) {
+        while hi < page + 0x1000 && ok(hi as u32) {
             hi += 0x20;
         }
-        self.state.sec.fetch[state][slot] = (lo, hi - lo);
-        Some((lo, hi - lo))
+        let run = (lo as u32, (hi - lo) as u32);
+        self.state.sec.fetch[state][slot] = run;
+        Some(run)
     }
 
     /// One instruction halfword from an address not known to be free

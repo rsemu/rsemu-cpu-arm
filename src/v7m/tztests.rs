@@ -197,6 +197,16 @@ fn a_branch_into_secure_memory_is_invep() {
 }
 
 #[test]
+fn a_fetch_from_the_top_page_faults_rather_than_overflowing() {
+    // An erased vector (0xFFFFFFFF) sends the PC to 0xFFFFFFFE: the fetch
+    // run around it ends at 2^32, which the run's arithmetic once wrapped.
+    let h = Harness::m33();
+    h.go(0xffff_fffe);
+    h.cpu.step();
+    assert_ne!(h.ipsr(), 0, "the fetch is refused and an exception taken");
+}
+
+#[test]
 fn a_disabled_securefault_escalates_to_the_secure_hardfault() {
     let h = Harness::m33();
     h.go_ns(NS_CALL_SECURE);
