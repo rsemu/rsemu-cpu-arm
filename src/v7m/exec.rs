@@ -1030,10 +1030,26 @@ impl<'a> Exec<'a> {
     /// the access was served by plain memory, which is nearly all of them.
     #[inline]
     fn settle(&mut self) {
+        self.stalled();
         if let Some(stops) = self.stops
             && stops.touched()
         {
             self.settle_touched(stops);
+        }
+    }
+
+    /// Charge the wait a target made the access just completed stall for
+    /// (`TickCursor::stall_until`): the access ends where the target says,
+    /// and the wait is that access's cost. One relaxed load when nothing
+    /// stalled, which is nearly every access.
+    #[inline]
+    fn stalled(&mut self) {
+        if let Some((cursor, offset)) = self.live {
+            let until = cursor.take_stall();
+            let here = offset.wrapping_add(self.state.cycles);
+            if until > here {
+                self.cycle(until - here);
+            }
         }
     }
 
@@ -2366,11 +2382,14 @@ impl<'a> Exec<'a> {
         if self.idle.recording() && !self.space.steady_fetch(u64::from(addr), Width::U16) {
             self.idle.taint();
         }
-        match self
+        let read = self
             .caches
             .fetches
-            .read(self.space, u64::from(addr), Width::U16, attrs)
-        {
+            .read(self.space, u64::from(addr), Width::U16, attrs);
+        // A device that answers a fetch may stall it as it stalls a load;
+        // plain memory never comes here.
+        self.stalled();
+        match read {
             Ok(v) => Ok(v as u16),
             Err(_) => Err(self.bus_fault(addr, Access::Fetch)),
         }
