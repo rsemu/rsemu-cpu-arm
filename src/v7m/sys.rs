@@ -1556,6 +1556,19 @@ pub const fn in_ppb(addr: u32) -> bool {
     addr >= PPB_BASE && addr < PPB_END
 }
 
+/// Whether the default memory map makes `addr` execute-never: the
+/// Peripheral region, `0x40000000`-`0x5FFFFFFF`, and everything from
+/// `0xA0000000` up — the two Device regions and the System region
+/// (DDI 0403E B3.1, Table B3-1; DDI 0419E B3.1 has the same map). An
+/// instruction fetch from one is a MemManage fault, `IACCVIOL`, whether
+/// the default map applies because the MPU is off or because it is the
+/// `PRIVDEFENA` background region (DDI 0403E B3.5.1).
+#[inline]
+#[must_use]
+pub const fn default_map_xn(addr: u32) -> bool {
+    (addr >= 0x4000_0000 && addr < 0x6000_0000) || addr >= 0xa000_0000
+}
+
 /// First address of the **vendor** window of the external PPB.
 ///
 /// DDI 0403 B3.1 Table B3-1 divides `0xE0000000`–`0xE00FFFFF` in two. The
@@ -2138,6 +2151,13 @@ impl Sys {
     /// `HFNMIENA` clear disables the MPU entirely while the execution
     /// priority is negative, which is what keeps a fault handler able to run
     /// when the MPU configuration is what broke.
+    ///
+    /// Wherever the default memory map is what applies — that bypass, and
+    /// the background region — so does its execute-never
+    /// ([`default_map_xn`]). The private peripheral bus always uses the
+    /// default map, whatever region covers it (DDI 0403E B3.5.1), so it is
+    /// never executable. A disabled MPU's `true` leaves the default map to
+    /// the caller: see [`Sys::mpu_enabled`].
     #[must_use]
     pub fn mpu_permits(&self, addr: u32, access: Access, privileged: bool, priority: i32) -> bool {
         #[cfg(feature = "cpu-arm-v8m")]
@@ -2147,13 +2167,17 @@ impl Sys {
         if self.mpu_regions == 0 || self.mpu_ctrl & 1 == 0 {
             return true;
         }
+        let default_xn = access == Access::Fetch && default_map_xn(addr);
         if priority < 0 && self.mpu_ctrl & 0b10 == 0 {
-            return true;
+            return !default_xn;
+        }
+        if access == Access::Fetch && in_ppb(addr) {
+            return false;
         }
         let Some(rasr) = self.mpu_region_rasr(addr) else {
             // The background region: the default memory map, available to
             // privileged code when PRIVDEFENA says so.
-            return privileged && self.mpu_ctrl & 0b100 != 0;
+            return privileged && self.mpu_ctrl & 0b100 != 0 && !default_xn;
         };
         if access == Access::Fetch && rasr & (1 << 28) != 0 {
             return false;

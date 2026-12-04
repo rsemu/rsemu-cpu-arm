@@ -63,8 +63,8 @@ use super::isa::{
     Operand, SatQOp, Shift, ShiftType, Size, decode_for, is_32bit,
 };
 use super::sys::{
-    Access, BitBand, DWT_PCSR, Exception, Sys, WORDS, bit_band_target, ccr, control, exc_return,
-    fsr, in_ppb, in_vendor_ppb, scr,
+    Access, BitBand, DWT_PCSR, Exception, Sys, WORDS, bit_band_target, ccr, control,
+    default_map_xn, exc_return, fsr, in_ppb, in_vendor_ppb, scr,
 };
 use super::{Config, xpsr};
 
@@ -2462,8 +2462,18 @@ impl<'a> Exec<'a> {
         if self.state.sys.mpu_enabled() {
             let privileged = self.state.privileged();
             self.check_mpu_enabled(addr, 2, Access::Fetch, privileged)?;
+        } else if self.default_xn(addr) {
+            return Err(self.mpu_fault(addr, Access::Fetch));
         }
         self.fetch_bus(addr, self.fetch_attrs)
+    }
+
+    /// Whether, with the MPU off, the default memory map refuses to let the
+    /// PE execute from `addr` ([`default_map_xn`]). ARMv6-M and ARMv7-M
+    /// only: Armv8-M's fetch path is its own.
+    #[inline]
+    fn default_xn(&self, addr: u32) -> bool {
+        !self.cfg.is_v8m() && default_map_xn(addr)
     }
 
     /// The bus half of [`Exec::fetch`]: one instruction halfword, read with
@@ -2609,6 +2619,10 @@ impl<'a> Exec<'a> {
         // instruction it executes.
         let free = match free {
             Some(run) if self.state.sys.mpu_enabled() => self.mpu_fetch_run(pc, run),
+            // Execute-never pages are never free: every fetch from one
+            // goes to `fetch`, which faults it. The regions are 512 MiB
+            // aligned, so a page is wholly in one or wholly out.
+            Some(_) if self.default_xn(pc) => None,
             free => free,
         };
         // Less the last halfword, so that both halves of an instruction

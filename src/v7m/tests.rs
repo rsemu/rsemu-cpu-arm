@@ -5013,3 +5013,94 @@ fn a_fetch_run_under_the_mpu_ends_where_the_mpus_answer_changes() {
     assert_eq!(h.cpu.with_sys(|s| (s.cfsr, s.hfsr)), (0, 0));
     assert!((ENTRY..ENTRY + 8).contains(&h.cpu.pc()));
 }
+
+// ---------------------------------------------------------------------------
+// The default memory map's execute-never (DDI 0403E B3.1, B3.5.1)
+// ---------------------------------------------------------------------------
+
+/// A harness with plain RAM, holding a `NOP ; B .`, mapped at each of
+/// `bases` — so that whatever stops a fetch from one of them is the core,
+/// not a bus with nothing behind the address.
+fn with_ram_at(code: &[u16], bases: &[u32]) -> Harness {
+    let h = Harness::m4(code);
+    let space = h.cpu.space().unwrap();
+    for (i, &base) in bases.iter().enumerate() {
+        let ram = Arc::new(RamStore::new(0x1000));
+        ram.write_at(0, &0xe7fe_bf00u32.to_le_bytes()).unwrap();
+        space
+            .topology()
+            .map(Region::ram(format!("ram{i}"), ram), u64::from(base))
+            .unwrap();
+    }
+    h
+}
+
+#[test]
+fn the_default_map_is_execute_never_for_peripherals_even_with_the_mpu_off() {
+    // `BX r0` into the Peripheral region, into a Device region, and — for
+    // contrast — into the external RAM region, which is executable.
+    for (target, xn) in [
+        (0x4000_0000, true),
+        (0xa000_0000, true),
+        (0x6000_0000, false),
+    ] {
+        let h = with_ram_at(&[0x4700, 0xe7fe], &[target]);
+        h.cpu.with_sys(|s| s.shcsr |= shcsr::MEMFAULTENA);
+        h.cpu.set_reg(0, target | 1);
+        h.cpu.step(); // BX
+        h.cpu.step(); // the fetch at the target
+        if !xn {
+            assert_eq!(h.cpu.current_exception(), Exception::THREAD);
+            assert_eq!(h.cpu.pc(), target + 2, "the NOP ran");
+            continue;
+        }
+        assert_eq!(
+            h.cpu.current_exception(),
+            Exception::MEM_MANAGE,
+            "{target:#x}"
+        );
+        let cfsr = h.cpu.with_sys(|s| s.cfsr);
+        assert_eq!(
+            cfsr,
+            fsr::MM_IACCVIOL,
+            "IACCVIOL and nothing else; cfsr={cfsr:#x}"
+        );
+        assert_eq!(
+            h.word(h.cpu.msp() + 24),
+            target,
+            "the stacked PC is the target"
+        );
+    }
+}
+
+#[test]
+fn privdefena_backs_privileged_code_but_not_with_execute_permission_for_peripherals() {
+    // Region 0 covers the harness's code; everything else is the background
+    // region, which privileged code may use with PRIVDEFENA — and which is
+    // the default memory map, XN included.
+    let setup = |target: u32| {
+        let h = with_ram_at(&[0x4700, 0xe7fe], &[target]);
+        h.cpu.with_sys(|s| {
+            s.mpu_rbar[0] = 0;
+            s.mpu_rasr[0] = (0b011 << 24) | (13 << 1) | 1; // 16 KiB, full access
+            s.mpu_ctrl = 0b101; // ENABLE | PRIVDEFENA
+            s.shcsr |= shcsr::MEMFAULTENA;
+        });
+        h.cpu.set_reg(0, target | 1);
+        h.cpu.step();
+        h.cpu.step();
+        h
+    };
+    let h = setup(0x6000_0000);
+    assert_eq!(
+        h.cpu.current_exception(),
+        Exception::THREAD,
+        "background map"
+    );
+    assert_eq!(h.cpu.pc(), 0x6000_0002);
+
+    let h = setup(0x4000_0000);
+    assert_eq!(h.cpu.current_exception(), Exception::MEM_MANAGE);
+    assert_eq!(h.cpu.with_sys(|s| s.cfsr), fsr::MM_IACCVIOL);
+    assert_eq!(h.word(h.cpu.msp() + 24), 0x4000_0000);
+}
