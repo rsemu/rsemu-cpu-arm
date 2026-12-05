@@ -761,6 +761,7 @@ impl<'h, 'e> Frontend<Host<'h, 'e>> for Lifter<'_> {
         }
     }
 
+    #[inline]
     fn enter(&mut self, pc: u64, host: &mut Host<'h, 'e>) -> Result<Entry> {
         let pc = pc as u32;
         if core::mem::take(&mut self.first) {
@@ -1153,7 +1154,11 @@ impl<'h, 'e> Host<'h, 'e> {
     /// `ordinary_last` and `ordinaries` are `stretch`'s; the caller has
     /// checked that the run ends at an ordinary boundary or at an exit,
     /// and that it closes or opens a step.
-    #[inline]
+    ///
+    /// `always`, because `#[inline]` left it a call from `flush_thunk` on
+    /// every run, which was 3% of the ALU guest's host instructions and 6%
+    /// of the RAM and call guests'.
+    #[inline(always)]
     fn owe(&mut self, stretch: &Stretch<'_>, ordinary_last: bool, ordinaries: u64) -> bool {
         let opened = self.open.is_some();
         // What the open step had charged; a block's first boundary opens
@@ -1562,6 +1567,7 @@ impl IrHost for Host<'_, '_> {
     /// `used` handed to the idle tracker, is read only by a tracker
     /// recording a candidate, and `headroom` admitted the run because it is
     /// not.
+    #[inline]
     fn stretch(&mut self, stretch: &Stretch<'_>) {
         let last = stretch.last;
         let ordinary_last = ordinary(last);
@@ -1573,6 +1579,18 @@ impl IrHost for Host<'_, '_> {
         {
             return;
         }
+        self.stretch_eagerly(stretch, ordinary_last, ordinaries);
+    }
+}
+
+impl Host<'_, '_> {
+    /// [`IrHost::stretch`] for a run [`Host::owe`] does not take: what is
+    /// owed is paid, then the run's steps are closed and opened one
+    /// epilogue at a time. Out of line, so that the owing path the backend
+    /// calls on every run is the small one.
+    #[inline(never)]
+    fn stretch_eagerly(&mut self, stretch: &Stretch<'_>, ordinary_last: bool, ordinaries: u64) {
+        let last = stretch.last;
         self.settle();
         let target = if ordinary_last {
             Some(last)
@@ -1641,6 +1659,7 @@ fn ordinary(mark: &InsnStart) -> bool {
 }
 
 impl StoreLog for Host<'_, '_> {
+    #[inline]
     fn drain_dirty(&mut self, sink: &mut dyn FnMut(u64)) {
         self.dirty.drain_dirty(sink);
     }
@@ -1751,6 +1770,7 @@ impl FastMem for Host<'_, '_> {
         self.inlined += 1;
     }
 
+    #[inline]
     fn note_fast_store(&mut self, addr: u64, bytes: u64) {
         if let Some(fast) = self.tlb.as_deref_mut() {
             let landed = fast.tlb.note_fast_store(addr, bytes);
