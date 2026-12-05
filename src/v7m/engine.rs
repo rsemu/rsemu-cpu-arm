@@ -281,8 +281,8 @@ struct Fast {
     filled: bool,
     /// Whether any page it has resolved was RAM generated code can serve.
     /// Until one is, no plan is published at all: a core whose every access
-    /// is a device — one behind the firewall's filter, whose space holds
-    /// nothing else — would otherwise pay a probe that always misses.
+    /// is a device — one behind a filter that publishes nothing clear —
+    /// would otherwise pay a probe that always misses.
     ram: bool,
 }
 
@@ -1350,8 +1350,16 @@ impl StoreLog for Host<'_, '_> {
 ///   present or a big-endian core, and a page that is not plain to the core
 ///   is refused rather than filled (`Exec::plain_page`);
 /// * **what the space says** is `jit::Tlb::fill`'s: one direct RAM leaf
-///   over the whole page, with the permission and no constraint. A device,
-///   a ROM, a hole or a page behind a filter takes the call;
+///   over the whole page, with the permission and no constraint — or, on
+///   the STM32L496 and L4S5, whose core sits behind the firewall's filter,
+///   the same of the memory behind it where the filter publishes the whole
+///   page clear for the access (`core::space`'s `passage` contract). A
+///   device, a ROM, a hole, and a page the filter still has to judge take
+///   the call: the call gate, a segment while closed, a fetch that may
+///   close it, every master's access. What the filter publishes moves the
+///   space's generation before it takes effect, and a moved generation
+///   empties the table (`Host::guard`), so nothing it served outlives the
+///   verdict it was filled under;
 /// * **a store** also notes its range for the self-modifying-code filter and
 ///   the running block's own page, marks the RAM's dirty bitmap, and tells
 ///   the exclusive monitor, as `Exec::store_mem` and the access cache do.

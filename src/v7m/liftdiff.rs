@@ -45,6 +45,18 @@
 //! * The built conformance corpus (`conformance`), run in lockstep the same
 //!   way wherever there is a `clang`.
 //!
+//! # Behind a firewall
+//!
+//! A case may put an `st.firewall` in the core's bus path ([`Fence`]), as an
+//! STM32L496 or L4S5 has it: the core's space is nothing but the firewall's
+//! `bus` filter over the memory, and the firewall's snapshot and the reset
+//! pulses it sent are compared with the core's. What the filter publishes
+//! clear is served from the memory behind it by the core's caches and by
+//! `jit-host`'s software TLB, and everything else — the call gate, the
+//! segments while closed, every fetch that may close it — still reaches the
+//! filter, so the cases below hold the three engines to the filter's
+//! verdicts as well as to each other.
+//!
 //! No emulator source of any licence was consulted (`ROADMAP.md` §1).
 
 use alloc::format;
@@ -74,6 +86,26 @@ pub(super) struct Rig {
     pub(super) cpu: ArmV7m,
     pub(super) code: Arc<RamStore>,
     pub(super) data: Arc<RamStore>,
+    /// The firewall in the core's bus path, for a case with a [`Fence`].
+    #[cfg(feature = "dev-stm32-firewall")]
+    fenced: Option<fence::Fenced>,
+}
+
+/// An `st.firewall` between the core and its memory, armed as this says
+/// before the core leaves reset.
+///
+/// The segment registers are what `FW_CSSA` through `FW_VDSL` are written
+/// with: the two flash segments' starts are offsets from [`CODE_BASE`] (the
+/// code region stands for the flash) and the volatile one's from
+/// [`DATA_BASE`]. The firewall's own registers are at [`fence::REGS`], where
+/// a program writes `FW_CR`.
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(not(feature = "dev-stm32-firewall"), allow(dead_code))]
+pub(super) struct Fence {
+    /// `FW_CSSA`, `FW_CSL`, `FW_NVDSSA`, `FW_NVDSL`, `FW_VDSSA`, `FW_VDSL`.
+    pub(super) segments: [u32; 6],
+    /// Whether `FWDIS` is cleared, which switches the firewall on.
+    pub(super) enabled: bool,
 }
 
 /// A program, and how to run it.
@@ -87,6 +119,8 @@ pub(super) struct Case {
     /// The budgets, in order; the run repeats them until `total` cycles.
     pub(super) slices: Vec<u64>,
     pub(super) total: u64,
+    /// A firewall in the core's bus path, if any.
+    pub(super) fence: Option<Fence>,
 }
 
 /// Build one core.
@@ -103,11 +137,144 @@ pub(super) fn rig(case: &Case, engine: Engine) -> Rig {
         topo.map(Region::ram("data", Arc::clone(&data)), u64::from(DATA_BASE))
             .expect("data fits");
     }
+    let space = space.into_shared();
+    #[cfg(feature = "dev-stm32-firewall")]
+    let (space, fenced) = match case.fence {
+        Some(f) => {
+            let (bus, fenced) = fence::build(f, space);
+            (bus, Some(fenced))
+        }
+        None => (space, None),
+    };
+    #[cfg(not(feature = "dev-stm32-firewall"))]
+    assert!(case.fence.is_none(), "a fence needs `dev-stm32-firewall`");
     let cpu = ArmV7m::new(case.part).with_engine(engine);
-    cpu.attach_space(Arc::new(space));
+    cpu.attach_space(space);
     Device::reset(&cpu, ResetKind::Cold);
     cpu.set_idle_skip(case.idle_skip);
-    Rig { cpu, code, data }
+    Rig {
+        cpu,
+        code,
+        data,
+        #[cfg(feature = "dev-stm32-firewall")]
+        fenced,
+    }
+}
+
+/// The firewall half of a [`Rig`].
+#[cfg(feature = "dev-stm32-firewall")]
+pub(super) mod fence {
+    use alloc::sync::Arc;
+    use alloc::vec::Vec;
+
+    use crate::core::device::Device;
+    use crate::core::space::{AddressSpace, Mapping, MemAttrs, Perms};
+    use crate::core::state::{ChunkWriter, MachineShape, StateWriter};
+    use crate::core::sync::{AtomicU32, Ordering};
+    use crate::core::value::Width;
+    use crate::core::wire::{Level, Wire, WireId, WireIdAllocator, WireSink, WireSource};
+    use crate::dev::stm32::firewall::{CLASS, Firewall};
+
+    use super::{CODE_BASE, DATA_BASE, Fence};
+
+    /// Where the firewall's registers are, in the memory behind it as on
+    /// the part (RM0351 §4.4).
+    pub(in super::super) const REGS: u32 = 0x4001_1c00;
+
+    /// Counts rising edges on the firewall's reset line: what a violation
+    /// sends, and with no board here, all it does.
+    #[derive(Debug, Default)]
+    struct Pulses(AtomicU32);
+
+    impl WireSink for Pulses {
+        fn set_level(&self, _src: WireId, _line: u32, level: Level) {
+            if level.is_high() {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// What a fenced rig keeps of its firewall.
+    pub(in super::super) struct Fenced {
+        pub(in super::super) fw: Arc<Firewall>,
+        pulses: Arc<Pulses>,
+        /// The memory behind the filter, which the filter holds weakly.
+        _mem: Arc<AddressSpace>,
+    }
+
+    impl Fenced {
+        /// The reset pulses the firewall has sent.
+        pub(in super::super) fn resets(&self) -> u32 {
+            self.pulses.0.load(Ordering::Relaxed)
+        }
+
+        /// The firewall's snapshot and its pulse count, as bytes.
+        pub(in super::super) fn observe(&self) -> Vec<u8> {
+            let mut writer = StateWriter::new(MachineShape::new());
+            {
+                let mut chunk: ChunkWriter<'_> = writer
+                    .chunk("fw", CLASS.name, CLASS.version)
+                    .expect("a chunk");
+                Device::save(self.fw.as_ref(), &mut chunk).expect("saves");
+            }
+            let mut bytes = writer.to_vec().expect("serialises");
+            bytes.extend_from_slice(&self.resets().to_le_bytes());
+            bytes
+        }
+    }
+
+    /// Put a firewall in front of `mem`, armed as `fence` says, and return
+    /// the space the core sees: nothing but the filter.
+    pub(in super::super) fn build(
+        fence: Fence,
+        mem: Arc<AddressSpace>,
+    ) -> (Arc<AddressSpace>, Fenced) {
+        let fw = Arc::new(Firewall::build(
+            u64::from(CODE_BASE),
+            u64::from(DATA_BASE),
+            1 << 32,
+        ));
+        mem.topology()
+            .map(
+                Device::region(fw.as_ref(), "regs").expect("regs"),
+                u64::from(REGS),
+            )
+            .expect("the registers fit");
+        fw.attach_bus(&mem);
+        for (k, value) in fence.segments.iter().enumerate() {
+            mem.write(
+                u64::from(REGS) + 4 * k as u64,
+                Width::U32,
+                u64::from(*value),
+                MemAttrs::DEFAULT,
+            )
+            .expect("a segment register");
+        }
+        let ids = WireIdAllocator::new();
+        let id = ids.alloc();
+        let pulses = Arc::new(Pulses::default());
+        let wire = Wire::builder()
+            .source(id)
+            .sink(Arc::clone(&pulses) as Arc<dyn WireSink>, 0)
+            .build_shared();
+        Device::connect(fw.as_ref(), "reset", WireSource::new(wire, id)).expect("reset");
+        fw.set_fwdis(!fence.enabled);
+        let bus = AddressSpace::new("cpubus", 32).into_shared();
+        bus.topology()
+            .map_with(
+                Mapping::new(Device::region(fw.as_ref(), "bus").expect("bus"), 0)
+                    .with_perms(Perms::RWX),
+            )
+            .expect("the filter covers the bus");
+        (
+            bus,
+            Fenced {
+                fw,
+                pulses,
+                _mem: mem,
+            },
+        )
+    }
 }
 
 /// Everything about a rig the comparison looks at, as bytes.
@@ -119,7 +286,12 @@ fn observe(rig: &Rig) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
             .expect("a chunk");
         Device::save(&rig.cpu, &mut chunk).expect("saves");
     }
-    let snapshot = writer.to_vec().expect("serialises");
+    #[allow(unused_mut)]
+    let mut snapshot = writer.to_vec().expect("serialises");
+    #[cfg(feature = "dev-stm32-firewall")]
+    if let Some(fenced) = &rig.fenced {
+        snapshot.extend(fenced.observe());
+    }
     let mut code = vec![0u8; CODE_SIZE as usize];
     rig.code.read_at(0, &mut code).expect("reads");
     let mut data = vec![0u8; DATA_SIZE as usize];
@@ -143,6 +315,8 @@ pub(super) struct Verdict {
     pub(super) batched: u64,
     /// Accesses the subjects' generated code served itself.
     pub(super) inlined: u64,
+    /// Reset pulses the oracle's firewall sent, for a case with a [`Fence`].
+    pub(super) resets: u32,
 }
 
 /// Run `case` on the interpreter and on every engine in [`SUBJECTS`], and
@@ -174,6 +348,10 @@ pub(super) fn compare_until(case: &Case, stop: impl Fn(&Rig) -> bool) -> Result<
         if stop(&oracle) {
             break;
         }
+    }
+    #[cfg(feature = "dev-stm32-firewall")]
+    if let Some(fenced) = &oracle.fenced {
+        verdict.resets = fenced.resets();
     }
     for subject in &subjects {
         if let Some(stats) = subject.cpu.jit_stats() {
@@ -620,6 +798,7 @@ pub(super) fn random_program(seed: u64, part: Config) -> Case {
         idle_skip: rng.chance(50),
         slices,
         total: 30_000,
+        fence: None,
     }
 }
 
@@ -652,6 +831,7 @@ mod tests {
             idle_skip: false,
             slices: slices.to_vec(),
             total: 5_000,
+            fence: None,
         }
     }
 
@@ -866,6 +1046,7 @@ mod tests {
             idle_skip: false,
             slices: vec![1],
             total: 400,
+            fence: None,
         };
         for slices in [&[1u64][..], &[2], &[7], &[1000]] {
             agreed(&Case {
@@ -952,6 +1133,7 @@ mod tests {
             idle_skip: false,
             slices: vec![1000],
             total: 3_000,
+            fence: None,
         }
     }
 
@@ -1325,6 +1507,292 @@ mod tests {
             agreed(&case);
             every_budget(&case, 20);
         }
+    }
+
+    // -----------------------------------------------------------------
+    // Behind a firewall
+    // -----------------------------------------------------------------
+
+    /// The flash segments' starts, as offsets from [`CODE_BASE`], and the
+    /// volatile one's from [`DATA_BASE`]. The code segment is one whole
+    /// translation page, so blocks are admitted in it while it is open.
+    #[cfg(feature = "dev-stm32-firewall")]
+    const FW_CSSA: u32 = 0x2000;
+    #[cfg(feature = "dev-stm32-firewall")]
+    const FW_NVDSSA: u32 = 0x3000;
+    #[cfg(feature = "dev-stm32-firewall")]
+    const FW_VDSSA: u32 = 0x2000;
+
+    /// `FW_CR`'s bits (RM0351 §4.4.7).
+    #[cfg(feature = "dev-stm32-firewall")]
+    const FPA: u32 = 1;
+    #[cfg(feature = "dev-stm32-firewall")]
+    const VDS: u32 = 2;
+    #[cfg(feature = "dev-stm32-firewall")]
+    const VDE: u32 = 4;
+
+    /// The segments every firewall case arms: a 4 KiB code segment, a
+    /// 256-byte non-volatile one in the next page and a 256-byte volatile
+    /// one in SRAM.
+    #[cfg(feature = "dev-stm32-firewall")]
+    fn fence(enabled: bool) -> Fence {
+        Fence {
+            segments: [FW_CSSA, 0x1000, FW_NVDSSA, 0x100, FW_VDSSA, 0x100],
+            enabled,
+        }
+    }
+
+    /// What a firewall case's program does.
+    #[cfg(feature = "dev-stm32-firewall")]
+    #[derive(Clone, Copy, Default)]
+    struct Walk {
+        /// Call the protected routine through its gate every pass.
+        gate: bool,
+        /// What the routine writes to `FW_CR` on its way out: `FPA`, or not.
+        cr: u32,
+        /// `FW_CR` written before the loop, for `VDS` and `VDE`.
+        setup_cr: u32,
+        /// Load the non-volatile segment from outside every pass.
+        nvds_outside: bool,
+        /// Load and store the volatile segment from outside every pass.
+        vds_outside: bool,
+        /// SysTick's reload, zero for none.
+        reload: u32,
+    }
+
+    /// A program behind the firewall: a loop over plain RAM outside every
+    /// segment, with whatever `walk` adds, and a protected routine at the
+    /// code segment's call gate that reads both data segments, writes the
+    /// volatile one, writes `FW_CR` and returns.
+    #[cfg(feature = "dev-stm32-firewall")]
+    fn fenced(name: &str, enabled: bool, walk: Walk) -> Case {
+        let gate = CODE_BASE + FW_CSSA;
+        let mut a = scaffold();
+        if walk.reload != 0 {
+            a.mov32(0, 0xe000_e010)
+                .mov32(1, walk.reload)
+                .str_imm(1, 0, 4)
+                .mov32(1, 0)
+                .str_imm(1, 0, 8)
+                .mov32(1, 7)
+                .str_imm(1, 0, 0);
+        }
+        a.mov32(2, fence::REGS + 0x20)
+            .mov32(3, walk.setup_cr)
+            .str_imm(3, 2, 0)
+            .mov32(3, walk.cr | walk.setup_cr)
+            .mov32(4, DATA_BASE + FW_VDSSA)
+            .mov32(5, CODE_BASE + FW_NVDSSA)
+            .mov32(PTR_A, DATA_BASE + 0x4000)
+            .mov32(PTR_B, DATA_BASE + 0x8000);
+        let head = a.here(CODE_BASE);
+        a.h(0x6830) // ldr r0, [r6]
+            .h(0x3001) // adds r0, #1
+            .h(0x6030) // str r0, [r6]
+            .h(0x7931) // ldrb r1, [r6, #4]
+            .h(0x8179) // strh r1, [r7, #10]
+            .h(0xc703) // stmia r7!, {r0, r1}
+            .h(0x3f08); // subs r7, #8
+        if walk.nvds_outside {
+            a.h(0x6829); // ldr r1, [r5]
+        }
+        if walk.vds_outside {
+            a.h(0x6861) // ldr r1, [r4, #4]
+                .h(0x6021); // str r1, [r4]
+        }
+        if walk.gate {
+            let from = a.here(CODE_BASE);
+            let [x, y] = bl(from, gate + 4);
+            a.h(x).h(y);
+        }
+        let from = a.here(CODE_BASE) + 4;
+        a.h(0xe000 | ((head.wrapping_sub(from) >> 1) & 0x7ff) as u16);
+        while a.here(CODE_BASE) < gate {
+            a.spin();
+        }
+        // The dummy word, then the gate's two words, then the routine.
+        a.spin()
+            .spin()
+            .h(0xbf00) // nop
+            .h(0xbf00)
+            .h(0xbf00)
+            .h(0xbf00)
+            .h(0x6830) // ldr r0, [r6]
+            .h(0x3001) // adds r0, #1
+            .h(0x6030) // str r0, [r6]
+            .h(0x6829) // ldr r1, [r5]
+            .h(0x1809) // adds r1, r1, r0
+            .h(0x6021) // str r1, [r4]
+            .h(0x6861) // ldr r1, [r4, #4]
+            .h(0x6013) // str r3, [r2]
+            .h(0x4770); // bx lr
+        Case {
+            name: name.into(),
+            code: a.bytes(),
+            data: (0..DATA_SIZE).map(|i| (i * 5 + 1) as u8).collect(),
+            part: Config::CORTEX_M4,
+            idle_skip: false,
+            slices: vec![1000, 37, 3, 250],
+            total: 6_000,
+            fence: Some(fence(enabled)),
+        }
+    }
+
+    /// `case` agreed at its own budgets and at every budget to `n`.
+    #[cfg(feature = "dev-stm32-firewall")]
+    fn fenced_agree(case: &Case, n: u64) -> Verdict {
+        let v = agreed(case);
+        every_budget(case, n);
+        v
+    }
+
+    /// Whether this build has a host backend whose generated code serves
+    /// plain memory itself.
+    #[cfg(feature = "dev-stm32-firewall")]
+    const INLINES: bool = cfg!(all(
+        feature = "jit-x86",
+        target_os = "linux",
+        target_arch = "x86_64"
+    ));
+
+    #[cfg(feature = "dev-stm32-firewall")]
+    #[test]
+    fn plain_memory_behind_a_disabled_or_closed_firewall_is_served_inline() {
+        // Disabled, the filter publishes everything clear; closed, every
+        // page outside the segments. Either way generated code serves the
+        // loop's RAM from the memory behind the filter, and nothing is
+        // judged that the filter would have judged differently.
+        for enabled in [false, true] {
+            for reload in [0, 97] {
+                let walk = Walk {
+                    reload,
+                    ..Walk::default()
+                };
+                let v = fenced_agree(&fenced("fenced plain memory", enabled, walk), 30);
+                assert_eq!(v.resets, 0);
+                assert!(!INLINES || v.inlined > 0, "nothing inlined: {v:?}");
+            }
+        }
+    }
+
+    #[cfg(feature = "dev-stm32-firewall")]
+    #[test]
+    fn the_call_gate_opens_the_firewall_and_fpa_closes_it_again() {
+        // Every pass enters the protected routine through its gate — two
+        // fetches the filter sees, whatever the engine — reads both data
+        // segments and writes the volatile one while open, sets `FPA` and
+        // returns, which closes it. In all four `VDS`/`VDE` settings.
+        for setup_cr in [0, VDS, VDE, VDS | VDE] {
+            let walk = Walk {
+                gate: true,
+                cr: FPA,
+                setup_cr,
+                ..Walk::default()
+            };
+            let case = fenced("fenced gate", true, walk);
+            let v = fenced_agree(&case, 40);
+            assert_eq!(v.resets, 0, "a legal walk reset the part");
+            assert!(!INLINES || v.inlined > 0, "nothing inlined: {v:?}");
+            // And the routine ran: it bumps the counter the loop bumps too,
+            // so the word went up by two a pass rather than one.
+            let r = rig(&case, Engine::JitHost);
+            r.cpu.run(case.total);
+            let mut word = [0u8; 4];
+            r.data.read_at(0x4000, &mut word).expect("reads");
+            let first = (0..4u64)
+                .map(|i| (0x4000 + i) * 5 + 1)
+                .fold(0u32, |w, b| (w >> 8) | (u32::from(b as u8) << 24));
+            assert!(
+                u32::from_le_bytes(word).wrapping_sub(first) > 40,
+                "the routine did not go round"
+            );
+        }
+    }
+
+    #[cfg(feature = "dev-stm32-firewall")]
+    #[test]
+    fn a_protected_segment_read_from_outside_resets_after_the_gate_was_open() {
+        // While open, every load and store is clear, so the non-volatile
+        // segment's page is served from the memory behind the filter; once
+        // `FPA` closes the firewall the same load from outside is a
+        // violation, which only the filter can see. A translated core whose
+        // table outlived the close would read it.
+        for (nvds_outside, vds_outside, setup_cr) in [
+            (true, false, 0),
+            (false, true, 0),
+            (false, true, VDS),
+            (false, true, VDE),
+        ] {
+            let walk = Walk {
+                gate: true,
+                cr: FPA,
+                setup_cr,
+                nvds_outside,
+                vds_outside,
+                ..Walk::default()
+            };
+            let v = fenced_agree(&fenced("fenced violation", true, walk), 40);
+            if setup_cr & VDS == 0 {
+                assert!(v.resets > 0, "no violation: {v:?}");
+            } else {
+                assert_eq!(v.resets, 0, "a shared segment reset the part");
+            }
+        }
+        // And from outside with the gate never walked.
+        let walk = Walk {
+            nvds_outside: true,
+            ..Walk::default()
+        };
+        let v = fenced_agree(&fenced("fenced closed violation", true, walk), 30);
+        assert!(v.resets > 0, "no violation: {v:?}");
+    }
+
+    #[cfg(feature = "dev-stm32-firewall")]
+    #[test]
+    fn leaving_without_fpa_or_on_an_interrupt_resets_where_the_filter_says() {
+        // No `FPA` on the way out: the return's fetch is the violation.
+        let walk = Walk {
+            gate: true,
+            cr: 0,
+            ..Walk::default()
+        };
+        let v = fenced_agree(&fenced("fenced exit without fpa", true, walk), 40);
+        assert!(v.resets > 0, "no violation: {v:?}");
+        // SysTick taking the core out of the open routine, with and without
+        // `FPA` set ahead of it, at reloads that land in the routine and in
+        // the gate itself.
+        for cr in [0, FPA] {
+            for reload in [23, 41, 60] {
+                let walk = Walk {
+                    gate: true,
+                    cr,
+                    reload,
+                    ..Walk::default()
+                };
+                agreed(&fenced("fenced interrupt", true, walk));
+            }
+        }
+    }
+
+    #[cfg(feature = "dev-stm32-firewall")]
+    #[test]
+    fn random_programs_agree_behind_a_closed_firewall() {
+        // The random corpus, behind an enabled firewall whose volatile
+        // segment sits in the middle of what the programs' first data
+        // pointer reaches, so their accesses are clear, refused and
+        // straddling at random.
+        let mut resets = 0;
+        for seed in 0..40 {
+            let case = Case {
+                fence: Some(Fence {
+                    segments: [0xc000, 0x100, 0xd000, 0x100, 0x4040, 0x40],
+                    enabled: true,
+                }),
+                ..random_program(seed, Config::CORTEX_M4)
+            };
+            resets += agreed(&case).resets;
+        }
+        assert!(resets > 0, "no program touched the segment");
     }
 
     #[test]

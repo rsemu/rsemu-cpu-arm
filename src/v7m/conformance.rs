@@ -1083,6 +1083,7 @@ fn built_corpus_agrees_under_the_translated_engines() {
             idle_skip: false,
             slices: alloc::vec![1, 7, 64, 333, 1000, 5, 4096],
             total: 4_000_000,
+            fence: None,
         };
         let done = |rig: &liftdiff::Rig| {
             let mut word = [0u8; 4];
