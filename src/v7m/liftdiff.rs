@@ -618,8 +618,23 @@ fn acceptable(insn: Insn, rng: &mut Rng) -> bool {
         // leave to the interpreter: the ones that keep the program running.
         Insn::Barrier { .. } | Insn::Hint { .. } | Insn::ClearExclusive => rng.chance(20),
         Insn::Mrs { rd, .. } => !keep(rd) && rng.chance(10),
-        Insn::Sat { rd, .. } | Insn::Sel { rd, .. } | Insn::Simd { rd, .. } => {
-            !keep(rd) && rng.chance(10)
+        // The DSP extension and the saturations, lifted since; on a part
+        // without the extension the interpreter's UNDEFINED.
+        Insn::Sat { rd, .. }
+        | Insn::Sel { rd, .. }
+        | Insn::Simd { rd, .. }
+        | Insn::SatQ { rd, .. }
+        | Insn::Usad { rd, .. }
+        | Insn::Pkh { rd, .. } => !keep(rd),
+        Insn::HalfMul { op, rd, ra, .. } => {
+            !keep(rd) && (op != super::isa::HalfMulOp::Smlal || (!keep(ra) && ra != rd))
+        }
+        Insn::DualMul { op, rd, ra, .. } => {
+            let long = matches!(
+                op,
+                super::isa::DualMulOp::Smlald | super::isa::DualMulOp::Smlsld
+            );
+            !keep(rd) && (!long || (!keep(ra) && ra != rd))
         }
         // Now and then a floating-point instruction, which on a part without
         // the unit — or with it disabled, as these programs leave it — is
@@ -887,13 +902,15 @@ fn fp_data(rng: &mut Rng) -> Vec<u8> {
     data
 }
 
-#[cfg(feature = "cpu-arm-v7m-fp")]
 impl Asm {
     /// A 32-bit encoding, first halfword in the high half.
     pub(super) fn wide(&mut self, encoding: u32) -> &mut Self {
         self.w((encoding >> 16) as u16, encoding as u16)
     }
+}
 
+#[cfg(feature = "cpu-arm-v7m-fp")]
+impl Asm {
     /// `VMOV S<s>, R<r>`.
     pub(super) fn vmov_s_r(&mut self, s: u8, r: u8) -> &mut Self {
         let vn = u16::from(s >> 1);
@@ -2461,21 +2478,178 @@ mod tests {
         }
     }
 
+    /// Integer edge values for the DSP extension's operands.
+    const DSP_EDGES: [u32; 16] = [
+        0x7fff_ffff,
+        0x8000_0000,
+        0xffff_ffff,
+        0,
+        1,
+        0x7fff_7fff,
+        0x8000_8000,
+        0x00ff_00ff,
+        0xff00_ff00,
+        0x8080_7f7f,
+        0x7f80_017f,
+        0x4000_0000,
+        0xc000_0000,
+        0x0000_8000,
+        0x0001_0000,
+        0x1234_5678,
+    ];
+
+    #[test]
+    fn the_dsp_extension_agrees_on_q_and_ge_at_their_edges() {
+        // Every DSP family over edge operands, with `Q` and `GE` set to
+        // something different before each pass (`MSR APSR_nzcvqg`), then
+        // read back with `MRS` — which the interpreter executes, after the
+        // block wrote its slots back. Some inside `IT` blocks, selected or
+        // skipped. Encodings from `llvm-mc -triple=thumbv7em -mattr=+dsp`.
+        let ops: &[u32] = &[
+            0xfa82_f081, // qadd r0, r1, r2
+            0xfa82_f0a1, // qsub r0, r1, r2
+            0xfa82_f091, // qdadd r0, r1, r2
+            0xfa82_f0b1, // qdsub r0, r1, r2
+            0xf304_0307, // ssat r3, #8, r4
+            0xf304_130f, // ssat r3, #16, r4, lsl #4
+            0xf324_03c0, // ssat r3, #1, r4, asr #3
+            0xf384_0308, // usat r3, #8, r4
+            0xf3a4_035f, // usat r3, #31, r4, asr #1
+            0xf324_0307, // ssat16 r3, #8, r4
+            0xf3a4_0304, // usat16 r3, #4, r4
+            0xfa91_f002, // sadd16 r0, r1, r2
+            0xfaa1_f382, // sel r3, r1, r2
+            0xfac1_f002, // ssub8 r0, r1, r2
+            0xfaa1_f382, // sel r3, r1, r2
+            0xfa81_f042, // uadd8 r0, r1, r2
+            0xfad1_f042, // usub16 r0, r1, r2
+            0xfaa1_f002, // sasx r0, r1, r2
+            0xfae1_f042, // usax r0, r1, r2
+            0xfa81_f012, // qadd8 r0, r1, r2
+            0xfad1_f052, // uqsub16 r0, r1, r2
+            0xfa81_f022, // shadd8 r0, r1, r2
+            0xfad1_f062, // uhsub16 r0, r1, r2
+            0xfaa1_f382, // sel r3, r1, r2
+            0xfb11_4302, // smlabb r3, r1, r2, r4
+            0xfb11_4332, // smlatt r3, r1, r2, r4
+            0xfb11_f312, // smulbt r3, r1, r2
+            0xfb31_4302, // smlawb r3, r1, r2, r4
+            0xfb31_f312, // smulwt r3, r1, r2
+            0xfb21_4302, // smlad r3, r1, r2, r4
+            0xfb21_4312, // smladx r3, r1, r2, r4
+            0xfb41_4302, // smlsd r3, r1, r2, r4
+            0xfb21_f302, // smuad r3, r1, r2
+            0xfb41_f312, // smusdx r3, r1, r2
+            0xfb51_4312, // smmlar r3, r1, r2, r4
+            0xfb61_4302, // smmls r3, r1, r2, r4
+            0xfb51_f302, // smmul r3, r1, r2
+            0xfb71_4302, // usada8 r3, r1, r2, r4
+            0xfb71_f302, // usad8 r3, r1, r2
+            0xeac1_0322, // pkhtb r3, r1, r2, asr #32
+            0xeac1_1342, // pkhbt r3, r1, r2, lsl #5
+            0xfa21_f392, // sxtab16 r3, r1, r2, ror #8
+            0xfa3f_f3a2, // uxtb16 r3, r2, ror #16
+            0xfa41_f3b2, // sxtab r3, r1, r2, ror #24
+            0xfa11_f382, // uxtah r3, r1, r2
+            0xfbc1_3482, // smlalbb r3, r4, r1, r2
+            0xfbc1_34c2, // smlald r3, r4, r1, r2
+            0xfbd1_34d2, // smlsldx r3, r4, r1, r2
+        ];
+        let mut a = Asm::default();
+        a.mov32(5, 40);
+        let head = a.halves.len();
+        a.h(0xce16) // ldmia r6!, {r1, r2, r4}
+            .w(0xf381, 0x8c00); // msr apsr_nzcvqg, r1
+        for (k, &op) in ops.iter().enumerate() {
+            match k % 7 {
+                // Conditional: `IT` on a flag the `MSR` drew, so the
+                // instruction is selected on some passes and skipped on
+                // others — and the multiplies, which charge a cycle of their
+                // own, branched around.
+                3 => {
+                    a.h(0xbf48); // it mi
+                }
+                5 => {
+                    a.h(0xbf0c); // ite eq
+                    a.wide(op);
+                    a.wide(ops[(k + 11) % ops.len()]);
+                    continue;
+                }
+                _ => {}
+            }
+            a.wide(op);
+        }
+        a.w(0xf3ef, 0x8000) // mrs r0, apsr
+            .h(0x6038) // str r0, [r7]
+            .h(0x607b) // str r3, [r7, #4]
+            .h(0x3708) // adds r7, #8
+            .h(0x3d01); // subs r5, #1
+        // `bne head`, too far for the sixteen-bit form: `beq` over a `b.w`.
+        a.h(0xd001); // beq over
+        let from = a.here(0) + 4;
+        let off = (head as u32 * 2).wrapping_sub(from);
+        let s = (off >> 24) & 1;
+        let j1 = (!(((off >> 23) & 1) ^ s)) & 1;
+        let j2 = (!(((off >> 22) & 1) ^ s)) & 1;
+        a.w(
+            (0xf000 | (s << 10) | ((off >> 12) & 0x3ff)) as u16,
+            (0x9000 | (j1 << 13) | (j2 << 11) | ((off >> 1) & 0x7ff)) as u16,
+        );
+        let mut data = vec![0u8; DATA_SIZE as usize];
+        let mut rng = Rng::new(17);
+        for word in data.chunks_mut(4) {
+            let v = if rng.chance(80) {
+                DSP_EDGES[rng.below(DSP_EDGES.len() as u64) as usize]
+            } else {
+                rng.next() as u32
+            };
+            word.copy_from_slice(&v.to_le_bytes());
+        }
+        let mut code = scaffold();
+        code.mov32(PTR_A, DATA_BASE + 0x4000)
+            .mov32(PTR_B, DATA_BASE + 0x8000);
+        for &h in &a.halves {
+            code.h(h);
+        }
+        code.spin();
+        let case = Case {
+            name: "dsp edges".into(),
+            code: code.bytes(),
+            data,
+            part: Config::CORTEX_M4,
+            idle_skip: false,
+            slices: vec![1000],
+            total: 12_000,
+            fence: None,
+        };
+        for slices in [&[1000u64][..], &[1], &[17], &[5, 300]] {
+            let v = agreed(&Case {
+                slices: slices.to_vec(),
+                ..case.clone()
+            });
+            assert!(v.lifted > v.interpreted, "{v:?}");
+        }
+        // And on a Cortex-M3, where every one of them is UNDEFINED.
+        agreed(&Case {
+            part: Config::CORTEX_M3,
+            ..case
+        });
+    }
+
     #[test]
     fn a_skipped_multiply_charges_only_its_own_cycle() {
-        // `UMULL` charges a cycle beyond its own when it executes and none
-        // when an `IT` block skips it (`exec::execute_one` charges a skipped
-        // instruction its one cycle and nothing else); both ways round.
+        // `UMULL` and `SMLABB` charge a cycle beyond their own when they
+        // execute and none when an `IT` block skips them; both ways round.
         let body = [
             0x2800, // cmp r0, #0
             0xbf14, // ite ne
             0xfba1, 0x3402, // umullne r3, r4, r1, r2
-            0xfba2, 0x3401, // umulleq r3, r4, r2, r1
+            0xfb11, 0x4302, // smlabbeq r3, r1, r2, r4
             0x3001, // adds r0, #1
             0x2800, // cmp r0, #0
             0xbf0c, // ite eq
             0xfba1, 0x3402, // umulleq r3, r4, r1, r2
-            0xfba2, 0x3401, // umullne r3, r4, r2, r1
+            0xfb11, 0x4302, // smlabbne r3, r1, r2, r4
         ];
         for slices in [&[1u64][..], &[2], &[1000]] {
             agreed(&directed("skipped multiplies", &body, slices));

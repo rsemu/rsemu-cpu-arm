@@ -196,7 +196,7 @@ mod exec;
 #[cfg_attr(docsrs, doc(cfg(feature = "cpu-arm-v7m-lift")))]
 pub mod lift;
 
-// The floating-point arithmetic `lift`'s blocks call, by id: the
+// The floating-point and DSP arithmetic `lift`'s blocks call, by id: the
 // interpreter's own functions behind a pure helper.
 #[cfg(feature = "cpu-arm-v7m-lift")]
 mod helpers;

@@ -24,7 +24,7 @@
 //!   block sets none (`exec::suppress_flags`, the interpreter's own rewrite);
 //! * the register-amount shifts, `ADR`, `MOVW`/`MOVT`, `MUL`/`MLA`/`MLS`,
 //!   the long multiplies including `UMAAL`, `CLZ`/`RBIT`/`REV`/`REV16`/
-//!   `REVSH`, the bitfield instructions and the plain extends;
+//!   `REVSH`, the bitfield instructions and every extend;
 //! * `UDIV`/`SDIV` where [`Features::divide`] says the backend lowers a
 //!   divide;
 //! * every load and store in every addressing mode — immediate, register,
@@ -34,6 +34,10 @@
 //!   load that writes the PC;
 //! * `IT` and the blocks it governs;
 //! * the hints that do nothing on this core: `NOP`, `YIELD`, `DBG`, `PLD`;
+//! * the DSP extension where the part has it — the parallel adds and
+//!   subtracts, `SEL`, the saturating adds, the halfword, dual and
+//!   most-significant-word multiplies, `USAD8`/`USADA8`, `PKHBT`/`PKHTB`,
+//!   the sixteen-bit extends — and `SSAT`/`USAT`, with `Q` and `GE` slots;
 //! * the floating-point unit where the part has one and `ExecuteFPCheck`
 //!   would do nothing ([`lift`]'s `fp_ready`): every FPv4-SP data-processing
 //!   form, `VCMP`/`VCMPE`, every `VCVT` (integer, fixed point, half
@@ -43,16 +47,15 @@
 //!
 //! Rounding, flushing, NaNs and the cumulative flags are not computed here.
 //! They are a pure helper call (`super::helpers`) into the interpreter's own
-//! function for the form — `fp::data` — with `FPSCR` in and out as a
-//! value, so a result is the interpreter's to the bit on every host and no
-//! host float is anywhere near it.
+//! function for the form — `fp::data`, `dsp::half_multiply` — with `FPSCR`,
+//! `GE` or `Q` in and out as values, so a result is the interpreter's to the
+//! bit on every host and no host float is anywhere near it.
 //!
 //! Everything else ends the block in front of it and hands it to the
 //! interpreter: `MSR`, `MRS`, `CPS`, `WFI`, `WFE`, `SEV`, `SVC`, `BKPT`,
 //! `UDF`, the barriers, the exclusives, `LDRT`/`STRT`, every other
-//! coprocessor encoding, `VMRS` of an ID register, `SSAT`/`USAT` (which
-//! write `Q`), the DSP extension, a floating-point encoding the part does
-//! not have (UNDEFINED), and any floating-point
+//! coprocessor encoding, `VMRS` of an ID register, a DSP or floating-point
+//! encoding the part does not have (UNDEFINED), and any floating-point
 //! instruction while the unit is disabled (`NOCP`), owes a lazy state
 //! preservation or has `CONTROL.FPCA` still to set. A host backend that does
 //! not call helpers ([`Features::helpers`]) leaves the arithmetic to the
@@ -62,9 +65,10 @@
 //!
 //! `exec`'s timing model is a table of four rows, and three of them are
 //! static: one cycle per instruction, charged before its fetch; two more for
-//! any write of the PC; one more for a long multiply or a `VMOV` of two core
-//! registers, two for a divide or a floating-point multiply-accumulate, and
-//! thirteen for `VDIV` and `VSQRT` (`fp::extra_cycles`).
+//! any write of the PC; one more for a long multiply, a DSP multiply or a
+//! `VMOV` of two core registers, two for a divide or a floating-point
+//! multiply-accumulate, and thirteen for `VDIV` and `VSQRT`
+//! (`fp::extra_cycles`).
 //! The fourth — one per data access, plus whatever a device stalls it for —
 //! is charged by the access itself, through the host, inside the
 //! interpreter's own load and store. So a block charges exactly the static
@@ -107,11 +111,11 @@
 //! leaves `ITSTATE` alone when it is skipped — is declined.
 //!
 //! A conditional instruction is one of two shapes. One that only writes
-//! registers and flags — `S0`–`S31` and `FPSCR` among them — is
+//! registers and flags — `S0`–`S31`, `FPSCR`, `Q` and `GE` among them — is
 //! computed and then *selected*: each slot it wrote takes
 //! [`Opcode::MOVCOND`] of the new value and the old, so the block runs
 //! straight through. One that accesses memory, writes the PC, or charges a
-//! cycle of its own beyond the instruction's (a long multiply, `VDIV`,
+//! cycle of its own beyond the instruction's (a long or DSP multiply, `VDIV`,
 //! which `exec` charges only when they execute) cannot be selected after the
 //! fact, so the instruction's cycle is charged and a side exit leaves the
 //! block on the skipped path, standing at the next instruction with
@@ -128,6 +132,8 @@
 //! | `21` | an interworking target a deferred exit leaves |
 //! | `22..=53` | `S0`–`S31` |
 //! | `54` | `FPSCR` |
+//! | `55` | `APSR.Q`, one bit |
+//! | `56` | `APSR.GE`, four bits |
 //!
 //! # Sources
 //!
@@ -149,11 +155,10 @@ use super::Arch;
 use super::exec::{needs_dsp, suppress_flags};
 #[cfg(feature = "cpu-arm-v7m-fp")]
 use super::fpisa::{FpInsn, UnaryOp};
-#[cfg(feature = "cpu-arm-v7m-fp")]
 use super::helpers;
 use super::isa::{
-    BarrierOp, BitfieldOp, Cond, DpOp, ExtendOp, HintOp, Insn, MemOffset, MiscOp, Operand, Shift,
-    ShiftType, Size, decode_for, is_32bit,
+    BarrierOp, BitfieldOp, Cond, DpOp, DualMulOp, ExtendOp, HalfMulOp, HintOp, Insn, MemOffset,
+    MiscOp, Operand, Shift, ShiftType, Size, decode_for, is_32bit,
 };
 
 /// The most guest instructions one block covers.
@@ -187,8 +192,12 @@ pub const TARGET: RegSlot = RegSlot(21);
 pub const S0: u16 = 22;
 /// `FPSCR`.
 pub const FPSCR: RegSlot = RegSlot(54);
+/// `APSR.Q`, one bit.
+pub const Q: RegSlot = RegSlot(55);
+/// `APSR.GE[3:0]`, in the low four bits.
+pub const GE: RegSlot = RegSlot(56);
 /// How many slots there are.
-pub const SLOT_COUNT: u16 = 55;
+pub const SLOT_COUNT: u16 = 57;
 
 /// The slot `S<n>` lives in.
 #[must_use]
@@ -264,9 +273,8 @@ pub const fn key_fp_ready(key: u64) -> bool {
 pub struct Features {
     /// The configured architecture: blocks are lifted for ARMv7-M only.
     pub arch: Arch,
-    /// The DSP extension is present, so an encoding that needs it is not
-    /// UNDEFINED. Nothing from it is lifted yet; this says which of the
-    /// interpreter's answers a declined one would be.
+    /// The DSP extension is present, so its encodings are lifted; without
+    /// it they are the interpreter's UNDEFINED.
     pub dsp: bool,
     /// Whether `UDIV` and `SDIV` are lifted. The IR has a divide and its
     /// interpreter runs one, but a host backend may not lower it, and a block
@@ -280,8 +288,8 @@ pub struct Features {
     /// And it is an FPv5 unit, so `VSEL`, `VMAXNM`/`VMINNM`, `VCVTA/N/P/M`
     /// and `VRINT*` exist.
     pub fp_v5: bool,
-    /// Whether pure helper calls are lifted — the floating-point
-    /// arithmetic. For the same reason as
+    /// Whether pure helper calls are lifted — the floating-point arithmetic
+    /// and most of the DSP extension. For the same reason as
     /// [`Features::divide`]: a host backend that does not lower them would
     /// run every block holding one on the IR interpreter.
     pub helpers: bool,
@@ -472,18 +480,22 @@ const fn it_advance(it: u8) -> u8 {
     }
 }
 
-/// Which temporary holds each of the state the floating-point instructions
-/// add, where one does.
+/// Which temporary holds each of the state the floating-point and DSP
+/// instructions add, where one does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Ext {
     s: [Option<Temp>; 32],
     fpscr: Option<Temp>,
+    q: Option<Temp>,
+    ge: Option<Temp>,
 }
 
 impl Ext {
     const NONE: Ext = Ext {
         s: [None; 32],
         fpscr: None,
+        q: None,
+        ge: None,
     };
 }
 
@@ -494,7 +506,7 @@ struct Lifter {
     r: [Option<Temp>; 15],
     /// Which temporary holds each of `N`, `Z`, `C`, `V`.
     flags: [Option<Temp>; 4],
-    /// The same for `S0`–`S31` and `FPSCR`.
+    /// The same for `S0`–`S31`, `FPSCR`, `Q` and `GE`.
     ext: Ext,
     /// Floating-point instructions may be lifted ([`lift`]).
     #[cfg_attr(not(feature = "cpu-arm-v7m-fp"), allow(dead_code))]
@@ -534,7 +546,8 @@ impl Lifter {
         if self.features.arch != Arch::V7m {
             return Some("not ARMv7-M");
         }
-        if needs_dsp(insn) {
+        // Absent, a DSP encoding is the interpreter's UNDEFINED.
+        if needs_dsp(insn) && !self.features.dsp {
             return Some("DSP");
         }
         if !self.features.helpers && Self::calls_helper(insn) {
@@ -565,19 +578,21 @@ impl Lifter {
             Insn::LoadStoreMultiple { .. } => "LDM/STM with no registers",
             Insn::Div { .. } if self.features.divide => return None,
             Insn::Div { .. } => "UDIV/SDIV",
-            Insn::Extend {
-                op: ExtendOp::Sxtb | ExtendOp::Sxth | ExtendOp::Uxtb | ExtendOp::Uxth,
-                rn: 15,
-                ..
-            } => return None,
-            Insn::Extend { .. } => "extend",
+            Insn::Extend { .. }
+            | Insn::Simd { .. }
+            | Insn::SatQ { .. }
+            | Insn::Sat { .. }
+            | Insn::HalfMul { .. }
+            | Insn::DualMul { .. }
+            | Insn::Sel { .. }
+            | Insn::Usad { .. }
+            | Insn::Pkh { .. } => return None,
             #[cfg(feature = "cpu-arm-v7m-fp")]
             Insn::Fp(f) => return self.refuses_fp(f),
             Insn::Hint {
                 op: HintOp::Nop | HintOp::Yield | HintOp::Dbg(_) | HintOp::Preload,
             } => return None,
             Insn::Hint { .. } => "WFI/WFE/SEV",
-            Insn::Sat { .. } => "SSAT/USAT",
             Insn::Mrs { .. } => "MRS",
             Insn::Msr { .. } => "MSR",
             Insn::Cps { .. } => "CPS",
@@ -596,6 +611,14 @@ impl Lifter {
     /// Whether lifting `insn` calls a helper (`super::helpers`).
     fn calls_helper(insn: Insn) -> bool {
         match insn {
+            Insn::Simd { .. }
+            | Insn::SatQ { .. }
+            | Insn::Sat { .. }
+            | Insn::HalfMul { .. }
+            | Insn::DualMul { .. }
+            | Insn::Sel { .. }
+            | Insn::Usad { .. } => true,
+            Insn::Extend { op, .. } => matches!(op, ExtendOp::Sxtb16 | ExtendOp::Uxtb16),
             #[cfg(feature = "cpu-arm-v7m-fp")]
             Insn::Fp(f) => fp_calls_helper(f),
             _ => false,
@@ -714,6 +737,34 @@ impl Lifter {
             None => {
                 let t = self.b.get_slot(Type::I32, FPSCR);
                 self.ext.fpscr = Some(t);
+                t
+            }
+        }
+    }
+
+    fn q(&mut self) -> Temp {
+        match self.ext.q {
+            Some(t) => t,
+            None => {
+                let t = self.b.get_slot(Type::I1, Q);
+                self.ext.q = Some(t);
+                t
+            }
+        }
+    }
+
+    /// `Q` with `saturated` folded in: the flag is sticky.
+    fn or_q(&mut self, saturated: Temp) {
+        let q = self.q();
+        self.ext.q = Some(self.b.binary(Opcode::OR, Type::I1, q, saturated));
+    }
+
+    fn ge(&mut self) -> Temp {
+        match self.ext.ge {
+            Some(t) => t,
+            None => {
+                let t = self.b.get_slot(Type::I32, GE);
+                self.ext.ge = Some(t);
                 t
             }
         }
@@ -1028,8 +1079,10 @@ impl Lifter {
                 live.push((s_slot(n as u8), *t));
             }
         }
-        if let Some(t) = self.ext.fpscr {
-            live.push((FPSCR, t));
+        for (slot, t) in [(FPSCR, self.ext.fpscr), (Q, self.ext.q), (GE, self.ext.ge)] {
+            if let Some(t) = t {
+                live.push((slot, t));
+            }
         }
         live
     }
@@ -1179,7 +1232,7 @@ impl Lifter {
     /// Whether `insn` only writes registers and flags and charges nothing
     /// beyond its own cycle, so that a condition can select its results
     /// rather than branch around it. An instruction with a cycle of its own
-    /// to charge — a long multiply, `VDIV` — charges it
+    /// to charge — a long multiply, the DSP multiplies, `VDIV` — charges it
     /// only when it executes, so it is branched around like an access.
     fn selectable(insn: Insn) -> bool {
         match insn {
@@ -1191,6 +1244,12 @@ impl Lifter {
             | Insn::Misc { .. }
             | Insn::Bitfield { .. }
             | Insn::Extend { .. }
+            | Insn::Simd { .. }
+            | Insn::SatQ { .. }
+            | Insn::Sat { .. }
+            | Insn::Sel { .. }
+            | Insn::Usad { .. }
+            | Insn::Pkh { .. }
             | Insn::Hint { .. } => true,
             #[cfg(feature = "cpu-arm-v7m-fp")]
             Insn::Fp(f) => {
@@ -1325,14 +1384,26 @@ impl Lifter {
                 self.ext.s[i] = Some(self.select(Type::I32, pass, new, old));
             }
         }
-        if let Some(new) = self.ext.fpscr
-            && self.ext.fpscr != saved.ext.fpscr
-        {
-            let old = match saved.ext.fpscr {
+        let pairs: [(RegSlot, Type, Option<Temp>, Option<Temp>); 3] = [
+            (FPSCR, Type::I32, self.ext.fpscr, saved.ext.fpscr),
+            (Q, Type::I1, self.ext.q, saved.ext.q),
+            (GE, Type::I32, self.ext.ge, saved.ext.ge),
+        ];
+        for (slot, ty, now, before) in pairs {
+            if now == before {
+                continue;
+            }
+            let new = now.expect("a rebound slot has a binding");
+            let old = match before {
                 Some(t) => t,
-                None => self.b.get_slot(Type::I32, FPSCR),
+                None => self.b.get_slot(ty, slot),
             };
-            self.ext.fpscr = Some(self.select(Type::I32, pass, new, old));
+            let t = self.select(ty, pass, new, old);
+            match slot {
+                FPSCR => self.ext.fpscr = Some(t),
+                Q => self.ext.q = Some(t),
+                _ => self.ext.ge = Some(t),
+            }
         }
     }
 
@@ -1714,7 +1785,11 @@ impl Lifter {
                 Flow::Next
             }
             Insn::Extend {
-                op, rd, rm, rotate, ..
+                op,
+                rd,
+                rn,
+                rm,
+                rotate,
             } => {
                 let v = self.reg(rm, pc);
                 let rotated = if rotate & 31 == 0 {
@@ -1723,19 +1798,163 @@ impl Lifter {
                     let k = self.k32(u32::from(rotate) & 31);
                     self.bin(Opcode::ROTR, v, k)
                 };
+                let accumulate = rn & 0xf != 15;
                 let result = match op {
-                    ExtendOp::Sxtb => {
-                        let up = self.shl_k(rotated, 24);
-                        self.sar_k(up, 24)
+                    ExtendOp::Sxtb16 | ExtendOp::Uxtb16 => {
+                        let acc = if accumulate {
+                            self.reg(rn, pc)
+                        } else {
+                            self.k32(0)
+                        };
+                        let id = helpers::dsp_extend(op, accumulate);
+                        self.b.call_pure(Type::I32, None, id, &[rotated, acc]).0
                     }
-                    ExtendOp::Sxth => {
-                        let up = self.shl_k(rotated, 16);
-                        self.sar_k(up, 16)
+                    _ => {
+                        let value = match op {
+                            ExtendOp::Sxtb => {
+                                let up = self.shl_k(rotated, 24);
+                                self.sar_k(up, 24)
+                            }
+                            ExtendOp::Sxth => {
+                                let up = self.shl_k(rotated, 16);
+                                self.sar_k(up, 16)
+                            }
+                            ExtendOp::Uxtb => self.and_k(rotated, 0xff),
+                            _ => self.and_k(rotated, 0xffff),
+                        };
+                        if accumulate {
+                            let acc = self.reg(rn, pc);
+                            self.bin(Opcode::ADD, acc, value)
+                        } else {
+                            value
+                        }
                     }
-                    ExtendOp::Uxtb => self.and_k(rotated, 0xff),
-                    _ => self.and_k(rotated, 0xffff),
                 };
                 self.set_reg(rd, result);
+                Flow::Next
+            }
+            Insn::Simd {
+                mode,
+                shape,
+                rd,
+                rn,
+                rm,
+            } => {
+                let a = self.reg(rn, pc);
+                let b = self.reg(rm, pc);
+                let ge = self.ge();
+                let id = helpers::dsp_simd(mode, shape);
+                let (v, ge) = self
+                    .b
+                    .call_pure(Type::I32, Some(Type::I32), id, &[a, b, ge]);
+                self.set_reg(rd, v);
+                if mode.sets_ge() {
+                    self.ext.ge = ge;
+                }
+                Flow::Next
+            }
+            Insn::SatQ { op, rd, rn, rm } => {
+                let n = self.reg(rn, pc);
+                let m = self.reg(rm, pc);
+                let (v, q) =
+                    self.b
+                        .call_pure(Type::I32, Some(Type::I1), helpers::dsp_satq(op), &[n, m]);
+                self.set_reg(rd, v);
+                self.or_q(q.expect("two results"));
+                Flow::Next
+            }
+            Insn::Sat {
+                unsigned,
+                halves,
+                rd,
+                rn,
+                imm,
+                shift,
+            } => {
+                let v = self.reg(rn, pc);
+                let value = if halves {
+                    v
+                } else {
+                    self.shift_imm(shift, v, false).0
+                };
+                let id = helpers::dsp_sat(unsigned, halves, imm);
+                let (v, q) = self.b.call_pure(Type::I32, Some(Type::I1), id, &[value]);
+                self.set_reg(rd, v);
+                self.or_q(q.expect("two results"));
+                Flow::Next
+            }
+            Insn::HalfMul {
+                op,
+                rd,
+                rn,
+                rm,
+                ra,
+                x,
+                y,
+            } => {
+                let id = helpers::dsp_half_mul(op, x, y);
+                let long = op == HalfMulOp::Smlal;
+                self.multiply(id, long, rd, rn, rm, ra, pc);
+                Flow::Next
+            }
+            Insn::DualMul {
+                op,
+                rd,
+                rn,
+                rm,
+                ra,
+                x,
+            } => {
+                let id = helpers::dsp_dual_mul(op, x);
+                let long = matches!(op, DualMulOp::Smlald | DualMulOp::Smlsld);
+                self.multiply(id, long, rd, rn, rm, ra, pc);
+                Flow::Next
+            }
+            Insn::Sel { rd, rn, rm } => {
+                let ge = self.ge();
+                let a = self.reg(rn, pc);
+                let b = self.reg(rm, pc);
+                let v = self
+                    .b
+                    .call_pure(Type::I32, None, helpers::dsp_sel(), &[ge, a, b])
+                    .0;
+                self.set_reg(rd, v);
+                Flow::Next
+            }
+            Insn::Usad { rd, rn, rm, ra } => {
+                let a = self.reg(rn, pc);
+                let b = self.reg(rm, pc);
+                let acc = if ra & 0xf == 15 {
+                    self.k32(0)
+                } else {
+                    self.reg(ra, pc)
+                };
+                let v = self
+                    .b
+                    .call_pure(Type::I32, None, helpers::dsp_usad(), &[a, b, acc])
+                    .0;
+                self.set_reg(rd, v);
+                Flow::Next
+            }
+            Insn::Pkh {
+                tb,
+                rd,
+                rn,
+                rm,
+                shift,
+            } => {
+                let a = self.reg(rn, pc);
+                let m = self.reg(rm, pc);
+                let b = self.shift_imm(shift, m, false).0;
+                let (keep_a, keep_b) = if tb {
+                    (0xffff_0000, 0x0000_ffff)
+                } else {
+                    (0x0000_ffff, 0xffff_0000)
+                };
+                let a = self.and_k(a, keep_a);
+                let b = self.and_k(b, keep_b);
+                let v = self.bin(Opcode::OR, a, b);
+                self.set_reg(rd, v);
                 Flow::Next
             }
             #[cfg(feature = "cpu-arm-v7m-fp")]
@@ -1748,6 +1967,33 @@ impl Lifter {
         let _ = next;
         self.set_it(it_after);
         flow
+    }
+
+    /// The DSP multiplies, through helper `id`: `Rn`, `Rm`, `Ra` (`RdLo` for
+    /// a `long` one) and `Rd` (`RdHi`) in, a result and whether `Q` is set
+    /// out, and the cycle the interpreter charges them.
+    #[allow(clippy::too_many_arguments)]
+    fn multiply(&mut self, id: u32, long: bool, rd: u8, rn: u8, rm: u8, ra: u8, pc: u32) {
+        let n = self.reg(rn, pc);
+        let m = self.reg(rm, pc);
+        let a = self.reg(ra, pc);
+        let hi = self.reg(rd, pc);
+        let (v, q) = self
+            .b
+            .call_pure(Type::I64, Some(Type::I1), id, &[n, m, a, hi]);
+        let low = self.b.unary(Opcode::TRUNC, Type::I32, v);
+        if long {
+            let k = self.k64(32);
+            let top = self.b.binary(Opcode::SHR, Type::I64, v, k);
+            let high = self.b.unary(Opcode::TRUNC, Type::I32, top);
+            self.set_reg(ra, low);
+            self.set_reg(rd, high);
+        } else {
+            self.set_reg(rd, low);
+        }
+        self.or_q(q.expect("two results"));
+        self.ticks += 1;
+        self.b.charge(1);
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -75,12 +75,12 @@
 //! a device register read twice, a refused access counted twice in
 //! `State::faults`.
 //!
-//! # Floating point
+//! # Floating point and the DSP extension
 //!
-//! `S0`–`S31` and `FPSCR` are slots like the registers, filled when a run
-//! starts and written back with them. Their arithmetic is a pure helper
-//! (`super::helpers`) into the interpreter's own function for the form,
-//! called from generated code like any other value.
+//! `S0`–`S31`, `FPSCR`, `APSR.Q` and `APSR.GE` are slots like the registers,
+//! filled when a run starts and written back with them. Their arithmetic is
+//! a pure helper (`super::helpers`) into the interpreter's own function for
+//! the form, called from generated code like any other value.
 //!
 //! What a floating-point instruction does before its arithmetic —
 //! `ExecuteFPCheck`: the `NOCP` fault, a deferred lazy push, `CONTROL.FPCA`
@@ -359,8 +359,8 @@ impl Runtime {
                 // interpreter, so a divide it does not lower is left to the
                 // instruction interpreter instead (`lift::Features::divide`).
                 divide = crate::jit::host::compiles(crate::ir::Opcode::DIV_U);
-                // And the same for the floating-point arithmetic, which
-                // is pure helper calls (`super::helpers`).
+                // And the same for the floating-point and DSP arithmetic,
+                // which is pure helper calls (`super::helpers`).
                 helpers = crate::jit::host::compiles(crate::ir::Opcode::CALL_HELPER);
                 tlb = Some(Fast {
                     tlb: Tlb::with_entries(Arc::clone(space), TLB_ENTRIES),
@@ -974,20 +974,25 @@ impl<'h, 'e> Host<'h, 'e> {
     }
 
     /// Write the slots back to the core's state: everything a block can
-    /// have changed, which is the registers, `APSR.NZCV`, `ITSTATE`, and the
-    /// floating-point registers and `FPSCR`. Asked before anything outside a
-    /// block reads that state — a chained successor's entry, and the end of
-    /// the run — and cheap enough not to track whether anything changed.
+    /// have changed, which is the registers, `APSR.NZCVQ` and `GE`,
+    /// `ITSTATE`, and the floating-point registers and `FPSCR`. Asked before
+    /// anything outside a block reads that state — a chained successor's
+    /// entry, and the end of the run — and cheap enough not to track whether
+    /// anything changed.
     #[inline]
     fn sync_out(&mut self) {
         let state = self.exec.state_mut();
         for (r, &v) in state.r.iter_mut().zip(&self.slots[..16]) {
             *r = v as u32;
         }
-        let mut xpsr = state.xpsr & !(0xf << 28);
+        let mut xpsr = state.xpsr & !(0xf << 28 | xpsr::Q | xpsr::GE);
         for (k, &v) in self.slots[16..20].iter().enumerate() {
             xpsr |= ((v & 1) as u32) << (31 - k);
         }
+        if self.slots[usize::from(lift::Q.0)] & 1 != 0 {
+            xpsr |= xpsr::Q;
+        }
+        xpsr |= ((self.slots[usize::from(lift::GE.0)] & 0xf) as u32) << 16;
         state.xpsr = xpsr;
         state.set_itstate(self.slots[lift::IT.0 as usize] as u8);
         #[cfg(feature = "cpu-arm-v7m-fp")]
@@ -1252,7 +1257,7 @@ impl IrHost for Host<'_, '_> {
         self.exec.charge(ticks);
     }
 
-    /// The floating-point arithmetic (`super::helpers`): the
+    /// The floating-point and DSP arithmetic (`super::helpers`): the
     /// interpreter's own functions, pure, so nothing here reads or writes
     /// the core.
     fn call_helper(&mut self, id: u32, args: &[u128]) -> Result<(u128, u128)> {
@@ -1406,6 +1411,8 @@ fn slots_of(state: &super::State) -> [u64; lift::SLOT_COUNT as usize] {
         slots[16 + k] = u64::from((state.xpsr >> (31 - k)) & 1);
     }
     slots[lift::IT.0 as usize] = u64::from(state.itstate());
+    slots[usize::from(lift::Q.0)] = u64::from(state.xpsr & xpsr::Q != 0);
+    slots[usize::from(lift::GE.0)] = u64::from((state.xpsr & xpsr::GE) >> 16);
     #[cfg(feature = "cpu-arm-v7m-fp")]
     {
         let s0 = usize::from(lift::S0);
