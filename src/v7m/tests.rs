@@ -5253,8 +5253,8 @@ fn the_engine_property_never_picks_an_engine_slower_than_the_interpreter() {
                 target_os = "linux",
                 target_arch = "aarch64"
             )
-        )) && cfg!(not(all(feature = "jit-arm64", target_arch = "aarch64"))),
-        "x86-64 Linux with jit-x86 is the one host whose backend pays today"
+        )),
+        "both host backends compile what the lift needs"
     );
     // And the Rust API takes what it is given, which the differential
     // harnesses and the benchmarks rely on.

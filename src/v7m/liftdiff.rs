@@ -318,6 +318,7 @@ pub(super) struct Verdict {
     /// Blocks that went back to their own entry with no call.
     pub(super) self_linked: u64,
     /// Reset pulses the oracle's firewall sent, for a case with a [`Fence`].
+    #[cfg(feature = "dev-stm32-firewall")]
     pub(super) resets: u32,
 }
 
@@ -1695,7 +1696,10 @@ mod tests {
                 }
             }
         }
-        #[cfg(all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(any(
+            all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
+            all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+        ))]
         assert!(linked > 0, "no block went back to itself without a call");
         let _ = linked;
     }
@@ -1906,7 +1910,10 @@ mod tests {
                 every_budget(&case, 40);
             }
         }
-        #[cfg(all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(any(
+            all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
+            all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+        ))]
         assert!(inlined > 0, "no access was served by generated code");
         let _ = inlined;
     }
