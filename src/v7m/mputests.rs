@@ -25,6 +25,20 @@ use super::exec::MpuSpans;
 use super::sys::{Access, CPUID_CORTEX_M4, Exception, Sys};
 use super::{ArmV7m, Config, Engine};
 
+/// Whether `sys` is an Armv8-M system: the field exists only with
+/// `cpu-arm-v8m`, and without it every part is Armv7-M.
+fn is_v8m(sys: &Sys) -> bool {
+    #[cfg(feature = "cpu-arm-v8m")]
+    {
+        sys.v8m
+    }
+    #[cfg(not(feature = "cpu-arm-v8m"))]
+    {
+        let _ = sys;
+        false
+    }
+}
+
 /// xorshift64*: the tests' only source of variety, so a seed is a case.
 struct Rng(u64);
 
@@ -83,21 +97,6 @@ const ANCHORS: [u32; 10] = [
 
 /// A PMSAv7 `RASR`: mostly enabled, mostly small, sometimes huge, with
 /// random sub-regions, permissions, execute-never and attributes.
-
-/// Whether `sys` is an Armv8-M system: the field exists only with
-/// `cpu-arm-v8m`, and without it every part is Armv7-M.
-fn is_v8m(sys: &Sys) -> bool {
-    #[cfg(feature = "cpu-arm-v8m")]
-    {
-        sys.v8m
-    }
-    #[cfg(not(feature = "cpu-arm-v8m"))]
-    {
-        let _ = sys;
-        false
-    }
-}
-
 fn random_rasr(rng: &mut Rng) -> u32 {
     let enable = u32::from(rng.chance(85));
     let size = if rng.chance(85) {
