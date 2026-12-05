@@ -131,7 +131,9 @@ use alloc::vec::Vec;
 use crate::core::error::{BusError, Result};
 use crate::core::space::{AddressSpace, MemAttrs, MemResult, Perms, ReadCache};
 use crate::core::value::Width;
-use crate::ir::{AccessKind, InsnStart, IrHost, MemOp, RegSlot, Stretch, verify};
+#[cfg(debug_assertions)]
+use crate::ir::verify;
+use crate::ir::{AccessKind, InsnStart, IrHost, MemOp, RegSlot, Stretch};
 use crate::jit::{
     BlockCache, Context, DirtyPages, Dispatcher, Entry, Epoch, FastMem, Frontend, MemPlan,
     SlotPlan, SlotStorePlan, Stop, StoreLog, Tlb, Translation,
@@ -175,6 +177,10 @@ const EXIT_TICKS: u64 = 8;
 /// How many pages per access type the software TLB a host backend reads
 /// holds: a megabyte of each, more than the SRAM of any part this runs, and
 /// small enough that emptying it ([`Fast::empty`]) is a few kilobytes.
+#[cfg(any(
+    all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
+    all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+))]
 const TLB_ENTRIES: u64 = 256;
 
 /// How far ahead of the core's position [`Host`] keeps the cursor's deadline
