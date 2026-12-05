@@ -92,11 +92,12 @@
 //! A conditional instruction is one of two shapes. One that only writes
 //! registers and flags is computed and then *selected*: each slot it wrote
 //! takes [`Opcode::MOVCOND`] of the new value and the old, so the block runs
-//! straight through. One that accesses memory or writes the PC cannot be
-//! selected after the fact, so the instruction's cycle is charged and a side
-//! exit leaves the block on the skipped path, standing at the next
-//! instruction with `ITSTATE` advanced — what `exec` leaves behind for a
-//! skipped instruction.
+//! straight through. One that accesses memory, writes the PC, or charges a
+//! cycle of its own beyond the instruction's (a long multiply, which `exec`
+//! charges only when it executes) cannot be selected after the fact, so the
+//! instruction's cycle is charged and a side exit leaves the block on the
+//! skipped path, standing at the next instruction with `ITSTATE` advanced —
+//! what `exec` leaves behind for a skipped instruction.
 //!
 //! # Guest state: the slot numbering
 //!
@@ -994,8 +995,10 @@ impl Lifter {
 
     // -- one instruction ----------------------------------------------------
 
-    /// Whether `insn` only writes registers and flags, so that a condition
-    /// can select its results rather than branch around it.
+    /// Whether `insn` only writes registers and flags and charges nothing
+    /// beyond its own cycle, so that a condition can select its results
+    /// rather than branch around it. A long multiply charges its extra cycle
+    /// only when it executes, so it is branched around like an access.
     fn selectable(insn: Insn) -> bool {
         match insn {
             Insn::DataProc { op, rd, .. } => op.is_test() || rd & 0xf != 15,
@@ -1003,7 +1006,6 @@ impl Lifter {
             | Insn::Adr { .. }
             | Insn::MovImm16 { .. }
             | Insn::Mul { .. }
-            | Insn::MulLong { .. }
             | Insn::Misc { .. }
             | Insn::Bitfield { .. }
             | Insn::Extend { .. }

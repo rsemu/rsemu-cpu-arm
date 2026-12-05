@@ -1838,4 +1838,25 @@ mod tests {
             "the corpus barely exercises the lifter"
         );
     }
+
+    #[test]
+    fn a_skipped_multiply_charges_only_its_own_cycle() {
+        // `UMULL` charges a cycle beyond its own when it executes and none
+        // when an `IT` block skips it (`exec::execute_one` charges a skipped
+        // instruction its one cycle and nothing else); both ways round.
+        let body = [
+            0x2800, // cmp r0, #0
+            0xbf14, // ite ne
+            0xfba1, 0x3402, // umullne r3, r4, r1, r2
+            0xfba2, 0x3401, // umulleq r3, r4, r2, r1
+            0x3001, // adds r0, #1
+            0x2800, // cmp r0, #0
+            0xbf0c, // ite eq
+            0xfba1, 0x3402, // umulleq r3, r4, r1, r2
+            0xfba2, 0x3401, // umullne r3, r4, r2, r1
+        ];
+        for slices in [&[1u64][..], &[2], &[1000]] {
+            agreed(&directed("skipped multiplies", &body, slices));
+        }
+    }
 }
