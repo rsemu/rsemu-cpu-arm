@@ -5152,6 +5152,7 @@ fn no_mpu_region_makes_system_space_executable() {
 }
 
 #[test]
+#[cfg(feature = "cpu-arm-v8m")]
 fn an_armv8m_core_has_the_same_default_map_execute_never() {
     // DDI 0553A.k `DefaultPermissions`: the Peripheral, Device and System
     // regions are XN on Armv8-M too, with the MPU off and as the
