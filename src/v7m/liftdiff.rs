@@ -1655,6 +1655,71 @@ mod tests {
     }
 
     #[test]
+    fn owed_epilogues_are_run_before_anything_reads_them() {
+        // A host backend's runs of arithmetic close their steps without
+        // running the steps' epilogues, and run them once, later — before
+        // anything can read what they count. So between those runs: a read
+        // of `SYST_CVR`, `DWT_CYCCNT` or `DWT_PCSR` (the open step's
+        // address) through the private peripheral bus; loads the
+        // interpreter's path makes that are not on it, a bit-band alias and
+        // an unaligned word, which take the open step but not the owed
+        // epilogue; and RAM stores generated code makes itself. Under
+        // SysTick reloads that put the wrap, and its pend, at every point
+        // of the loop, with the idle tracker off and on, at every budget.
+        let body = halves(|a| {
+            for h in alu_run().into_iter().take(8) {
+                a.h(h);
+            }
+            a.h(0x682b) // ldr r3, [r5]
+                .h(0x6033); // str r3, [r6]
+            for h in alu_run().into_iter().take(6) {
+                a.h(h);
+            }
+            // The alias of bit 0 of the word at PTR_A (DDI 0403E.b B3.1).
+            a.mov32(3, 0x2200_0000 + 0x4000 * 32);
+            a.h(0x681b) // ldr r3, [r3]
+                .h(0x607b); // str r3, [r7, #4]
+            for h in alu_run().into_iter().take(5) {
+                a.h(h);
+            }
+            a.h(0xf8d6)
+                .h(0x3001) // ldr.w r3, [r6, #1]
+                .h(0x60bb); // str r3, [r7, #8]
+        });
+        let mut batched = 0;
+        for r5 in [0xe000_e018, 0xe000_1004, 0xe000_101c] {
+            for reload in [0, 23, 53, 97] {
+                for idle_skip in [false, true] {
+                    let case = Case {
+                        idle_skip,
+                        slices: vec![1000, 41, 7],
+                        ..looped(
+                            "owed",
+                            Setup {
+                                reload,
+                                tickint: true,
+                                cyccnt: true,
+                                r5,
+                                ..Setup::default()
+                            },
+                            &body,
+                            &[],
+                        )
+                    };
+                    batched += agreed(&case).batched;
+                    every_budget(&case, 24);
+                }
+            }
+        }
+        #[cfg(any(
+            all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
+            all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+        ))]
+        assert!(batched > 0, "no run was taken whole");
+        let _ = batched;
+    }
+
+    #[test]
     fn calls_and_returns_agree() {
         // A loop calling a function that pushes LR, calls a leaf, and
         // returns with `POP {pc}`; the leaf returns with `BX LR`. Under

@@ -514,6 +514,8 @@ pub(super) fn advance(
         Ok(run) => run,
         Err(e) => panic!("the v7-M frontend failed a run it cannot fail: {e}"),
     };
+    // Whatever the run still owes its steps, before anything reads them.
+    host.settle();
     // The slots were the registers while the run lasted.
     host.sync_out();
     let target = host.slots[usize::from(lift::TARGET.0)] as u32;
@@ -898,6 +900,14 @@ struct Host<'h, 'e> {
     steps: u64,
     /// Of `steps`, those closed by a batched run ([`Host::close_run`]).
     batched: u64,
+    /// Steps a run of boundaries closed whose epilogue is still to be run
+    /// ([`Host::owe`]), and the cycles they charged, which that epilogue
+    /// counts. Zero when nothing is owed.
+    owed: u64,
+    owed_used: u64,
+    /// The open step was opened by [`Host::owe`], which has not made
+    /// [`Exec::begin_insn`] for it yet.
+    reopen: bool,
     /// The runtime's software TLB, under a host backend.
     tlb: Option<&'h mut Fast>,
     /// The guest state slots ([`lift`]'s numbering), which are the truth for
@@ -970,6 +980,9 @@ impl<'h, 'e> Host<'h, 'e> {
             dirty: DirtyPages::new(),
             steps: 0,
             batched: 0,
+            owed: 0,
+            owed_used: 0,
+            reopen: false,
             tlb,
             slots,
             inlined: 0,
@@ -1025,8 +1038,15 @@ impl<'h, 'e> Host<'h, 'e> {
         self.nloaded = 0;
         self.fast_loaded = 0;
         if !core::mem::take(&mut self.primed) {
+            // Spelled out so that the snapshot is copied only when there is
+            // one to take: as `bool::then` the compiler moved the whole
+            // `Option<Pends>` through the stack at every boundary.
             let sys = &self.exec.state().sys;
-            self.pends = sevonpend_armed(sys).then(|| pend_bits(sys));
+            if sevonpend_armed(sys) {
+                self.pends = Some(pend_bits(sys));
+            } else if self.pends.is_some() {
+                self.pends = None;
+            }
         }
     }
 
@@ -1088,6 +1108,171 @@ impl<'h, 'e> Host<'h, 'e> {
                 .idle_pass(u32::try_from(closes).unwrap_or(u32::MAX));
         }
         self.open = None;
+    }
+
+    /// Take a run of boundaries the way [`Host::stretch`] does, but owe
+    /// the steps it closes their epilogue rather than running it: count
+    /// the cycles, close and open the steps by number, and leave
+    /// everything that reads the counters to [`Host::settle`], which runs
+    /// that epilogue once, for every step owed, before anything can
+    /// observe the difference.
+    ///
+    /// The steps' epilogues are what a run of boundaries costs, and nothing
+    /// a block does between two of them looks at what they produce — not
+    /// the arithmetic, not a load or store served by generated code
+    /// (`Exec::note_fast_access` charges a cycle and publishes the position,
+    /// both from the cycle count, which is always current), not
+    /// [`IrHost::spent`] or [`IrHost::headroom`], which count what is owed.
+    /// What does — a load or store through the interpreter's own path,
+    /// which can read `SYST_CVR` or `DWT_CYCCNT`, fault, or pend; a
+    /// boundary announced one at a time; a deferred or declined exit; the
+    /// end of the run — settles first. So the epilogue runs once for many
+    /// blocks rather than once per run of boundaries, and its result is
+    /// the per-step one for [`Host::close_run`]'s reasons: counting is
+    /// additive, `headroom` keeps every owed cycle short of a SysTick pend
+    /// (it counts `owed_used` as charged and not yet counted), and nothing
+    /// between the steps can pend anything, so `SEVONPEND` has the one
+    /// answer, asked against the snapshot the last opened step took.
+    ///
+    /// With the idle tracker on, only as many steps as it would count down
+    /// through without looking (`core::idle::Tracker::quiet`), which
+    /// [`Host::pay`] then hands it in one `pass` — what [`Host::close_run`]
+    /// does for a run, extended to the exit's step, which the tracker takes
+    /// the same way while it is quiet. Beyond that, a step may be the one
+    /// it starts recording at, and [`Host::stretch`] keeps the eager way.
+    ///
+    /// Not every run `stretch` is handed was bounded by the headroom: one
+    /// with no boundary it could leave at — an exit alone, or a block's
+    /// first boundary — is taken whatever the headroom (`need` is zero),
+    /// and its epilogue may be the one at whose end SysTick pends. So the
+    /// cycles owed are held below the timer's runway here, which is the
+    /// whole of what makes one late epilogue the per-step ones: a pend
+    /// still happens in the epilogue it happens in. Answers whether the
+    /// run was taken; `false` leaves it to the eager way.
+    ///
+    /// `ordinary_last` and `ordinaries` are `stretch`'s; the caller has
+    /// checked that the run ends at an ordinary boundary or at an exit,
+    /// and that it closes or opens a step.
+    #[inline]
+    fn owe(&mut self, stretch: &Stretch<'_>, ordinary_last: bool, ordinaries: u64) -> bool {
+        let opened = self.open.is_some();
+        // What the open step had charged; a block's first boundary opens
+        // its step from zero, as `Host::open` does.
+        let prior = if opened { self.exec.used() } else { 0 };
+        // Every ordinary boundary closes the step before it — the first one
+        // the step already open, if there is one — and an exit closes the
+        // last.
+        let closes = ordinaries - u64::from(!opened) + u64::from(!ordinary_last);
+        let charged = stretch.before + stretch.after;
+        if self.idle_on && self.owed + closes > u64::from(self.exec.idle_quiet()) {
+            return false;
+        }
+        if closes == 0 {
+            // A block's first boundary, alone: it opens a step, which has
+            // charged everything in the run.
+            self.exec.charge_as(charged, charged);
+        } else {
+            let owed_used = self.owed_used + prior + stretch.before;
+            let sys = &self.exec.state().sys;
+            if !sys.counters_off() && owed_used >= sys.systick_runway() {
+                return false;
+            }
+            self.owed += closes;
+            self.owed_used = owed_used;
+            self.exec.charge_as(charged, stretch.after);
+            self.steps += closes;
+            // As `stretch` counts them: an exit's close is not batched.
+            self.batched += closes - u64::from(!ordinary_last);
+        }
+        if ordinary_last {
+            self.open = Some(stretch.last.pc as u32);
+            self.reopen = true;
+            // What `Host::open` resets for the instruction it opens, and
+            // which a load in it appends to before any settling.
+            self.nloaded = 0;
+            self.fast_loaded = 0;
+        } else {
+            self.open = None;
+            self.reopen = false;
+        }
+        true
+    }
+
+    /// Run what [`Host::owe`] left owed: the closed steps' one epilogue,
+    /// then the open step's [`Exec::begin_insn`] and `SEVONPEND` snapshot
+    /// — the order `Host::close_run` and `Host::open` have — with the open
+    /// step's own charges kept for its own epilogue.
+    #[inline]
+    fn settle(&mut self) {
+        if self.owed != 0 {
+            self.pay();
+        }
+        self.begin();
+    }
+
+    /// [`Host::settle`] for a load or store through the interpreter's path
+    /// to `addr`: the open step is begun, which the access reads (its
+    /// address, for the spin detector and `DWT_PCSR`), and the epilogue
+    /// still owed is run only for the private peripheral bus, which is
+    /// where the counters it advances — `SYST_CVR`, `DWT_CYCCNT` — are read
+    /// and where a store can pend. Anywhere else the access reaches
+    /// nothing that epilogue changes: memory and devices see the cycle
+    /// count, which is current, and a fault the access raises is delivered
+    /// once the run is over, settled.
+    #[inline]
+    fn settle_for(&mut self, addr: u32) {
+        if addr >> 20 == 0xe00 {
+            self.settle();
+        } else {
+            self.begin();
+        }
+    }
+
+    /// The owed epilogue, with the open step's own charges kept.
+    #[inline(never)]
+    fn pay(&mut self) {
+        let used = self.exec.used();
+        self.exec.set_used(self.owed_used);
+        let was = self.exec.state().sys.is_pending(Exception::SYSTICK);
+        self.exec.step_epilogue(self.pends.as_ref());
+        if !was && self.exec.state().sys.is_pending(Exception::SYSTICK) {
+            self.leave = true;
+        }
+        if self.idle_on {
+            // `Host::owe` kept these within the tracker's quiet steps.
+            self.exec
+                .idle_pass(u32::try_from(self.owed).unwrap_or(u32::MAX));
+        }
+        self.owed = 0;
+        self.owed_used = 0;
+        self.exec.set_used(used);
+    }
+
+    /// Begin the step [`Host::owe`] opened, if it has not been: what
+    /// [`Host::open`] does at a boundary, but for the cycles the step has
+    /// charged since, which are kept. Its `SEVONPEND` snapshot is the one a
+    /// still-owed epilogue then asks against, and the same one it already
+    /// held: nothing between the two can pend anything.
+    #[inline]
+    fn begin(&mut self) {
+        if !self.reopen {
+            return;
+        }
+        self.reopen = false;
+        let Some(pc) = self.open else {
+            return;
+        };
+        let used = self.exec.used();
+        self.exec.begin_insn(pc);
+        self.exec.set_used(used);
+        if !core::mem::take(&mut self.primed) {
+            let sys = &self.exec.state().sys;
+            if sevonpend_armed(sys) {
+                self.pends = Some(pend_bits(sys));
+            } else if self.pends.is_some() {
+                self.pends = None;
+            }
+        }
     }
 
     /// Hand what this core's stores touched to the dirty log, and leave at
@@ -1210,6 +1395,7 @@ impl IrHost for Host<'_, '_> {
     }
 
     fn load(&mut self, mem: &MemOp, addr: u64) -> MemResult<u64> {
+        self.settle_for(addr as u32);
         let check = lift::alignment_check(mem);
         let bytes = mem.size.bytes() as u32;
         let read = self
@@ -1234,6 +1420,7 @@ impl IrHost for Host<'_, '_> {
     }
 
     fn store(&mut self, mem: &MemOp, addr: u64, value: u64) -> MemResult {
+        self.settle_for(addr as u32);
         let check = lift::alignment_check(mem);
         let bytes = mem.size.bytes() as u32;
         let addr = addr as u32;
@@ -1275,6 +1462,7 @@ impl IrHost for Host<'_, '_> {
     }
 
     fn insn_start(&mut self, mark: &InsnStart) {
+        self.settle();
         if lift::is_exit(mark) {
             self.close(None);
             return;
@@ -1339,11 +1527,16 @@ impl IrHost for Host<'_, '_> {
         let mut room = self.exec.room().saturating_sub(self.exec.stretch_used());
         let sys = &self.exec.state().sys;
         if room != 0 && !sys.counters_off() {
-            let counted = self.exec.used().saturating_add(EXIT_TICKS);
+            let counted = self
+                .exec
+                .used()
+                .saturating_add(self.owed_used)
+                .saturating_add(EXIT_TICKS);
             room = room.min(sys.systick_runway().saturating_sub(counted));
         }
         if room != 0 && self.idle_on {
-            room = room.min(u64::from(self.exec.idle_quiet()));
+            // Less the steps already owed it, which it has not been told.
+            room = room.min(u64::from(self.exec.idle_quiet()).saturating_sub(self.owed));
         }
         Some(room)
     }
@@ -1374,6 +1567,13 @@ impl IrHost for Host<'_, '_> {
         let ordinary_last = ordinary(last);
         // The ordinary boundaries, of which the last is the step left open.
         let ordinaries = stretch.count - u64::from(!ordinary_last);
+        if (ordinary_last || lift::is_exit(last))
+            && (ordinaries != 0 || self.open.is_some())
+            && self.owe(stretch, ordinary_last, ordinaries)
+        {
+            return;
+        }
+        self.settle();
         let target = if ordinary_last {
             Some(last)
         } else {

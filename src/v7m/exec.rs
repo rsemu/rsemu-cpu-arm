@@ -4881,6 +4881,23 @@ impl<'a> Exec<'a> {
         self.cycle(n);
     }
 
+    /// Charge `n` cycles to the core and say the step under way has
+    /// charged `used` in all: for a host that has charged several steps at
+    /// once and owes the earlier ones their epilogue (`engine`'s
+    /// `Host::stretch`).
+    #[inline]
+    pub(super) fn charge_as(&mut self, n: u64, used: u64) {
+        self.state.cycles = self.state.cycles.wrapping_add(n);
+        self.used = used;
+    }
+
+    /// Say the step under way has charged `used`, charging nothing: the
+    /// other half of [`Exec::charge_as`], when the owed epilogues are run.
+    #[inline]
+    pub(super) fn set_used(&mut self, used: u64) {
+        self.used = used;
+    }
+
     /// What the stretch this is running has charged, in the terms
     /// [`Exec::room`] is in — what `ArmV7m::run_stretch` compares the two
     /// for between steps.
