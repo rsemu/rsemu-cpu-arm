@@ -25,7 +25,7 @@
 //! variants), and A7.7.184 onward for the extending moves. No emulator source
 //! of any licence was consulted (`ROADMAP.md` §1).
 
-use super::isa::{ExtendOp, SimdMode, SimdShape};
+use super::isa::{DualMulOp, ExtendOp, HalfMulOp, SatQOp, SimdMode, SimdShape};
 
 /// One parallel add or subtract.
 ///
@@ -173,4 +173,288 @@ pub(super) const fn extend_accumulate(op: ExtendOp, acc: u32, value: u32) -> u32
         }
         _ => acc.wrapping_add(value),
     }
+}
+
+// ---------------------------------------------------------------------------
+// The rest of the extension, as functions of register values
+// ---------------------------------------------------------------------------
+//
+// What the interpreter computes for each of the remaining DSP instructions,
+// and `SSAT`/`USAT`, with the `Q` flag it would set returned rather than set:
+// `exec` binds the results and the translated engines' helpers return them,
+// so the two run one description.
+
+/// Signed saturating add, and whether it saturated (which sets `Q`).
+#[must_use]
+pub(super) const fn q_add(a: i32, b: i32) -> (i32, bool) {
+    match a.checked_add(b) {
+        Some(v) => (v, false),
+        None => (if a < 0 { i32::MIN } else { i32::MAX }, true),
+    }
+}
+
+/// Signed saturating subtract, and whether it saturated.
+#[must_use]
+pub(super) const fn q_sub(a: i32, b: i32) -> (i32, bool) {
+    match a.checked_sub(b) {
+        Some(v) => (v, false),
+        None => (if a < 0 { i32::MIN } else { i32::MAX }, true),
+    }
+}
+
+/// `QADD`, `QSUB`, `QDADD`, `QDSUB` of `Rn`'s and `Rm`'s values.
+///
+/// The assembler syntax is `QADD Rd, Rm, Rn`, and it is `Rn` — the first
+/// halfword's register field — that the `QD` forms double (DDI 0403
+/// A7.7.129).
+#[must_use]
+pub(super) const fn saturating(op: SatQOp, n: u32, m: u32) -> (u32, bool) {
+    let (n, m) = (n as i32, m as i32);
+    let (v, q) = match op {
+        SatQOp::Qadd => q_add(m, n),
+        SatQOp::Qsub => q_sub(m, n),
+        SatQOp::Qdadd => {
+            let (doubled, q1) = q_add(n, n);
+            let (v, q2) = q_add(m, doubled);
+            (v, q1 | q2)
+        }
+        SatQOp::Qdsub => {
+            let (doubled, q1) = q_add(n, n);
+            let (v, q2) = q_sub(m, doubled);
+            (v, q1 | q2)
+        }
+    };
+    (v as u32, q)
+}
+
+/// Saturate to `bits` signed bits, reporting whether it clamped.
+#[must_use]
+pub(super) const fn sat_signed(value: i32, bits: u32) -> (i32, bool) {
+    if bits >= 32 {
+        return (value, false);
+    }
+    let max = (1i32 << (bits - 1)) - 1;
+    let min = -(1i32 << (bits - 1));
+    if value > max {
+        (max, true)
+    } else if value < min {
+        (min, true)
+    } else {
+        (value, false)
+    }
+}
+
+/// Saturate to `bits` unsigned bits, reporting whether it clamped.
+#[must_use]
+pub(super) const fn sat_unsigned(value: i32, bits: u32) -> (i32, bool) {
+    let max = if bits >= 32 {
+        u32::MAX as i32
+    } else {
+        ((1u32 << bits) - 1) as i32
+    };
+    if value > max {
+        (max, true)
+    } else if value < 0 {
+        (0, true)
+    } else {
+        (value, false)
+    }
+}
+
+/// `SSAT`/`USAT` of an already-shifted value, or `SSAT16`/`USAT16` of both
+/// halfwords of `value`, to `imm` bits; and whether anything clamped.
+#[must_use]
+pub(super) const fn saturate(unsigned: bool, halves: bool, value: u32, imm: u8) -> (u32, bool) {
+    let bits = imm as u32;
+    if halves {
+        let mut result = 0u32;
+        let mut saturated = false;
+        let mut k = 0;
+        while k < 2 {
+            let half = ((value >> (16 * k)) as u16 as i16) as i32;
+            let (v, sat) = if unsigned {
+                sat_unsigned(half, bits)
+            } else {
+                sat_signed(half, bits)
+            };
+            saturated |= sat;
+            result |= ((v as u32) & 0xffff) << (16 * k);
+            k += 1;
+        }
+        return (result, saturated);
+    }
+    let (v, sat) = if unsigned {
+        sat_unsigned(value as i32, bits)
+    } else {
+        sat_signed(value as i32, bits)
+    };
+    (v as u32, sat)
+}
+
+/// The signed halfword of `value` the `x`/`y` bit selects.
+#[must_use]
+pub(super) const fn half_of(value: u32, top: bool) -> i32 {
+    if top {
+        ((value >> 16) as u16 as i16) as i32
+    } else {
+        (value as u16 as i16) as i32
+    }
+}
+
+/// `SMULxy`, `SMLAxy`, `SMULWy`, `SMLAWy` and `SMLALxy` of `Rn`'s and `Rm`'s
+/// values, with `a` the accumulator (`Ra`, or `RdLo` for `SMLALxy`) and `hi`
+/// `RdHi`'s value, which only `SMLALxy` reads.
+///
+/// The result is the low word, or for `SMLALxy` the whole 64-bit
+/// accumulation (`RdHi:RdLo`); the flag is whether the accumulate overflowed,
+/// which sets `Q` — `SMLALxy` wraps and never does.
+#[must_use]
+pub(super) const fn half_multiply(
+    op: HalfMulOp,
+    n: u32,
+    m: u32,
+    a: u32,
+    hi: u32,
+    x: bool,
+    y: bool,
+) -> (u64, bool) {
+    match op {
+        HalfMulOp::Smul => {
+            let p = half_of(n, x).wrapping_mul(half_of(m, y));
+            (p as u32 as u64, false)
+        }
+        HalfMulOp::Smla => {
+            let p = half_of(n, x).wrapping_mul(half_of(m, y));
+            let acc = a as i32;
+            (
+                p.wrapping_add(acc) as u32 as u64,
+                p.checked_add(acc).is_none(),
+            )
+        }
+        HalfMulOp::Smulw => {
+            let wide = (n as i32 as i64) * (half_of(m, y) as i64);
+            ((wide >> 16) as u32 as u64, false)
+        }
+        HalfMulOp::Smlaw => {
+            let wide = (n as i32 as i64) * (half_of(m, y) as i64);
+            let p = (wide >> 16) as i32;
+            let acc = a as i32;
+            (
+                p.wrapping_add(acc) as u32 as u64,
+                p.checked_add(acc).is_none(),
+            )
+        }
+        HalfMulOp::Smlal => {
+            let p = (half_of(n, x) as i64) * (half_of(m, y) as i64);
+            let acc = (((hi as u64) << 32) | a as u64) as i64;
+            (acc.wrapping_add(p) as u64, false)
+        }
+    }
+}
+
+/// The dual and most-significant-word multiplies of `Rn`'s and `Rm`'s
+/// values, with `a` the accumulator (`Ra`, or `RdLo` for the long forms) and
+/// `hi` `RdHi`'s value, which only the long forms read.
+///
+/// The result is the low word, or for `SMLALD`/`SMLSLD` the whole 64-bit
+/// accumulation; the flag is whether `Q` is set.
+#[must_use]
+pub(super) const fn dual_multiply(
+    op: DualMulOp,
+    n: u32,
+    m: u32,
+    a: u32,
+    hi: u32,
+    x: bool,
+) -> (u64, bool) {
+    // The `X` bit swaps `Rm`'s halves before the products are formed.
+    let m = if x && !op.bit_is_round() {
+        m.rotate_right(16)
+    } else {
+        m
+    };
+    let p0 = (n as u16 as i16) as i64 * (m as u16 as i16) as i64;
+    let p1 = ((n >> 16) as u16 as i16) as i64 * ((m >> 16) as u16 as i16) as i64;
+    match op {
+        DualMulOp::Smuad | DualMulOp::Smlad => {
+            let acc = if matches!(op, DualMulOp::Smlad) {
+                a as i32 as i64
+            } else {
+                0
+            };
+            let sum = p0 + p1 + acc;
+            (sum as u32 as u64, sum != sum as i32 as i64)
+        }
+        DualMulOp::Smusd | DualMulOp::Smlsd => {
+            let acc = if matches!(op, DualMulOp::Smlsd) {
+                a as i32 as i64
+            } else {
+                0
+            };
+            let diff = p0 - p1 + acc;
+            (diff as u32 as u64, diff != diff as i32 as i64)
+        }
+        DualMulOp::Smmul | DualMulOp::Smmla | DualMulOp::Smmls => {
+            let product = (n as i32 as i64) * (m as i32 as i64);
+            let acc = match op {
+                DualMulOp::Smmla | DualMulOp::Smmls => (a as i32 as i64) << 32,
+                _ => 0,
+            };
+            // Wrapping, and meant: the pseudocode forms `(SInt(R[a]) << 32)
+            // ± SInt(R[n]) * SInt(R[m])` in unbounded integers and keeps
+            // `result<63:32>` (DDI 0403E.b A7.7.142, A7.7.143), so only the
+            // low 64 bits matter — and an accumulator of `0x80000000` is
+            // already `i64::MIN` before the product moves it.
+            let total = if matches!(op, DualMulOp::Smmls) {
+                acc.wrapping_sub(product)
+            } else {
+                acc.wrapping_add(product)
+            };
+            // The `R` bit rounds rather than truncating, by adding a half
+            // before the shift (DDI 0403 A7.7.163).
+            let total = if x {
+                total.wrapping_add(0x8000_0000)
+            } else {
+                total
+            };
+            ((total >> 32) as u32 as u64, false)
+        }
+        DualMulOp::Smlald | DualMulOp::Smlsld => {
+            let acc = (((hi as u64) << 32) | a as u64) as i64;
+            let combined = if matches!(op, DualMulOp::Smlald) {
+                p0 + p1
+            } else {
+                p0 - p1
+            };
+            (acc.wrapping_add(combined) as u64, false)
+        }
+    }
+}
+
+/// `SEL`: each byte from `a` where its `GE` bit is set, from `b` where not.
+#[must_use]
+pub(super) const fn select(ge: u8, a: u32, b: u32) -> u32 {
+    let mut result = 0u32;
+    let mut k = 0;
+    while k < 4 {
+        let src = if ge & (1 << k) != 0 { a } else { b };
+        result |= src & (0xffu32 << (8 * k));
+        k += 1;
+    }
+    result
+}
+
+/// `USAD8`/`USADA8`: the sum of the four bytes' absolute differences, onto
+/// `acc`.
+#[must_use]
+pub(super) const fn usad(a: u32, b: u32, acc: u32) -> u32 {
+    let mut sum = acc;
+    let mut k = 0;
+    while k < 4 {
+        let x = (a >> (8 * k)) & 0xff;
+        let y = (b >> (8 * k)) & 0xff;
+        sum = sum.wrapping_add(x.abs_diff(y));
+        k += 1;
+    }
+    sum
 }

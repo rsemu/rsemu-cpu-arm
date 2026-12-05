@@ -89,7 +89,7 @@ static NO_COPROCESSORS: Coprocessors = [const { None }; COPROCESSORS];
 #[cfg(feature = "cpu-arm-v7m-fp")]
 use super::fp;
 #[cfg(feature = "cpu-arm-v7m-fp")]
-use super::fpisa::{DataOp, FpInsn, UnaryOp};
+use super::fpisa::FpInsn;
 #[cfg(feature = "cpu-arm-v7m-fp")]
 use super::sys::fpccr;
 
@@ -3962,25 +3962,13 @@ impl<'a> Exec<'a> {
             }
             Insn::Sel { rd, rn, rm } => {
                 let ge = ((self.state.xpsr & xpsr::GE) >> 16) as u8;
-                let a = self.reg(rn);
-                let b = self.reg(rm);
-                let mut result = 0u32;
-                for k in 0..4 {
-                    let src = if ge & (1 << k) != 0 { a } else { b };
-                    result |= src & (0xffu32 << (8 * k));
-                }
+                let result = super::dsp::select(ge, self.reg(rn), self.reg(rm));
                 self.set_reg(rd, result);
                 Ok(())
             }
             Insn::Usad { rd, rn, rm, ra } => {
-                let a = self.reg(rn);
-                let b = self.reg(rm);
-                let mut sum = if ra == 15 { 0 } else { self.reg(ra) };
-                for k in 0..4 {
-                    let x = (a >> (8 * k)) & 0xff;
-                    let y = (b >> (8 * k)) & 0xff;
-                    sum = sum.wrapping_add(x.abs_diff(y));
-                }
+                let acc = if ra == 15 { 0 } else { self.reg(ra) };
+                let sum = super::dsp::usad(self.reg(rn), self.reg(rm), acc);
                 self.set_reg(rd, sum);
                 Ok(())
             }
@@ -4491,201 +4479,57 @@ impl<'a> Exec<'a> {
     // DSP
     // -----------------------------------------------------------------
 
-    /// Signed saturating add, setting the sticky `Q` flag on overflow.
-    fn q_add(&mut self, a: i32, b: i32) -> i32 {
-        match a.checked_add(b) {
-            Some(v) => v,
-            None => {
-                self.set_flag(xpsr::Q, true);
-                if a < 0 { i32::MIN } else { i32::MAX }
-            }
-        }
-    }
-
-    /// Signed saturating subtract, setting the sticky `Q` flag on overflow.
-    fn q_sub(&mut self, a: i32, b: i32) -> i32 {
-        match a.checked_sub(b) {
-            Some(v) => v,
-            None => {
-                self.set_flag(xpsr::Q, true);
-                if a < 0 { i32::MIN } else { i32::MAX }
-            }
-        }
-    }
-
     fn saturating_arith(&mut self, op: SatQOp, rd: u8, rn: u8, rm: u8) {
-        // The assembler syntax is `QADD Rd, Rm, Rn`, and it is `Rn` — the
-        // first halfword's register field — that the `QD` forms double
-        // (DDI 0403 A7.7.129).
-        let n = self.reg(rn) as i32;
-        let m = self.reg(rm) as i32;
-        let result = match op {
-            SatQOp::Qadd => self.q_add(m, n),
-            SatQOp::Qsub => self.q_sub(m, n),
-            SatQOp::Qdadd => {
-                let doubled = self.q_add(n, n);
-                self.q_add(m, doubled)
-            }
-            SatQOp::Qdsub => {
-                let doubled = self.q_add(n, n);
-                self.q_sub(m, doubled)
-            }
-        };
-        self.set_reg(rd, result as u32);
+        let (result, q) = super::dsp::saturating(op, self.reg(rn), self.reg(rm));
+        self.set_reg(rd, result);
+        if q {
+            self.set_flag(xpsr::Q, true);
+        }
     }
 
     fn saturate(&mut self, unsigned: bool, halves: bool, rd: u8, rn: u8, imm: u8, shift: Shift) {
         let value = self.reg(rn);
-        if halves {
-            let bits = u32::from(imm);
-            let mut result = 0u32;
-            let mut saturated = false;
-            for k in 0..2 {
-                let half = i32::from(((value >> (16 * k)) as u16) as i16);
-                let (v, sat) = if unsigned {
-                    sat_unsigned(half, bits)
-                } else {
-                    sat_signed(half, bits)
-                };
-                saturated |= sat;
-                result |= ((v as u32) & 0xffff) << (16 * k);
-            }
-            self.set_reg(rd, result);
-            if saturated {
-                self.set_flag(xpsr::Q, true);
-            }
-            return;
-        }
-        let shifted = shift_imm(shift, value, self.flag(xpsr::C)).0 as i32;
-        let (v, sat) = if unsigned {
-            sat_unsigned(shifted, u32::from(imm))
+        let value = if halves {
+            value
         } else {
-            sat_signed(shifted, u32::from(imm))
+            shift_imm(shift, value, self.flag(xpsr::C)).0
         };
-        self.set_reg(rd, v as u32);
-        if sat {
+        let (result, q) = super::dsp::saturate(unsigned, halves, value, imm);
+        self.set_reg(rd, result);
+        if q {
             self.set_flag(xpsr::Q, true);
         }
     }
 
     #[allow(clippy::too_many_arguments)] // The encoding has this many fields.
     fn half_multiply(&mut self, op: HalfMulOp, rd: u8, rn: u8, rm: u8, ra: u8, x: bool, y: bool) {
-        let n = self.reg(rn);
-        let m = self.reg(rm);
-        match op {
-            HalfMulOp::Smul => {
-                let p = half_of(n, x).wrapping_mul(half_of(m, y));
-                self.set_reg(rd, p as u32);
-            }
-            HalfMulOp::Smla => {
-                let p = half_of(n, x).wrapping_mul(half_of(m, y));
-                let acc = self.reg(ra) as i32;
-                if p.checked_add(acc).is_none() {
-                    self.set_flag(xpsr::Q, true);
-                }
-                self.set_reg(rd, p.wrapping_add(acc) as u32);
-            }
-            HalfMulOp::Smulw => {
-                let wide = i64::from(n as i32) * i64::from(half_of(m, y));
-                self.set_reg(rd, (wide >> 16) as u32);
-            }
-            HalfMulOp::Smlaw => {
-                let wide = i64::from(n as i32) * i64::from(half_of(m, y));
-                let p = (wide >> 16) as i32;
-                let acc = self.reg(ra) as i32;
-                if p.checked_add(acc).is_none() {
-                    self.set_flag(xpsr::Q, true);
-                }
-                self.set_reg(rd, p.wrapping_add(acc) as u32);
-            }
-            HalfMulOp::Smlal => {
-                // `rd` is `RdHi` and `ra` is `RdLo` for this encoding.
-                let p = i64::from(half_of(n, x)) * i64::from(half_of(m, y));
-                let acc = ((u64::from(self.reg(rd)) << 32) | u64::from(self.reg(ra))) as i64;
-                let result = acc.wrapping_add(p) as u64;
-                self.set_reg(ra, result as u32);
-                self.set_reg(rd, (result >> 32) as u32);
-            }
+        // For `SMLALxy`, `rd` is `RdHi` and `ra` is `RdLo`.
+        let (n, m, a, hi) = (self.reg(rn), self.reg(rm), self.reg(ra), self.reg(rd));
+        let (result, q) = super::dsp::half_multiply(op, n, m, a, hi, x, y);
+        if op == HalfMulOp::Smlal {
+            self.set_reg(ra, result as u32);
+            self.set_reg(rd, (result >> 32) as u32);
+        } else {
+            self.set_reg(rd, result as u32);
+        }
+        if q {
+            self.set_flag(xpsr::Q, true);
         }
         self.cycle(1);
     }
 
     fn dual_multiply(&mut self, op: DualMulOp, rd: u8, rn: u8, rm: u8, ra: u8, x: bool) {
-        let n = self.reg(rn);
-        let m = self.reg(rm);
-        // The `X` bit swaps `Rm`'s halves before the products are formed.
-        let m = if x && !op.bit_is_round() {
-            m.rotate_right(16)
+        // For `SMLALD`/`SMLSLD`, `rd` is `RdHi` and `ra` is `RdLo`.
+        let (n, m, a, hi) = (self.reg(rn), self.reg(rm), self.reg(ra), self.reg(rd));
+        let (result, q) = super::dsp::dual_multiply(op, n, m, a, hi, x);
+        if matches!(op, DualMulOp::Smlald | DualMulOp::Smlsld) {
+            self.set_reg(ra, result as u32);
+            self.set_reg(rd, (result >> 32) as u32);
         } else {
-            m
-        };
-        let p0 = i32::from(n as u16 as i16) as i64 * i32::from(m as u16 as i16) as i64;
-        let p1 =
-            i32::from((n >> 16) as u16 as i16) as i64 * i32::from((m >> 16) as u16 as i16) as i64;
-        match op {
-            DualMulOp::Smuad | DualMulOp::Smlad => {
-                let sum = p0
-                    + p1
-                    + if op == DualMulOp::Smlad {
-                        i64::from(self.reg(ra) as i32)
-                    } else {
-                        0
-                    };
-                if sum != i64::from(sum as i32) {
-                    self.set_flag(xpsr::Q, true);
-                }
-                self.set_reg(rd, sum as u32);
-            }
-            DualMulOp::Smusd | DualMulOp::Smlsd => {
-                let diff = p0 - p1
-                    + if op == DualMulOp::Smlsd {
-                        i64::from(self.reg(ra) as i32)
-                    } else {
-                        0
-                    };
-                if diff != i64::from(diff as i32) {
-                    self.set_flag(xpsr::Q, true);
-                }
-                self.set_reg(rd, diff as u32);
-            }
-            DualMulOp::Smmul | DualMulOp::Smmla | DualMulOp::Smmls => {
-                let product = i64::from(n as i32) * i64::from(m as i32);
-                let acc = match op {
-                    DualMulOp::Smmla => i64::from(self.reg(ra) as i32) << 32,
-                    DualMulOp::Smmls => i64::from(self.reg(ra) as i32) << 32,
-                    _ => 0,
-                };
-                // Wrapping, and meant: the pseudocode forms `(SInt(R[a]) <<
-                // 32) ± SInt(R[n]) * SInt(R[m])` in unbounded integers and
-                // keeps `result<63:32>` (DDI 0403E.b A7.7.142, A7.7.143), so
-                // only the low 64 bits matter — and an accumulator of
-                // `0x80000000` is already `i64::MIN` before the product
-                // moves it.
-                let total = if op == DualMulOp::Smmls {
-                    acc.wrapping_sub(product)
-                } else {
-                    acc.wrapping_add(product)
-                };
-                // The `R` bit rounds rather than truncating, by adding a half
-                // before the shift (DDI 0403 A7.7.163).
-                let total = if x {
-                    total.wrapping_add(0x8000_0000)
-                } else {
-                    total
-                };
-                self.set_reg(rd, (total >> 32) as u32);
-            }
-            DualMulOp::Smlald | DualMulOp::Smlsld => {
-                let acc = ((u64::from(self.reg(rd)) << 32) | u64::from(self.reg(ra))) as i64;
-                let combined = if op == DualMulOp::Smlald {
-                    p0 + p1
-                } else {
-                    p0 - p1
-                };
-                let result = acc.wrapping_add(combined) as u64;
-                self.set_reg(ra, result as u32);
-                self.set_reg(rd, (result >> 32) as u32);
-            }
+            self.set_reg(rd, result as u32);
+        }
+        if q {
+            self.set_flag(xpsr::Q, true);
         }
         self.cycle(1);
     }
@@ -5449,8 +5293,6 @@ impl Exec<'_> {
     /// Execute one floating-point instruction.
     #[allow(clippy::too_many_lines)] // One arm per form; splitting hides the map.
     fn fp_instruction(&mut self, insn: FpInsn) -> Ex {
-        use crate::float::{Flags, Round};
-
         // `CPACR` is checked before anything else, including before the
         // instruction is rejected as absent: the architecture's coprocessor
         // check precedes the decode, so a `VSEL` on a disabled FPv4 part is
@@ -5485,82 +5327,21 @@ impl Exec<'_> {
         }
 
         let env = self.state.fp.env();
+        // The arithmetic is `fp`'s, one function per form, which the
+        // translated engines' helpers call too; the cycles beyond the one
+        // every instruction is charged are `fp::extra_cycles`.
+        self.cycle(fp::extra_cycles(insn));
         match insn {
             FpInsn::Data { op, d, n, m } => {
                 let (a, b, c) = (self.state.fp.s(d), self.state.fp.s(n), self.state.fp.s(m));
-                // The chained forms below are deliberately two operations:
-                // `VMLA` is `FPAdd(Sd, FPMul(Sn, Sm))` and rounds twice.
-                // `VFMA` and its three siblings are the fused ones.
-                let (value, flags) = match op {
-                    DataOp::Add => fp::add(b, c, env),
-                    DataOp::Sub => fp::sub(b, c, env),
-                    DataOp::Mul => fp::mul(b, c, env),
-                    DataOp::Nmul => {
-                        let (v, f) = fp::mul(b, c, env);
-                        (fp::neg(v), f)
-                    }
-                    DataOp::Div => fp::div(b, c, env),
-                    DataOp::Mla => {
-                        let (p, f1) = fp::mul(b, c, env);
-                        let (v, f2) = fp::add(a, p, env);
-                        (v, f1 | f2)
-                    }
-                    DataOp::Mls => {
-                        let (p, f1) = fp::mul(b, c, env);
-                        let (v, f2) = fp::add(a, fp::neg(p), env);
-                        (v, f1 | f2)
-                    }
-                    DataOp::Nmla => {
-                        let (p, f1) = fp::mul(b, c, env);
-                        let (v, f2) = fp::add(fp::neg(a), fp::neg(p), env);
-                        (v, f1 | f2)
-                    }
-                    DataOp::Nmls => {
-                        let (p, f1) = fp::mul(b, c, env);
-                        let (v, f2) = fp::add(fp::neg(a), p, env);
-                        (v, f1 | f2)
-                    }
-                    DataOp::Fma => fp::mul_add(a, b, c, env),
-                    DataOp::Fms => fp::mul_add(a, fp::neg(b), c, env),
-                    DataOp::Fnma => fp::mul_add(fp::neg(a), fp::neg(b), c, env),
-                    DataOp::Fnms => fp::mul_add(fp::neg(a), b, c, env),
-                    DataOp::Maxnm => fp::max_min_num(b, c, false, env),
-                    DataOp::Minnm => fp::max_min_num(b, c, true, env),
-                };
+                let (value, flags) = fp::data(op, a, b, c, env);
                 self.state.fp.finish(d, value, flags);
-                self.cycle(match op {
-                    DataOp::Div => 13,
-                    DataOp::Mla
-                    | DataOp::Mls
-                    | DataOp::Nmla
-                    | DataOp::Nmls
-                    | DataOp::Fma
-                    | DataOp::Fms
-                    | DataOp::Fnma
-                    | DataOp::Fnms => 2,
-                    _ => 0,
-                });
                 Ok(())
             }
 
             FpInsn::Unary { op, d, m } => {
-                let a = self.state.fp.s(m);
-                // `VMOV`, `VABS` and `VNEG` are bit operations: they raise
-                // nothing, they do not quieten a signaling NaN, and
-                // flush-to-zero does not touch them.
-                let (value, flags) = match op {
-                    UnaryOp::Mov => (a, Flags::NONE),
-                    UnaryOp::Abs => (fp::abs(a), Flags::NONE),
-                    UnaryOp::Neg => (fp::neg(a), Flags::NONE),
-                    UnaryOp::Sqrt => fp::sqrt(a, env),
-                    UnaryOp::RintR => fp::round_int(a, env, false),
-                    UnaryOp::RintZ => fp::round_int(a, env.round(Round::TowardZero), false),
-                    UnaryOp::RintX => fp::round_int(a, env, true),
-                };
+                let (value, flags) = fp::unary(op, self.state.fp.s(m), env);
                 self.state.fp.finish(d, value, flags);
-                if op == UnaryOp::Sqrt {
-                    self.cycle(13);
-                }
                 Ok(())
             }
 
@@ -5593,30 +5374,19 @@ impl Exec<'_> {
                 round_zero,
             } => {
                 let a = self.state.fp.s(m);
-                let (value, flags) = if to_int {
-                    let env = if round_zero {
-                        env.round(Round::TowardZero)
-                    } else {
-                        env
-                    };
-                    fp::to_fixed(a, 32, !signed, 0, env)
-                } else {
-                    fp::from_fixed(a, 32, !signed, 0, env)
-                };
+                let (value, flags) = fp::cvt_int(a, to_int, signed, round_zero, env);
                 self.state.fp.finish(d, value, flags);
                 Ok(())
             }
 
             FpInsn::CvtMode { mode, d, m, signed } => {
-                let a = self.state.fp.s(m);
-                let (value, flags) = fp::to_fixed(a, 32, !signed, 0, env.round(mode.round()));
+                let (value, flags) = fp::cvt_mode(mode, self.state.fp.s(m), signed, env);
                 self.state.fp.finish(d, value, flags);
                 Ok(())
             }
 
             FpInsn::RintMode { mode, d, m } => {
-                let a = self.state.fp.s(m);
-                let (value, flags) = fp::round_int(a, env.round(mode.round()), false);
+                let (value, flags) = fp::rint_mode(mode, self.state.fp.s(m), env);
                 self.state.fp.finish(d, value, flags);
                 Ok(())
             }
@@ -5629,42 +5399,15 @@ impl Exec<'_> {
                 frac,
             } => {
                 let a = self.state.fp.s(d);
-                let bits = if wide { 32 } else { 16 };
-                let (value, flags) = if to_fixed {
-                    // Float to fixed always rounds toward zero; there is no
-                    // `VCVTR` form of this one.
-                    fp::to_fixed(
-                        a,
-                        bits,
-                        unsigned,
-                        u32::from(frac),
-                        env.round(Round::TowardZero),
-                    )
-                } else {
-                    fp::from_fixed(a, bits, unsigned, u32::from(frac), env)
-                };
+                let (value, flags) = fp::cvt_fixed(a, to_fixed, unsigned, wide, frac, env);
                 self.state.fp.finish(d, value, flags);
                 Ok(())
             }
 
             FpInsn::CvtHalf { d, m, to_half, top } => {
-                if to_half {
-                    // Only half of `Sd` is written; the other half keeps what
-                    // it had, which is what makes `VCVTB`/`VCVTT` a pair.
-                    let (half, flags) = fp::single_to_half(self.state.fp.s(m), env);
-                    let old = self.state.fp.s(d);
-                    let value = if top {
-                        (old & 0x0000_ffff) | (u32::from(half) << 16)
-                    } else {
-                        (old & 0xffff_0000) | u32::from(half)
-                    };
-                    self.state.fp.finish(d, value, flags);
-                } else {
-                    let src = self.state.fp.s(m);
-                    let half = if top { (src >> 16) as u16 } else { src as u16 };
-                    let (value, flags) = fp::half_to_single(half, env);
-                    self.state.fp.finish(d, value, flags);
-                }
+                let (src, old) = (self.state.fp.s(m), self.state.fp.s(d));
+                let (value, flags) = fp::cvt_half(src, old, to_half, top, env);
+                self.state.fp.finish(d, value, flags);
                 Ok(())
             }
 
@@ -5703,7 +5446,6 @@ impl Exec<'_> {
                     self.set_reg(rt, a);
                     self.set_reg(rt2, b);
                 }
-                self.cycle(1);
                 Ok(())
             }
 
@@ -6033,47 +5775,6 @@ const fn extend(raw: u32, size: Size, signed: bool) -> u32 {
         (Size::Byte, true) => ((raw as u8) as i8) as i32 as u32,
         (Size::Half, true) => ((raw as u16) as i16) as i32 as u32,
         _ => raw,
-    }
-}
-
-/// One half of a register, sign-extended.
-const fn half_of(value: u32, top: bool) -> i32 {
-    if top {
-        ((value >> 16) as u16 as i16) as i32
-    } else {
-        (value as u16 as i16) as i32
-    }
-}
-
-/// Saturate to `bits` signed bits, reporting whether it clamped.
-fn sat_signed(value: i32, bits: u32) -> (i32, bool) {
-    if bits >= 32 {
-        return (value, false);
-    }
-    let max = (1i32 << (bits - 1)) - 1;
-    let min = -(1i32 << (bits - 1));
-    if value > max {
-        (max, true)
-    } else if value < min {
-        (min, true)
-    } else {
-        (value, false)
-    }
-}
-
-/// Saturate to `bits` unsigned bits, reporting whether it clamped.
-fn sat_unsigned(value: i32, bits: u32) -> (i32, bool) {
-    let max = if bits >= 32 {
-        u32::MAX as i32
-    } else {
-        ((1u32 << bits) - 1) as i32
-    };
-    if value > max {
-        (max, true)
-    } else if value < 0 {
-        (0, true)
-    } else {
-        (value, false)
     }
 }
 

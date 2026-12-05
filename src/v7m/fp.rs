@@ -586,3 +586,180 @@ pub const fn expand_imm(imm8: u8) -> u32 {
     let frac = (imm8 & 0xf) << 19;
     (sign << 31) | (exp << 23) | frac
 }
+
+// ---------------------------------------------------------------------------
+// The instructions' arithmetic, as functions of their operands
+// ---------------------------------------------------------------------------
+//
+// One description of what each floating-point instruction computes, shared by
+// the interpreter (`exec`'s `fp_instruction`) and the translated engines'
+// helpers (`lift`, `helpers`): each takes the register values and the
+// environment `FPSCR` describes and returns the result and the exceptions it
+// raised, so the two cannot drift apart.
+
+use super::fpisa::{DataOp, FpInsn, RoundMode, UnaryOp};
+
+/// `Sd op= Sn, Sm` for every [`DataOp`]: `d` is `Sd`'s value before the
+/// instruction, which only the accumulating forms read.
+///
+/// The chained forms are deliberately two operations: `VMLA` is
+/// `FPAdd(Sd, FPMul(Sn, Sm))` and rounds twice. `VFMA` and its three siblings
+/// are the fused ones (DDI 0403E A7.7.224, A7.7.227).
+#[must_use]
+pub fn data(op: DataOp, d: u32, n: u32, m: u32, env: Env) -> (u32, Flags) {
+    let (a, b, c) = (d, n, m);
+    match op {
+        DataOp::Add => add(b, c, env),
+        DataOp::Sub => sub(b, c, env),
+        DataOp::Mul => mul(b, c, env),
+        DataOp::Nmul => {
+            let (v, f) = mul(b, c, env);
+            (neg(v), f)
+        }
+        DataOp::Div => div(b, c, env),
+        DataOp::Mla => {
+            let (p, f1) = mul(b, c, env);
+            let (v, f2) = add(a, p, env);
+            (v, f1 | f2)
+        }
+        DataOp::Mls => {
+            let (p, f1) = mul(b, c, env);
+            let (v, f2) = add(a, neg(p), env);
+            (v, f1 | f2)
+        }
+        DataOp::Nmla => {
+            let (p, f1) = mul(b, c, env);
+            let (v, f2) = add(neg(a), neg(p), env);
+            (v, f1 | f2)
+        }
+        DataOp::Nmls => {
+            let (p, f1) = mul(b, c, env);
+            let (v, f2) = add(neg(a), p, env);
+            (v, f1 | f2)
+        }
+        DataOp::Fma => mul_add(a, b, c, env),
+        DataOp::Fms => mul_add(a, neg(b), c, env),
+        DataOp::Fnma => mul_add(neg(a), neg(b), c, env),
+        DataOp::Fnms => mul_add(neg(a), b, c, env),
+        DataOp::Maxnm => max_min_num(b, c, false, env),
+        DataOp::Minnm => max_min_num(b, c, true, env),
+    }
+}
+
+/// `Sd = op Sm` for every [`UnaryOp`].
+///
+/// `VMOV`, `VABS` and `VNEG` are bit operations: they raise nothing, they do
+/// not quieten a signaling NaN, and flush-to-zero does not touch them.
+#[must_use]
+pub fn unary(op: UnaryOp, a: u32, env: Env) -> (u32, Flags) {
+    match op {
+        UnaryOp::Mov => (a, Flags::NONE),
+        UnaryOp::Abs => (abs(a), Flags::NONE),
+        UnaryOp::Neg => (neg(a), Flags::NONE),
+        UnaryOp::Sqrt => sqrt(a, env),
+        UnaryOp::RintR => round_int(a, env, false),
+        UnaryOp::RintZ => round_int(a, env.round(Round::TowardZero), false),
+        UnaryOp::RintX => round_int(a, env, true),
+    }
+}
+
+/// `VCVT`/`VCVTR` between a single and a 32-bit integer
+/// ([`FpInsn::CvtInt`]).
+#[must_use]
+pub fn cvt_int(a: u32, to_int: bool, signed: bool, round_zero: bool, env: Env) -> (u32, Flags) {
+    if to_int {
+        let env = if round_zero {
+            env.round(Round::TowardZero)
+        } else {
+            env
+        };
+        to_fixed(a, 32, !signed, 0, env)
+    } else {
+        from_fixed(a, 32, !signed, 0, env)
+    }
+}
+
+/// `VCVTA/N/P/M` to a 32-bit integer ([`FpInsn::CvtMode`]).
+#[must_use]
+pub fn cvt_mode(mode: RoundMode, a: u32, signed: bool, env: Env) -> (u32, Flags) {
+    to_fixed(a, 32, !signed, 0, env.round(mode.round()))
+}
+
+/// `VRINTA/N/P/M` ([`FpInsn::RintMode`]).
+#[must_use]
+pub fn rint_mode(mode: RoundMode, a: u32, env: Env) -> (u32, Flags) {
+    round_int(a, env.round(mode.round()), false)
+}
+
+/// `VCVT` between a single and a fixed-point value in the same register
+/// ([`FpInsn::CvtFixed`]).
+#[must_use]
+pub fn cvt_fixed(
+    a: u32,
+    to_fixed_point: bool,
+    unsigned: bool,
+    wide: bool,
+    frac: u8,
+    env: Env,
+) -> (u32, Flags) {
+    let bits = if wide { 32 } else { 16 };
+    if to_fixed_point {
+        // Float to fixed always rounds toward zero; there is no `VCVTR` form
+        // of this one.
+        to_fixed(
+            a,
+            bits,
+            unsigned,
+            u32::from(frac),
+            env.round(Round::TowardZero),
+        )
+    } else {
+        from_fixed(a, bits, unsigned, u32::from(frac), env)
+    }
+}
+
+/// `VCVTB`/`VCVTT` ([`FpInsn::CvtHalf`]): `m` is `Sm`'s value and `d` is
+/// `Sd`'s before the instruction, whose other half a conversion to half
+/// precision keeps — which is what makes `VCVTB`/`VCVTT` a pair.
+#[must_use]
+pub fn cvt_half(m: u32, d: u32, to_half: bool, top: bool, env: Env) -> (u32, Flags) {
+    if to_half {
+        let (half, flags) = single_to_half(m, env);
+        let value = if top {
+            (d & 0x0000_ffff) | (u32::from(half) << 16)
+        } else {
+            (d & 0xffff_0000) | u32::from(half)
+        };
+        (value, flags)
+    } else {
+        let half = if top { (m >> 16) as u16 } else { m as u16 };
+        half_to_single(half, env)
+    }
+}
+
+/// The cycles an instruction takes beyond the one every instruction is
+/// charged: the Cortex-M4 TRM's floating-point timings — fourteen for `VDIV`
+/// and `VSQRT`, three for the multiply-accumulates, two for a `VMOV` of a
+/// pair of core registers. A transfer's words are charged by its accesses.
+#[must_use]
+pub const fn extra_cycles(insn: FpInsn) -> u64 {
+    match insn {
+        FpInsn::Data { op, .. } => match op {
+            DataOp::Div => 13,
+            DataOp::Mla
+            | DataOp::Mls
+            | DataOp::Nmla
+            | DataOp::Nmls
+            | DataOp::Fma
+            | DataOp::Fms
+            | DataOp::Fnma
+            | DataOp::Fnms => 2,
+            _ => 0,
+        },
+        FpInsn::Unary {
+            op: UnaryOp::Sqrt, ..
+        } => 13,
+        FpInsn::MovCore2 { .. } => 1,
+        _ => 0,
+    }
+}
