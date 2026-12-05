@@ -5209,6 +5209,96 @@ impl<'a> Exec<'a> {
         let (lo, hi) = core::mem::replace(&mut self.wrote, NOTHING_WRITTEN);
         (lo < hi).then_some((lo, hi))
     }
+
+    /// Whether this core's aligned loads, and its aligned stores, are right
+    /// now the short ones [`Exec::load_mem`] and [`Exec::store_mem`] make —
+    /// the cycle, the position, the access, the scheduler asked, and nothing
+    /// of the core's own — wherever the address is plain memory
+    /// ([`Exec::plain_page`]). What the translated engine asks before it
+    /// lets generated code serve RAM itself.
+    ///
+    /// Each condition is one of those functions' own tests, or one that
+    /// would make the access more than that: the MPU, the idle tracker
+    /// recording (loads) or watching stores, an armed spin detector (whose
+    /// load hook wants the value), a core whose byte order is not the
+    /// memory's, and a Cortex-M7 data cache. None moves inside a block: the
+    /// MPU and the cache are System Control Space stores, which end it; the
+    /// tracker starts recording or watching only at a step that needs the
+    /// registers, which ends it too; and the detector is armed between
+    /// rounds.
+    pub(super) fn fast_mem(&self) -> (bool, bool) {
+        if self.state.sys.mpu_enabled()
+            || self.state.dcache.is_some()
+            || self.cfg.endian != Endian::Little
+            || self.spin.is_armed()
+        {
+            return (false, false);
+        }
+        (!self.idle.recording(), !self.idle.watching_stores())
+    }
+
+    /// Whether every access to the page holding `addr` is one
+    /// [`Exec::plain`] would let through on its address alone: outside the
+    /// private peripheral bus, the bit-band aliases and the window the
+    /// security attribution or the data cache keeps for the long path. All
+    /// three are whole pages, so asking at the page's first byte is asking
+    /// for all of it.
+    pub(super) fn plain_page(&self, addr: u32) -> bool {
+        let page = addr & !0xfff;
+        let (start, len) = self.sec_window;
+        let clear = len == 0
+            || u64::from(page) + 0x1000 <= u64::from(start)
+            || u64::from(page) >= u64::from(start) + len;
+        clear && !in_ppb(page) && self.bit_band(page).is_none()
+    }
+
+    /// Whether this core publishes its position to a live cursor, so that
+    /// an access can catch a lazily advanced device up.
+    #[inline]
+    pub(super) fn is_live(&self) -> bool {
+        self.live.is_some()
+    }
+
+    /// Whether every position this core can publish within `margin` cycles
+    /// of where it stands is one [`TickCursor::set`] only stores: short of
+    /// the cursor's deadline, so no device is caught up by it. Always, with
+    /// no live cursor.
+    ///
+    /// Generated code serving plain memory reads or writes it *before* the
+    /// position is published ([`Exec::note_fast_access`]), where
+    /// [`Exec::load_mem`] publishes first. The two orders are the same
+    /// access exactly when the publish does nothing but store a number —
+    /// a catch-up could write the memory, or raise a line, between them.
+    pub(super) fn fast_room(&self, margin: u64) -> bool {
+        self.live.is_none_or(|(cursor, offset)| {
+            offset
+                .wrapping_add(self.state.cycles)
+                .saturating_add(margin)
+                < cursor.deadline()
+        })
+    }
+
+    /// Everything an aligned load or store of plain memory does but move
+    /// the bytes, in the order [`Exec::load_mem`] does it: the cycle, the
+    /// position published, the scheduler asked. For an access generated
+    /// code made itself, under [`Exec::fast_mem`] and [`Exec::fast_room`].
+    #[inline]
+    pub(super) fn note_fast_access(&mut self) {
+        self.cycle(1);
+        self.publish_position();
+        self.settle();
+    }
+
+    /// [`Exec::note_fast_access`] for a store of `bytes` at `addr`, with
+    /// what [`Exec::store_mem`] does ahead of it: the address range noted
+    /// for the self-modifying-code filter. (Its spin hook is a no-op:
+    /// [`Exec::fast_mem`] answers no while the detector is armed.)
+    #[inline]
+    pub(super) fn note_fast_store(&mut self, addr: u32, bytes: u32) {
+        self.spin.store();
+        self.note_written(addr, bytes);
+        self.note_fast_access();
+    }
 }
 
 /// No store yet: an empty range, which every real one widens.

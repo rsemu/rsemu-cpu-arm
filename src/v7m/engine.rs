@@ -30,7 +30,11 @@
 //!   ([`Exec::lifted_load`]), which charges its cycle, publishes the core's
 //!   position, makes the access, collects a stall, asks the scheduler whether
 //!   its stop moved, and feeds the spin detector and the idle tracker's
-//!   hooks — so none of that has a second implementation here;
+//!   hooks — so none of that has a second implementation here. The one
+//!   exception is an aligned access to plain RAM under a host backend, which
+//!   generated code makes itself through a software TLB and then pays the
+//!   same cycle, publish and scheduler question for ([`FastMem`] on
+//!   [`Host`] has the conditions);
 //! * **the prologue is not repeated**, because it is provably a no-op at a
 //!   boundary the block runs through: what it reads — the interrupt inputs,
 //!   the pending and active sets, the masks — can only move under a block
@@ -105,15 +109,16 @@
 //! `exec.rs` is the oracle for every number here; DDI 0403E.b for the rules
 //! quoted. No emulator source of any licence was opened (`ROADMAP.md` §1).
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::core::error::{BusError, Result};
-use crate::core::space::{AddressSpace, MemResult, Perms, ReadCache};
+use crate::core::space::{AddressSpace, MemAttrs, MemResult, Perms, ReadCache};
 use crate::core::value::Width;
-use crate::ir::{InsnStart, IrHost, MemOp, RegSlot, Stretch, verify};
+use crate::ir::{AccessKind, InsnStart, IrHost, MemOp, RegSlot, Stretch, verify};
 use crate::jit::{
-    BlockCache, DirtyPages, Dispatcher, Entry, Epoch, FastMem, Frontend, Stop, StoreLog,
-    Translation,
+    BlockCache, Context, DirtyPages, Dispatcher, Entry, Epoch, FastMem, Frontend, MemPlan, Stop,
+    StoreLog, Tlb, Translation,
 };
 
 use super::exec::{Exec, Pends, Trap, pend_bits, sevonpend_armed};
@@ -144,6 +149,28 @@ const CODE_BUFFER: u64 = 32 << 20;
 /// that follows it: its own cycle and a branch's two
 /// (`lift`'s "Ticks"). What [`Host::headroom`]'s SysTick term keeps back.
 const EXIT_TICKS: u64 = 8;
+
+/// How many pages per access type the software TLB a host backend reads
+/// holds: a megabyte of each, more than the SRAM of any part this runs, and
+/// small enough that emptying it ([`Fast::empty`]) is a few kilobytes.
+const TLB_ENTRIES: u64 = 256;
+
+/// How far ahead of the core's position [`Host`] keeps the cursor's deadline
+/// before it lets generated code serve memory (`Exec::fast_room`): more than
+/// a block's static charges, which are what can pass between two of the
+/// host's chances to look (`MAX_INSNS` instructions of at most three each).
+const FAST_MARGIN: u64 = 256;
+
+/// No page: page addresses have their low twelve bits clear.
+const NO_PAGE: u32 = 1;
+
+/// The one world the TLB is tagged with: an M-profile core has no
+/// translation, and with the MPU off — the only time a plan is published —
+/// privilege changes nothing a plain access does.
+const WORLD: Context = Context {
+    level: 0,
+    translating: false,
+};
 
 /// How many entry PCs [`Unlifted`] remembers. Direct-mapped and lossy: a
 /// miss costs one lift that produces nothing.
@@ -177,6 +204,9 @@ pub struct Stats {
     /// Of [`Stats::retired`], the instructions whose boundaries were taken
     /// a run at a time (`IrHost::stretch`) rather than one by one.
     pub batched: u64,
+    /// Loads and stores of plain memory generated code made itself, through
+    /// the software TLB, rather than through the interpreter's own path.
+    pub inlined: u64,
 }
 
 /// Entry PCs whose first instruction the frontend refuses, and whether that
@@ -226,6 +256,54 @@ pub(super) struct Runtime {
     unlifted: Unlifted,
     features: Features,
     local: Stats,
+    /// The table a host backend serves plain loads and stores from
+    /// ([`FastMem`]); `None` without one. Derived state like the rest:
+    /// filled from the interpreter's own successful accesses, emptied by a
+    /// new topology, and never saved.
+    tlb: Option<Fast>,
+}
+
+/// The software TLB generated code serves plain memory from, and whether it
+/// holds anything.
+#[derive(Debug)]
+struct Fast {
+    tlb: Tlb,
+    /// Whether it has resolved a page to RAM since it was last emptied —
+    /// the only entries generated code can serve an access from, and so the
+    /// only ones [`Host::guard`] has to empty near the cursor's deadline.
+    /// A table of nothing but device pages is left as it is.
+    filled: bool,
+    /// Whether any page it has resolved was RAM generated code can serve.
+    /// Until one is, no plan is published at all: a core whose every access
+    /// is a device — one behind the firewall's filter, whose space holds
+    /// nothing else — would otherwise pay a probe that always misses.
+    ram: bool,
+}
+
+impl Fast {
+    /// Empty the table, in place, if it holds anything.
+    #[inline]
+    fn empty(&mut self) {
+        if core::mem::take(&mut self.filled) {
+            self.tlb.flush();
+        }
+    }
+
+    /// Resolve the page holding `addr` for `kind`, noting whether it was
+    /// RAM.
+    fn fill(&mut self, kind: AccessKind, addr: u64) {
+        let refused = self.tlb.stats().refused;
+        self.tlb.fill(kind, addr, addr, WORLD);
+        if self.tlb.stats().refused == refused {
+            self.filled = true;
+            self.ram = true;
+        }
+    }
+
+    /// Remember that the page holding `addr` takes the call for `kind`.
+    fn refuse(&mut self, kind: AccessKind, addr: u64) {
+        self.tlb.refuse(kind, addr, WORLD);
+    }
 }
 
 impl Runtime {
@@ -233,10 +311,12 @@ impl Runtime {
     /// backend `engine` asks for — or the portable one where the build or
     /// the host has none, which is not a failure and not a different guest
     /// (`ROADMAP.md` §9, "Backends").
-    pub(super) fn new(engine: Engine, arch: Arch, dsp: bool) -> Runtime {
+    pub(super) fn new(engine: Engine, arch: Arch, dsp: bool, space: &Arc<AddressSpace>) -> Runtime {
         let disp = Dispatcher::with_cache(BlockCache::with_capacity(BLOCKS));
         #[allow(unused_mut)]
         let mut divide = true;
+        #[allow(unused_mut)]
+        let mut tlb = None;
         #[cfg(any(
             all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
             all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
@@ -250,17 +330,23 @@ impl Runtime {
                 // interpreter, so a divide it does not lower is left to the
                 // instruction interpreter instead (`lift::Features::divide`).
                 divide = crate::jit::host::compiles(crate::ir::Opcode::DIV_U);
+                tlb = Some(Fast {
+                    tlb: Tlb::with_entries(Arc::clone(space), TLB_ENTRIES),
+                    filled: false,
+                    ram: false,
+                });
                 disp.with_backend(host)
             }
             None => disp,
         };
-        let _ = engine;
+        let _ = (engine, space);
         Runtime {
             disp,
             fetches: ReadCache::new(),
             unlifted: Unlifted::new(),
             features: Features::new(arch, dsp).with_divide(divide),
             local: Stats::default(),
+            tlb,
         }
     }
 
@@ -367,6 +453,7 @@ pub(super) fn advance(
         unlifted,
         features,
         local,
+        tlb,
     } = rt;
     let space = exec.space();
     let mut front = Lifter {
@@ -377,17 +464,17 @@ pub(super) fn advance(
         key,
         first: true,
     };
-    let mut host = Host::new(exec, lines, seen, pends, pc);
+    let mut host = Host::new(exec, lines, seen, pends, pc, tlb.as_mut());
     let run = match disp.run(&mut front, &mut host, u64::from(pc), CHAIN) {
         Ok(run) => run,
         Err(e) => panic!("the v7-M frontend failed a run it cannot fail: {e}"),
     };
     let Host {
-        exec,
         pends,
         trap,
         loaded,
         nloaded,
+        fast_loaded,
         deferred,
         target,
         declined,
@@ -395,6 +482,7 @@ pub(super) fn advance(
         idle_hit,
         steps,
         batched,
+        inlined,
         mut dirty,
         ..
     } = host;
@@ -403,6 +491,7 @@ pub(super) fn advance(
     } = front;
     local.retired += steps;
     local.batched += batched;
+    local.inlined += inlined;
     // A run that stopped inside a compiled chain has not drained its last
     // block's stores.
     let mut hit = 0usize;
@@ -426,7 +515,14 @@ pub(super) fn advance(
                 let trap = trap.expect("a block faults only where an access did");
                 local.faults += 1;
                 // `exec::block_transfer` binds each register as it loads it.
-                correct_block_load(exec, fetches, features.arch, at, &loaded[..nloaded]);
+                correct_block_load(
+                    exec,
+                    fetches,
+                    features.arch,
+                    at,
+                    &loaded[..nloaded],
+                    fast_loaded,
+                );
                 exec.deliver(at, trap);
                 exec.step_epilogue(pends.as_ref());
                 idle_on && exec.idle_step(at, exec.used())
@@ -486,12 +582,18 @@ impl lift::InsnSource for SpanReader<'_> {
 /// is restored to the original value"). The block published the boundary,
 /// so the base is already right; the rest are bound here from `loaded`,
 /// which is every value the instruction's loads returned, in order.
+///
+/// A value generated code loaded itself (bit `k` of `fast`) never reached
+/// the host, so it is read again from where the transfer's `k`-th word is:
+/// plain RAM, which the loads after it in the same instruction did not
+/// write, read without side effects.
 fn correct_block_load(
     exec: &mut Exec<'_>,
     fetches: &mut ReadCache,
     arch: Arch,
     pc: u32,
     loaded: &[u32],
+    fast: u16,
 ) {
     if loaded.is_empty() {
         return;
@@ -512,14 +614,35 @@ fn correct_block_load(
         load: true,
         rn,
         list,
+        before,
         ..
     } = decode_for(arch, first, second)
     else {
         return;
     };
-    let state = exec.state_mut();
+    // `exec::block_transfer`'s addresses: the lowest register at the lowest
+    // word, from the base up, or from `4 × count` below it.
+    let base = exec.state().r[usize::from(rn & 0xf)];
+    let start = if before {
+        base.wrapping_sub(4 * list.count_ones())
+    } else {
+        base
+    };
+    let space = exec.space();
     let indices = (0u8..16).filter(|i| list & (1 << i) != 0);
-    for (index, &value) in indices.zip(loaded) {
+    let mut values = [0u32; 16];
+    for (k, &value) in loaded.iter().enumerate() {
+        values[k] = if fast & (1 << k) == 0 {
+            value
+        } else {
+            let at = start.wrapping_add(4 * k as u32);
+            space
+                .read(u64::from(at), Width::U32, MemAttrs::DEBUG)
+                .map_or(0, |v| v as u32)
+        };
+    }
+    let state = exec.state_mut();
+    for (index, &value) in indices.zip(&values[..loaded.len()]) {
         if index != 15 && index != rn & 0xf {
             state.r[usize::from(index)] = value;
         }
@@ -564,11 +687,13 @@ impl<'h, 'e> Frontend<Host<'h, 'e>> for Lifter<'_> {
         // The block before this one closed its last step at its exit; the
         // idle tracker's half of that waited for the state the exit has now
         // published.
-        if let Some((before, n)) = host.pending_idle.take()
-            && host.exec.idle_step(before, n)
-        {
-            host.idle_hit = true;
-            return Ok(Entry::Leave);
+        if let Some((before, n)) = host.pending_idle.take() {
+            // The tracker may have begun recording: ask again.
+            host.plans = None;
+            if host.exec.idle_step(before, n) {
+                host.idle_hit = true;
+                return Ok(Entry::Leave);
+            }
         }
         self.key = lift::key(host.exec.state().itstate());
         // Admission is asked once per page a run enters: nothing it depends
@@ -649,6 +774,10 @@ struct Host<'h, 'e> {
     /// that faults part-way ([`correct_block_load`]).
     loaded: [u32; 16],
     nloaded: usize,
+    /// Which of `loaded` generated code served itself (`FastMem`), one bit
+    /// per entry: the value never reached this host, and is read back from
+    /// the memory it came from if the instruction faults later.
+    fast_loaded: u16,
     /// A deferred exit's instruction and width (`lift::deferred`).
     deferred: Option<(u32, u32)>,
     /// [`lift::TARGET`].
@@ -674,6 +803,21 @@ struct Host<'h, 'e> {
     steps: u64,
     /// Of `steps`, those closed by a batched run ([`Host::close_run`]).
     batched: u64,
+    /// The runtime's software TLB, under a host backend.
+    tlb: Option<&'h mut Fast>,
+    /// Accesses generated code served through it.
+    inlined: u64,
+    /// The plans [`FastMem::mem_plans`] last answered, kept for the rest of
+    /// the run: nothing they depend on moves inside one but the idle
+    /// tracker, whose step at a chained entry forgets them.
+    plans: Option<(Option<MemPlan>, Option<MemPlan>)>,
+    /// Whether the core publishes its position to a live cursor, so that an
+    /// access can catch a device up — and so has anything to look at after
+    /// one that only reached RAM.
+    live: bool,
+    /// The page a load, and a store, last found the table holding
+    /// ([`Host::fill`]); [`NO_PAGE`] for none.
+    resolved: [u32; 2],
 }
 
 impl<'h, 'e> Host<'h, 'e> {
@@ -683,10 +827,21 @@ impl<'h, 'e> Host<'h, 'e> {
         seen: u32,
         pends: Option<Pends>,
         pc: u32,
+        mut tlb: Option<&'h mut Fast>,
     ) -> Self {
         let privileged = exec.state().privileged();
         let generation = exec.space().generation();
         let idle_on = exec.idle_enabled();
+        let live = exec.is_live();
+        if let Some(fast) = tlb.as_deref_mut() {
+            // Before anything is filled under the topology this run sees.
+            if fast.tlb.sync(Epoch {
+                topology: generation,
+                translation: 0,
+            }) {
+                fast.filled = false;
+            }
+        }
         Host {
             exec,
             lines,
@@ -699,6 +854,7 @@ impl<'h, 'e> Host<'h, 'e> {
             trap: None,
             loaded: [0; 16],
             nloaded: 0,
+            fast_loaded: 0,
             deferred: None,
             target: 0,
             declined: false,
@@ -711,6 +867,11 @@ impl<'h, 'e> Host<'h, 'e> {
             dirty: DirtyPages::new(),
             steps: 0,
             batched: 0,
+            tlb,
+            inlined: 0,
+            plans: None,
+            live,
+            resolved: [NO_PAGE; 2],
         }
     }
 
@@ -726,6 +887,7 @@ impl<'h, 'e> Host<'h, 'e> {
         self.exec.begin_insn(pc);
         self.open = Some(pc);
         self.nloaded = 0;
+        self.fast_loaded = 0;
         if !core::mem::take(&mut self.primed) {
             let sys = &self.exec.state().sys;
             self.pends = sevonpend_armed(sys).then(|| pend_bits(sys));
@@ -792,12 +954,102 @@ impl<'h, 'e> Host<'h, 'e> {
         self.open = None;
     }
 
+    /// Hand what this core's stores touched to the dirty log, and leave at
+    /// the next boundary if that was the running block's own page.
+    #[inline]
+    fn note_written(&mut self) {
+        if let Some((lo, hi)) = self.exec.take_written() {
+            self.dirty.note(lo, hi - lo);
+            let page = u64::from(self.code_page);
+            if lo < page + u64::from(lift::PAGE) && hi > page {
+                self.leave = true;
+            }
+        }
+    }
+
     /// After every access: an input that moved, or a topology that did, is
     /// the interpreter's step loop's to see.
     #[inline]
     fn after_access(&mut self) {
         if self.lines.version() != self.seen || self.exec.space().generation() != self.generation {
             self.leave = true;
+        }
+    }
+
+    /// Keep what generated code may serve itself to what it may serve
+    /// exactly, after anything that could have changed it: a position near
+    /// the cursor's deadline (`Exec::fast_room`) or a topology that moved
+    /// under the run empties the table, in place, so every access for the
+    /// rest of the block takes the call. The block leaves at its next
+    /// boundary for the second anyway; the first is rare and costs a refill.
+    #[inline]
+    fn guard(&mut self) {
+        if let Some(fast) = self.tlb.as_deref_mut()
+            && fast.filled
+            && (!self.exec.fast_room(FAST_MARGIN)
+                || self.exec.space().generation() != self.generation)
+        {
+            fast.empty();
+            self.resolved = [NO_PAGE; 2];
+        }
+    }
+
+    /// Remember how the page an access the interpreter just made
+    /// successfully resolves, so generated code can serve the next one —
+    /// where it is plain memory the core has nothing of its own to say
+    /// about, and only while generated code may serve it at all.
+    #[inline]
+    fn fill(&mut self, kind: AccessKind, addr: u32) {
+        // The page this kind of access last resolved — the device register
+        // a poll reads, every time — is one comparison.
+        let page = addr & !0xfff;
+        let k = usize::from(kind == AccessKind::Store);
+        if self.resolved[k] == page {
+            return;
+        }
+        let addr64 = u64::from(addr);
+        if self
+            .tlb
+            .as_deref()
+            .is_none_or(|fast| !fast.tlb.caches(kind, addr64, WORLD))
+        {
+            self.fill_page(kind, addr);
+        }
+        // Only a page the table now holds is remembered: one refused here
+        // for the deadline or the topology is asked about again.
+        if self
+            .tlb
+            .as_deref()
+            .is_some_and(|fast| fast.tlb.caches(kind, addr64, WORLD))
+        {
+            self.resolved[k] = page;
+        }
+    }
+
+    /// [`Host::fill`] for a page not yet resolved.
+    #[inline(never)]
+    fn fill_page(&mut self, kind: AccessKind, addr: u32) {
+        let addr64 = u64::from(addr);
+        let (loads, stores) = self.exec.fast_mem();
+        let allowed = if kind == AccessKind::Store {
+            stores
+        } else {
+            loads
+        };
+        if !allowed
+            || self.exec.space().generation() != self.generation
+            || !self.exec.fast_room(FAST_MARGIN)
+        {
+            return;
+        }
+        let plain = self.exec.plain_page(addr);
+        let Some(fast) = self.tlb.as_deref_mut() else {
+            return;
+        };
+        if plain {
+            fast.fill(kind, addr64);
+        } else {
+            fast.refuse(kind, addr64);
         }
     }
 }
@@ -840,12 +1092,14 @@ impl IrHost for Host<'_, '_> {
             .exec
             .lifted_load(addr as u32, bytes, check, self.privileged);
         self.after_access();
+        self.guard();
         match read {
             Ok(v) => {
                 if let Some(slot) = self.loaded.get_mut(self.nloaded) {
                     *slot = v;
                     self.nloaded += 1;
                 }
+                self.fill(AccessKind::Load, addr as u32);
                 Ok(u64::from(v))
             }
             Err(trap) => {
@@ -862,13 +1116,7 @@ impl IrHost for Host<'_, '_> {
         let wrote = self
             .exec
             .lifted_store(addr, bytes, value as u32, check, self.privileged);
-        if let Some((lo, hi)) = self.exec.take_written() {
-            self.dirty.note(lo, hi - lo);
-            let page = u64::from(self.code_page);
-            if lo < page + u64::from(lift::PAGE) && hi > page {
-                self.leave = true;
-            }
-        }
+        self.note_written();
         // The private peripheral bus: anything in the System Control Space
         // may have changed what the next step's prologue decides — a pend,
         // an enable, a priority, the MPU, `CCR`, `SCR`, a reset request.
@@ -876,6 +1124,10 @@ impl IrHost for Host<'_, '_> {
             self.leave = true;
         }
         self.after_access();
+        self.guard();
+        if wrote.is_ok() {
+            self.fill(AccessKind::Store, addr);
+        }
         wrote.map_err(|trap| {
             self.trap = Some(trap);
             BusError::BadAccess
@@ -1036,9 +1288,102 @@ impl StoreLog for Host<'_, '_> {
     }
 }
 
-/// Nothing is inlined: every access is the interpreter's own, because an
-/// access to plain RAM still publishes the core's position — which can
-/// catch a lazily advanced device up and raise an interrupt — and feeds the
-/// spin detector and the idle tracker. A plan that served RAM from generated
-/// code would have to reproduce all three, and is the next thing to measure.
-impl FastMem for Host<'_, '_> {}
+/// Plain memory served from generated code, through the runtime's software
+/// TLB, and everything else through the interpreter's own path.
+///
+/// An access to plain RAM is not only its bytes: it charges its cycle,
+/// publishes the core's position — which can catch a lazily advanced device
+/// up and raise an interrupt — asks the scheduler whether its stop moved, and
+/// feeds the spin detector and the idle tracker's hooks. The fast path keeps
+/// each of those or is not offered:
+///
+/// * **the cycle, the position and the scheduler** are
+///   `Exec::note_fast_access`, the same three steps `Exec::load_mem` makes,
+///   called once the bytes have moved. The one reordering — the bytes before
+///   the publish — is the same access exactly when publishing only stores a
+///   number, which is when the position is short of the cursor's deadline;
+///   the table is kept empty whenever the core is within [`FAST_MARGIN`] of
+///   it (`Host::guard`, asked after every access and at every block's entry);
+/// * **the hooks** have nothing to do unless the detector is armed or the
+///   tracker recording or watching stores, and then no plan is published
+///   (`Exec::fast_mem`);
+/// * **everything the core says about an address** — the MPU, the private
+///   peripheral bus, bit-banding, a Cortex-M7's data cache, BE-8 — keeps the
+///   access on the interpreter's path: no plan with the MPU on, the cache
+///   present or a big-endian core, and a page that is not plain to the core
+///   is refused rather than filled (`Exec::plain_page`);
+/// * **what the space says** is `jit::Tlb::fill`'s: one direct RAM leaf
+///   over the whole page, with the permission and no constraint. A device,
+///   a ROM, a hole or a page behind a filter takes the call;
+/// * **a store** also notes its range for the self-modifying-code filter and
+///   the running block's own page, marks the RAM's dirty bitmap, and tells
+///   the exclusive monitor, as `Exec::store_mem` and the access cache do.
+///
+/// A fault cannot happen on the fast path, and an `LDM` that faults after
+/// fast loads reads what they loaded back from memory ([`correct_block_load`]).
+impl FastMem for Host<'_, '_> {
+    /// Asked at every block's entry. The position has moved since the last
+    /// access by the blocks between, so the deadline is asked again; the
+    /// plans themselves are the run's (`Host::plans`).
+    #[inline]
+    fn mem_plans(&mut self) -> (Option<MemPlan>, Option<MemPlan>) {
+        if self.live {
+            self.guard();
+        }
+        if let Some(plans) = self.plans {
+            return plans;
+        }
+        let (loads, stores) = self.exec.fast_mem();
+        let plans = match self.tlb.as_deref_mut() {
+            Some(fast) if fast.ram && (loads || stores) => {
+                let (l, s) = fast.tlb.plans(WORLD);
+                (loads.then_some(l), stores.then_some(s))
+            }
+            _ => (None, None),
+        };
+        self.plans = Some(plans);
+        plans
+    }
+
+    fn load_plan(&mut self) -> Option<MemPlan> {
+        self.mem_plans().0
+    }
+
+    fn store_plan(&mut self) -> Option<MemPlan> {
+        self.mem_plans().1
+    }
+
+    /// With no live cursor a RAM access can reach nothing — no device is
+    /// caught up, no input or topology moves — so the cycle is all of it.
+    #[inline]
+    fn note_fast_load(&mut self) {
+        self.exec.note_fast_access();
+        if self.live {
+            self.after_access();
+            self.guard();
+        }
+        if self.nloaded < self.loaded.len() {
+            self.fast_loaded |= 1 << self.nloaded;
+            self.nloaded += 1;
+        }
+        self.inlined += 1;
+    }
+
+    fn note_fast_store(&mut self, addr: u64, bytes: u64) {
+        if let Some(fast) = self.tlb.as_deref_mut() {
+            let landed = fast.tlb.note_fast_store(addr, bytes);
+            debug_assert!(
+                landed.is_some(),
+                "an inlined store used an entry with no RAM"
+            );
+        }
+        self.exec.space().monitor().note_store(addr, bytes);
+        self.exec.note_fast_store(addr as u32, bytes as u32);
+        self.note_written();
+        if self.live {
+            self.after_access();
+            self.guard();
+        }
+        self.inlined += 1;
+    }
+}

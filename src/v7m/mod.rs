@@ -3044,7 +3044,7 @@ impl ArmV7m {
             #[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
             jit,
         } = session;
-        let Some(space) = space.as_deref() else {
+        let Some(shared) = space.as_ref() else {
             return Paused::STOP;
         };
         #[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
@@ -3055,9 +3055,11 @@ impl ArmV7m {
                     engine,
                     self.cfg.arch,
                     self.cfg.ext.dsp,
+                    shared,
                 ))
             })),
         };
+        let space: &AddressSpace = shared;
         let reset_vtor = *reset_vtor;
         let live = cursor.as_ref().zip(*live_offset);
         let mut exec = Exec::new(state, space, &self.cfg, spin, caches, idle, exc)

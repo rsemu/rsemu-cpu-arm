@@ -141,6 +141,8 @@ pub(super) struct Verdict {
     pub(super) interpreted: u64,
     /// Of `lifted`, those whose boundaries were taken a run at a time.
     pub(super) batched: u64,
+    /// Accesses the subjects' generated code served itself.
+    pub(super) inlined: u64,
 }
 
 /// Run `case` on the interpreter and on every engine in [`SUBJECTS`], and
@@ -178,6 +180,7 @@ pub(super) fn compare_until(case: &Case, stop: impl Fn(&Rig) -> bool) -> Result<
             verdict.lifted += stats.retired;
             verdict.interpreted += stats.interpreted;
             verdict.batched += stats.batched;
+            verdict.inlined += stats.inlined;
         }
     }
     Ok(verdict)
@@ -1186,6 +1189,141 @@ mod tests {
                 });
                 every_budget(&case, 30);
             }
+        }
+    }
+
+    #[test]
+    fn plain_memory_served_by_generated_code_agrees() {
+        // Loads and stores of every width over RAM, round and round, so that
+        // after the first pass the host backend serves them from its TLB;
+        // under SysTick, with DWT_CYCCNT counting, at every budget to 40.
+        let body = [
+            0x6830, // ldr r0, [r6]
+            0x3001, // adds r0, #1
+            0x6030, // str r0, [r6]
+            0x7933, // ldrb r3, [r6, #4]
+            0x817b, // strh r3, [r7, #10]
+            0x893a, // ldrh r2, [r7, #8]
+            0xc70f, // stmia r7!, {r0-r3}
+            0x3f10, // subs r7, #16
+            0xcf0f, // ldmia r7!, {r0-r3}
+            0x3f10, // subs r7, #16
+            0xb40f, // push {r0-r3}
+            0xbc0f, // pop {r0-r3}
+            0xe9d6, 0x0102, // ldrd r0, r1, [r6, #8]
+            0xe9c7, 0x0104, // strd r0, r1, [r7, #16]
+        ];
+        let mut inlined = 0;
+        for reload in [0, 53] {
+            for idle_skip in [false, true] {
+                let case = Case {
+                    idle_skip,
+                    slices: vec![1000, 31, 2],
+                    ..looped(
+                        "plain memory",
+                        Setup {
+                            reload,
+                            tickint: true,
+                            cyccnt: true,
+                            ..Setup::default()
+                        },
+                        &body,
+                        &[],
+                    )
+                };
+                inlined += agreed(&case).inlined;
+                every_budget(&case, 40);
+            }
+        }
+        #[cfg(all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"))]
+        assert!(inlined > 0, "no access was served by generated code");
+        let _ = inlined;
+    }
+
+    #[test]
+    fn an_ldm_that_faults_after_inlined_loads_binds_what_they_loaded() {
+        // The transfer's first two words are RAM, which the host backend
+        // serves itself once the loop has been round; the third is past the
+        // end of it and faults. The handler steps over the `LDM`, so the
+        // registers it bound are what the program then stores (DDI 0403E.b
+        // B1.5.10).
+        let body = halves(|a| {
+            a.mov32(5, DATA_BASE + DATA_SIZE as u32 - 8);
+            a.h(0x6830) // ldr r0, [r6]
+                .h(0x3001) // adds r0, #1
+                .h(0x6030) // str r0, [r6]
+                .h(0x6068) // str r0, [r5, #4]
+                .h(0xcd07) // ldmia r5!, {r0-r2}
+                .h(0x6071) // str r1, [r6, #4]
+                .h(0x60b0); // str r0, [r6, #8]
+        });
+        for reload in [0, 61] {
+            let case = Case {
+                slices: vec![1000, 7],
+                ..looped(
+                    "ldm after inlined loads",
+                    Setup {
+                        reload,
+                        tickint: true,
+                        ..Setup::default()
+                    },
+                    &body,
+                    &[],
+                )
+            };
+            agreed(&case);
+            every_budget(&case, 30);
+        }
+    }
+
+    #[test]
+    fn a_store_generated_code_makes_into_its_own_code_is_seen() {
+        // The loop rewrites the immediate of its own first instruction —
+        // `adds r1, #n` with n the low three bits of a counter — with a
+        // halfword store the host backend serves itself once it is warm.
+        // The interpreter fetches every instruction afresh; a translated
+        // core must leave its block and drop the translation.
+        let body = halves(|a| {
+            a.h(0x3101) // head: adds r1, #1, rewritten
+                .h(0x3001) // adds r0, #1
+                .h(0x2207) // movs r2, #7
+                .h(0x4002) // ands r2, r0
+                .mov32(3, 0x3100)
+                .h(0x431a) // orrs r2, r3
+                .h(0x802a); // strh r2, [r5]
+        });
+        // Where the loop's head lands does not depend on `r5`'s value
+        // below 0x10000, so one probe finds it.
+        let probe = looped("probe", Setup::default(), &body, &[]);
+        let head = {
+            let words: Vec<u16> = probe
+                .code
+                .chunks(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            let at = words
+                .windows(2)
+                .position(|w| w == [0x3101, 0x3001])
+                .expect("the loop's head");
+            2 * at as u32
+        };
+        for reload in [0, 47] {
+            let case = Case {
+                slices: vec![1000, 13, 1],
+                ..looped(
+                    "self-modifying",
+                    Setup {
+                        reload,
+                        tickint: true,
+                        r5: head,
+                        ..Setup::default()
+                    },
+                    &body,
+                    &[],
+                )
+            };
+            agreed(&case);
+            every_budget(&case, 20);
         }
     }
 
