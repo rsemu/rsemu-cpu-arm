@@ -75,6 +75,20 @@
 //! a device register read twice, a refused access counted twice in
 //! `State::faults`.
 //!
+//! # Floating point
+//!
+//! `S0`–`S31` and `FPSCR` are slots like the registers, filled when a run
+//! starts and written back with them.
+//!
+//! What a floating-point instruction does before its arithmetic —
+//! `ExecuteFPCheck`: the `NOCP` fault, a deferred lazy push, `CONTROL.FPCA`
+//! — is not lifted. Whether it would do anything is a property of the core
+//! no block can change ([`Exec::fp_ready`]), read when a run starts and made
+//! part of every block's key, so a block lifted where it would stops in front
+//! of the instruction; the interpreter executes it, and the next run is keyed
+//! ready. A `VLDM` that faults part-way binds what it loaded, as `exec` does
+//! (`correct_block_load`).
+//!
 //! # Self-modifying code
 //!
 //! A cached block is a translation of bytes, and the interpreter fetches
@@ -125,7 +139,7 @@ use super::exec::{Exec, Pends, Trap, pend_bits, sevonpend_armed};
 use super::isa::{Insn, decode_for, is_32bit};
 use super::lift::{self, Features};
 use super::sys::Exception;
-use super::{Arch, Engine, Lines, xpsr};
+use super::{Arch, Engine, Extensions, Lines, xpsr};
 
 /// How many blocks one call to [`advance`] may run.
 ///
@@ -317,7 +331,12 @@ impl Runtime {
     /// backend `engine` asks for — or the portable one where the build or
     /// the host has none, which is not a failure and not a different guest
     /// (`ROADMAP.md` §9, "Backends").
-    pub(super) fn new(engine: Engine, arch: Arch, dsp: bool, space: &Arc<AddressSpace>) -> Runtime {
+    pub(super) fn new(
+        engine: Engine,
+        arch: Arch,
+        ext: Extensions,
+        space: &Arc<AddressSpace>,
+    ) -> Runtime {
         let disp = Dispatcher::with_cache(BlockCache::with_capacity(BLOCKS));
         #[allow(unused_mut)]
         let mut divide = true;
@@ -350,7 +369,10 @@ impl Runtime {
             disp,
             fetches: ReadCache::new(),
             unlifted: Unlifted::new(),
-            features: Features::new(arch, dsp).with_divide(divide),
+            features: Features::new(arch, ext.dsp).with_divide(divide).with_fp(
+                cfg!(feature = "cpu-arm-v7m-fp") && ext.fp.present(),
+                ext.fp.has_v5(),
+            ),
             local: Stats::default(),
             tlb,
         }
@@ -440,7 +462,8 @@ pub(super) fn advance(
         return (exec.state().cycles.wrapping_sub(start), None);
     };
     let pc = exec.state().r[15];
-    let key = lift::key(exec.state().itstate());
+    let fp_ready = exec.fp_ready();
+    let key = lift::key(exec.state().itstate(), fp_ready);
     let unlifted = rt.unlifted.holds(pc, key);
     if unlifted.is_some() || !admissible(exec, &mut rt.fetches, pc) {
         exec.interpret_insn();
@@ -470,7 +493,7 @@ pub(super) fn advance(
         key,
         first: true,
     };
-    let mut host = Host::new(exec, lines, seen, pends, pc, tlb.as_mut());
+    let mut host = Host::new(exec, lines, seen, pends, pc, tlb.as_mut(), fp_ready);
     let run = match disp.run(&mut front, &mut host, u64::from(pc), CHAIN) {
         Ok(run) => run,
         Err(e) => panic!("the v7-M frontend failed a run it cannot fail: {e}"),
@@ -601,7 +624,7 @@ fn correct_block_load(
     arch: Arch,
     pc: u32,
     loaded: &[u32],
-    fast: u16,
+    fast: u32,
 ) {
     if loaded.is_empty() {
         return;
@@ -618,13 +641,39 @@ fn correct_block_load(
     } else {
         0
     };
+    let insn = decode_for(arch, first, second);
+    #[cfg(feature = "cpu-arm-v7m-fp")]
+    if let Insn::Fp(super::fpisa::FpInsn::Multi {
+        load: true,
+        d,
+        rn,
+        count,
+        add,
+        ..
+    }) = insn
+    {
+        // `exec`'s `VLDM`: each register bound as its word is loaded, the
+        // base written back only once all of them were.
+        let base = exec.state().r[usize::from(rn & 0xf)];
+        let start = if add {
+            base
+        } else {
+            base.wrapping_sub(4 * u32::from(count))
+        };
+        let values = reread(exec, start, loaded, fast);
+        let state = exec.state_mut();
+        for (k, &value) in values[..loaded.len()].iter().enumerate() {
+            state.fp.set_s(d.wrapping_add(k as u8), value);
+        }
+        return;
+    }
     let Insn::LoadStoreMultiple {
         load: true,
         rn,
         list,
         before,
         ..
-    } = decode_for(arch, first, second)
+    } = insn
     else {
         return;
     };
@@ -636,10 +685,23 @@ fn correct_block_load(
     } else {
         base
     };
-    let space = exec.space();
     let indices = (0u8..16).filter(|i| list & (1 << i) != 0);
-    let mut values = [0u32; 16];
-    for (k, &value) in loaded.iter().enumerate() {
+    let values = reread(exec, start, loaded, fast);
+    let state = exec.state_mut();
+    for (index, &value) in indices.zip(&values[..loaded.len()]) {
+        if index != 15 && index != rn & 0xf {
+            state.r[usize::from(index)] = value;
+        }
+    }
+}
+
+/// What a multiple load's words were, for [`correct_block_load`]: each from
+/// `loaded`, except one generated code served itself (bit `k` of `fast`),
+/// which is read again, side-effect free, from the `k`-th word at `start`.
+fn reread(exec: &Exec<'_>, start: u32, loaded: &[u32], fast: u32) -> [u32; 32] {
+    let space = exec.space();
+    let mut values = [0u32; 32];
+    for (k, &value) in loaded.iter().enumerate().take(32) {
         values[k] = if fast & (1 << k) == 0 {
             value
         } else {
@@ -649,12 +711,7 @@ fn correct_block_load(
                 .map_or(0, |v| v as u32)
         };
     }
-    let state = exec.state_mut();
-    for (index, &value) in indices.zip(&values[..loaded.len()]) {
-        if index != 15 && index != rn & 0xf {
-            state.r[usize::from(index)] = value;
-        }
-    }
+    values
 }
 
 // ---------------------------------------------------------------------------
@@ -707,7 +764,7 @@ impl<'h, 'e> Frontend<Host<'h, 'e>> for Lifter<'_> {
                 return Ok(Entry::Leave);
             }
         }
-        self.key = lift::key(host.slots[usize::from(lift::IT.0)] as u8);
+        self.key = lift::key(host.slots[usize::from(lift::IT.0)] as u8, host.fp_ready);
         // Admission is asked once per page a run enters: nothing it depends
         // on — `EPSR.T`, the MPU and the privilege it is asked at, the
         // topology the span was found in — can change inside a run without
@@ -740,7 +797,15 @@ impl<'h, 'e> Frontend<Host<'h, 'e>> for Lifter<'_> {
             fetches: self.fetches,
             space: self.space,
         };
-        let lifted = lift::lift(self.features, pc, itstate, &mut reader, lift::MAX_INSNS);
+        let fp_ready = lift::key_fp_ready(self.key);
+        let lifted = lift::lift(
+            self.features,
+            pc,
+            itstate,
+            fp_ready,
+            &mut reader,
+            lift::MAX_INSNS,
+        );
         #[cfg(debug_assertions)]
         if let Err(e) = verify(&lifted.block) {
             panic!("the v7-M frontend produced a block at {pc:#010x} the verifier rejects: {e}");
@@ -783,13 +848,17 @@ struct Host<'h, 'e> {
     /// The trap the faulting access raised.
     trap: Option<Trap>,
     /// What the instruction under way has loaded, in order — for an `LDM`
-    /// that faults part-way ([`correct_block_load`]).
-    loaded: [u32; 16],
+    /// or a `VLDM` that faults part-way ([`correct_block_load`]). Thirty-two,
+    /// a `VLDM` of every single-precision register.
+    loaded: [u32; 32],
     nloaded: usize,
     /// Which of `loaded` generated code served itself (`FastMem`), one bit
     /// per entry: the value never reached this host, and is read back from
     /// the memory it came from if the instruction faults later.
-    fast_loaded: u16,
+    fast_loaded: u32,
+    /// The core's [`Exec::fp_ready`] when the run started, which nothing
+    /// inside a run moves: part of every block's key.
+    fp_ready: bool,
     /// A deferred exit's instruction and width (`lift::deferred`).
     deferred: Option<(u32, u32)>,
     /// The block left in front of an instruction the interpreter executes.
@@ -844,6 +913,7 @@ impl<'h, 'e> Host<'h, 'e> {
         pends: Option<Pends>,
         pc: u32,
         mut tlb: Option<&'h mut Fast>,
+        fp_ready: bool,
     ) -> Self {
         let privileged = exec.state().privileged();
         let generation = exec.space().generation();
@@ -869,9 +939,10 @@ impl<'h, 'e> Host<'h, 'e> {
             pends,
             primed: true,
             trap: None,
-            loaded: [0; 16],
+            loaded: [0; 32],
             nloaded: 0,
             fast_loaded: 0,
+            fp_ready,
             deferred: None,
             declined: false,
             leave: false,
@@ -893,10 +964,10 @@ impl<'h, 'e> Host<'h, 'e> {
     }
 
     /// Write the slots back to the core's state: everything a block can
-    /// have changed, which is the registers, `APSR.NZCV` and `ITSTATE`.
-    /// Asked before anything outside a block reads that state — a chained
-    /// successor's entry, and the end of the run — and cheap enough not to
-    /// track whether anything changed.
+    /// have changed, which is the registers, `APSR.NZCV`, `ITSTATE`, and the
+    /// floating-point registers and `FPSCR`. Asked before anything outside a
+    /// block reads that state — a chained successor's entry, and the end of
+    /// the run — and cheap enough not to track whether anything changed.
     #[inline]
     fn sync_out(&mut self) {
         let state = self.exec.state_mut();
@@ -909,6 +980,14 @@ impl<'h, 'e> Host<'h, 'e> {
         }
         state.xpsr = xpsr;
         state.set_itstate(self.slots[lift::IT.0 as usize] as u8);
+        #[cfg(feature = "cpu-arm-v7m-fp")]
+        {
+            let s0 = usize::from(lift::S0);
+            for (s, &v) in state.fp.s.iter_mut().zip(&self.slots[s0..s0 + 32]) {
+                *s = v as u32;
+            }
+            state.fp.fpscr = self.slots[usize::from(lift::FPSCR.0)] as u32;
+        }
     }
 
     /// A block at `pc` is about to run.
@@ -1306,6 +1385,14 @@ fn slots_of(state: &super::State) -> [u64; lift::SLOT_COUNT as usize] {
         slots[16 + k] = u64::from((state.xpsr >> (31 - k)) & 1);
     }
     slots[lift::IT.0 as usize] = u64::from(state.itstate());
+    #[cfg(feature = "cpu-arm-v7m-fp")]
+    {
+        let s0 = usize::from(lift::S0);
+        for (cell, &v) in slots[s0..s0 + 32].iter_mut().zip(&state.fp.s) {
+            *cell = u64::from(v);
+        }
+        slots[usize::from(lift::FPSCR.0)] = u64::from(state.fp.fpscr);
+    }
     slots
 }
 

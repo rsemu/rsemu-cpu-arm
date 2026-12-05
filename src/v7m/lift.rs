@@ -33,21 +33,29 @@
 //! * `B`, `B<c>`, `BL`, `CBZ`/`CBNZ`, `TBB`/`TBH`, `BX`, `BLX`, and every
 //!   load that writes the PC;
 //! * `IT` and the blocks it governs;
-//! * the hints that do nothing on this core: `NOP`, `YIELD`, `DBG`, `PLD`.
+//! * the hints that do nothing on this core: `NOP`, `YIELD`, `DBG`, `PLD`;
+//! * the floating-point unit's moves and transfers where the part has one
+//!   and `ExecuteFPCheck` would do nothing ([`lift`]'s `fp_ready`): `VMOV`
+//!   in all its forms, `VABS` and `VNEG` (bit operations, which raise
+//!   nothing), `VMRS`/`VMSR` of `FPSCR` and `APSR_nzcv`, `VLDR`/`VSTR`,
+//!   `VLDM`/`VSTM`/`VPUSH`/`VPOP`, and on an FPv5 part `VSEL`.
 //!
 //! Everything else ends the block in front of it and hands it to the
 //! interpreter: `MSR`, `MRS`, `CPS`, `WFI`, `WFE`, `SEV`, `SVC`, `BKPT`,
-//! `UDF`, the barriers, the exclusives, `LDRT`/`STRT`, every coprocessor and
-//! floating-point encoding, `SSAT`/`USAT` (which write `Q`), and the DSP
-//! extension. Floating point is the next pass and the DSP extension the one
-//! after; both need slots this file does not have yet (`S0`–`S31` and
-//! `FPSCR`, `Q` and `GE`).
+//! `UDF`, the barriers, the exclusives, `LDRT`/`STRT`, every other
+//! coprocessor encoding, `VMRS` of an ID register, the floating-point
+//! arithmetic and conversions, `SSAT`/`USAT` (which write `Q`), the DSP
+//! extension, a floating-point encoding the part does not have (UNDEFINED),
+//! and any floating-point instruction while the unit is disabled (`NOCP`),
+//! owes a lazy state preservation or has `CONTROL.FPCA` still to set. The
+//! arithmetic and the DSP extension are the next passes.
 //!
 //! # Ticks
 //!
 //! `exec`'s timing model is a table of four rows, and three of them are
 //! static: one cycle per instruction, charged before its fetch; two more for
-//! any write of the PC; one more for a long multiply and two for a divide.
+//! any write of the PC; one more for a long multiply or a `VMOV` of two core
+//! registers, and two for a divide (`fp::extra_cycles` for the first).
 //! The fourth — one per data access, plus whatever a device stalls it for —
 //! is charged by the access itself, through the host, inside the
 //! interpreter's own load and store. So a block charges exactly the static
@@ -90,14 +98,16 @@
 //! leaves `ITSTATE` alone when it is skipped — is declined.
 //!
 //! A conditional instruction is one of two shapes. One that only writes
-//! registers and flags is computed and then *selected*: each slot it wrote
-//! takes [`Opcode::MOVCOND`] of the new value and the old, so the block runs
+//! registers and flags — `S0`–`S31` and `FPSCR` among them — is
+//! computed and then *selected*: each slot it wrote takes
+//! [`Opcode::MOVCOND`] of the new value and the old, so the block runs
 //! straight through. One that accesses memory, writes the PC, or charges a
-//! cycle of its own beyond the instruction's (a long multiply, which `exec`
-//! charges only when it executes) cannot be selected after the fact, so the
-//! instruction's cycle is charged and a side exit leaves the block on the
-//! skipped path, standing at the next instruction with `ITSTATE` advanced —
-//! what `exec` leaves behind for a skipped instruction.
+//! cycle of its own beyond the instruction's (a long multiply, a `VMOV` of
+//! two core registers, which `exec` charges only when they execute) cannot
+//! be selected after the
+//! fact, so the instruction's cycle is charged and a side exit leaves the
+//! block on the skipped path, standing at the next instruction with
+//! `ITSTATE` advanced — what `exec` leaves behind for a skipped instruction.
 //!
 //! # Guest state: the slot numbering
 //!
@@ -108,6 +118,8 @@
 //! | `16..=19` | `APSR.N`, `.Z`, `.C`, `.V`, one bit each |
 //! | `20` | `ITSTATE` |
 //! | `21` | an interworking target a deferred exit leaves |
+//! | `22..=53` | `S0`–`S31` |
+//! | `54` | `FPSCR` |
 //!
 //! # Sources
 //!
@@ -127,6 +139,8 @@ use crate::ir::{
 
 use super::Arch;
 use super::exec::{needs_dsp, suppress_flags};
+#[cfg(feature = "cpu-arm-v7m-fp")]
+use super::fpisa::{FpInsn, UnaryOp};
 use super::isa::{
     BarrierOp, BitfieldOp, Cond, DpOp, ExtendOp, HintOp, Insn, MemOffset, MiscOp, Operand, Shift,
     ShiftType, Size, decode_for, is_32bit,
@@ -159,8 +173,18 @@ pub const V: RegSlot = RegSlot(19);
 pub const IT: RegSlot = RegSlot(20);
 /// The target a deferred exit hands `BXWritePC`.
 pub const TARGET: RegSlot = RegSlot(21);
+/// The slot of `S0`; `S<n>` is `n` past it.
+pub const S0: u16 = 22;
+/// `FPSCR`.
+pub const FPSCR: RegSlot = RegSlot(54);
 /// How many slots there are.
-pub const SLOT_COUNT: u16 = 22;
+pub const SLOT_COUNT: u16 = 55;
+
+/// The slot `S<n>` lives in.
+#[must_use]
+pub const fn s_slot(n: u8) -> RegSlot {
+    RegSlot(S0 + (n & 31) as u16)
+}
 
 /// The flag slots in `NZCV` order.
 const FLAG_SLOTS: [RegSlot; 4] = [N, Z, C, V];
@@ -209,11 +233,19 @@ pub const ISB: &str = "ISB";
 /// self-modifying-code filter both count in.
 pub const PAGE: u32 = 0x1000;
 
-/// The cache key: `ITSTATE` at entry, beside a version this frontend bumps
-/// when what it emits for the same bytes changes shape.
+/// The cache key: `ITSTATE` at entry and whether floating-point
+/// instructions may be lifted ([`Lifted`]'s `fp_ready`, which the engine
+/// reads off the core's state), beside a version this frontend bumps when
+/// what it emits for the same bytes changes shape.
 #[must_use]
-pub const fn key(itstate: u8) -> u64 {
-    (1 << 32) | itstate as u64
+pub const fn key(itstate: u8, fp_ready: bool) -> u64 {
+    (2 << 32) | ((fp_ready as u64) << 8) | itstate as u64
+}
+
+/// Whether a block under `key` may lift floating-point instructions.
+#[must_use]
+pub const fn key_fp_ready(key: u64) -> bool {
+    key & (1 << 8) != 0
 }
 
 /// What the lifter may assume about where its blocks will run.
@@ -227,22 +259,30 @@ pub struct Features {
     /// interpreter's answers a declined one would be.
     pub dsp: bool,
     /// Whether `UDIV` and `SDIV` are lifted. The IR has a divide and its
-    /// interpreter runs one, but `jit::x86` does not lower it, and a block it
-    /// refuses runs whole on the IR interpreter — so an engine with a host
+    /// interpreter runs one, but a host backend may not lower it, and a block
+    /// it refuses runs whole on the IR interpreter — so an engine with such a
     /// backend asks for divides to be left to the instruction interpreter and
     /// keeps the rest of the block native.
     pub divide: bool,
+    /// The part has a floating-point unit, so its instructions are lifted
+    /// where the state allows ([`key`]).
+    pub fp: bool,
+    /// And it is an FPv5 unit, so `VSEL`, `VMAXNM`/`VMINNM`, `VCVTA/N/P/M`
+    /// and `VRINT*` exist.
+    pub fp_v5: bool,
 }
 
 impl Features {
     /// What a part with this architecture and DSP extension lifts, divides
-    /// included.
+    /// included, and no floating point.
     #[must_use]
     pub const fn new(arch: Arch, dsp: bool) -> Features {
         Features {
             arch,
             dsp,
             divide: true,
+            fp: false,
+            fp_v5: false,
         }
     }
 
@@ -250,6 +290,14 @@ impl Features {
     #[must_use]
     pub const fn with_divide(mut self, divide: bool) -> Features {
         self.divide = divide;
+        self
+    }
+
+    /// The same, with a floating-point unit (`fp`), of FPv5 (`v5`).
+    #[must_use]
+    pub const fn with_fp(mut self, fp: bool, v5: bool) -> Features {
+        self.fp = fp;
+        self.fp_v5 = fp && v5;
         self
     }
 }
@@ -276,14 +324,22 @@ pub struct Lifted {
 }
 
 /// Lift the block at `pc`, which starts with `ITSTATE` equal to `itstate`.
+///
+/// `fp_ready` says the floating-point unit is enabled for the code and owes
+/// nothing before its next instruction — no `NOCP`, no lazy state
+/// preservation pending, `CONTROL.FPCA` already what `ExecuteFPCheck` would
+/// make it — so a floating-point instruction is its arithmetic and nothing
+/// else. Where it is not, the block stops in front of the first one and the
+/// interpreter does all of that.
 pub fn lift<S: InsnSource>(
     features: Features,
     pc: u32,
     itstate: u8,
+    fp_ready: bool,
     src: &mut S,
     max: usize,
 ) -> Lifted {
-    let mut l = Lifter::new(features, pc, itstate);
+    let mut l = Lifter::new(features, pc, itstate, fp_ready);
     let mut at = pc;
     let mut insns = 0usize;
     let mut declined = None;
@@ -393,6 +449,21 @@ const fn it_advance(it: u8) -> u8 {
     }
 }
 
+/// Which temporary holds each of the state the floating-point instructions
+/// add, where one does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Ext {
+    s: [Option<Temp>; 32],
+    fpscr: Option<Temp>,
+}
+
+impl Ext {
+    const NONE: Ext = Ext {
+        s: [None; 32],
+        fpscr: None,
+    };
+}
+
 struct Lifter {
     features: Features,
     b: BlockBuilder,
@@ -400,6 +471,11 @@ struct Lifter {
     r: [Option<Temp>; 15],
     /// Which temporary holds each of `N`, `Z`, `C`, `V`.
     flags: [Option<Temp>; 4],
+    /// The same for `S0`–`S31` and `FPSCR`.
+    ext: Ext,
+    /// Floating-point instructions may be lifted ([`lift`]).
+    #[cfg_attr(not(feature = "cpu-arm-v7m-fp"), allow(dead_code))]
+    fp_ready: bool,
     /// `ITSTATE` at the boundary being lifted.
     it: u8,
     /// The temporary [`IT`] is bound to, once the block has moved it.
@@ -412,15 +488,18 @@ struct Lifter {
 struct Saved {
     r: [Option<Temp>; 15],
     flags: [Option<Temp>; 4],
+    ext: Ext,
 }
 
 impl Lifter {
-    fn new(features: Features, pc: u32, itstate: u8) -> Lifter {
+    fn new(features: Features, pc: u32, itstate: u8, fp_ready: bool) -> Lifter {
         Lifter {
             features,
-            b: BlockBuilder::new(u64::from(pc), key(itstate)),
+            b: BlockBuilder::new(u64::from(pc), key(itstate, fp_ready)),
             r: [None; 15],
             flags: [None; 4],
+            ext: Ext::NONE,
+            fp_ready,
             it: itstate,
             it_temp: None,
             ticks: 0,
@@ -466,6 +545,8 @@ impl Lifter {
                 ..
             } => return None,
             Insn::Extend { .. } => "extend",
+            #[cfg(feature = "cpu-arm-v7m-fp")]
+            Insn::Fp(f) => return self.refuses_fp(f),
             Insn::Hint {
                 op: HintOp::Nop | HintOp::Yield | HintOp::Dbg(_) | HintOp::Preload,
             } => return None,
@@ -484,6 +565,44 @@ impl Lifter {
             Insn::Coproc { .. } => "coprocessor",
             _ => "other",
         })
+    }
+
+    /// Why a floating-point instruction is not lifted here, or `None`.
+    ///
+    /// Everything `ExecuteFPCheck` might do is the interpreter's: a block
+    /// lifted while the unit is disabled, or a lazy push is owed, or
+    /// `CONTROL.FPCA` is still to be set, stops in front of the first one
+    /// (`fp_ready`, part of the cache key). An FPv5 encoding on an FPv4 part
+    /// is the interpreter's UNDEFINED, and the system registers but `FPSCR`
+    /// are its too.
+    #[cfg(feature = "cpu-arm-v7m-fp")]
+    fn refuses_fp(&self, f: FpInsn) -> Option<&'static str> {
+        if !self.features.fp {
+            return Some("floating point absent");
+        }
+        if !self.fp_ready {
+            return Some("floating point not ready");
+        }
+        if f.needs_v5() && !self.features.fp_v5 {
+            return Some("FPv5");
+        }
+        match f {
+            FpInsn::Sys { reg, .. } if reg != 1 => Some("VMRS/VMSR of an ID register"),
+            FpInsn::Multi { count: 0, .. } => Some("VLDM/VSTM of nothing"),
+            FpInsn::Data { .. }
+            | FpInsn::Cmp { .. }
+            | FpInsn::CvtInt { .. }
+            | FpInsn::CvtMode { .. }
+            | FpInsn::RintMode { .. }
+            | FpInsn::CvtFixed { .. }
+            | FpInsn::CvtHalf { .. } => Some("floating-point arithmetic"),
+            FpInsn::Unary { op, .. }
+                if !matches!(op, UnaryOp::Mov | UnaryOp::Abs | UnaryOp::Neg) =>
+            {
+                Some("floating-point arithmetic")
+            }
+            _ => None,
+        }
     }
 
     // -- constants and registers ------------------------------------------
@@ -544,6 +663,37 @@ impl Lifter {
         let z = self.b.setcond(IrCond::Eq, Type::I32, result, zero);
         self.flags[0] = Some(n);
         self.flags[1] = Some(z);
+    }
+
+    /// `S<n>`.
+    #[cfg(feature = "cpu-arm-v7m-fp")]
+    fn s(&mut self, n: u8) -> Temp {
+        let i = usize::from(n & 31);
+        match self.ext.s[i] {
+            Some(t) => t,
+            None => {
+                let t = self.b.get_slot(Type::I32, s_slot(n));
+                self.ext.s[i] = Some(t);
+                t
+            }
+        }
+    }
+
+    #[cfg(feature = "cpu-arm-v7m-fp")]
+    fn set_s(&mut self, n: u8, t: Temp) {
+        self.ext.s[usize::from(n & 31)] = Some(t);
+    }
+
+    #[cfg(feature = "cpu-arm-v7m-fp")]
+    fn fpscr(&mut self) -> Temp {
+        match self.ext.fpscr {
+            Some(t) => t,
+            None => {
+                let t = self.b.get_slot(Type::I32, FPSCR);
+                self.ext.fpscr = Some(t);
+                t
+            }
+        }
     }
 
     /// Bind [`IT`] to `it`, if that is a change.
@@ -850,6 +1000,14 @@ impl Lifter {
         if let Some(t) = self.it_temp {
             live.push((IT, t));
         }
+        for (n, t) in self.ext.s.iter().enumerate() {
+            if let Some(t) = t {
+                live.push((s_slot(n as u8), *t));
+            }
+        }
+        if let Some(t) = self.ext.fpscr {
+            live.push((FPSCR, t));
+        }
         live
     }
 
@@ -886,14 +1044,14 @@ impl Lifter {
         let over = self
             .b
             .emit_raw(Opcode::BRCOND, Type::I1, None, None, &[stay], None, None, 0);
-        let saved = (self.r, self.flags, self.it, self.it_temp);
+        let saved = (self.r, self.flags, self.it, self.it_temp, self.ext);
         body(self);
         // Not `ticks`: the column is the charges *ahead of* a boundary in the
         // block's order (`InsnStart::ticks`), and the verifier holds it
         // monotone along that order, so a charge on the path that left is
         // counted by every boundary after it. It is static bookkeeping; the
         // count the guest sees is the host's.
-        (self.r, self.flags, self.it, self.it_temp) = saved;
+        (self.r, self.flags, self.it, self.it_temp, self.ext) = saved;
         let after = self.b.next_index() as u32;
         self.b.patch_aux(over, after);
     }
@@ -997,7 +1155,8 @@ impl Lifter {
 
     /// Whether `insn` only writes registers and flags and charges nothing
     /// beyond its own cycle, so that a condition can select its results
-    /// rather than branch around it. A long multiply charges its extra cycle
+    /// rather than branch around it. An instruction with a cycle of its own
+    /// to charge — a long multiply, a `VMOV` of two core registers — charges it
     /// only when it executes, so it is branched around like an access.
     fn selectable(insn: Insn) -> bool {
         match insn {
@@ -1010,6 +1169,11 @@ impl Lifter {
             | Insn::Bitfield { .. }
             | Insn::Extend { .. }
             | Insn::Hint { .. } => true,
+            #[cfg(feature = "cpu-arm-v7m-fp")]
+            Insn::Fp(f) => {
+                !matches!(f, FpInsn::Mem { .. } | FpInsn::Multi { .. })
+                    && crate::cpu::arm::v7m::fp::extra_cycles(f) == 0
+            }
             _ => false,
         }
     }
@@ -1080,6 +1244,7 @@ impl Lifter {
             let saved = Saved {
                 r: self.r,
                 flags: self.flags,
+                ext: self.ext,
             };
             let flow = self.body(insn, pc, width, it_before, it_after);
             debug_assert_eq!(flow, Flow::Next);
@@ -1122,6 +1287,29 @@ impl Lifter {
                 let t = self.select(Type::I1, pass, new, old);
                 self.flags[i] = Some(t);
             }
+        }
+        if self.ext == saved.ext {
+            return;
+        }
+        for n in 0..32u8 {
+            let i = usize::from(n);
+            if self.ext.s[i] != saved.ext.s[i] {
+                let new = self.ext.s[i].expect("a rebound register has a binding");
+                let old = match saved.ext.s[i] {
+                    Some(t) => t,
+                    None => self.b.get_slot(Type::I32, s_slot(n)),
+                };
+                self.ext.s[i] = Some(self.select(Type::I32, pass, new, old));
+            }
+        }
+        if let Some(new) = self.ext.fpscr
+            && self.ext.fpscr != saved.ext.fpscr
+        {
+            let old = match saved.ext.fpscr {
+                Some(t) => t,
+                None => self.b.get_slot(Type::I32, FPSCR),
+            };
+            self.ext.fpscr = Some(self.select(Type::I32, pass, new, old));
         }
     }
 
@@ -1527,6 +1715,8 @@ impl Lifter {
                 self.set_reg(rd, result);
                 Flow::Next
             }
+            #[cfg(feature = "cpu-arm-v7m-fp")]
+            Insn::Fp(f) => self.fp(f, pc),
             // `NOP`, `YIELD`, `DBG` and `PLD`: the instruction's cycle, and
             // nothing else (`exec`'s `Hint` arm).
             Insn::Hint { .. } => Flow::Next,
@@ -1766,6 +1956,188 @@ impl Lifter {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Floating point
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "cpu-arm-v7m-fp")]
+impl Lifter {
+    /// One floating-point instruction, `exec`'s `fp_instruction` with
+    /// `ExecuteFPCheck` already known to be a no-op (`fp_ready`).
+    ///
+    /// Only what moves bits: the moves, `VABS` and `VNEG` (which raise
+    /// nothing and leave a signaling NaN signaling), `VMRS`/`VMSR`, and the
+    /// transfers, whose accesses are the ones `exec` makes — a word each,
+    /// alignment always checked (DDI 0403E.b A7.7.230, A7.7.231).
+    fn fp(&mut self, f: FpInsn, pc: u32) -> Flow {
+        let extra = crate::cpu::arm::v7m::fp::extra_cycles(f);
+        if extra != 0 {
+            self.ticks += extra;
+            self.b.charge(extra);
+        }
+        match f {
+            FpInsn::Unary { op, d, m } => {
+                let a = self.s(m);
+                match op {
+                    UnaryOp::Mov => self.set_s(d, a),
+                    UnaryOp::Abs => {
+                        let v = self.and_k(a, 0x7fff_ffff);
+                        self.set_s(d, v);
+                    }
+                    UnaryOp::Neg => {
+                        let k = self.k32(0x8000_0000);
+                        let v = self.bin(Opcode::XOR, a, k);
+                        self.set_s(d, v);
+                    }
+                    _ => unreachable!("{op:?} was refused before it was lifted"),
+                }
+            }
+            FpInsn::MovImm { d, imm } => {
+                let t = self.k32(imm);
+                self.set_s(d, t);
+            }
+            FpInsn::Sel { cond, d, n, m } => {
+                // The *integer* flags, not `FPSCR`'s: `VSEL` reads `APSR`.
+                let a = self.s(n);
+                let v = match self.cond_holds(cond) {
+                    Some(holds) => {
+                        let b = self.s(m);
+                        self.select(Type::I32, holds, a, b)
+                    }
+                    None => a,
+                };
+                self.set_s(d, v);
+            }
+            FpInsn::MovCore { to_fp, rt, n } => {
+                if to_fp {
+                    let v = self.reg(rt, pc);
+                    self.set_s(n, v);
+                } else {
+                    let v = self.s(n);
+                    self.set_reg(rt, v);
+                }
+            }
+            FpInsn::MovCore2 {
+                to_fp, rt, rt2, m, ..
+            } => {
+                let m2 = m.wrapping_add(1);
+                if to_fp {
+                    let (a, b) = (self.reg(rt, pc), self.reg(rt2, pc));
+                    self.set_s(m, a);
+                    self.set_s(m2, b);
+                } else {
+                    let (a, b) = (self.s(m), self.s(m2));
+                    self.set_reg(rt, a);
+                    self.set_reg(rt2, b);
+                }
+            }
+            FpInsn::Sys { to_core, rt, .. } => {
+                // `FPSCR` only; the rest were refused.
+                if !to_core {
+                    let v = self.reg(rt, pc);
+                    let v = self.and_k(v, crate::cpu::arm::v7m::fp::fpscr::WRITABLE);
+                    self.ext.fpscr = Some(v);
+                } else if rt & 0xf == 15 {
+                    // `VMRS APSR_nzcv, FPSCR`: `N`, `Z`, `C`, `V` from its
+                    // top four bits, everything else in `APSR` kept.
+                    let fpscr = self.fpscr();
+                    for i in 0..4 {
+                        let b = self.bit_of(fpscr, 31 - i as u32);
+                        self.flags[i] = Some(b);
+                    }
+                } else {
+                    let v = self.fpscr();
+                    self.set_reg(rt, v);
+                }
+            }
+            FpInsn::Mem {
+                load,
+                d,
+                rn,
+                imm,
+                add,
+                double,
+            } => {
+                // The literal form's base is `Align(PC, 4)`, the PC reading
+                // as the instruction's address plus four.
+                let base = if rn & 0xf == 15 {
+                    self.k32(pc.wrapping_add(4) & !3)
+                } else {
+                    self.reg(rn, pc)
+                };
+                let k = self.k32(imm);
+                let addr = if add {
+                    self.bin(Opcode::ADD, base, k)
+                } else {
+                    self.bin(Opcode::SUB, base, k)
+                };
+                let second = self.add_k(addr, 4);
+                let d2 = d.wrapping_add(1);
+                if load {
+                    // Both words are read before either register is
+                    // written, as `exec` reads them.
+                    let lo = self.load(addr, Size::Word, Check::Always);
+                    let hi = double.then(|| self.load(second, Size::Word, Check::Never));
+                    self.set_s(d, lo);
+                    if let Some(hi) = hi {
+                        self.set_s(d2, hi);
+                    }
+                } else {
+                    let lo = self.s(d);
+                    self.store(addr, lo, Size::Word, Check::Always);
+                    if double {
+                        let hi = self.s(d2);
+                        self.store(second, hi, Size::Word, Check::Never);
+                    }
+                }
+            }
+            FpInsn::Multi {
+                load,
+                d,
+                rn,
+                count,
+                add,
+                writeback,
+                ..
+            } => {
+                let base = self.reg(rn, pc);
+                let bytes = self.k32(u32::from(count) * 4);
+                let start = if add {
+                    base
+                } else {
+                    self.bin(Opcode::SUB, base, bytes)
+                };
+                let mut at = start;
+                for k in 0..count {
+                    let check = if k == 0 { Check::Always } else { Check::Never };
+                    let s = d.wrapping_add(k);
+                    if load {
+                        // Bound as each is loaded: a fault part-way leaves the
+                        // ones before it loaded in `exec`, and the engine
+                        // binds those from what the instruction loaded.
+                        let v = self.load(at, Size::Word, check);
+                        self.set_s(s, v);
+                    } else {
+                        let v = self.s(s);
+                        self.store(at, v, Size::Word, check);
+                    }
+                    at = self.add_k(at, 4);
+                }
+                if writeback {
+                    let updated = if add {
+                        self.bin(Opcode::ADD, base, bytes)
+                    } else {
+                        start
+                    };
+                    self.set_reg(rn, updated);
+                }
+            }
+            other => unreachable!("{other:?} was refused before it was lifted"),
+        }
+        Flow::Next
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1788,6 +2160,7 @@ mod tests {
             Features::new(Arch::V7m, true),
             0x1000,
             0,
+            false,
             &mut Words {
                 base: 0x1000,
                 halves,
@@ -1868,6 +2241,7 @@ mod tests {
             Features::new(Arch::V7m, true).with_divide(false),
             0x1000,
             0,
+            false,
             &mut Words {
                 base: 0x1000,
                 halves: &[0xfbb1, 0xf0f2],
@@ -1875,6 +2249,42 @@ mod tests {
             MAX_INSNS,
         );
         assert_eq!(refused.insns, 0);
+    }
+
+    #[cfg(feature = "cpu-arm-v7m-fp")]
+    #[test]
+    fn floating_point_is_lifted_only_where_the_unit_owes_nothing() {
+        // `VMOV s0, r0; VMOV r1, s0`.
+        let code = [0xee00, 0x0a10, 0xee10, 0x1a10];
+        let run = |features: Features, ready: bool| {
+            lift(
+                features,
+                0x1000,
+                0,
+                ready,
+                &mut Words {
+                    base: 0x1000,
+                    halves: &code,
+                },
+                MAX_INSNS,
+            )
+        };
+        let fpu = Features::new(Arch::V7m, true).with_fp(true, false);
+        let out = run(fpu, true);
+        assert_eq!(out.insns, 2);
+        verify(&out.block).expect("a lifted block verifies");
+        assert_eq!(out.block.key, key(0, true));
+        for (features, ready, why) in [
+            (fpu, false, "floating point not ready"),
+            (
+                Features::new(Arch::V7m, true),
+                true,
+                "floating point absent",
+            ),
+        ] {
+            let out = run(features, ready);
+            assert_eq!((out.insns, out.declined), (0, Some(why)));
+        }
     }
 
     #[test]

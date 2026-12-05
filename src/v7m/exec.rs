@@ -5054,6 +5054,36 @@ impl<'a> Exec<'a> {
         (lo < hi).then_some((lo, hi))
     }
 
+    /// Whether the next floating-point instruction's `ExecuteFPCheck` would
+    /// do nothing at all: the unit is enabled for the current privilege
+    /// (`CPACR`), no lazy state preservation is owed (`FPCCR.LSPACT` clear),
+    /// and `CONTROL.FPCA` is already what the check would make it (set, or
+    /// `FPCCR.ASPEN` clear). Then a floating-point instruction is its own
+    /// arithmetic and nothing else, which is when the translated engine lifts
+    /// one; otherwise the interpreter executes it and does the rest.
+    ///
+    /// Nothing it reads moves inside a run of blocks: `CPACR` and `FPCCR` are
+    /// System Control Space stores, which end one; privilege and `CONTROL`
+    /// change at an `MSR` or an exception, which the interpreter makes; and
+    /// `LSPACT` is set by exception entry and cleared by the interpreter's
+    /// own floating-point instructions. Never on an Armv8-M part with the
+    /// Security Extension, whose check is a different one.
+    pub(super) fn fp_ready(&self) -> bool {
+        #[cfg(feature = "cpu-arm-v7m-fp")]
+        {
+            #[cfg(feature = "cpu-arm-v8m")]
+            if self.state.sys.tz {
+                return false;
+            }
+            let ccr = self.state.sys.fpccr;
+            self.state.sys.fp_enabled(self.state.privileged())
+                && ccr & fpccr::LSPACT == 0
+                && (ccr & fpccr::ASPEN == 0 || self.state.control & control::FPCA != 0)
+        }
+        #[cfg(not(feature = "cpu-arm-v7m-fp"))]
+        false
+    }
+
     /// Whether this core's aligned loads, and its aligned stores, are right
     /// now the short ones [`Exec::load_mem`] and [`Exec::store_mem`] make —
     /// the cycle, the position, the access, the scheduler asked, and nothing

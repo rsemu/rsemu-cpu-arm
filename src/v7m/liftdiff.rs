@@ -621,6 +621,11 @@ fn acceptable(insn: Insn, rng: &mut Rng) -> bool {
         Insn::Sat { rd, .. } | Insn::Sel { rd, .. } | Insn::Simd { rd, .. } => {
             !keep(rd) && rng.chance(10)
         }
+        // Now and then a floating-point instruction, which on a part without
+        // the unit — or with it disabled, as these programs leave it — is
+        // the interpreter's `NOCP`.
+        #[cfg(feature = "cpu-arm-v7m-fp")]
+        Insn::Fp(f) => rng.chance(20) && fp_acceptable(f, rng),
         _ => false,
     }
 }
@@ -792,6 +797,346 @@ pub(super) fn random_program(seed: u64, part: Config) -> Case {
     let slices = (0..16).map(|_| 1 + rng.below(300)).collect();
     Case {
         name: format!("random seed {seed}"),
+        code: a.bytes(),
+        data,
+        part,
+        idle_skip: rng.chance(50),
+        slices,
+        total: 30_000,
+        fence: None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Floating point and the DSP extension
+// ---------------------------------------------------------------------------
+
+/// Single-precision values worth having in a register: both zeros, both
+/// infinities, quiet and signaling NaNs with payloads and both signs, the
+/// subnormal extremes, the normal extremes, the values a rounding mode
+/// decides between, the edges of every integer a `VCVT` can produce, and the
+/// edges of half precision.
+#[cfg(feature = "cpu-arm-v7m-fp")]
+pub(super) const FP_EDGES: [u32; 40] = [
+    0x0000_0000, // +0
+    0x8000_0000, // -0
+    0x7f80_0000, // +inf
+    0xff80_0000, // -inf
+    0x7fc0_0000, // the default NaN
+    0xffc0_1234, // a quiet NaN, negative, with a payload
+    0x7f80_0001, // a signaling NaN
+    0xff81_2345, // a signaling NaN, negative, with a payload
+    0x0000_0001, // the least subnormal
+    0x807f_ffff, // the greatest subnormal, negative
+    0x0040_0000, // a subnormal
+    0x0080_0000, // the least normal
+    0x7f7f_ffff, // the greatest finite
+    0xff7f_ffff,
+    0x3f80_0000, // 1
+    0xbf80_0000, // -1
+    0x3f00_0000, // 0.5
+    0x3fc0_0000, // 1.5
+    0x4020_0000, // 2.5
+    0xbfc0_0000, // -1.5
+    0x3eaa_aaab, // 1/3, inexact everywhere
+    0x4f00_0000, // 2^31
+    0xcf00_0000, // -2^31
+    0xcf00_0001, // just below -2^31
+    0x4f80_0000, // 2^32
+    0x4effffff,  // just below 2^31
+    0x477f_ff00, // 65535
+    0x477f_e000, // 65504, the greatest half
+    0x477f_f000, // 65520, which rounds to a half infinity
+    0x3380_0000, // 2^-24, the least half subnormal
+    0x3880_0000, // 2^-14, the least half normal
+    0x3300_0000, // 2^-25, below every half
+    0x5f80_0000, // 2^64
+    0x0080_0001,
+    0x0100_0000,
+    0x7e80_0000, // near overflow when doubled
+    0x4b80_0000, // 2^24, where integers stop being exact
+    0x4b80_0001,
+    0x4040_0000, // 3
+    0xc0a0_0000, // -5
+];
+
+/// `FPSCR`'s half-precision values worth having in a halfword, in pairs.
+#[cfg(feature = "cpu-arm-v7m-fp")]
+const HALF_EDGES: [u32; 6] = [
+    0x7c00_fc00, // +inf, -inf
+    0x7e00_7d01, // a quiet NaN, a signaling NaN
+    0x0001_83ff, // the least subnormal, a negative subnormal
+    0x7bff_0400, // the greatest, the least normal
+    0x3c00_8000, // 1, -0
+    0x3555_c000, // 1/3, -2
+];
+
+/// A data region whose words near the two pointers are edge values: what a
+/// `VLDR` or `VLDM` off them loads.
+#[cfg(feature = "cpu-arm-v7m-fp")]
+fn fp_data(rng: &mut Rng) -> Vec<u8> {
+    let mut data = vec![0u8; DATA_SIZE as usize];
+    for word in data.chunks_mut(4) {
+        let v = match rng.below(10) {
+            0..=5 => FP_EDGES[rng.below(FP_EDGES.len() as u64) as usize],
+            6 => HALF_EDGES[rng.below(HALF_EDGES.len() as u64) as usize],
+            _ => rng.next() as u32,
+        };
+        word.copy_from_slice(&v.to_le_bytes());
+    }
+    data
+}
+
+#[cfg(feature = "cpu-arm-v7m-fp")]
+impl Asm {
+    /// A 32-bit encoding, first halfword in the high half.
+    pub(super) fn wide(&mut self, encoding: u32) -> &mut Self {
+        self.w((encoding >> 16) as u16, encoding as u16)
+    }
+
+    /// `VMOV S<s>, R<r>`.
+    pub(super) fn vmov_s_r(&mut self, s: u8, r: u8) -> &mut Self {
+        let vn = u16::from(s >> 1);
+        let n = u16::from(s & 1);
+        self.w(0xee00 | vn, (u16::from(r) << 12) | 0x0a10 | (n << 7))
+    }
+
+    /// `VMSR FPSCR, R<r>`.
+    pub(super) fn vmsr(&mut self, r: u8) -> &mut Self {
+        self.w(0xeee1, (u16::from(r) << 12) | 0x0a10)
+    }
+
+    /// `CPACR.CP10`/`CP11` to full access, or to none: through `r0` and
+    /// `r1`.
+    pub(super) fn cpacr(&mut self, on: bool) -> &mut Self {
+        self.mov32(0, 0xe000_ed88)
+            .mov32(1, if on { 0xf << 20 } else { 0 })
+            .str_imm(1, 0, 0)
+    }
+}
+
+/// Whether a random floating-point instruction may be in a stream.
+#[cfg(feature = "cpu-arm-v7m-fp")]
+fn fp_acceptable(f: super::fpisa::FpInsn, rng: &mut Rng) -> bool {
+    use super::fpisa::FpInsn;
+    let keep = |r: u8| matches!(r & 0xf, 6 | 7 | 13 | 15);
+    let base_ok = |r: u8| matches!(r & 0xf, 6 | 7 | 13);
+    match f {
+        FpInsn::Mem { load, rn, .. } => {
+            base_ok(rn) || (load && rn & 0xf == 15) || (rn & 0xf != 15 && rng.chance(3))
+        }
+        FpInsn::Multi {
+            rn,
+            writeback,
+            count,
+            ..
+        } => {
+            count <= 16
+                && match rn & 0xf {
+                    6 | 7 => true,
+                    13 => !writeback || rng.chance(30),
+                    15 => false,
+                    _ => rng.chance(3) && !writeback,
+                }
+        }
+        FpInsn::MovCore {
+            to_fp: false, rt, ..
+        } => !keep(rt),
+        FpInsn::MovCore2 {
+            to_fp: false,
+            rt,
+            rt2,
+            ..
+        } => !keep(rt) && !keep(rt2),
+        FpInsn::Sys {
+            to_core: true, rt, ..
+        } => rt & 0xf == 15 || !keep(rt),
+        // A random `FPSCR`: a new rounding mode, flush-to-zero and default
+        // NaN on or off, cumulative bits set or cleared.
+        FpInsn::Sys { to_core: false, .. } => rng.chance(40),
+        _ => true,
+    }
+}
+
+/// One random floating-point instruction, as halfwords: the coprocessor
+/// space drawn at random and kept where it decodes to one.
+#[cfg(feature = "cpu-arm-v7m-fp")]
+fn random_fp_insn(rng: &mut Rng) -> Vec<u16> {
+    loop {
+        let first = match rng.below(10) {
+            0..=6 => 0xee00 | (rng.next() as u16 & 0xff),
+            7 => 0xed00 | (rng.next() as u16 & 0xff),
+            8 => 0xec00 | (rng.next() as u16 & 0xff),
+            _ => 0xfe00 | (rng.next() as u16 & 0xff),
+        };
+        let cp = if rng.chance(85) { 0x0a00 } else { 0x0b00 };
+        let second = (rng.next() as u16 & 0xf0ff) | cp;
+        if let Insn::Fp(f) = decode(first, second)
+            && fp_acceptable(f, rng)
+        {
+            return vec![first, second];
+        }
+    }
+}
+
+/// The scaffold, with a SysTick handler that uses the floating-point unit
+/// where `tick_fp` asks: `VADD.F32 s0, s0, s1` before it counts, which is
+/// the first floating-point instruction after an exception entry and so the
+/// one that makes the lazy state preservation the entry deferred.
+#[cfg(feature = "cpu-arm-v7m-fp")]
+fn fp_scaffold(tick_fp: bool) -> Asm {
+    let mut a = scaffold();
+    if tick_fp {
+        // The handler ends at its `BX LR` and spins follow it, so it moves
+        // two halfwords on to make room in front.
+        let at = (TICK_HANDLER / 2) as usize;
+        let end = at
+            + a.halves[at..]
+                .iter()
+                .position(|&h| h == 0x4770)
+                .expect("the handler returns");
+        let handler: Vec<u16> = a.halves[at..=end].to_vec();
+        a.halves[at] = 0xee30;
+        a.halves[at + 1] = 0x0a20;
+        a.halves[at + 2..end + 3].copy_from_slice(&handler);
+    }
+    a
+}
+
+/// One random program that leans on the floating-point unit, seeded.
+///
+/// The FPU enabled on most seeds and disabled on some, and toggled through
+/// `CPACR` mid-stream on a few, so `NOCP` is taken at random points;
+/// `FPCCR`'s `ASPEN`/`LSPEN` drawn; `FPSCR` drawn — every rounding mode,
+/// flush-to-zero and default NaN on and off — and redrawn by random `VMSR`s
+/// in the stream; every register loaded with an edge value; SysTick on most
+/// seeds, with a handler that uses the FPU on some, so lazy state
+/// preservation is triggered at random points; and the stream itself random
+/// floating-point encodings drawn from the whole coprocessor space, among
+/// the integer instructions, in `IT` blocks, and with `VMRS APSR_nzcv`
+/// feeding conditional branches.
+#[cfg(feature = "cpu-arm-v7m-fp")]
+pub(super) fn random_fp_program(seed: u64, part: Config) -> Case {
+    let mut rng = Rng::new(seed ^ 0xf10a_7f10_a7f1_0a7f);
+    let tick_fp = rng.chance(40);
+    let mut a = fp_scaffold(tick_fp);
+
+    let ccr = (if rng.chance(40) { 1 << 3 } else { 0 }) | (if rng.chance(40) { 1 << 4 } else { 0 });
+    a.mov32(0, 0xe000_ed14).mov32(1, ccr).str_imm(1, 0, 0);
+    a.cpacr(!rng.chance(8));
+    if rng.chance(30) {
+        // FPCCR: ASPEN and LSPEN, each on or off.
+        let fpccr =
+            (if rng.chance(70) { 1 << 31 } else { 0 }) | (if rng.chance(70) { 1 << 30 } else { 0 });
+        a.mov32(0, 0xe000_ef34).mov32(1, fpccr).str_imm(1, 0, 0);
+    }
+    let rmode = (rng.below(4) as u32) << 22;
+    let fz = if rng.chance(30) { 1 << 24 } else { 0 };
+    let dn = if rng.chance(30) { 1 << 25 } else { 0 };
+    let sticky = if rng.chance(30) {
+        rng.next() as u32 & 0x9f
+    } else {
+        0
+    };
+    a.mov32(0, rmode | fz | dn | sticky).vmsr(0);
+    for s in 0..32u8 {
+        let v = FP_EDGES[rng.below(FP_EDGES.len() as u64) as usize];
+        a.mov32(0, v).vmov_s_r(s, 0);
+    }
+    if rng.chance(75) {
+        let reload = 20 + rng.below(200) as u32;
+        a.mov32(0, 0xe000_e010)
+            .mov32(1, reload)
+            .str_imm(1, 0, 4)
+            .mov32(1, 0)
+            .str_imm(1, 0, 8)
+            .mov32(1, 7)
+            .str_imm(1, 0, 0);
+    }
+    a.mov32(0, (rng.next() as u32) & 0xf800_0000).msr_apsr(0);
+    for r in 0u8..13 {
+        let value = match r {
+            PTR_A => DATA_BASE + 0x4000,
+            PTR_B => DATA_BASE + 0x8000,
+            _ => match rng.below(4) {
+                0 => rng.below(64) as u32,
+                1 => FP_EDGES[rng.below(FP_EDGES.len() as u64) as usize],
+                _ => rng.next() as u32,
+            },
+        };
+        a.mov32(r, value);
+    }
+
+    let count = 60 + rng.below(140) as usize;
+    let mut stream: Vec<Vec<u16>> = Vec::new();
+    let mut fixups: Vec<usize> = Vec::new();
+    while stream.len() < count {
+        match rng.below(40) {
+            0..=1 => {
+                // An `IT` block of floating-point and integer instructions.
+                let cond = rng.below(14) as u16;
+                let n = 1 + rng.below(4) as u16;
+                let mut mask = 0u16;
+                for k in 0..n.saturating_sub(1) {
+                    let bit = if rng.chance(50) { cond & 1 } else { !cond & 1 };
+                    mask |= bit << (3 - k);
+                }
+                mask |= 1 << (4 - n);
+                stream.push(vec![0xbf00 | (cond << 4) | mask]);
+                for _ in 0..n {
+                    stream.push(if rng.chance(70) {
+                        random_fp_insn(&mut rng)
+                    } else {
+                        random_insn(&mut rng).0
+                    });
+                }
+            }
+            2 => {
+                // `VCMP`, `VMRS APSR_nzcv`, and a conditional branch over the
+                // next one to three instructions.
+                stream.push(random_fp_insn(&mut rng));
+                stream.push(vec![0xeef1, 0xfa10]);
+                fixups.push(stream.len());
+                stream.push(vec![0, 0]);
+            }
+            3 if rng.chance(15) => {
+                // `CPACR` off or on, mid-stream, through r0 and r1.
+                let mut t = Asm::default();
+                t.cpacr(rng.chance(60));
+                stream.push(t.halves);
+            }
+            4..=13 => stream.push(random_insn(&mut rng).0),
+            _ => stream.push(random_fp_insn(&mut rng)),
+        }
+    }
+    let starts: Vec<u32> = {
+        let mut at = a.here(CODE_BASE);
+        let mut v = Vec::new();
+        for insn in &stream {
+            v.push(at);
+            at += 2 * insn.len() as u32;
+        }
+        v.push(at);
+        v
+    };
+    for i in fixups {
+        let skip = 1 + rng.below(3) as usize;
+        let target = starts[(i + 1 + skip).min(starts.len() - 1)];
+        let offset = target.wrapping_sub(starts[i] + 4);
+        let cond = rng.below(14) as u16;
+        stream[i] = vec![0xd000 | (cond << 8) | ((offset / 2) & 0xff) as u16, 0xbf00];
+    }
+    for insn in &stream {
+        for &h in insn {
+            a.h(h);
+        }
+    }
+    a.spin();
+
+    let data = fp_data(&mut rng);
+    let slices = (0..16).map(|_| 1 + rng.below(300)).collect();
+    Case {
+        name: format!("random floating-point seed {seed}"),
         code: a.bytes(),
         data,
         part,
@@ -1839,6 +2184,283 @@ mod tests {
         );
     }
 
+    // -- floating point and the DSP extension ------------------------------
+
+    /// Every floating-point form the lift covers, encoded by `llvm-mc
+    /// -triple=thumbv7em -mattr=+vfp4d16sp`, over `S0`–`S31` loaded from an
+    /// edge table: every arithmetic and conversion form, both compares and
+    /// both of their zero forms, the half-precision pairs, the transfers and
+    /// the core-register moves.
+    #[cfg(feature = "cpu-arm-v7m-fp")]
+    const FP_FORMS: &[u32] = &[
+        0xee73_1a8f, // vadd.f32 s3, s7, s30
+        0xee73_1acf, // vsub.f32 s3, s7, s30
+        0xee63_1a8f, // vmul.f32 s3, s7, s30
+        0xee63_1acf, // vnmul.f32 s3, s7, s30
+        0xeec3_1a8f, // vdiv.f32 s3, s7, s30
+        0xee43_1a8f, // vmla.f32 s3, s7, s30
+        0xee43_1acf, // vmls.f32 s3, s7, s30
+        0xee53_1acf, // vnmla.f32 s3, s7, s30
+        0xee53_1a8f, // vnmls.f32 s3, s7, s30
+        0xeee3_1a8f, // vfma.f32 s3, s7, s30
+        0xeee3_1acf, // vfms.f32 s3, s7, s30
+        0xeed3_1acf, // vfnma.f32 s3, s7, s30
+        0xeed3_1a8f, // vfnms.f32 s3, s7, s30
+        0xeeb1_2ae4, // vsqrt.f32 s4, s9
+        0xeeb0_2ae4, // vabs.f32 s4, s9
+        0xeeb1_2a64, // vneg.f32 s4, s9
+        0xeeb0_2a64, // vmov.f32 s4, s9
+        0xeef4_2a64, // vcmp.f32 s5, s9
+        0xeef1_fa10, // vmrs APSR_nzcv, fpscr
+        0xeef4_2ae4, // vcmpe.f32 s5, s9
+        0xeef5_2a40, // vcmp.f32 s5, #0
+        0xeef5_2ac0, // vcmpe.f32 s5, #0
+        0xeebd_3ae5, // vcvt.s32.f32 s6, s11
+        0xeebd_3a65, // vcvtr.s32.f32 s6, s11
+        0xeebc_4ae1, // vcvt.u32.f32 s8, s3
+        0xeebc_4a61, // vcvtr.u32.f32 s8, s3
+        0xeeb8_5ae6, // vcvt.f32.s32 s10, s13
+        0xeeb8_5a66, // vcvt.f32.u32 s10, s13
+        0xeebe_6a66, // vcvt.s16.f32 s12, s12, #3
+        0xeebf_6ac6, // vcvt.u32.f32 s12, s12, #20
+        0xeeba_6ae0, // vcvt.f32.s32 s12, s12, #31
+        0xeebb_6a40, // vcvt.f32.u16 s12, s12, #16
+        0xeef3_6a47, // vcvtb.f16.f32 s13, s14
+        0xeef3_6ac7, // vcvtt.f16.f32 s13, s14
+        0xeef2_7a48, // vcvtb.f32.f16 s15, s16
+        0xeef2_7ac8, // vcvtt.f32.f16 s15, s16
+        0xeebf_2a08, // vmov.f32 s4, #-1.5
+        0xec51_0a19, // vmov r0, r1, s18, s19
+        0xec43_2a19, // vmov s18, s19, r2, r3
+        0xee1a_2a10, // vmov r2, s20
+        0xedd6_8a02, // vldr s17, [r6, #8]
+        0xed47_8a03, // vstr s17, [r7, #-12]
+        0xed96_9b04, // vldr d9, [r6, #16]
+        0xed87_9b06, // vstr d9, [r7, #24]
+        0xed2d_8a08, // vpush {s16-s23}
+        0xecbd_8a08, // vpop {s16-s23}
+    ];
+
+    /// The edge table, repeated over the data region from `PTR_A` on.
+    #[cfg(feature = "cpu-arm-v7m-fp")]
+    fn edge_data() -> Vec<u8> {
+        let table: Vec<u32> = FP_EDGES.iter().chain(&HALF_EDGES).copied().collect();
+        let mut data = vec![0u8; DATA_SIZE as usize];
+        for (k, word) in data.chunks_mut(4).enumerate() {
+            word.copy_from_slice(&table[k % table.len()].to_le_bytes());
+        }
+        data
+    }
+
+    /// A program on a Cortex-M4F (or `part`) that enables the FPU, sets
+    /// `FPSCR` to `fpscr`, and runs `body` after the pointers are set.
+    #[cfg(feature = "cpu-arm-v7m-fp")]
+    fn fp_case(name: &str, part: Config, fpscr: u32, body: &[u16], slices: &[u64]) -> Case {
+        let mut a = fp_scaffold(false);
+        a.cpacr(true).mov32(0, fpscr).vmsr(0);
+        a.mov32(PTR_A, DATA_BASE + 0x4000)
+            .mov32(PTR_B, DATA_BASE + 0x8000);
+        for &h in body {
+            a.h(h);
+        }
+        a.spin();
+        Case {
+            name: name.into(),
+            code: a.bytes(),
+            data: edge_data(),
+            part,
+            idle_skip: false,
+            slices: slices.to_vec(),
+            total: 14_000,
+            fence: None,
+        }
+    }
+
+    /// Forty passes of [`FP_FORMS`], each over the next three words of the
+    /// edge table, storing every register and `FPSCR` after each.
+    #[cfg(feature = "cpu-arm-v7m-fp")]
+    fn fp_forms_loop() -> Vec<u16> {
+        let mut a = Asm::default();
+        a.mov32(5, 40);
+        let head = a.halves.len();
+        a.wide(0xec96_0a20) // vldmia r6, {s0-s31}
+            .h(0x360c); // adds r6, #12
+        for &f in FP_FORMS {
+            a.wide(f);
+        }
+        a.wide(0xeef1_fa10) // vmrs APSR_nzcv, fpscr
+            .wide(0xeca7_0a20) // vstmia r7!, {s0-s31}
+            .wide(0xeef1_0a10) // vmrs r0, fpscr
+            .h(0x6038) // str r0, [r7]
+            .h(0x3704) // adds r7, #4
+            .h(0x3d01); // subs r5, #1
+        let back = (a.halves.len() + 2 - head) as i32;
+        a.h(0xd100 | ((-back) as u16 & 0xff)); // bne head
+        a.halves
+    }
+
+    #[cfg(feature = "cpu-arm-v7m-fp")]
+    #[test]
+    fn every_floating_point_form_agrees_in_every_fpscr_mode() {
+        // All four rounding modes, flush-to-zero off and on, default NaN off
+        // and on, each with a few sticky bits already set.
+        let body = fp_forms_loop();
+        let mut lifted = 0;
+        for mode in 0..16u32 {
+            let fpscr = ((mode & 3) << 22)
+                | (((mode >> 2) & 1) << 24)
+                | (((mode >> 3) & 1) << 25)
+                | if mode % 5 == 0 { 0x11 } else { 0 };
+            let case = fp_case(
+                &format!("fp forms, fpscr {fpscr:#010x}"),
+                Config::CORTEX_M4F,
+                fpscr,
+                &body,
+                &[1000, 7, 333],
+            );
+            lifted += agreed(&case).lifted;
+        }
+        assert!(lifted > 10_000, "only {lifted} instructions were lifted");
+    }
+
+    #[cfg(feature = "cpu-arm-v7m-fp")]
+    #[test]
+    fn floating_point_blocks_stop_at_every_budget() {
+        let case = fp_case(
+            "fp forms, every budget",
+            Config::CORTEX_M4F,
+            1 << 22,
+            &fp_forms_loop(),
+            &[1],
+        );
+        every_budget(&case, 60);
+    }
+
+    #[cfg(feature = "cpu-arm-v7m-fp")]
+    #[test]
+    fn the_fpv5_forms_agree_on_an_fpv5_part_and_fault_on_an_fpv4_one() {
+        // `VSEL`, `VMAXNM`/`VMINNM`, `VRINT*` and `VCVTA/N/P/M`, drawn from
+        // the random streams' encoder, over edge values; on a Cortex-M4F
+        // every one is UNDEFINED and stepped over.
+        let mut rng = Rng::new(5);
+        let mut a = Asm::default();
+        a.mov32(5, 30);
+        let head = a.halves.len();
+        a.wide(0xec96_0a20).h(0x360c); // vldmia r6, {s0-s31}; adds r6, #12
+        let mut n = 0;
+        while n < 40 {
+            let first = 0xfe00 | (rng.next() as u16 & 0xff);
+            let second = (rng.next() as u16 & 0xf0ff) | 0x0a00;
+            if let Insn::Fp(f) = decode(first, second)
+                && f.needs_v5()
+            {
+                a.w(first, second);
+                n += 1;
+            }
+        }
+        a.wide(0xeca7_0a20) // vstmia r7!, {s0-s31}
+            .h(0x3d01); // subs r5, #1
+        let back = (a.halves.len() + 2 - head) as i32;
+        a.h(0xd100 | ((-back) as u16 & 0xff));
+        for part in [Config::CORTEX_M7F, Config::CORTEX_M4F] {
+            for mode in 0..4u32 {
+                agreed(&fp_case("fpv5", part, mode << 22, &a.halves, &[500, 3]));
+            }
+        }
+    }
+
+    #[cfg(feature = "cpu-arm-v7m-fp")]
+    #[test]
+    fn nocp_and_lazy_state_preservation_are_the_interpreter_s() {
+        // The FPU switched off and on through `CPACR` between floating-point
+        // instructions, so some are `NOCP` (escalated, stepped over) and
+        // some run; and SysTick every few dozen cycles into a handler whose
+        // first instruction is floating point, so lazy state preservation is
+        // made at every point of the loop — with `LSPEN` on (lazy) and off
+        // (the frame written at entry), and `ASPEN` off on one pass, where
+        // `CONTROL.FPCA` is never set and no frame carries the registers.
+        let mut a = Asm::default();
+        a.mov32(5, 25);
+        let head = a.halves.len();
+        a.wide(0xec96_0a20) // vldmia r6, {s0-s31}
+            .h(0x360c) // adds r6, #12
+            .wide(0xee73_1a8f) // vadd.f32 s3, s7, s30
+            .wide(0xeec3_1a8f); // vdiv.f32 s3, s7, s30
+        a.cpacr(false);
+        a.wide(0xee63_1a8f) // vmul.f32 s3, s7, s30: NOCP
+            .wide(0xee1a_2a10); // vmov r2, s20: NOCP
+        a.cpacr(true);
+        a.wide(0xeee3_1a8f) // vfma.f32 s3, s7, s30
+            .wide(0xeca7_0a20) // vstmia r7!, {s0-s31}
+            .h(0x3d01); // subs r5, #1
+        let back = (a.halves.len() + 2 - head) as i32;
+        a.h(0xd100 | ((-back) as u16 & 0xff));
+        let body = a.halves;
+        for (reload, fpccr) in [
+            (37, 0xc000_0000u32),
+            (53, 0x8000_0000),
+            (41, 0x4000_0000),
+            (29, 0),
+        ] {
+            let mut a = fp_scaffold(true);
+            a.cpacr(true)
+                .mov32(0, 0xe000_ef34)
+                .mov32(1, fpccr)
+                .str_imm(1, 0, 0)
+                .mov32(0, 0xe000_e010)
+                .mov32(1, reload)
+                .str_imm(1, 0, 4)
+                .mov32(1, 0)
+                .str_imm(1, 0, 8)
+                .mov32(1, 7)
+                .str_imm(1, 0, 0)
+                .mov32(PTR_A, DATA_BASE + 0x4000)
+                .mov32(PTR_B, DATA_BASE + 0x8000);
+            for &h in &body {
+                a.h(h);
+            }
+            a.spin();
+            let case = Case {
+                name: format!("nocp and lazy stacking, reload {reload}, fpccr {fpccr:#x}"),
+                code: a.bytes(),
+                data: edge_data(),
+                part: Config::CORTEX_M4F,
+                idle_skip: false,
+                slices: vec![1000, 13, 1],
+                total: 12_000,
+                fence: None,
+            };
+            agreed(&case);
+        }
+    }
+
+    #[cfg(feature = "cpu-arm-v7m-fp")]
+    #[test]
+    fn a_vldm_that_faults_part_way_binds_what_it_loaded() {
+        // Four words from eight bytes below the end of RAM: the third faults,
+        // and `exec` has already bound `S0` and `S1` (and leaves the base).
+        // Twice round a loop, so that under a host backend the first two
+        // loads are served by generated code the second time.
+        let mut a = Asm::default();
+        a.mov32(5, 2);
+        let head = a.halves.len();
+        a.mov32(4, DATA_BASE + DATA_SIZE as u32 - 8)
+            .wide(0xecb4_0a04) // vldmia r4!, {s0-s3}
+            .wide(0xee30_0a20) // vadd.f32 s0, s0, s1
+            .h(0x3d01); // subs r5, #1
+        let back = (a.halves.len() + 2 - head) as i32;
+        a.h(0xd100 | ((-back) as u16 & 0xff));
+        for slices in [&[1u64][..], &[3], &[50], &[1000]] {
+            agreed(&fp_case(
+                "vldm fault",
+                Config::CORTEX_M4F,
+                0,
+                &a.halves,
+                slices,
+            ));
+        }
+    }
+
     #[test]
     fn a_skipped_multiply_charges_only_its_own_cycle() {
         // `UMULL` charges a cycle beyond its own when it executes and none
@@ -1858,5 +2480,45 @@ mod tests {
         for slices in [&[1u64][..], &[2], &[1000]] {
             agreed(&directed("skipped multiplies", &body, slices));
         }
+    }
+
+    #[cfg(feature = "cpu-arm-v7m-fp")]
+    #[test]
+    fn random_floating_point_programs_agree() {
+        let mut lifted = 0;
+        let mut interpreted = 0;
+        let seeds: u64 = std::env::var("RSEMU_V7M_LIFT_SEEDS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(120);
+        for seed in 0..seeds {
+            let part = if seed % 4 == 3 {
+                Config::CORTEX_M7F
+            } else {
+                Config::CORTEX_M4F
+            };
+            let case = random_fp_program(seed, part);
+            let v = agreed(&case);
+            lifted += v.lifted;
+            interpreted += v.interpreted;
+            if std::env::var("RSEMU_V7M_LIFT_TRACE").is_ok() {
+                let r = rig(&case, Engine::Interp);
+                r.cpu.run(case.total);
+                let end = (case.code.len() as u32).wrapping_sub(2);
+                std::println!(
+                    "seed {seed}: pc {:#06x} (end {end:#06x}) cfsr {:#010x} locked {} {v:?}",
+                    r.cpu.pc(),
+                    r.cpu.with_sys(|s| s.cfsr),
+                    r.cpu.is_locked_up()
+                );
+            }
+        }
+        std::println!(
+            "random floating-point programs: {lifted} instructions lifted, {interpreted} interpreted"
+        );
+        assert!(
+            lifted > interpreted,
+            "the corpus barely exercises the lifter"
+        );
     }
 }

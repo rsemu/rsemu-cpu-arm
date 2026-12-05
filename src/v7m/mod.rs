@@ -3054,7 +3054,7 @@ impl ArmV7m {
                 alloc::boxed::Box::new(engine::Runtime::new(
                     engine,
                     self.cfg.arch,
-                    self.cfg.ext.dsp,
+                    self.cfg.ext,
                     shared,
                 ))
             })),
