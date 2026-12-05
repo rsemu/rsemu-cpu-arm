@@ -1570,7 +1570,15 @@ mod tests {
                 batched += agreed(&case).batched;
             }
         }
+        // Only a host backend hands a run over whole: the portable engine's
+        // `ir::Interp` replays every boundary, so without one there is
+        // nothing to count and the agreement above is the whole test.
+        #[cfg(any(
+            all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
+            all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+        ))]
         assert!(batched > 0, "no run was taken whole");
+        let _ = batched;
     }
 
     #[test]
@@ -1635,7 +1643,15 @@ mod tests {
                 every_budget(&case, 30);
             }
         }
+        // Only a host backend hands a run over whole: the portable engine's
+        // `ir::Interp` replays every boundary, so without one there is
+        // nothing to count and the agreement above is the whole test.
+        #[cfg(any(
+            all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
+            all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+        ))]
         assert!(batched > 0, "no run was taken whole");
+        let _ = batched;
     }
 
     #[test]
