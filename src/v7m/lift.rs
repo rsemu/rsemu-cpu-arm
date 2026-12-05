@@ -513,6 +513,10 @@ struct Lifter {
     fp_ready: bool,
     /// `ITSTATE` at the boundary being lifted.
     it: u8,
+    /// The block's entry, and `ITSTATE` there: the half of its key a block
+    /// can move.
+    entry_pc: u32,
+    entry_it: u8,
     /// The temporary [`IT`] is bound to, once the block has moved it.
     it_temp: Option<Temp>,
     /// Ticks charged so far on the path being lifted.
@@ -536,6 +540,8 @@ impl Lifter {
             ext: Ext::NONE,
             fp_ready,
             it: itstate,
+            entry_it: itstate,
+            entry_pc: pc,
             it_temp: None,
             ticks: 0,
         }
@@ -1107,8 +1113,30 @@ impl Lifter {
     }
 
     /// End the path at a constant PC.
+    ///
+    /// Back to the block's own entry with the `ITSTATE` it was lifted under
+    /// — which, `fp_ready` being the run's, is the key it was lifted under —
+    /// the terminator is a `goto_tb` naming the entry rather than an
+    /// `exit_tb`: the one exit whose successor is known to be this block,
+    /// which a host backend may then take without a call
+    /// (`jit::FastMem::links`). The exit boundary still carries the PC, so
+    /// what reaches the slots is the same either way.
     fn exit_to(&mut self, target: u32) {
         let pc = self.k32(target);
+        if target == self.entry_pc && self.it == self.entry_it {
+            self.boundary(u64::from(target), u64::from(target), &[(PC, pc)]);
+            self.b.emit_raw(
+                Opcode::GOTO_TB,
+                Type::I64,
+                None,
+                None,
+                &[],
+                Some(Const::Int(u128::from(target))),
+                None,
+                0,
+            );
+            return;
+        }
         self.exit(pc, u64::from(target));
     }
 

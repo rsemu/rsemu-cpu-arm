@@ -235,6 +235,9 @@ pub struct Stats {
     /// Loads and stores of plain memory generated code made itself, through
     /// the software TLB, rather than through the interpreter's own path.
     pub inlined: u64,
+    /// Of [`Stats::blocks`], those that went back to their own entry with no
+    /// call into the host at all (`FastMem::links`).
+    pub self_linked: u64,
 }
 
 /// Entry PCs whose first instruction the frontend refuses, and whether that
@@ -402,6 +405,7 @@ impl Runtime {
             blocks: d.blocks,
             chained: d.chained,
             compiled: d.compiled,
+            self_linked: d.self_linked,
             invalidated: d.smc + self.local.invalidated,
             ..self.local
         }
@@ -1567,7 +1571,9 @@ impl IrHost for Host<'_, '_> {
     /// `used` handed to the idle tracker, is read only by a tracker
     /// recording a candidate, and `headroom` admitted the run because it is
     /// not.
-    #[inline]
+    // `always`: a second caller (the backend's hand-over of a self-link's
+    // rounds) made `#[inline]` alone a call from `flush_thunk` on every run.
+    #[inline(always)]
     fn stretch(&mut self, stretch: &Stretch<'_>) {
         let last = stretch.last;
         let ordinary_last = ordinary(last);
@@ -1752,6 +1758,31 @@ impl FastMem for Host<'_, '_> {
 
     fn store_plan(&mut self) -> Option<MemPlan> {
         self.mem_plans().1
+    }
+
+    /// The lift's `goto_tb` goes back to the block's own entry only under
+    /// the key the block was lifted under (`lift`'s `exit_to`), and what
+    /// [`Lifter`]'s `enter` does at a chained entry — tell the idle tracker
+    /// about a step, compute the key, admit the page — is nothing there
+    /// once [`Host::link_room`] has said yes: no step is pending, the key
+    /// is the block's, the page is the block's. And a run handed to
+    /// [`Host::stretch`] later is the same run: [`Host::owe`] reads nothing
+    /// a block in between could have moved.
+    #[inline]
+    fn links(&self) -> bool {
+        true
+    }
+
+    /// [`IrHost::headroom`], which already holds a run below the
+    /// allowance, a SysTick pend and the idle tracker's quiet steps, and
+    /// counts what is owed; nothing while the idle tracker waits to be told
+    /// about a step, which only a chained entry does.
+    #[inline]
+    fn link_room(&mut self) -> u64 {
+        if self.pending_idle.is_some() {
+            return 0;
+        }
+        self.headroom().unwrap_or(0)
     }
 
     /// With no live cursor a RAM access can reach nothing — no device is

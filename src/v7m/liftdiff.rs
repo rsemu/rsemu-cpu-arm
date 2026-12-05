@@ -315,6 +315,8 @@ pub(super) struct Verdict {
     pub(super) batched: u64,
     /// Accesses the subjects' generated code served itself.
     pub(super) inlined: u64,
+    /// Blocks that went back to their own entry with no call.
+    pub(super) self_linked: u64,
     /// Reset pulses the oracle's firewall sent, for a case with a [`Fence`].
     pub(super) resets: u32,
 }
@@ -359,6 +361,7 @@ pub(super) fn compare_until(case: &Case, stop: impl Fn(&Rig) -> bool) -> Result<
             verdict.interpreted += stats.interpreted;
             verdict.batched += stats.batched;
             verdict.inlined += stats.inlined;
+            verdict.self_linked += stats.self_linked;
         }
     }
     Ok(verdict)
@@ -1652,6 +1655,49 @@ mod tests {
         ))]
         assert!(batched > 0, "no run was taken whole");
         let _ = batched;
+    }
+
+    #[test]
+    fn a_loop_that_goes_back_to_itself_agrees_round_by_round() {
+        // A loop of nothing but arithmetic and its backward `B`, which a host
+        // backend may go round without a call (`FastMem::links`): owing each
+        // round's run and its chain step, and paying them when the link is
+        // not taken. Rounds of every short length; SysTick reloads that put
+        // its pend at the end of every instruction of a round, interrupting
+        // and not, with DWT_CYCCNT counting; idle tracking off and on; and
+        // every budget to 60, so that a budget, a pend or the chain's block
+        // count ends a run of rounds at every point of one.
+        let mut linked = 0;
+        for len in [1usize, 2, 5, 11] {
+            let body: Vec<u16> = alu_run().into_iter().take(len).collect();
+            for reload in [0u32, 3, 7, 13, 29, 64, 1000] {
+                for (idle_skip, tickint) in [(false, true), (true, true), (false, false)] {
+                    let case = Case {
+                        idle_skip,
+                        slices: vec![1000, 37, 1, 4000],
+                        total: 12_000,
+                        ..looped(
+                            &format!("self {len} systick {reload} idle {idle_skip} {tickint}"),
+                            Setup {
+                                reload,
+                                tickint,
+                                cyccnt: true,
+                                ..Setup::default()
+                            },
+                            &body,
+                            &[],
+                        )
+                    };
+                    linked += agreed(&case).self_linked;
+                    if reload == 13 || reload == 0 {
+                        every_budget(&case, 60);
+                    }
+                }
+            }
+        }
+        #[cfg(all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"))]
+        assert!(linked > 0, "no block went back to itself without a call");
+        let _ = linked;
     }
 
     #[test]
