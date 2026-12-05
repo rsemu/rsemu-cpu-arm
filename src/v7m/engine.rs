@@ -117,8 +117,8 @@ use crate::core::space::{AddressSpace, MemAttrs, MemResult, Perms, ReadCache};
 use crate::core::value::Width;
 use crate::ir::{AccessKind, InsnStart, IrHost, MemOp, RegSlot, Stretch, verify};
 use crate::jit::{
-    BlockCache, Context, DirtyPages, Dispatcher, Entry, Epoch, FastMem, Frontend, MemPlan, Stop,
-    StoreLog, Tlb, Translation,
+    BlockCache, Context, DirtyPages, Dispatcher, Entry, Epoch, FastMem, Frontend, MemPlan,
+    SlotPlan, SlotStorePlan, Stop, StoreLog, Tlb, Translation,
 };
 
 use super::exec::{Exec, Pends, Trap, pend_bits, sevonpend_armed};
@@ -129,9 +129,15 @@ use super::{Arch, Engine, Lines, xpsr};
 
 /// How many blocks one call to [`advance`] may run.
 ///
-/// The bound on how long a safe point waits: [`CHAIN`] × [`lift::MAX_INSNS`]
-/// is 512 instructions, a few microseconds of a Cortex-M4.
-const CHAIN: usize = 16;
+/// Not the bound on how long a safe point waits — the dispatcher honours a
+/// raised exit flag at every block boundary, chained ones included — but on
+/// how long the core goes without a pass through its step loop's own
+/// bookkeeping: [`CHAIN`] × [`lift::MAX_INSNS`] is 2048 instructions, tens of
+/// microseconds of a Cortex-M4. Everything that loop acts on ends a run
+/// sooner. Sixteen, the other engines' number, cost a call-heavy loop — a
+/// block of one to three instructions per `BL`, `PUSH`, `POP {pc}` and `BX LR`
+/// — about a twelfth of its time leaving and re-entering.
+const CHAIN: usize = 64;
 
 /// How many blocks the cache holds. Cortex-M firmware is small — a megabyte
 /// of flash at the most on the parts this runs — and eight thousand blocks
@@ -469,6 +475,9 @@ pub(super) fn advance(
         Ok(run) => run,
         Err(e) => panic!("the v7-M frontend failed a run it cannot fail: {e}"),
     };
+    // The slots were the registers while the run lasted.
+    host.sync_out();
+    let target = host.slots[usize::from(lift::TARGET.0)] as u32;
     let Host {
         pends,
         trap,
@@ -476,7 +485,6 @@ pub(super) fn advance(
         nloaded,
         fast_loaded,
         deferred,
-        target,
         declined,
         pending_idle,
         idle_hit,
@@ -686,8 +694,12 @@ impl<'h, 'e> Frontend<Host<'h, 'e>> for Lifter<'_> {
         }
         // The block before this one closed its last step at its exit; the
         // idle tracker's half of that waited for the state the exit has now
-        // published.
+        // published — in the slots, so written back first: the tracker reads
+        // the registers. Nothing else here does (admission asks `EPSR.T`,
+        // the MPU and the privilege, none of which is a slot), so a chained
+        // entry with no step to tell costs no write-back.
         if let Some((before, n)) = host.pending_idle.take() {
+            host.sync_out();
             // The tracker may have begun recording: ask again.
             host.plans = None;
             if host.exec.idle_step(before, n) {
@@ -695,7 +707,7 @@ impl<'h, 'e> Frontend<Host<'h, 'e>> for Lifter<'_> {
                 return Ok(Entry::Leave);
             }
         }
-        self.key = lift::key(host.exec.state().itstate());
+        self.key = lift::key(host.slots[usize::from(lift::IT.0)] as u8);
         // Admission is asked once per page a run enters: nothing it depends
         // on — `EPSR.T`, the MPU and the privilege it is asked at, the
         // topology the span was found in — can change inside a run without
@@ -780,8 +792,6 @@ struct Host<'h, 'e> {
     fast_loaded: u16,
     /// A deferred exit's instruction and width (`lift::deferred`).
     deferred: Option<(u32, u32)>,
-    /// [`lift::TARGET`].
-    target: u32,
     /// The block left in front of an instruction the interpreter executes.
     declined: bool,
     /// Something only the interpreter's step loop can see to has happened:
@@ -805,6 +815,12 @@ struct Host<'h, 'e> {
     batched: u64,
     /// The runtime's software TLB, under a host backend.
     tlb: Option<&'h mut Fast>,
+    /// The guest state slots ([`lift`]'s numbering), which are the truth for
+    /// as long as a run lasts: filled from the core's state when the run
+    /// starts and written back to it ([`Host::sync_out`]) wherever anything
+    /// but a block reads that state. A plain array, so a host backend reads
+    /// and writes the registers in place ([`FastMem::slot_plan`]).
+    slots: [u64; lift::SLOT_COUNT as usize],
     /// Accesses generated code served through it.
     inlined: u64,
     /// The plans [`FastMem::mem_plans`] last answered, kept for the rest of
@@ -842,6 +858,7 @@ impl<'h, 'e> Host<'h, 'e> {
                 fast.filled = false;
             }
         }
+        let slots = slots_of(exec.state());
         Host {
             exec,
             lines,
@@ -856,7 +873,6 @@ impl<'h, 'e> Host<'h, 'e> {
             nloaded: 0,
             fast_loaded: 0,
             deferred: None,
-            target: 0,
             declined: false,
             leave: false,
             pending_idle: None,
@@ -868,11 +884,31 @@ impl<'h, 'e> Host<'h, 'e> {
             steps: 0,
             batched: 0,
             tlb,
+            slots,
             inlined: 0,
             plans: None,
             live,
             resolved: [NO_PAGE; 2],
         }
+    }
+
+    /// Write the slots back to the core's state: everything a block can
+    /// have changed, which is the registers, `APSR.NZCV` and `ITSTATE`.
+    /// Asked before anything outside a block reads that state — a chained
+    /// successor's entry, and the end of the run — and cheap enough not to
+    /// track whether anything changed.
+    #[inline]
+    fn sync_out(&mut self) {
+        let state = self.exec.state_mut();
+        for (r, &v) in state.r.iter_mut().zip(&self.slots[..16]) {
+            *r = v as u32;
+        }
+        let mut xpsr = state.xpsr & !(0xf << 28);
+        for (k, &v) in self.slots[16..20].iter().enumerate() {
+            xpsr |= ((v & 1) as u32) << (31 - k);
+        }
+        state.xpsr = xpsr;
+        state.set_itstate(self.slots[lift::IT.0 as usize] as u8);
     }
 
     /// A block at `pc` is about to run.
@@ -1055,33 +1091,21 @@ impl<'h, 'e> Host<'h, 'e> {
 }
 
 impl IrHost for Host<'_, '_> {
+    /// The slot array, and nothing else: the promise [`FastMem::slot_plan`]
+    /// makes.
+    #[inline]
     fn read_slot(&mut self, slot: RegSlot) -> u128 {
-        let state = self.exec.state();
-        u128::from(match slot.0 {
-            0..=15 => state.r[usize::from(slot.0)],
-            16..=19 => (state.xpsr >> (31 - (slot.0 - 16))) & 1,
-            20 => u32::from(state.itstate()),
-            21 => self.target,
-            _ => 0,
-        })
+        u128::from(self.slots.get(usize::from(slot.0)).copied().unwrap_or(0))
     }
 
+    /// The slot array, and nothing else: the promise
+    /// [`FastMem::slot_store_plan`] makes. Every value a block writes is a
+    /// canonical temporary of the slot's type, so [`Host::sync_out`]'s
+    /// narrowing loses nothing.
+    #[inline]
     fn write_slot(&mut self, slot: RegSlot, value: u128) {
-        let v = value as u32;
-        match slot.0 {
-            0..=15 => self.exec.state_mut().r[usize::from(slot.0)] = v,
-            16..=19 => {
-                let bit = 1u32 << (31 - (slot.0 - 16));
-                let state = self.exec.state_mut();
-                if v & 1 != 0 {
-                    state.xpsr |= bit;
-                } else {
-                    state.xpsr &= !bit;
-                }
-            }
-            20 => self.exec.state_mut().set_itstate(v as u8),
-            21 => self.target = v,
-            _ => {}
+        if let Some(cell) = self.slots.get_mut(usize::from(slot.0)) {
+            *cell = value as u64;
         }
     }
 
@@ -1272,6 +1296,19 @@ impl IrHost for Host<'_, '_> {
     }
 }
 
+/// The slot array for `state`, in [`lift`]'s numbering.
+fn slots_of(state: &super::State) -> [u64; lift::SLOT_COUNT as usize] {
+    let mut slots = [0u64; lift::SLOT_COUNT as usize];
+    for (cell, &r) in slots.iter_mut().zip(&state.r) {
+        *cell = u64::from(r);
+    }
+    for k in 0..4 {
+        slots[16 + k] = u64::from((state.xpsr >> (31 - k)) & 1);
+    }
+    slots[lift::IT.0 as usize] = u64::from(state.itstate());
+    slots
+}
+
 /// Whether a boundary is an ordinary one, which closes the step before it
 /// and opens its own — not an exit, a deferred exit or a declined one
 /// (`Host::insn_start`'s first three arms).
@@ -1347,6 +1384,22 @@ impl FastMem for Host<'_, '_> {
 
     fn load_plan(&mut self) -> Option<MemPlan> {
         self.mem_plans().0
+    }
+
+    /// The slot array: `read_slot` is an index into it and nothing else.
+    fn slot_plan(&mut self) -> Option<SlotPlan> {
+        Some(SlotPlan {
+            base: self.slots.as_ptr(),
+        })
+    }
+
+    /// The same array for writing: `write_slot` stores the cell and does
+    /// nothing else, for every slot this frontend names.
+    fn slot_store_plan(&mut self) -> Option<SlotStorePlan> {
+        Some(SlotStorePlan {
+            base: self.slots.as_mut_ptr(),
+            len: self.slots.len(),
+        })
     }
 
     fn store_plan(&mut self) -> Option<MemPlan> {
