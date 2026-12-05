@@ -280,6 +280,39 @@ impl Unlifted {
     }
 }
 
+/// Whether this build's host code generator, if it has one, is worth running
+/// the lift on: it exists, and it compiles the divides and the pure helper
+/// calls the lift emits for `UDIV`/`SDIV` and the FP and DSP arithmetic.
+///
+/// A backend that refuses those leaves each to the instruction interpreter
+/// (`lift::Features::divide` and `helpers`), so every one ends its block and
+/// costs a pass through `Exec`. Measured on x86-64 with the backend's divide
+/// and helper lowering, in-place slot reads, stored exits and self-links all
+/// switched off (`benches/v7m_dispatch.rs --no-step`, guest Mcycles per wall
+/// second against the interpreter): the ALU, memory, call, MMIO and SysTick
+/// guests still ran 1.1 to 4.9 times faster, but the divide guest ran at 0.66
+/// of the interpreter, the DSP guest at 0.74 and the floating-point one at
+/// 0.66. So such a backend is not used for `jit-host` at all
+/// ([`Engine::effective`]).
+pub(super) fn host_pays() -> bool {
+    #[cfg(any(
+        all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
+        all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+    ))]
+    {
+        crate::jit::host::compiles(crate::ir::Opcode::DIV_U)
+            && crate::jit::host::compiles(crate::ir::Opcode::DIV_S)
+            && crate::jit::host::compiles(crate::ir::Opcode::CALL_HELPER)
+    }
+    #[cfg(not(any(
+        all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
+        all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+    )))]
+    {
+        false
+    }
+}
+
 /// A translated core's runtime: derived state, never snapshotted, and thrown
 /// away by a reset, a snapshot load or a new address space.
 #[derive(Debug)]

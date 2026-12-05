@@ -587,6 +587,45 @@ pub enum Engine {
     JitHost,
 }
 
+impl Engine {
+    /// The engine a core asked for `self` should run on in this build: the
+    /// one the `engine` property resolves to.
+    ///
+    /// A translated engine is a speed knob and never a semantic one, so a
+    /// request for one is a request for speed, and this answers with the
+    /// interpreter wherever the translated engine would be slower than it:
+    ///
+    /// * [`Jit`](Engine::Jit) runs every block on the portable IR backend,
+    ///   which is slower than the interpreter on every guest
+    ///   `benches/v7m_dispatch.rs` has — between a quarter and a half of its
+    ///   speed on x86-64 — so it resolves to [`Interp`](Engine::Interp).
+    /// * [`JitHost`](Engine::JitHost) stays itself only where this build has
+    ///   a host code generator (`jit::host`: `jit-x86` on x86-64 Linux,
+    ///   `jit-arm64` on aarch64 Linux) that compiles what the lift needs
+    ///   to keep divides and the floating-point and DSP arithmetic in native
+    ///   blocks. Anywhere else — macOS, Windows, wasm, or a backend that
+    ///   leaves those to the interpreter — it is the portable backend, or
+    ///   native blocks that end at every divide and every helper, and both
+    ///   measured below the interpreter (the second on the divide, DSP and
+    ///   floating-point guests), so it resolves to the interpreter too.
+    ///
+    /// [`ArmV7m::with_engine`] takes the engine it is given as it is, which
+    /// is what the differential harnesses and the benchmarks need; a machine
+    /// file's `engine = "jit-host"` goes through here.
+    #[must_use]
+    pub fn effective(self) -> Engine {
+        match self {
+            Engine::Interp => Engine::Interp,
+            #[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
+            Engine::Jit => Engine::Interp,
+            #[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
+            Engine::JitHost if engine::host_pays() => Engine::JitHost,
+            #[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
+            Engine::JitHost => Engine::Interp,
+        }
+    }
+}
+
 /// The names `engine` takes, in [`Engine`]'s order.
 const ENGINES: &[&str] = &["interp", "jit", "jit-host"];
 
@@ -2303,7 +2342,10 @@ impl ArmV7m {
             }
             "jit-host" => Engine::JitHost,
             _ => Engine::Jit,
-        };
+        }
+        // Never slower than the interpreter it stands in for: see
+        // `Engine::effective`.
+        .effective();
         #[cfg(not(all(feature = "cpu-arm-v7m-lift", feature = "jit")))]
         let engine = Engine::Interp;
         let mut cpu = ArmV7m::new(cfg).with_engine(engine);
@@ -3691,7 +3733,7 @@ pub static CLASS: DeviceClass = DeviceClass {
             name: "engine",
             kind: ValueKind::Str,
             required: false,
-            summary: "the execution engine: `interp` (the default), `jit` (Thumb-2 lifted into the IR and run on its portable backend) or `jit-host` (the host code generator where there is one); all three reach the same state hash (needs `cpu-arm-v7m-lift` and `jit`)",
+            summary: "the execution engine: `interp` (the default), `jit` (Thumb-2 lifted into the IR and run on its portable backend) or `jit-host` (the host code generator where there is one); all three reach the same state hash (needs `cpu-arm-v7m-lift` and `jit`). Either translated engine runs the interpreter where it would be slower than it: `jit` everywhere, and `jit-host` without a host backend that keeps divides and the FP/DSP arithmetic native",
         },
         PropertySpec {
             name: "interleave",

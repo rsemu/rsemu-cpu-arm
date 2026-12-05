@@ -5217,3 +5217,51 @@ fn privdefena_backs_privileged_code_but_not_with_execute_permission_for_peripher
     assert_eq!(h.cpu.with_sys(|s| s.cfsr), fsr::MM_IACCVIOL);
     assert_eq!(h.word(h.cpu.msp() + 24), 0x4000_0000);
 }
+
+#[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
+#[test]
+fn the_engine_property_never_picks_an_engine_slower_than_the_interpreter() {
+    let engine = |name: &str| {
+        let props = Props::new()
+            .with("part", Value::from("cortex-m4f"))
+            .with("engine", Value::from(name));
+        ArmV7m::from_props(&props).unwrap().engine()
+    };
+    assert_eq!(engine("interp"), Engine::Interp);
+    // The portable backend is below the interpreter on every guest.
+    assert_eq!(engine("jit"), Engine::Interp);
+    // A host backend only where it keeps divides and helpers native.
+    let host = super::engine::host_pays();
+    assert_eq!(
+        engine("jit-host"),
+        if host {
+            Engine::JitHost
+        } else {
+            Engine::Interp
+        }
+    );
+    assert_eq!(
+        host,
+        cfg!(any(
+            all(
+                feature = "jit-x86",
+                target_os = "linux",
+                target_arch = "x86_64"
+            ),
+            all(
+                feature = "jit-arm64",
+                target_os = "linux",
+                target_arch = "aarch64"
+            )
+        )) && cfg!(not(all(feature = "jit-arm64", target_arch = "aarch64"))),
+        "x86-64 Linux with jit-x86 is the one host whose backend pays today"
+    );
+    // And the Rust API takes what it is given, which the differential
+    // harnesses and the benchmarks rely on.
+    let cpu = ArmV7m::from_props(&Props::new().with("part", Value::from("cortex-m4f")))
+        .unwrap()
+        .with_engine(Engine::Jit);
+    assert_eq!(cpu.engine(), Engine::Jit);
+    assert_eq!(Engine::Jit.effective(), Engine::Interp);
+    assert_eq!(Engine::Interp.effective(), Engine::Interp);
+}
