@@ -139,6 +139,8 @@ pub(super) struct Verdict {
     pub(super) lifted: u64,
     /// And left to the interpreter.
     pub(super) interpreted: u64,
+    /// Of `lifted`, those whose boundaries were taken a run at a time.
+    pub(super) batched: u64,
 }
 
 /// Run `case` on the interpreter and on every engine in [`SUBJECTS`], and
@@ -175,6 +177,7 @@ pub(super) fn compare_until(case: &Case, stop: impl Fn(&Rig) -> bool) -> Result<
         if let Some(stats) = subject.cpu.jit_stats() {
             verdict.lifted += stats.retired;
             verdict.interpreted += stats.interpreted;
+            verdict.batched += stats.batched;
         }
     }
     Ok(verdict)
@@ -874,6 +877,316 @@ mod tests {
             5 + 1 + 7 + 2 + 9,
             "the program took every path"
         );
+    }
+
+    /// How a [`looped`] program sets the core up before its loop.
+    #[derive(Clone, Copy, Default)]
+    struct Setup {
+        /// `SYST_RVR`, with SysTick enabled and interrupting; none for zero.
+        reload: u32,
+        /// Whether SysTick interrupts when it wraps (`TICKINT`).
+        tickint: bool,
+        /// `DEMCR.TRCENA` and `DWT_CTRL.CYCCNTENA`.
+        cyccnt: bool,
+        /// `CCR`.
+        ccr: u32,
+        /// `r5`, which the loops read the System Control Space through.
+        r5: u32,
+    }
+
+    /// A program that sets the core up as `setup` says, then runs `body`
+    /// closed by a backward `B` forever. `extra` is placed after the loop
+    /// for `body` to call into (it is assembled at `CALLEES`).
+    fn looped(name: &str, setup: Setup, body: &[u16], extra: &[u16]) -> Case {
+        let mut a = scaffold();
+        a.mov32(0, 0xe000_ed14).mov32(1, setup.ccr).str_imm(1, 0, 0);
+        if setup.cyccnt {
+            a.mov32(0, 0xe000_edfc)
+                .mov32(1, 1 << 24)
+                .str_imm(1, 0, 0)
+                .mov32(0, 0xe000_1000)
+                .mov32(1, 1)
+                .str_imm(1, 0, 0);
+        }
+        if setup.reload != 0 {
+            a.mov32(0, 0xe000_e010)
+                .mov32(1, setup.reload)
+                .str_imm(1, 0, 4)
+                .mov32(1, 0)
+                .str_imm(1, 0, 8)
+                .mov32(1, if setup.tickint { 7 } else { 5 })
+                .str_imm(1, 0, 0);
+        }
+        a.mov32(0, 0x1234_5678)
+            .mov32(1, 3)
+            .mov32(2, 0x8000_0001)
+            .mov32(3, 77)
+            .mov32(4, 0x00ff_00ff)
+            .mov32(5, setup.r5)
+            .mov32(PTR_A, DATA_BASE + 0x4000)
+            .mov32(PTR_B, DATA_BASE + 0x8000);
+        let head = a.here(CODE_BASE);
+        for &h in body {
+            a.h(h);
+        }
+        let from = a.here(CODE_BASE) + 4;
+        a.h(0xe000 | ((head.wrapping_sub(from) >> 1) & 0x7ff) as u16);
+        assert!(
+            a.here(CODE_BASE) <= CALLEES,
+            "the loop overruns its callees"
+        );
+        while a.here(CODE_BASE) < CALLEES {
+            a.spin();
+        }
+        for &h in extra {
+            a.h(h);
+        }
+        Case {
+            name: name.into(),
+            code: a.bytes(),
+            data: (0..DATA_SIZE).map(|i| (i * 7 + 3) as u8).collect(),
+            part: Config::CORTEX_M4,
+            idle_skip: false,
+            slices: vec![1000],
+            total: 3_000,
+        }
+    }
+
+    /// Where [`looped`] puts what its loop calls.
+    const CALLEES: u32 = 0x600;
+
+    /// `BL` from the instruction at `from` to `to`, as two halfwords
+    /// (DDI 0403E.b A7.7.18, encoding T1).
+    fn bl(from: u32, to: u32) -> [u16; 2] {
+        let off = to.wrapping_sub(from + 4);
+        let s = (off >> 24) & 1;
+        let i1 = (off >> 23) & 1;
+        let i2 = (off >> 22) & 1;
+        let j1 = (!(i1 ^ s)) & 1;
+        let j2 = (!(i2 ^ s)) & 1;
+        [
+            (0xf000 | (s << 10) | ((off >> 12) & 0x3ff)) as u16,
+            (0xd000 | (j1 << 13) | (j2 << 11) | ((off >> 1) & 0x7ff)) as u16,
+        ]
+    }
+
+    /// Thirty data-processing instructions with no access among them, so
+    /// that one block runs all of them between two host boundaries.
+    fn alu_run() -> Vec<u16> {
+        let ops = [
+            0x3001, // adds r0, #1
+            0x1809, // adds r1, r1, r0
+            0x404a, // eors r2, r1
+            0x00c3, // lsls r3, r0, #3
+            0x1a8c, // subs r4, r1, r2
+            0x431c, // orrs r4, r3
+        ];
+        (0..30).map(|i| ops[i % ops.len()]).collect()
+    }
+
+    /// Every budget from one cycle to `n`, so that some budget ends at
+    /// every boundary of a block.
+    fn every_budget(case: &Case, n: u64) {
+        for slice in 1..=n {
+            agreed(&Case {
+                slices: vec![slice, 3 * slice + 1],
+                total: 400,
+                ..case.clone()
+            });
+        }
+    }
+
+    #[test]
+    fn a_long_block_takes_its_interrupt_at_the_interpreter_s_instruction() {
+        // SysTick wrapping every `reload` cycles against a 33-cycle loop:
+        // over the reloads drawn, the exception becomes pending at the end of
+        // every instruction in the block, some of them at the first cycle of
+        // a run the host would have taken whole. Idle tracking off and on,
+        // and with TICKINT clear the wrap only counts.
+        let mut batched = 0;
+        for reload in (1..=70).chain([97, 250, 1000]) {
+            for (idle_skip, tickint) in [(false, true), (true, true), (false, false)] {
+                let case = Case {
+                    idle_skip,
+                    slices: vec![1000, 37, 1],
+                    ..looped(
+                        &format!("systick {reload} idle {idle_skip} tickint {tickint}"),
+                        Setup {
+                            reload,
+                            tickint,
+                            ..Setup::default()
+                        },
+                        &alu_run(),
+                        &[],
+                    )
+                };
+                batched += agreed(&case).batched;
+            }
+        }
+        assert!(batched > 0, "no run was taken whole");
+    }
+
+    #[test]
+    fn a_long_block_stops_at_every_budget() {
+        let case = looped(
+            "budgets",
+            Setup {
+                reload: 41,
+                tickint: true,
+                cyccnt: true,
+                ..Setup::default()
+            },
+            &alu_run(),
+            &[],
+        );
+        every_budget(&case, 80);
+        every_budget(
+            &Case {
+                idle_skip: true,
+                ..case
+            },
+            40,
+        );
+    }
+
+    #[test]
+    fn the_cycle_counter_and_systick_read_mid_block_agree() {
+        // `DWT_CYCCNT` and `SYST_CVR` read and stored in the middle of a run
+        // of arithmetic: the counters a batched epilogue advances, observed
+        // at the one point a block can observe them.
+        let mut body = alu_run();
+        body.truncate(12);
+        body.extend_from_slice(&[
+            0x682b, // ldr r3, [r5]
+            0x6033, // str r3, [r6]
+        ]);
+        body.extend(alu_run().into_iter().take(10));
+        body.extend_from_slice(&[
+            0x682b, // ldr r3, [r5]
+            0x607b, // str r3, [r7, #4]
+        ]);
+        let mut batched = 0;
+        for (r5, reload) in [(0xe000_1004, 0), (0xe000_1004, 53), (0xe000_e018, 53)] {
+            for idle_skip in [false, true] {
+                let case = Case {
+                    idle_skip,
+                    slices: vec![1000, 29, 3],
+                    ..looped(
+                        "counters",
+                        Setup {
+                            reload,
+                            tickint: true,
+                            cyccnt: true,
+                            r5,
+                            ..Setup::default()
+                        },
+                        &body,
+                        &[],
+                    )
+                };
+                batched += agreed(&case).batched;
+                every_budget(&case, 30);
+            }
+        }
+        assert!(batched > 0, "no run was taken whole");
+    }
+
+    #[test]
+    fn calls_and_returns_agree() {
+        // A loop calling a function that pushes LR, calls a leaf, and
+        // returns with `POP {pc}`; the leaf returns with `BX LR`. Under
+        // SysTick, so exception entry and return land among them too.
+        let mut a = Asm::default();
+        let f = CALLEES;
+        let g = CALLEES + 0x40;
+        a.h(0xb510) // push {r4, lr}
+            .h(0x3001)
+            .h(0x1809)
+            .h(0x404a)
+            .h(0x00c3);
+        let call = bl(f + 10, g);
+        a.h(call[0]).h(call[1]).h(0xbd10); // bl g; pop {r4, pc}
+        while a.here(f) < g {
+            a.spin();
+        }
+        a.h(0x1a8c).h(0x431c).h(0x4770); // subs; orrs; bx lr
+        let callees = a.halves;
+        for reload in [0, 61, 97] {
+            for idle_skip in [false, true] {
+                let s = Setup {
+                    reload,
+                    tickint: true,
+                    cyccnt: reload != 0,
+                    ..Setup::default()
+                };
+                // `BL` is relative and the loop's head is wherever `looped`
+                // puts it, so the call goes where its placeholder — the only
+                // pair of `NOP`s in the program — was assembled.
+                let body = [0x3001, 0x1809, 0xbf00, 0xbf00, 0x404a, 0x00c3];
+                let mut case = looped("calls", s, &body, &callees);
+                let words: Vec<u16> = case
+                    .code
+                    .chunks(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .collect();
+                let at = words
+                    .windows(2)
+                    .position(|w| w == [0xbf00, 0xbf00])
+                    .expect("the placeholder");
+                let call = bl(2 * at as u32, f);
+                case.code[2 * at..2 * at + 2].copy_from_slice(&call[0].to_le_bytes());
+                case.code[2 * at + 2..2 * at + 4].copy_from_slice(&call[1].to_le_bytes());
+                case.idle_skip = idle_skip;
+                case.slices = vec![1000, 17, 2];
+                agreed(&case);
+                every_budget(&case, 25);
+                let r = rig(&case, Engine::Jit);
+                r.cpu.run(2000);
+                // SysTick leaves the loop at least a third of the core.
+                assert!(
+                    r.cpu.reg(0) > 0x1234_5678 + 5,
+                    "the loop ran: r0 {:#x}, pc {:#x}",
+                    r.cpu.reg(0),
+                    r.cpu.pc()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn divides_agree_by_zero_with_and_without_the_trap() {
+        // r1 = r0 & 3 is zero every fourth iteration: with `CCR.DIV_0_TRP`
+        // a UsageFault, escalated and stepped over; without it a zero.
+        let body = [
+            0x3001, // adds r0, #1
+            0x2103, // movs r1, #3
+            0x4001, // ands r1, r0
+            0xfbb4, 0xf2f1, // udiv r2, r4, r1
+            0xfb94, 0xf3f1, // sdiv r3, r4, r1
+            0x18a4, // adds r4, r4, r2
+            0x1ae4, // subs r4, r4, r3
+            0x404a, // eors r2, r1
+        ];
+        for ccr in [0, 1 << 4] {
+            for reload in [0, 29] {
+                let case = looped(
+                    "divides",
+                    Setup {
+                        reload,
+                        tickint: true,
+                        ccr,
+                        ..Setup::default()
+                    },
+                    &body,
+                    &[],
+                );
+                agreed(&Case {
+                    slices: vec![1000, 13, 1],
+                    ..case.clone()
+                });
+                every_budget(&case, 30);
+            }
+        }
     }
 
     #[test]

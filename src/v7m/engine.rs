@@ -40,6 +40,15 @@
 //!   block leaves there, published, and the next step's prologue is the
 //!   interpreter's.
 //!
+//! A backend that defers its bookkeeping (`jit::x86`) does not have to make
+//! those closes one at a time. Between two accesses a block's boundaries have
+//! nothing but charges among them, and the host says how far such a run can
+//! go before any of them could stop it ([`IrHost::headroom`]): the allowance,
+//! the clocks before SysTick would wrap into a pend, and the steps the idle
+//! tracker would only count down through. A run inside that is handed over
+//! whole ([`IrHost::stretch`]) and closed with one epilogue, which is the same
+//! state because counting is additive everywhere short of a pending wrap.
+//!
 //! So a block leaves at exactly the boundaries the interpreter would have
 //! done something at: the allowance spent ([`Exec::room`], which an access
 //! may have lowered), an input moved, an exception pended, a store into the
@@ -101,7 +110,7 @@ use alloc::vec::Vec;
 use crate::core::error::{BusError, Result};
 use crate::core::space::{AddressSpace, MemResult, Perms, ReadCache};
 use crate::core::value::Width;
-use crate::ir::{InsnStart, IrHost, MemOp, RegSlot, verify};
+use crate::ir::{InsnStart, IrHost, MemOp, RegSlot, Stretch, verify};
 use crate::jit::{
     BlockCache, DirtyPages, Dispatcher, Entry, Epoch, FastMem, Frontend, Stop, StoreLog,
     Translation,
@@ -130,6 +139,11 @@ const BLOCKS: usize = 8192;
     all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
 ))]
 const CODE_BUFFER: u64 = 32 << 20;
+
+/// More than any lifted instruction charges between its boundary and an exit
+/// that follows it: its own cycle and a branch's two
+/// (`lift`'s "Ticks"). What [`Host::headroom`]'s SysTick term keeps back.
+const EXIT_TICKS: u64 = 8;
 
 /// How many entry PCs [`Unlifted`] remembers. Direct-mapped and lossy: a
 /// miss costs one lift that produces nothing.
@@ -160,6 +174,9 @@ pub struct Stats {
     pub invalidated: u64,
     /// Interworking branches a block handed to `BXWritePC`.
     pub deferred: u64,
+    /// Of [`Stats::retired`], the instructions whose boundaries were taken
+    /// a run at a time (`IrHost::stretch`) rather than one by one.
+    pub batched: u64,
 }
 
 /// Entry PCs whose first instruction the frontend refuses, and whether that
@@ -377,6 +394,7 @@ pub(super) fn advance(
         pending_idle,
         idle_hit,
         steps,
+        batched,
         mut dirty,
         ..
     } = host;
@@ -384,6 +402,7 @@ pub(super) fn advance(
         fetches, unlifted, ..
     } = front;
     local.retired += steps;
+    local.batched += batched;
     // A run that stopped inside a compiled chain has not drained its last
     // block's stores.
     let mut hit = 0usize;
@@ -653,6 +672,8 @@ struct Host<'h, 'e> {
     dirty: DirtyPages,
     /// Steps closed: guest instructions retired inside blocks.
     steps: u64,
+    /// Of `steps`, those closed by a batched run ([`Host::close_run`]).
+    batched: u64,
 }
 
 impl<'h, 'e> Host<'h, 'e> {
@@ -689,6 +710,7 @@ impl<'h, 'e> Host<'h, 'e> {
             admitted: pc & !(lift::PAGE - 1),
             dirty: DirtyPages::new(),
             steps: 0,
+            batched: 0,
         }
     }
 
@@ -738,6 +760,36 @@ impl<'h, 'e> Host<'h, 'e> {
                 None => self.pending_idle = Some((before, n)),
             }
         }
+    }
+
+    /// Close `closes` steps at once: the open one, with everything charged
+    /// since it opened, and `closes - 1` more whose charges have been made
+    /// since — a run of boundaries with no access between them, which
+    /// [`IrHost::headroom`] said none of could stop the block at
+    /// (`Host::stretch` has the argument).
+    ///
+    /// One epilogue for them all, because counting is additive:
+    /// `DWT_CYCCNT` wraps silently and SysTick, short of a wrap that pends
+    /// its exception, ends where per-step counting would. `SEVONPEND`'s
+    /// question has one answer across the run, since nothing between its
+    /// steps can pend anything — so it is asked against the first step's
+    /// snapshot, as the first step's epilogue asks it, and every later
+    /// step's would find nothing new. And the idle tracker was quiet for
+    /// every one of them.
+    fn close_run(&mut self, closes: u64) {
+        let was = self.exec.state().sys.is_pending(Exception::SYSTICK);
+        self.exec.step_epilogue(self.pends.as_ref());
+        if !was && self.exec.state().sys.is_pending(Exception::SYSTICK) {
+            self.leave = true;
+        }
+        self.steps += closes;
+        self.batched += closes;
+        if self.idle_on {
+            // `headroom` bounded the run by the tracker's quiet steps.
+            self.exec
+                .idle_pass(u32::try_from(closes).unwrap_or(u32::MAX));
+        }
+        self.open = None;
     }
 
     /// After every access: an input that moved, or a topology that did, is
@@ -863,6 +915,119 @@ impl IrHost for Host<'_, '_> {
             || self.deferred.is_some()
             || self.exec.stretch_used() >= self.exec.room()
     }
+
+    /// How far a run of boundaries with nothing but charges between them can
+    /// go before any of them could stop the block — the smallest of three
+    /// distances, each a lower bound:
+    ///
+    /// * **the allowance**: what is left of [`Exec::room`], which is
+    ///   [`IrHost::spent`]'s own comparison as a distance, and zero exactly
+    ///   when one of `spent`'s latches is set;
+    /// * **SysTick**: the clocks before a timer wraps into a pend
+    ///   (`Sys::systick_runway`), less what the open step has charged and
+    ///   not yet counted, and less [`EXIT_TICKS`]. A run shorter than that
+    ///   has no step at whose end the exception becomes pending, which is the
+    ///   one way counting is not additive — and so the one way the
+    ///   interpreter's per-step epilogue could have stopped the block inside
+    ///   it. `EXIT_TICKS` covers the charges a run that ends in an exit makes
+    ///   after its last ordinary boundary, which `need` does not count and
+    ///   [`Host::stretch`] counts in the same epilogue: so no batched
+    ///   epilogue pends SysTick at all, and a pend is never moved across the
+    ///   exception return or the fault a deferred or declined instruction
+    ///   then makes;
+    /// * **the idle tracker**: the steps it would only count down through
+    ///   (`core::idle::Tracker::quiet`). Every instruction this frontend
+    ///   lifts charges its cycle right after its boundary, so a run whose
+    ///   `need` fits here closes no more steps than that.
+    ///
+    /// Of the promises [`IrHost::headroom`] asks for, the first holds as a
+    /// bound rather than an equality — the second and third terms can be
+    /// zero where `spent` is not, which only ever sends a run to the event
+    /// loop — and the other two are [`Host::stretch`]'s to keep.
+    #[inline]
+    fn headroom(&self) -> Option<u64> {
+        if self.leave || self.declined || self.deferred.is_some() {
+            return Some(0);
+        }
+        let mut room = self.exec.room().saturating_sub(self.exec.stretch_used());
+        let sys = &self.exec.state().sys;
+        if room != 0 && !sys.counters_off() {
+            let counted = self.exec.used().saturating_add(EXIT_TICKS);
+            room = room.min(sys.systick_runway().saturating_sub(counted));
+        }
+        if room != 0 && self.idle_on {
+            room = room.min(u64::from(self.exec.idle_quiet()));
+        }
+        Some(room)
+    }
+
+    /// A run of boundaries taken whole, with what [`Host::insn_start`] would
+    /// have done at each of them done once.
+    ///
+    /// Each ordinary boundary closes a step and opens the next. Only the
+    /// last opened one stays open, so the run's closes are one batched
+    /// epilogue ([`Host::close_run`]) over everything charged ahead of the
+    /// last ordinary boundary, and an [`Host::open`] at it. An exit,
+    /// deferred or declined boundary can only be a run's last — a terminator
+    /// follows it — and is then announced as the event loop would announce
+    /// it, after the boundary ahead of it.
+    ///
+    /// In that case the batched epilogue has also counted the charges the
+    /// step it leaves open made, and that step is opened from zero. Counting
+    /// is additive, so what the step's own epilogue — the exit's, or the
+    /// engine's for a deferred or declined instruction — later counts makes
+    /// the same total, and `headroom`'s [`EXIT_TICKS`] keeps a SysTick pend
+    /// out of the batched epilogue, so none moves to the other side of what
+    /// that instruction then does. The one difference left, the step's
+    /// `used` handed to the idle tracker, is read only by a tracker
+    /// recording a candidate, and `headroom` admitted the run because it is
+    /// not.
+    fn stretch(&mut self, stretch: &Stretch<'_>) {
+        let last = stretch.last;
+        let ordinary_last = ordinary(last);
+        // The ordinary boundaries, of which the last is the step left open.
+        let ordinaries = stretch.count - u64::from(!ordinary_last);
+        let target = if ordinary_last {
+            Some(last)
+        } else {
+            stretch.prev
+        };
+        debug_assert!(stretch.prev.is_none_or(ordinary));
+        if ordinaries == 0 {
+            // Nothing opens or closes: the open step's charges, and the exit.
+            self.exec.charge(stretch.before);
+            self.insn_start(last);
+            self.exec.charge(stretch.after);
+            return;
+        }
+        let target = target.expect("a run of two or more names the boundary ahead of its last");
+        // A block's first boundary opens a step and closes none.
+        let closes = if self.open.is_none() {
+            self.open(target.pc as u32);
+            ordinaries - 1
+        } else {
+            ordinaries
+        };
+        self.exec.charge(stretch.before);
+        if closes > 0 {
+            self.close_run(closes);
+            self.open(target.pc as u32);
+        }
+        if !ordinary_last {
+            self.insn_start(last);
+        }
+        self.exec.charge(stretch.after);
+    }
+}
+
+/// Whether a boundary is an ordinary one, which closes the step before it
+/// and opens its own — not an exit, a deferred exit or a declined one
+/// (`Host::insn_start`'s first three arms).
+#[inline]
+fn ordinary(mark: &InsnStart) -> bool {
+    !lift::is_exit(mark)
+        && lift::deferred_width(mark.next_pc).is_none()
+        && mark.next_pc != lift::DECLINED
 }
 
 impl StoreLog for Host<'_, '_> {

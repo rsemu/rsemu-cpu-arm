@@ -5167,6 +5167,20 @@ impl<'a> Exec<'a> {
         self.idle.needs_state(u64::from(before), u64::from(after))
     }
 
+    /// How many steps the idle tracker would only count down through
+    /// (`core::idle::Tracker::quiet`).
+    #[inline]
+    pub(super) fn idle_quiet(&self) -> u32 {
+        self.idle.quiet()
+    }
+
+    /// Tell the idle tracker about `n` steps it said it would only count
+    /// down through (`core::idle::Tracker::pass`).
+    #[inline]
+    pub(super) fn idle_pass(&mut self, n: u32) {
+        self.idle.pass(n);
+    }
+
     /// Whether every instruction fetch from the page holding `pc` is, right
     /// now, one the interpreter would make with no check failing: the MPU
     /// (or, with it off, the default map's execute-never regions) allows the

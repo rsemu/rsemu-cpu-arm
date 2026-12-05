@@ -2076,6 +2076,43 @@ impl Sys {
         v
     }
 
+    /// How many processor clocks SysTick — both timers, on a part with two —
+    /// can count before one of them wraps with `TICKINT` set, which is the
+    /// only thing counting does that is not simply additive: `u64::MAX`
+    /// where neither will.
+    ///
+    /// [`Sys::tick_systick`] of `a` then of `b` leaves the counter, and
+    /// `COUNTFLAG`, where one of `a + b` does; what differs is *when* a wrap
+    /// pends the exception. So a caller that batches the counting of several
+    /// steps — the translated engine, across a run of instructions with no
+    /// access between them — may batch fewer than this many clocks and
+    /// produce the per-step result exactly.
+    #[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
+    #[must_use]
+    pub(super) fn systick_runway(&self) -> u64 {
+        let one = |csr: u32, rvr: u32, cvr: u32| -> u64 {
+            // Counting at all, and interrupting when it wraps
+            // (`tick_systick`'s own condition, then `TICKINT`).
+            if csr & 0b11 != 0b11 || rvr == 0 {
+                return u64::MAX;
+            }
+            match cvr & 0x00ff_ffff {
+                // A zero counter reloads on the next clock and then counts
+                // down from the reload value.
+                0 => 1 + u64::from(rvr & 0x00ff_ffff),
+                cur => u64::from(cur),
+            }
+        };
+        let main = one(self.syst_csr, self.syst_rvr, self.syst_cvr);
+        #[cfg(feature = "cpu-arm-v8m")]
+        let main = main.min(one(
+            self.bank.syst_csr,
+            self.bank.syst_rvr,
+            self.bank.syst_cvr,
+        ));
+        main
+    }
+
     /// Advance SysTick by `ticks` processor clocks, returning whether it
     /// wrapped.
     ///
