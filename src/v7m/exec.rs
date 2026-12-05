@@ -956,6 +956,9 @@ pub(super) struct Exec<'a> {
     /// page. Emptied by a write to the System Control Space and by a change
     /// of security state.
     mpu_runs: [[(u32, u32); MPU_RUNS]; 2],
+    /// What an enabled MPU was last found to decide for data accesses and
+    /// fetches, by span ([`MpuSpans`]). Emptied with `mpu_runs`.
+    mpu_spans: MpuSpans,
     /// Whether stores report what they touch (`Exec::watch_stores`): the
     /// translated engine's self-modifying-code filter, off for every core
     /// that is not running one.
@@ -975,6 +978,216 @@ const NO_RANGE: (u32, u32) = (0, 0);
 
 /// No page: a page's address has its low twelve bits clear.
 const NO_PAGE: u32 = u32::MAX;
+
+/// How many pages' worth of spans [`MpuSpans`] keeps per privilege level,
+/// two spans a page.
+const MPU_SPANS: usize = 16;
+
+/// One span [`MpuSpans`] keeps: `[first, first + len)` and what an enabled
+/// MPU allows there, a bit per access kind ([`MpuSpan::bit`]).
+#[derive(Debug, Clone, Copy)]
+struct MpuSpan {
+    first: u32,
+    len: u32,
+    allows: u8,
+}
+
+impl MpuSpan {
+    /// Nothing is inside a length of zero.
+    const NONE: MpuSpan = MpuSpan {
+        first: 0,
+        len: 0,
+        allows: 0,
+    };
+
+    /// The bit an access kind has in [`MpuSpan::allows`].
+    #[inline]
+    const fn bit(access: Access) -> u8 {
+        match access {
+            Access::Read => 1,
+            Access::Write => 2,
+            Access::Fetch => 4,
+        }
+    }
+
+    /// Whether `addr` is inside.
+    #[inline]
+    const fn holds(&self, addr: u32) -> bool {
+        addr.wrapping_sub(self.first) < self.len
+    }
+}
+
+/// What an enabled MPU decides, kept by span so that a load or a store does
+/// not walk the regions (#127).
+///
+/// Each span is one [`Sys::mpu_span`] gives — a stretch of a page over which
+/// [`Sys::mpu_permits`] has one answer — with that answer for a read, a
+/// write and a fetch, at one privilege level, **at a non-negative
+/// priority**. Priority is the one input left out, because it matters in
+/// one case only: `HFNMIENA` clear and the execution priority negative,
+/// where the MPU is not consulted at all. That case is the caller's
+/// ([`Exec::check_mpu_enabled`]), which works the priority out only when
+/// the answer here does not settle the access without it.
+///
+/// Two spans a page, the last two asked about: almost every page is one
+/// span, and one a region edge or a sub-region cuts is usually two.
+///
+/// Derived state, never saved. It lives in the [`Exec`] — one stretch of
+/// steps — so it starts empty whenever anything outside a step (a snapshot
+/// load, a debugger, a test's `with_sys`) could have changed what it was
+/// built from, and inside the stretch it is emptied with the fetch runs
+/// ([`Exec::forget_fetch_runs`]): by a store to the System Control Space,
+/// where every MPU register and alias is, by a reset, and by a change of
+/// security state, which swaps the other state's MPU in.
+#[derive(Debug, Clone)]
+pub(super) struct MpuSpans {
+    spans: [[[MpuSpan; 2]; MPU_SPANS]; 2],
+}
+
+impl MpuSpans {
+    /// Nothing kept.
+    pub(super) const fn new() -> MpuSpans {
+        MpuSpans {
+            spans: [[[MpuSpan::NONE; 2]; MPU_SPANS]; 2],
+        }
+    }
+
+    /// Where the spans of `addr`'s page are kept.
+    #[inline]
+    const fn slot(addr: u32) -> usize {
+        (addr >> 12) as usize & (MPU_SPANS - 1)
+    }
+
+    /// The kept answer for `access` at `addr`, if the span holding `addr` is
+    /// kept.
+    #[inline]
+    pub(super) fn kept(&self, addr: u32, access: Access, privileged: bool) -> Option<bool> {
+        let [a, b] = &self.spans[usize::from(privileged)][Self::slot(addr)];
+        let span = if a.holds(addr) {
+            a
+        } else if b.holds(addr) {
+            b
+        } else {
+            return None;
+        };
+        Some(span.allows & MpuSpan::bit(access) != 0)
+    }
+
+    /// Whether an enabled `sys`'s MPU allows `access` at `addr` at a
+    /// non-negative priority: [`Sys::mpu_permits`] with a priority of zero.
+    #[inline]
+    fn allows(&mut self, sys: &Sys, addr: u32, access: Access, privileged: bool) -> bool {
+        let allowed = match self.kept(addr, access, privileged) {
+            Some(allowed) => allowed,
+            None => self.fill(sys, addr, privileged) & MpuSpan::bit(access) != 0,
+        };
+        self.verify(sys, addr, access, privileged, allowed);
+        allowed
+    }
+
+    /// In a build with debug assertions, that a kept answer is the one the
+    /// region walk gives: every test that runs a core with its MPU on is a
+    /// test of this cache, and of everything that has to empty it.
+    #[inline]
+    fn verify(&self, sys: &Sys, addr: u32, access: Access, privileged: bool, allowed: bool) {
+        debug_assert_eq!(
+            allowed,
+            sys.mpu_permits(addr, access, privileged, 0),
+            "the kept MPU answer for {access:?} at {addr:#010x}, privileged {privileged}"
+        );
+        let _ = (sys, addr, access, privileged, allowed);
+    }
+
+    /// [`Sys::mpu_permits`] for both ends of an access of `bytes` bytes at
+    /// `addr`, at the execution priority `priority` gives.
+    ///
+    /// The answer for a non-negative priority is the kept one. The priority
+    /// changes it only where `HFNMIENA` is clear and the priority negative,
+    /// and there the MPU is bypassed: a data access is allowed and a fetch
+    /// is what the default map says (DDI 0403E.d B3.5.3; DDI 0553A.k
+    /// `MPUCheck`). So a data access the MPU allows is allowed at any
+    /// priority, and `priority` — a walk of the active exceptions — is
+    /// called only for a refusal, or for a fetch.
+    #[inline]
+    pub(super) fn check(
+        &mut self,
+        sys: &Sys,
+        addr: u32,
+        bytes: u32,
+        access: Access,
+        privileged: bool,
+        priority: impl FnOnce() -> i32,
+    ) -> bool {
+        let last = addr.wrapping_add(bytes - 1);
+        let allowed = self.allows(sys, addr, access, privileged)
+            && (last == addr || self.allows(sys, last, access, privileged));
+        if allowed && access != Access::Fetch {
+            return true;
+        }
+        if sys.mpu_ctrl & 0b10 == 0 && priority() < 0 {
+            return access != Access::Fetch || !(default_map_xn(addr) || default_map_xn(last));
+        }
+        allowed
+    }
+
+    /// The run around `pc`, inside `run`, that an enabled MPU lets the PE
+    /// fetch from at a non-negative priority, or `None` if it refuses `pc`.
+    ///
+    /// A span is one answer, so the run is the spans around `pc` that allow
+    /// a fetch, end to end, cut to `run`: one question a span, where asking
+    /// an address in each 32-byte granule was a few hundred a page.
+    pub(super) fn fetch_run(
+        &mut self,
+        sys: &Sys,
+        pc: u32,
+        run: (u32, u32),
+        privileged: bool,
+    ) -> Option<(u32, u32)> {
+        let mut ok = |at: u32| -> Option<(u64, u64)> {
+            self.allows(sys, at, Access::Fetch, privileged).then(|| {
+                let (first, len) = sys.mpu_span(at);
+                (u64::from(first), u64::from(first) + u64::from(len))
+            })
+        };
+        let (mut lo, mut hi) = ok(pc)?;
+        // In 64 bits: a run may end at the top of the address space.
+        let (first, end) = (u64::from(run.0), u64::from(run.0) + u64::from(run.1));
+        while lo > first
+            && let Some((below, _)) = ok((lo - 1) as u32)
+        {
+            lo = below;
+        }
+        while hi < end
+            && let Some((_, above)) = ok(hi as u32)
+        {
+            hi = above;
+        }
+        let (lo, hi) = (lo.max(first), hi.min(end));
+        Some((lo as u32, (hi - lo) as u32))
+    }
+
+    /// Work out and keep the span holding `addr`, returning what it allows.
+    #[inline(never)]
+    fn fill(&mut self, sys: &Sys, addr: u32, privileged: bool) -> u8 {
+        let (first, len) = sys.mpu_span(addr);
+        let mut allows = 0;
+        for access in [Access::Read, Access::Write, Access::Fetch] {
+            if sys.mpu_permits(first, access, privileged, 0) {
+                allows |= MpuSpan::bit(access);
+            }
+        }
+        let set = &mut self.spans[usize::from(privileged)][Self::slot(addr)];
+        set[1] = set[0];
+        set[0] = MpuSpan { first, len, allows };
+        allows
+    }
+
+    /// Forget everything.
+    #[inline]
+    pub(super) fn forget(&mut self) {
+        *self = MpuSpans::new();
+    }
+}
 
 impl<'a> Exec<'a> {
     /// Borrow a core for one step.
@@ -1034,6 +1247,7 @@ impl<'a> Exec<'a> {
             fetch_page: NO_PAGE,
             fetch_span: None,
             mpu_runs: [[NO_RANGE; MPU_RUNS]; 2],
+            mpu_spans: MpuSpans::new(),
             #[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
             watch: false,
             #[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
@@ -1782,15 +1996,44 @@ impl<'a> Exec<'a> {
     }
 
     /// [`Exec::check_mpu`] with the MPU on.
+    ///
+    /// [`Sys::mpu_permits`] at both ends, at the execution priority, with
+    /// the answer for a non-negative priority taken from the kept spans
+    /// ([`MpuSpans`]). The priority changes it only where `HFNMIENA` is
+    /// clear and the priority negative, and there the MPU is bypassed: a
+    /// data access is allowed and a fetch is what the default map says
+    /// (DDI 0403E.d B3.5.3; DDI 0553A.k `MPUCheck`). So a data access the
+    /// MPU allows is allowed at any priority and needs no priority at all,
+    /// and the priority — a walk of the active exceptions — is worked out
+    /// only for a refusal, or for a fetch.
     fn check_mpu_enabled(&mut self, addr: u32, bytes: u32, access: Access, privileged: bool) -> Ex {
-        let prio = self.state.execution_priority();
-        let last = addr.wrapping_add(bytes - 1);
-        if self.state.sys.mpu_permits(addr, access, privileged, prio)
-            && self.state.sys.mpu_permits(last, access, privileged, prio)
+        let state = &*self.state;
+        if self
+            .mpu_spans
+            .check(&state.sys, addr, bytes, access, privileged, || {
+                state.execution_priority()
+            })
         {
             return Ok(());
         }
         Err(self.mpu_fault(addr, access))
+    }
+
+    /// Whether the kept spans already say an enabled MPU allows an aligned
+    /// data access of up to a word at `addr` — at any priority, as
+    /// [`Exec::check_mpu_enabled`] has it — without filling anything: the
+    /// question [`Exec::plain`] asks, which a miss sends the long way to be
+    /// answered and kept.
+    #[inline]
+    fn mpu_kept_allows(&self, addr: u32, access: Access, privileged: bool) -> bool {
+        // Aligned and at most a word, so inside the 32-byte granule `addr`
+        // is in, and inside its span.
+        let allowed = self.mpu_spans.kept(addr, access, privileged) == Some(true);
+        if allowed {
+            self.mpu_spans
+                .verify(&self.state.sys, addr, access, privileged, allowed);
+        }
+        allowed
     }
 
     /// Reject an unaligned access when `CCR.UNALIGN_TRP` asks, or when the
@@ -1811,13 +2054,14 @@ impl<'a> Exec<'a> {
     }
 
     /// Whether an access of `bytes` bytes at `addr` is one the core has
-    /// nothing of its own to say about: naturally aligned, with the MPU off,
-    /// outside the private peripheral bus and outside the bit-band aliases.
-    /// What is left of such an access is the bus's, RAM or device alike.
+    /// nothing of its own to say about: naturally aligned, with the MPU off
+    /// or already known to allow it ([`Exec::mpu_kept_allows`]), outside the
+    /// private peripheral bus and outside the bit-band aliases. What is left
+    /// of such an access is the bus's, RAM or device alike.
     #[inline]
-    fn plain(&self, addr: u32, bytes: u32) -> bool {
+    fn plain(&self, addr: u32, bytes: u32, access: Access, privileged: bool) -> bool {
         aligned(addr, bytes)
-            && !self.state.sys.mpu_enabled()
+            && (!self.state.sys.mpu_enabled() || self.mpu_kept_allows(addr, access, privileged))
             && !in_ppb(addr)
             && self.bit_band(addr).is_none()
             && u64::from(addr.wrapping_sub(self.sec_window.0)) >= self.sec_window.1
@@ -1872,7 +2116,7 @@ impl<'a> Exec<'a> {
     /// memory were a sixth of the load.
     #[inline(always)]
     fn load_mem(&mut self, addr: u32, bytes: u32, privileged: bool) -> Ex<u32> {
-        if self.idle.recording() || !self.plain(addr, bytes) {
+        if self.idle.recording() || !self.plain(addr, bytes, Access::Read, privileged) {
             return self.read_mem_checked(addr, bytes, privileged);
         }
         self.cycle(1);
@@ -2051,7 +2295,7 @@ impl<'a> Exec<'a> {
         // doing something (`core::spin`).
         self.spin.store();
         self.note_written(addr, bytes);
-        if self.idle.watching_stores() || !self.plain(addr, bytes) {
+        if self.idle.watching_stores() || !self.plain(addr, bytes, Access::Write, privileged) {
             return self.write_mem_checked(addr, bytes, value, privileged);
         }
         self.cycle(1);
@@ -2743,22 +2987,21 @@ impl<'a> Exec<'a> {
     /// execute at its present privilege, or `None` if it does not allow `pc`
     /// itself or the question cannot be settled once.
     ///
-    /// Regions are made of 32-byte granules in both PMSAv7 (DDI 0403 B3.5.9:
-    /// the smallest region, and the smallest subregion) and PMSAv8 (DDI 0553
-    /// B8), so the run is found by asking for one address in each granule
-    /// outward from `pc`. That is a few hundred questions for a page, which
-    /// is why the answer is kept per page and per privilege level
-    /// (`Exec::mpu_runs`): code that calls between pages asks once for
+    /// The run is found a span at a time ([`Sys::mpu_span`]) outward from
+    /// `pc`: the MPU's answer is one across a span, so each span is one
+    /// question. The answer is kept per page and per privilege level
+    /// (`Exec::mpu_runs`), so code that calls between pages asks once for
     /// each.
     ///
-    /// Not while the execution priority is negative. `MPU_CTRL.HFNMIENA`
-    /// decides whether the MPU applies there at all, so a run found there
+    /// Not while the execution priority is negative with `MPU_CTRL.HFNMIENA`
+    /// clear: the MPU does not apply there at all, so a run found there
     /// could be wider than the one that holds a moment later; a handler at
     /// that priority fetches the long way, as every fetch under an enabled
-    /// MPU used to.
+    /// MPU used to. With `HFNMIENA` set the MPU applies at every priority
+    /// alike, and the priority is not worked out.
     fn mpu_fetch_run(&mut self, pc: u32, run: (u32, u32)) -> Option<(u32, u32)> {
-        let prio = self.state.execution_priority();
-        if prio < 0 {
+        // With `HFNMIENA` set the priority does not enter into it.
+        if self.state.sys.mpu_ctrl & 0b10 == 0 && self.state.execution_priority() < 0 {
             return None;
         }
         let privileged = self.state.privileged();
@@ -2767,22 +3010,9 @@ impl<'a> Exec<'a> {
         if pc.wrapping_sub(kept.0) < kept.1 {
             return Some(kept);
         }
-        let sys = &self.state.sys;
-        let ok = |at: u32| sys.mpu_permits(at, Access::Fetch, privileged, prio);
-        if !ok(pc) {
-            return None;
-        }
-        // In 64 bits: a run may end at the top of the address space.
-        let (first, end) = (u64::from(run.0), u64::from(run.0) + u64::from(run.1));
-        let mut lo = u64::from(pc & !0x1f).max(first);
-        let mut hi = (u64::from(pc & !0x1f) + 0x20).min(end);
-        while lo > first && ok((lo - 1) as u32) {
-            lo = (lo - 0x20).max(first);
-        }
-        while hi < end && ok(hi as u32) {
-            hi = (hi + 0x20).min(end);
-        }
-        let found = (lo as u32, (hi - lo) as u32);
+        let found = self
+            .mpu_spans
+            .fetch_run(&self.state.sys, pc, run, privileged)?;
         self.mpu_runs[usize::from(privileged)][slot] = found;
         Some(found)
     }
@@ -2792,6 +3022,7 @@ impl<'a> Exec<'a> {
     pub(super) fn forget_fetch_runs(&mut self) {
         self.fetch_range = NO_RANGE;
         self.mpu_runs = [[NO_RANGE; MPU_RUNS]; 2];
+        self.mpu_spans.forget();
     }
 
     // -----------------------------------------------------------------

@@ -232,6 +232,9 @@ mod tests;
 #[cfg(test)]
 mod cachetests;
 
+#[cfg(test)]
+mod mputests;
+
 #[cfg(all(test, feature = "cpu-arm-v8m"))]
 mod v8mtests;
 

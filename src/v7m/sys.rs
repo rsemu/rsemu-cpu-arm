@@ -2286,4 +2286,69 @@ impl Sys {
         }
         decision
     }
+
+    /// The span around `addr`, inside its 4 KiB page, over which
+    /// [`Sys::mpu_permits`] gives one answer: the same for every address in
+    /// it, for each access kind, privilege and priority. As `(first, len)`.
+    ///
+    /// The span is cut at every edge of every region the walk looks at —
+    /// and, in PMSAv7, at every sub-region edge, whether or not `SRD` turns
+    /// that eighth off — so which regions contain an address, and which of
+    /// their eighths, is the same across it. Everything else the answer reads
+    /// is a whole page: the default map's execute-never regions and System
+    /// space start on 512 MiB lines. Region and sub-region edges are 32-byte
+    /// lines (DDI 0403E.d B3.5.9; DDI 0553A.k B8), so a span is a whole
+    /// number of 32-byte granules and an aligned access is never split by
+    /// one. The edges of regions that are switched off or not implemented
+    /// are left out, as the walk leaves those regions out.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn mpu_span(&self, addr: u32) -> (u32, u32) {
+        let page = u64::from(addr & !0xfff);
+        let at = u64::from(addr);
+        let (mut lo, mut hi) = (page, page + 0x1000);
+        let mut cut = |first: u64, end: u64| {
+            if at < first {
+                hi = hi.min(first);
+            } else if at >= end {
+                lo = lo.max(end);
+            } else {
+                lo = lo.max(first);
+                hi = hi.min(end);
+            }
+        };
+        for n in 0..usize::from(self.mpu_regions).min(MPU_SLOTS) {
+            let (rbar, rasr) = (self.mpu_rbar[n], self.mpu_rasr[n]);
+            if rasr & 1 == 0 {
+                continue;
+            }
+            #[cfg(feature = "cpu-arm-v8m")]
+            if self.v8m {
+                // `RLAR.LIMIT` is inclusive, of a 32-byte granule.
+                cut(u64::from(rbar & !0x1f), u64::from(rasr | 0x1f) + 1);
+                continue;
+            }
+            let size_field = (rasr >> 1) & 0x1f;
+            if size_field < 4 {
+                continue;
+            }
+            let bits = size_field + 1;
+            if bits >= 32 {
+                // The whole space, in eighths of 512 MiB: no edge inside
+                // a page.
+                continue;
+            }
+            let base = u64::from(rbar & !((1u32 << bits) - 1));
+            let end = base + (1u64 << bits);
+            if bits >= 8 && (base..end).contains(&at) {
+                // Inside: the eighth `addr` is in.
+                let step = 1u64 << (bits - 3);
+                let first = base + ((at - base) & !(step - 1));
+                cut(first, first + step);
+            } else {
+                cut(base, end);
+            }
+        }
+        (lo as u32, (hi - lo) as u32)
+    }
 }
