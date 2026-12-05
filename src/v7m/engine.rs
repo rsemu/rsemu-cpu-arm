@@ -150,12 +150,17 @@ use super::{Arch, Engine, Extensions, Lines, xpsr};
 /// Not the bound on how long a safe point waits — the dispatcher honours a
 /// raised exit flag at every block boundary, chained ones included — but on
 /// how long the core goes without a pass through its step loop's own
-/// bookkeeping: [`CHAIN`] × [`lift::MAX_INSNS`] is 2048 instructions, tens of
-/// microseconds of a Cortex-M4. Everything that loop acts on ends a run
-/// sooner. Sixteen, the other engines' number, cost a call-heavy loop — a
-/// block of one to three instructions per `BL`, `PUSH`, `POP {pc}` and `BX LR`
-/// — about a twelfth of its time leaving and re-entering.
-const CHAIN: usize = 64;
+/// bookkeeping: [`CHAIN`] × [`lift::MAX_INSNS`] is 32 768 instructions, a
+/// few hundred microseconds of a Cortex-M4 and never more than the budget
+/// the run was given. Everything that loop acts on ends a run sooner: an
+/// input or a topology that moved (asked after every access), a pend, a
+/// spent allowance. Sixteen, the other engines' number, cost a call-heavy
+/// loop — a block of one to three instructions per `BL`, `PUSH`, `POP {pc}`
+/// and `BX LR` — about a twelfth of its time leaving and re-entering; sixty-
+/// four then cost a loop that goes round through its direct self-link
+/// (`FastMem::links`) a fifteenth of its host instructions, and the call
+/// loop a fortieth.
+const CHAIN: usize = 1024;
 
 /// How many blocks the cache holds. Cortex-M firmware is small — a megabyte
 /// of flash at the most on the parts this runs — and eight thousand blocks
