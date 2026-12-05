@@ -1039,3 +1039,67 @@ fn v6m_encoding_set_matches_llvm() {
         "unexplained disagreements with LLVM's ARMv6-M decoder"
     );
 }
+
+/// The corpus again, on the translated engines, in lockstep with the
+/// interpreter (`super::liftdiff`): every ARMv7-M test, run budget by budget
+/// on all three engines with the snapshot and memory compared after each.
+/// The interpreter's own verdict is `built_corpus`'s; this asserts only that
+/// the engines cannot be told apart while reaching it.
+#[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
+#[test]
+fn built_corpus_agrees_under_the_translated_engines() {
+    use super::liftdiff;
+    let Some(clang) = find_clang() else {
+        std::println!("conformance: no `clang` on PATH, so the lockstep corpus did not run.");
+        return;
+    };
+    // A directory of its own: `built_corpus` assembles the same names, and
+    // the two run in parallel.
+    let dir = workdir().join("lifted");
+    let _ = std::fs::create_dir_all(&dir);
+    let only = std::env::var("RSEMU_V7M_ONLY").ok();
+    let mut failures: Vec<String> = Vec::new();
+    let mut lifted = 0u64;
+    let mut ran = 0usize;
+    for test in CORPUS {
+        if let Some(only) = &only
+            && !only.split(',').any(|f| test.name.contains(f.trim()))
+        {
+            continue;
+        }
+        // The engine is ARMv7-M only (`cpu::arm::v7m::lift`).
+        if test.part.arch != super::Arch::V7m {
+            continue;
+        }
+        // An assembly failure is `built_corpus`'s to report.
+        let Ok(object) = assemble(&clang, &dir, test) else {
+            continue;
+        };
+        let case = liftdiff::Case {
+            name: test.name.to_string(),
+            code: object.image.clone(),
+            data: Vec::new(),
+            part: test.part,
+            idle_skip: false,
+            slices: alloc::vec![1, 7, 64, 333, 1000, 5, 4096],
+            total: 4_000_000,
+        };
+        let done = |rig: &liftdiff::Rig| {
+            let mut word = [0u8; 4];
+            let _ = rig.data.read_at(TOHOST - RAM_BASE, &mut word);
+            u32::from_le_bytes(word) != 0 || rig.cpu.is_locked_up()
+        };
+        match liftdiff::compare_until(&case, done) {
+            Ok(v) => {
+                lifted += v.lifted;
+                ran += 1;
+            }
+            Err(d) => failures.push(d),
+        }
+    }
+    for failure in &failures {
+        std::println!("FAIL {failure}");
+    }
+    std::println!("lockstep corpus: {ran} agreed, {lifted} instructions lifted");
+    assert!(failures.is_empty(), "{} tests diverged", failures.len());
+}

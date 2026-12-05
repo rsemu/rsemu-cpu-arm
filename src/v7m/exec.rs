@@ -956,6 +956,15 @@ pub(super) struct Exec<'a> {
     /// page. Emptied by a write to the System Control Space and by a change
     /// of security state.
     mpu_runs: [[(u32, u32); MPU_RUNS]; 2],
+    /// Whether stores report what they touch (`Exec::watch_stores`): the
+    /// translated engine's self-modifying-code filter, off for every core
+    /// that is not running one.
+    #[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
+    watch: bool,
+    /// The addresses stores have touched since the engine last asked, as
+    /// `[first, end)`.
+    #[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
+    wrote: (u64, u64),
 }
 
 /// How many pages' worth of [`Exec::mpu_runs`] are kept per privilege level.
@@ -1025,6 +1034,10 @@ impl<'a> Exec<'a> {
             fetch_page: NO_PAGE,
             fetch_span: None,
             mpu_runs: [[NO_RANGE; MPU_RUNS]; 2],
+            #[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
+            watch: false,
+            #[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
+            wrote: NOTHING_WRITTEN,
         }
     }
 
@@ -1266,6 +1279,29 @@ impl<'a> Exec<'a> {
     /// what [`Exec::new`] sets before anything else happens, so stepping one
     /// `Exec` many times is stepping many of them once each.
     pub(super) fn step(&mut self, nmi: bool) -> u64 {
+        if let Some(pends) = self.step_prologue(nmi) {
+            self.execute_one();
+            self.step_epilogue(pends.as_ref());
+        }
+        self.used
+    }
+
+    /// Everything [`Exec::step`] does before it reaches an instruction: the
+    /// per-step bookkeeping put back, the reset sequence, a lockup cycle, the
+    /// interrupt inputs folded in, exception arbitration and a cycle asleep.
+    ///
+    /// `None` when one of those *was* the step — its cycles are charged and
+    /// its counters advanced, and [`Exec::used`] says how many. Otherwise
+    /// the step is an instruction at `r[15]`, and what comes back is what
+    /// [`Exec::step_epilogue`] needs once it has executed: the pending set
+    /// as `SCR.SEVONPEND` saw it before the inputs were folded in.
+    ///
+    /// Split out of `step` for the translated engine (`super::engine`),
+    /// which makes this step's prologue the first instruction of a block's
+    /// and then runs the block in its place. One body, so the two cannot
+    /// come to disagree about what a step owes before its instruction.
+    #[inline]
+    pub(super) fn step_prologue(&mut self, nmi: bool) -> Option<Option<Pends>> {
         self.used = 0;
         self.sev = false;
         self.svc_entry = false;
@@ -1279,7 +1315,7 @@ impl<'a> Exec<'a> {
         }
         if self.state.reset_pending {
             self.reset_sequence();
-            return self.used;
+            return None;
         }
         if self.state.locked_up {
             // A lockup below NMI's priority — in HardFault, or at reset —
@@ -1297,11 +1333,11 @@ impl<'a> Exec<'a> {
                 self.state.sys.set_pending(Exception::NMI, false);
                 self.exception_entry(Exception::NMI, ret);
                 self.tick_time();
-                return self.used;
+                return None;
             }
             self.cycle(1);
             self.tick_time();
-            return self.used;
+            return None;
         }
 
         // `SCR.SEVONPEND`: any exception becoming pending in this step —
@@ -1328,12 +1364,12 @@ impl<'a> Exec<'a> {
                     self.tz_entry(c.exc, c.secure, ret);
                 }
                 self.tick_time();
-                return self.used;
+                return None;
             }
             self.state.sys.set_pending(exc, false);
             self.exception_entry(exc, ret);
             self.tick_time();
-            return self.used;
+            return None;
         }
 
         if self.state.asleep {
@@ -1347,14 +1383,19 @@ impl<'a> Exec<'a> {
                 self.cycle(1);
                 self.tick_time();
                 self.note_pends(pends.as_ref());
-                return self.used;
+                return None;
             }
         }
+        Some(pends)
+    }
 
-        self.execute_one();
+    /// What [`Exec::step`] does after the instruction: advance the counters
+    /// by the cycles the step charged, and with `SCR.SEVONPEND` armed, make
+    /// what became pending an event (`pends` is [`Exec::step_prologue`]'s).
+    #[inline]
+    pub(super) fn step_epilogue(&mut self, pends: Option<&Pends>) {
         self.tick_time();
-        self.note_pends(pends.as_ref());
-        self.used
+        self.note_pends(pends);
     }
 
     /// With `SCR.SEVONPEND` set (`pends` is then what was pending when the
@@ -1974,6 +2015,23 @@ impl<'a> Exec<'a> {
         Ok(value)
     }
 
+    /// Widen the range of addresses stores have touched, while the
+    /// translated engine is watching (`Exec::watch_stores`). A store that
+    /// then faults is noted too, which costs a translation and nothing else.
+    #[inline(always)]
+    fn note_written(&mut self, addr: u32, bytes: u32) {
+        #[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
+        if self.watch {
+            let lo = u64::from(addr);
+            self.wrote = (
+                self.wrote.0.min(lo),
+                self.wrote.1.max(lo + u64::from(bytes)),
+            );
+        }
+        #[cfg(not(all(feature = "cpu-arm-v7m-lift", feature = "jit")))]
+        let _ = (addr, bytes);
+    }
+
     /// Write `bytes` bytes, honouring the private peripheral bus, the MPU and
     /// unaligned support.
     ///
@@ -1992,6 +2050,7 @@ impl<'a> Exec<'a> {
         // completes: a loop that got as far as issuing one is a loop that is
         // doing something (`core::spin`).
         self.spin.store();
+        self.note_written(addr, bytes);
         if self.idle.watching_stores() || !self.plain(addr, bytes) {
             return self.write_mem_checked(addr, bytes, value, privileged);
         }
@@ -2015,6 +2074,9 @@ impl<'a> Exec<'a> {
     /// short form above does not make itself.
     #[inline(never)]
     fn write_mem_checked(&mut self, addr: u32, bytes: u32, value: u32, privileged: bool) -> Ex {
+        // Noted here as well as in `store_mem`: the exception entry's
+        // stacking and the other stores that do not start there arrive here.
+        self.note_written(addr, bytes);
         if self.idle.watching_stores() {
             // Asked before the write, so the tracker can keep what the
             // location held (`core::idle`: an iteration must put back what
@@ -2310,6 +2372,8 @@ impl<'a> Exec<'a> {
     fn write_bit_band(&mut self, alias: u32, target: BitBand, value: u32, privileged: bool) -> Ex {
         let word = target.byte & !3;
         let lane = self.bit_lane(target);
+        // The word the alias writes is somewhere else entirely.
+        self.note_written(word, 4);
         let space: &'a AddressSpace = self.space;
         let _bus = space.bus_lock().acquire();
         self.cycle(1);
@@ -4935,6 +4999,209 @@ const fn v6m_extra_cycles(insn: Insn) -> u64 {
 }
 
 // ---------------------------------------------------------------------------
+// The translated engine's seam
+// ---------------------------------------------------------------------------
+
+/// What `super::engine` reaches into the interpreter for.
+///
+/// The translated engine is not a second semantics: every access a lifted
+/// block makes, every fault it takes and every instruction it cannot express
+/// is *this* code, called at the point the interpreter would have called it.
+/// What the block carries itself is the arithmetic between those points. So
+/// the seam is small and every method on it is a piece of [`Exec::step`] or
+/// [`Exec::execute_one`], named, rather than a parallel implementation.
+#[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
+impl<'a> Exec<'a> {
+    /// The architectural state this is running.
+    #[inline]
+    pub(super) fn state(&self) -> &State {
+        self.state
+    }
+
+    /// The address space this core is attached to.
+    #[inline]
+    pub(super) fn space(&self) -> &'a AddressSpace {
+        self.space
+    }
+
+    /// Cycles the step under way has charged.
+    #[inline]
+    pub(super) fn used(&self) -> u64 {
+        self.used
+    }
+
+    /// Charge `n` cycles to the step under way, as the interpreter's own
+    /// charges are made.
+    #[inline]
+    pub(super) fn charge(&mut self, n: u64) {
+        self.cycle(n);
+    }
+
+    /// What the stretch this is running has charged, in the terms
+    /// [`Exec::room`] is in — what `ArmV7m::run_stretch` compares the two
+    /// for between steps.
+    #[inline]
+    pub(super) fn stretch_used(&self) -> u64 {
+        self.spent.wrapping_add(self.state.cycles)
+    }
+
+    /// Open the step for the instruction at `pc`, whose prologue a block has
+    /// made by not leaving: what [`Exec::step_prologue`] puts back before
+    /// anything else, and the address [`Exec::execute_one`] records.
+    #[inline]
+    pub(super) fn begin_insn(&mut self, pc: u32) {
+        self.used = 0;
+        self.sev = false;
+        self.svc_entry = false;
+        self.insn_addr = pc;
+        self.branched = false;
+        self.it_settled = false;
+        #[cfg(feature = "cpu-arm-v8m")]
+        {
+            self.stkof = false;
+            self.stack_floor = 0;
+        }
+    }
+
+    /// Execute the instruction at `r[15]` here, for a block that could not:
+    /// [`Exec::execute_one`] itself, so the fallback is the oracle by
+    /// construction.
+    #[inline]
+    pub(super) fn interpret_insn(&mut self) {
+        self.execute_one();
+    }
+
+    /// A data load a lifted block makes: the alignment check its instruction
+    /// makes first — `None` for an access the instruction never checks,
+    /// `Some(always)` for one that checks under `CCR.UNALIGN_TRP` or always
+    /// — and then the load, through the interpreter's own path.
+    #[inline]
+    pub(super) fn lifted_load(
+        &mut self,
+        addr: u32,
+        bytes: u32,
+        check: Option<bool>,
+        privileged: bool,
+    ) -> Ex<u32> {
+        if let Some(always) = check {
+            self.check_alignment(addr, bytes, always)?;
+        }
+        self.load_mem(addr, bytes, privileged)
+    }
+
+    /// [`Exec::lifted_load`]'s store.
+    #[inline]
+    pub(super) fn lifted_store(
+        &mut self,
+        addr: u32,
+        bytes: u32,
+        value: u32,
+        check: Option<bool>,
+        privileged: bool,
+    ) -> Ex {
+        if let Some(always) = check {
+            self.check_alignment(addr, bytes, always)?;
+        }
+        self.store_mem(addr, bytes, value, privileged)
+    }
+
+    /// Finish an interworking branch a block stopped in front of: the
+    /// instruction at `pc`, `width` bytes long, has done everything but write
+    /// the PC, and `target` is what it would write through `BXWritePC`.
+    /// `it` is `ITSTATE` as the instruction found it.
+    ///
+    /// This is [`Exec::execute_one`]'s tail around [`Exec::bx_write_pc`],
+    /// which is where an exception return, a clear `T` bit and the pipeline
+    /// refill are decided — so the block never has to decide any of them.
+    pub(super) fn finish_interworking(&mut self, pc: u32, width: u32, target: u32, it: u8) {
+        self.insn_addr = pc;
+        self.branched = false;
+        self.it_settled = false;
+        // What the PC reads while the instruction executes (module docs).
+        self.state.r[15] = pc.wrapping_add(4);
+        match self.bx_write_pc(target) {
+            Ok(()) => {
+                if it != 0 && !self.it_settled {
+                    self.state.it_advance();
+                }
+                if !self.branched {
+                    self.state.r[15] = pc.wrapping_add(width);
+                }
+            }
+            Err(trap) => {
+                self.state.r[15] = pc;
+                self.take_trap(trap, pc);
+            }
+        }
+    }
+
+    /// Take the fault the instruction at `pc` raised, exactly as
+    /// [`Exec::execute_one`] takes one: the frame names the faulting
+    /// instruction.
+    pub(super) fn deliver(&mut self, pc: u32, trap: Trap) {
+        self.state.r[15] = pc;
+        self.take_trap(trap, pc);
+    }
+
+    /// Tell the idle-loop tracker about a step that went from `before` to
+    /// `after` and charged `n`, where the tracker has said it needs no
+    /// snapshot of the state to take it ([`Exec::idle_needs_state`]) — so
+    /// the registers need not have been written back yet.
+    #[inline]
+    pub(super) fn idle_step_between(&mut self, before: u32, after: u32, n: u64) {
+        let state = &*self.state;
+        let at_head = self.idle.step(
+            u64::from(before),
+            u64::from(after),
+            n,
+            || state.idle_snap(),
+            self.space,
+        );
+        debug_assert!(!at_head, "a step that needed no snapshot found a head");
+    }
+
+    /// Whether telling the idle tracker about a step from `before` to
+    /// `after` would read the core's state (`core::idle::Tracker::needs_state`).
+    #[inline]
+    pub(super) fn idle_needs_state(&self, before: u32, after: u32) -> bool {
+        self.idle.needs_state(u64::from(before), u64::from(after))
+    }
+
+    /// Whether every instruction fetch from the page holding `pc` is, right
+    /// now, one the interpreter would make with no check failing: the MPU
+    /// (or, with it off, the default map's execute-never regions) allows the
+    /// whole page at the privilege and priority the core has. Whether the
+    /// page *is* plain memory, so that a fetch has no effect of its own, is
+    /// the caller's to ask.
+    pub(super) fn fetch_allowed_page(&mut self, pc: u32) -> bool {
+        let page = pc & !0xfff;
+        if self.state.sys.mpu_enabled() {
+            return self.mpu_fetch_run(pc, (page, 0x1000)) == Some((page, 0x1000));
+        }
+        !self.default_xn(pc)
+    }
+
+    /// Report the address range every store from here on touches, for the
+    /// translated engine's self-modifying-code filter.
+    #[inline]
+    pub(super) fn watch_stores(&mut self) {
+        self.watch = true;
+    }
+
+    /// The range stores have touched since the last call, as
+    /// `[first, end)`, and forget it.
+    #[inline]
+    pub(super) fn take_written(&mut self) -> Option<(u64, u64)> {
+        let (lo, hi) = core::mem::replace(&mut self.wrote, NOTHING_WRITTEN);
+        (lo < hi).then_some((lo, hi))
+    }
+}
+
+/// No store yet: an empty range, which every real one widens.
+#[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
+const NOTHING_WRITTEN: (u64, u64) = (u64::MAX, 0);
+
+// ---------------------------------------------------------------------------
 // Armv8-M Mainline
 // ---------------------------------------------------------------------------
 
@@ -5827,7 +6094,7 @@ pub(super) const fn needs_dsp(insn: Insn) -> bool {
 ///
 /// `CMP`, `CMN`, `TST` and `TEQ` are left alone: they have no destination, so
 /// setting the flags is the whole instruction.
-const fn suppress_flags(insn: Insn) -> Insn {
+pub(super) const fn suppress_flags(insn: Insn) -> Insn {
     match insn {
         Insn::DataProc {
             op,

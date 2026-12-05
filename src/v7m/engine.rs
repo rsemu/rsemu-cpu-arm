@@ -1,0 +1,879 @@
+//! The translated execution engine: [`lift`](super::lift)'s blocks run on
+//! `jit`'s dispatcher, with the interpreter underneath everything they
+//! cannot do.
+//!
+//! `engine = "jit"` and `engine = "jit-host"` on `cpu.arm.v7m` select it. It
+//! is not a second semantics. `ROADMAP.md` §0 requires a bit-identical state
+//! hash across the interpreter and a translated engine for the same guest, so
+//! every column a guest, a device or a snapshot can see — registers, `xPSR`,
+//! memory, the cycle count, SysTick and `DWT_CYCCNT`, where a fault is taken
+//! and what it stacks, where an interrupt is taken, where the scheduler's
+//! round ends, and what the idle-loop tracker was told — comes out the same.
+//! `liftdiff` is what says so.
+//!
+//! # A step is more than an instruction, and the host is where the rest is
+//!
+//! The interpreter's step (`Exec::step`) is three things around an
+//! instruction: a prologue that folds the interrupt inputs in and takes an
+//! exception or sleeps instead; the instruction; and an epilogue that
+//! advances SysTick and `DWT_CYCCNT` by the cycles the step charged. Its
+//! caller then tells the idle-loop tracker about the step, drives the core's
+//! outputs, and asks whether the stretch's allowance is spent.
+//!
+//! A block runs many instructions, and all of that still happens for each of
+//! them, in [`Host`]:
+//!
+//! * **at every boundary** the step before it is *closed* — the
+//!   interpreter's own epilogue ([`Exec::step_epilogue`]) and the idle
+//!   tracker's step — and the next one *opened* ([`Exec::begin_insn`]);
+//! * **every access** is the interpreter's own load or store
+//!   ([`Exec::lifted_load`]), which charges its cycle, publishes the core's
+//!   position, makes the access, collects a stall, asks the scheduler whether
+//!   its stop moved, and feeds the spin detector and the idle tracker's
+//!   hooks — so none of that has a second implementation here;
+//! * **the prologue is not repeated**, because it is provably a no-op at a
+//!   boundary the block runs through: what it reads — the interrupt inputs,
+//!   the pending and active sets, the masks — can only move under a block
+//!   through an access that reached a device (the inputs' version moves), a
+//!   store to the System Control Space, or SysTick wrapping in an epilogue,
+//!   and each of those makes [`IrHost::spent`] true at the next boundary. The
+//!   block leaves there, published, and the next step's prologue is the
+//!   interpreter's.
+//!
+//! So a block leaves at exactly the boundaries the interpreter would have
+//! done something at: the allowance spent ([`Exec::room`], which an access
+//! may have lowered), an input moved, an exception pended, a store into the
+//! block's own page, or an idle-tracker step that needs the registers.
+//!
+//! # Faults are delivered, not restarted
+//!
+//! An access that faults is the interpreter's, so its trap, its status bits
+//! and its cycle are already the interpreter's when the block stops. The
+//! state the block publishes is the faulting instruction's boundary — which
+//! is what `Exec::execute_one` leaves for every instruction but one: an
+//! `LDM` binds each register as it loads it and puts only the base back
+//! (DDI 0403E.b B1.5.10). [`Host::loaded`] keeps what the instruction loaded
+//! so the engine binds those too, and then the trap is taken with
+//! `Exec::deliver` — the interpreter's own `take_trap`, at the instruction's
+//! address.
+//!
+//! Restarting the instruction on the interpreter, which is what
+//! `cpu::m68k::engine` does, would make every access before the fault twice:
+//! a device register read twice, a refused access counted twice in
+//! `State::faults`.
+//!
+//! # Self-modifying code
+//!
+//! A cached block is a translation of bytes, and the interpreter fetches
+//! every instruction afresh. Three mechanisms keep the two the same:
+//!
+//! * every store this core makes — from a block or from the interpreter —
+//!   reports what it touched (`Exec::watch_stores`), and the block cache
+//!   drops every translation of a page written;
+//! * a store into the running block's own page leaves the block at the next
+//!   boundary, where the instruction that made it ends;
+//! * an `ISB` empties the cache, and so does a reset. A second bus master
+//!   writing code this core has translated — DMA into RAM it executes from,
+//!   or a flash controller erasing pages — is seen only there. The
+//!   architecture requires the `ISB` before the new code is executed
+//!   (DDI 0403E.b A3.7.3: an `ISB` "ensures that all instructions after
+//!   the ISB are fetched from cache or memory after the ISB has
+//!   completed"), so a guest that skips it gets what the architecture leaves
+//!   it; the interpreter is more coherent than that and this engine is not.
+//!
+//! # Where a block may run at all
+//!
+//! [`admissible`]: the core is in Thumb state, its data cache holds no lines
+//! (a Cortex-M7's incoherent model is interpreted), and every fetch from the
+//! block's page is one the interpreter would make with no check failing and
+//! no effect — the MPU (or with it off the default map's execute-never
+//! regions) allows the whole page, and the page is plain memory a
+//! [`ReadCache`] span covers. Then fetching an instruction is reading bytes,
+//! and a block that does not fetch is indistinguishable from one that does.
+//!
+//! # Sources
+//!
+//! `exec.rs` is the oracle for every number here; DDI 0403E.b for the rules
+//! quoted. No emulator source of any licence was opened (`ROADMAP.md` §1).
+
+use alloc::vec::Vec;
+
+use crate::core::error::{BusError, Result};
+use crate::core::space::{AddressSpace, MemResult, Perms, ReadCache};
+use crate::core::value::Width;
+use crate::ir::{InsnStart, IrHost, MemOp, RegSlot, verify};
+use crate::jit::{
+    BlockCache, DirtyPages, Dispatcher, Entry, Epoch, FastMem, Frontend, Stop, StoreLog,
+    Translation,
+};
+
+use super::exec::{Exec, Pends, Trap, pend_bits, sevonpend_armed};
+use super::isa::{Insn, decode_for, is_32bit};
+use super::lift::{self, Features};
+use super::sys::Exception;
+use super::{Arch, Engine, Lines, xpsr};
+
+/// How many blocks one call to [`advance`] may run.
+///
+/// The bound on how long a safe point waits: [`CHAIN`] × [`lift::MAX_INSNS`]
+/// is 512 instructions, a few microseconds of a Cortex-M4.
+const CHAIN: usize = 16;
+
+/// How many blocks the cache holds. Cortex-M firmware is small — a megabyte
+/// of flash at the most on the parts this runs — and eight thousand blocks
+/// cover more code than that holds.
+const BLOCKS: usize = 8192;
+
+/// How much memory `engine = "jit-host"` reserves for generated code.
+#[cfg(any(
+    all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
+    all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+))]
+const CODE_BUFFER: u64 = 32 << 20;
+
+/// How many entry PCs [`Unlifted`] remembers. Direct-mapped and lossy: a
+/// miss costs one lift that produces nothing.
+const UNLIFTED_SLOTS: usize = 4096;
+
+/// What a translated core has done.
+///
+/// A statistic and never a behaviour — the engines are indistinguishable to
+/// the guest — so nothing here is in a snapshot.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Stats {
+    /// Distinct blocks lifted.
+    pub lifted: u64,
+    /// Blocks executed.
+    pub blocks: u64,
+    /// Blocks entered through a patched exit rather than a lookup.
+    pub chained: u64,
+    /// Blocks executed as host code.
+    pub compiled: u64,
+    /// Guest instructions retired inside blocks.
+    pub retired: u64,
+    /// Guest instructions the interpreter executed in a block's place.
+    pub interpreted: u64,
+    /// Faults a block took and delivered.
+    pub faults: u64,
+    /// Translations dropped because their page was written.
+    pub invalidated: u64,
+    /// Interworking branches a block handed to `BXWritePC`.
+    pub deferred: u64,
+}
+
+/// Entry PCs whose first instruction the frontend refuses, and whether that
+/// instruction is an `ISB` — which empties the cache once it has executed.
+#[derive(Debug)]
+struct Unlifted {
+    slots: Vec<(u64, u64, bool)>,
+}
+
+impl Unlifted {
+    fn new() -> Unlifted {
+        Unlifted {
+            slots: alloc::vec![(u64::MAX, 0, false); UNLIFTED_SLOTS],
+        }
+    }
+
+    #[inline]
+    fn slot(pc: u32) -> usize {
+        (pc as usize >> 1) & (UNLIFTED_SLOTS - 1)
+    }
+
+    /// `Some(isb)` where `(pc, key)` is remembered.
+    #[inline]
+    fn holds(&self, pc: u32, key: u64) -> Option<bool> {
+        let (p, k, isb) = self.slots[Self::slot(pc)];
+        (p == u64::from(pc) && k == key).then_some(isb)
+    }
+
+    fn note(&mut self, pc: u32, key: u64, isb: bool) {
+        self.slots[Self::slot(pc)] = (u64::from(pc), key, isb);
+    }
+
+    fn clear(&mut self) {
+        self.slots.fill((u64::MAX, 0, false));
+    }
+}
+
+/// A translated core's runtime: derived state, never snapshotted, and thrown
+/// away by a reset, a snapshot load or a new address space.
+#[derive(Debug)]
+pub(super) struct Runtime {
+    disp: Dispatcher,
+    /// The instruction pages blocks are lifted from and admitted against:
+    /// a cache of its own rather than the interpreter's, which the running
+    /// [`Exec`] holds.
+    fetches: ReadCache,
+    unlifted: Unlifted,
+    features: Features,
+    local: Stats,
+}
+
+impl Runtime {
+    /// A fresh runtime for a core of architecture `arch`, with whichever
+    /// backend `engine` asks for — or the portable one where the build or
+    /// the host has none, which is not a failure and not a different guest
+    /// (`ROADMAP.md` §9, "Backends").
+    pub(super) fn new(engine: Engine, arch: Arch, dsp: bool) -> Runtime {
+        let disp = Dispatcher::with_cache(BlockCache::with_capacity(BLOCKS));
+        #[allow(unused_mut)]
+        let mut divide = true;
+        #[cfg(any(
+            all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
+            all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+        ))]
+        let disp = match (engine == Engine::JitHost)
+            .then(|| crate::jit::host::Engine::with_capacity(CODE_BUFFER))
+            .flatten()
+        {
+            Some(host) => {
+                // A block the backend refuses runs whole on the IR
+                // interpreter, so a divide it does not lower is left to the
+                // instruction interpreter instead (`lift::Features::divide`).
+                divide = crate::jit::host::compiles(crate::ir::Opcode::DIV_U);
+                disp.with_backend(host)
+            }
+            None => disp,
+        };
+        let _ = engine;
+        Runtime {
+            disp,
+            fetches: ReadCache::new(),
+            unlifted: Unlifted::new(),
+            features: Features::new(arch, dsp).with_divide(divide),
+            local: Stats::default(),
+        }
+    }
+
+    /// What this runtime has done.
+    pub(super) fn stats(&self) -> Stats {
+        let d = self.disp.stats();
+        Stats {
+            lifted: d.translated,
+            blocks: d.blocks,
+            chained: d.chained,
+            compiled: d.compiled,
+            invalidated: d.smc + self.local.invalidated,
+            ..self.local
+        }
+    }
+
+    /// Forget every translation.
+    fn flush(&mut self) {
+        self.disp.cache_mut().flush();
+        self.unlifted.clear();
+    }
+
+    /// Hand what the interpreter's stores touched to the block cache.
+    fn drain(&mut self, exec: &mut Exec<'_>) {
+        if let Some((lo, hi)) = exec.take_written() {
+            let hit = self.disp.cache_mut().note_write(lo, hi - lo);
+            if hit > 0 {
+                self.local.invalidated += hit as u64;
+                self.unlifted.clear();
+            }
+        }
+    }
+}
+
+/// Whether a block may run at `pc` (module docs, "Where a block may run at
+/// all"). `pc` rather than `r[15]`, because at a chained boundary the PC is
+/// what the block's exit published and nothing else.
+fn admissible(exec: &mut Exec<'_>, fetches: &mut ReadCache, pc: u32) -> bool {
+    let state = exec.state();
+    if state.xpsr & xpsr::T == 0 || state.dcache.is_some() || state.locked_up {
+        return false;
+    }
+    if !exec.fetch_allowed_page(pc) {
+        return false;
+    }
+    let page = u64::from(pc & !(lift::PAGE - 1));
+    fetches
+        .span_at(exec.space(), page, Perms::EXEC)
+        .is_some_and(|span| span.len() >= u64::from(lift::PAGE))
+}
+
+/// One call's worth of execution: a chain of blocks, or one interpreted step.
+///
+/// Returns the cycles charged and, when what ran was a chain of blocks,
+/// whether the core now sits where an idle skip can start — `None` means one
+/// step ran the interpreter's way, and the caller tells the idle tracker
+/// about it as it does for every interpreted step.
+///
+/// `seen` is the interrupt inputs' version the caller last sampled them at
+/// (`Lines::version`); a block leaves as soon as an access has moved it.
+///
+/// # Panics
+///
+/// If a block reaches an op the backend cannot execute. That is this crate's
+/// frontend emitting something its own backend does not run, and the state
+/// at that point is not reconstructible — reported loudly, as every engine
+/// in `cpu/` reports it.
+pub(super) fn advance(
+    rt: &mut Runtime,
+    exec: &mut Exec<'_>,
+    lines: &Lines,
+    seen: u32,
+    nmi: bool,
+) -> (u64, Option<bool>) {
+    let start = exec.state().cycles;
+    exec.watch_stores();
+    let resetting = exec.state().reset_pending;
+    let Some(pends) = exec.step_prologue(nmi) else {
+        // A reset, a lockup cycle, an exception entry, a cycle asleep. A
+        // reset is a new program as far as the cache knows.
+        if resetting {
+            rt.flush();
+        }
+        rt.drain(exec);
+        return (exec.state().cycles.wrapping_sub(start), None);
+    };
+    let pc = exec.state().r[15];
+    let key = lift::key(exec.state().itstate());
+    let unlifted = rt.unlifted.holds(pc, key);
+    if unlifted.is_some() || !admissible(exec, &mut rt.fetches, pc) {
+        exec.interpret_insn();
+        exec.step_epilogue(pends.as_ref());
+        rt.local.interpreted += 1;
+        if unlifted == Some(true) {
+            rt.flush();
+        }
+        rt.drain(exec);
+        return (exec.state().cycles.wrapping_sub(start), None);
+    }
+
+    let Runtime {
+        disp,
+        fetches,
+        unlifted,
+        features,
+        local,
+    } = rt;
+    let space = exec.space();
+    let mut front = Lifter {
+        features: *features,
+        fetches,
+        space,
+        unlifted,
+        key,
+        first: true,
+    };
+    let mut host = Host::new(exec, lines, seen, pends, pc);
+    let run = match disp.run(&mut front, &mut host, u64::from(pc), CHAIN) {
+        Ok(run) => run,
+        Err(e) => panic!("the v7-M frontend failed a run it cannot fail: {e}"),
+    };
+    let Host {
+        exec,
+        pends,
+        trap,
+        loaded,
+        nloaded,
+        deferred,
+        target,
+        declined,
+        pending_idle,
+        idle_hit,
+        steps,
+        mut dirty,
+        ..
+    } = host;
+    let Lifter {
+        fetches, unlifted, ..
+    } = front;
+    local.retired += steps;
+    // A run that stopped inside a compiled chain has not drained its last
+    // block's stores.
+    let mut hit = 0usize;
+    dirty.drain_dirty(&mut |page| hit += disp.cache_mut().note_write(page, 1));
+    local.invalidated += hit as u64;
+
+    let idle_on = exec.idle_enabled();
+    let mut isb = false;
+    let idle = if run.blocks == 0 {
+        // The first block lifted nothing: this instruction is the
+        // interpreter's, under the prologue already made.
+        exec.interpret_insn();
+        exec.step_epilogue(pends.as_ref());
+        local.interpreted += 1;
+        isb = unlifted.holds(pc, key) == Some(true);
+        None
+    } else {
+        Some(match run.stop {
+            Stop::Fault(fault) => {
+                let at = fault.pc as u32;
+                let trap = trap.expect("a block faults only where an access did");
+                local.faults += 1;
+                // `exec::block_transfer` binds each register as it loads it.
+                correct_block_load(exec, fetches, features.arch, at, &loaded[..nloaded]);
+                exec.deliver(at, trap);
+                exec.step_epilogue(pends.as_ref());
+                idle_on && exec.idle_step(at, exec.used())
+            }
+            Stop::Unsupported { op, at } => panic!(
+                "the v7-M frontend emitted {op} at index {at}, which the backend cannot execute"
+            ),
+            _ => {
+                if let Some((at, width)) = deferred {
+                    local.deferred += 1;
+                    let it = exec.state().itstate();
+                    exec.finish_interworking(at, width, target, it);
+                    exec.step_epilogue(pends.as_ref());
+                    idle_on && exec.idle_step(at, exec.used())
+                } else if declined {
+                    let at = run.pc as u32;
+                    exec.state_mut().r[15] = at;
+                    exec.interpret_insn();
+                    exec.step_epilogue(pends.as_ref());
+                    local.interpreted += 1;
+                    idle_on && exec.idle_step(at, exec.used())
+                } else {
+                    exec.state_mut().r[15] = run.pc as u32;
+                    match pending_idle {
+                        Some((before, n)) => exec.idle_step(before, n),
+                        None => idle_hit,
+                    }
+                }
+            }
+        })
+    };
+    if isb {
+        rt.flush();
+    }
+    rt.drain(exec);
+    (exec.state().cycles.wrapping_sub(start), idle)
+}
+
+/// Instruction halfwords out of a [`ReadCache`] span, as a fetch reads them.
+struct SpanReader<'a> {
+    fetches: &'a mut ReadCache,
+    space: &'a AddressSpace,
+}
+
+impl lift::InsnSource for SpanReader<'_> {
+    fn half(&mut self, addr: u32) -> Option<u16> {
+        let span = self
+            .fetches
+            .span_at(self.space, u64::from(addr), Perms::EXEC)?;
+        Some(span.read_value(u64::from(addr & (lift::PAGE - 1)), Width::U16)? as u16)
+    }
+}
+
+/// What `exec::block_transfer` leaves in the registers when an `LDM` faults
+/// part-way: every register loaded before the fault holds what it loaded,
+/// and the base holds what it held (DDI 0403E.b B1.5.10, "the base register
+/// is restored to the original value"). The block published the boundary,
+/// so the base is already right; the rest are bound here from `loaded`,
+/// which is every value the instruction's loads returned, in order.
+fn correct_block_load(
+    exec: &mut Exec<'_>,
+    fetches: &mut ReadCache,
+    arch: Arch,
+    pc: u32,
+    loaded: &[u32],
+) {
+    if loaded.is_empty() {
+        return;
+    }
+    let mut reader = SpanReader {
+        fetches,
+        space: exec.space(),
+    };
+    let Some(first) = lift::InsnSource::half(&mut reader, pc) else {
+        return;
+    };
+    let second = if is_32bit(first) {
+        lift::InsnSource::half(&mut reader, pc.wrapping_add(2)).unwrap_or(0)
+    } else {
+        0
+    };
+    let Insn::LoadStoreMultiple {
+        load: true,
+        rn,
+        list,
+        ..
+    } = decode_for(arch, first, second)
+    else {
+        return;
+    };
+    let state = exec.state_mut();
+    let indices = (0u8..16).filter(|i| list & (1 << i) != 0);
+    for (index, &value) in indices.zip(loaded) {
+        if index != 15 && index != rn & 0xf {
+            state.r[usize::from(index)] = value;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The frontend
+// ---------------------------------------------------------------------------
+
+/// The v7-M half of the dispatcher's contract.
+struct Lifter<'a> {
+    features: Features,
+    fetches: &'a mut ReadCache,
+    space: &'a AddressSpace,
+    unlifted: &'a mut Unlifted,
+    /// [`lift::key`] at the boundary being entered.
+    key: u64,
+    /// Whether [`advance`] already admitted the first block, so the
+    /// dispatcher's first `enter` does not admit it twice.
+    first: bool,
+}
+
+impl<'h, 'e> Frontend<Host<'h, 'e>> for Lifter<'_> {
+    fn epoch(&mut self) -> Epoch {
+        Epoch {
+            // Read live, at every boundary: a chained successor must not be
+            // served out of a cache lifted through a topology that changed.
+            topology: self.space.generation(),
+            // An M-profile MPU checks and never translates (DDI 0403E.b
+            // B3.5), so there is no translation to be stale against.
+            translation: 0,
+        }
+    }
+
+    fn enter(&mut self, pc: u64, host: &mut Host<'h, 'e>) -> Result<Entry> {
+        let pc = pc as u32;
+        if core::mem::take(&mut self.first) {
+            host.enter_block(pc);
+            return Ok(Entry::Ready);
+        }
+        // The block before this one closed its last step at its exit; the
+        // idle tracker's half of that waited for the state the exit has now
+        // published.
+        if let Some((before, n)) = host.pending_idle.take()
+            && host.exec.idle_step(before, n)
+        {
+            host.idle_hit = true;
+            return Ok(Entry::Leave);
+        }
+        self.key = lift::key(host.exec.state().itstate());
+        // Admission is asked once per page a run enters: nothing it depends
+        // on — `EPSR.T`, the MPU and the privilege it is asked at, the
+        // topology the span was found in — can change inside a run without
+        // the run stopping first (a deferred exit, a store to the System
+        // Control Space, an exception, a generation that moved).
+        let page = pc & !(lift::PAGE - 1);
+        if self.unlifted.holds(pc, self.key).is_some()
+            || (page != host.admitted && !admissible(host.exec, self.fetches, pc))
+        {
+            return Ok(Entry::Leave);
+        }
+        host.admitted = page;
+        host.enter_block(pc);
+        Ok(Entry::Ready)
+    }
+
+    fn key(&mut self) -> u64 {
+        self.key
+    }
+
+    fn pc_slot(&self) -> RegSlot {
+        lift::PC
+    }
+
+    fn translate(&mut self, pc: u64) -> Result<Translation> {
+        let pc = pc as u32;
+        let itstate = (self.key & 0xff) as u8;
+        // The page was admitted, so the span covers all of it.
+        let mut reader = SpanReader {
+            fetches: self.fetches,
+            space: self.space,
+        };
+        let lifted = lift::lift(self.features, pc, itstate, &mut reader, lift::MAX_INSNS);
+        #[cfg(debug_assertions)]
+        if let Err(e) = verify(&lifted.block) {
+            panic!("the v7-M frontend produced a block at {pc:#010x} the verifier rejects: {e}");
+        }
+        if lifted.insns == 0 {
+            let isb = lifted.declined == Some(lift::ISB);
+            self.unlifted.note(pc, self.key, isb);
+        }
+        Ok(Translation {
+            page: u64::from(pc & !(lift::PAGE - 1)),
+            insns: lifted.insns,
+            block: lifted.block,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The host
+// ---------------------------------------------------------------------------
+
+/// The [`IrHost`] a lifted block runs against: the interpreter itself, with
+/// a step opened and closed at every boundary (module docs).
+struct Host<'h, 'e> {
+    exec: &'h mut Exec<'e>,
+    lines: &'h Lines,
+    /// The interrupt inputs' version the caller sampled them at.
+    seen: u32,
+    /// The topology generation the run started under.
+    generation: u64,
+    /// The privilege every access carries. Constant for the run: only an
+    /// exception entry or return, or a write to `CONTROL`, changes it, and
+    /// none of those happens inside a block.
+    privileged: bool,
+    /// The instruction whose step is open.
+    open: Option<u32>,
+    /// That step's `SCR.SEVONPEND` snapshot ([`Exec::step_prologue`]).
+    pends: Option<Pends>,
+    /// The first step's prologue was `advance`'s, and so is its snapshot.
+    primed: bool,
+    /// The trap the faulting access raised.
+    trap: Option<Trap>,
+    /// What the instruction under way has loaded, in order — for an `LDM`
+    /// that faults part-way ([`correct_block_load`]).
+    loaded: [u32; 16],
+    nloaded: usize,
+    /// A deferred exit's instruction and width (`lift::deferred`).
+    deferred: Option<(u32, u32)>,
+    /// [`lift::TARGET`].
+    target: u32,
+    /// The block left in front of an instruction the interpreter executes.
+    declined: bool,
+    /// Something only the interpreter's step loop can see to has happened:
+    /// leave at the next boundary.
+    leave: bool,
+    /// A closed step the idle tracker has not been told about, because it
+    /// needs the state published: where it began and what it charged.
+    pending_idle: Option<(u32, u64)>,
+    idle_on: bool,
+    /// An idle step told at a block boundary found the core at a confirmed
+    /// head.
+    idle_hit: bool,
+    /// The page the running block was lifted from.
+    code_page: u32,
+    /// The page this run last admitted a block on ([`admissible`]).
+    admitted: u32,
+    dirty: DirtyPages,
+    /// Steps closed: guest instructions retired inside blocks.
+    steps: u64,
+}
+
+impl<'h, 'e> Host<'h, 'e> {
+    fn new(
+        exec: &'h mut Exec<'e>,
+        lines: &'h Lines,
+        seen: u32,
+        pends: Option<Pends>,
+        pc: u32,
+    ) -> Self {
+        let privileged = exec.state().privileged();
+        let generation = exec.space().generation();
+        let idle_on = exec.idle_enabled();
+        Host {
+            exec,
+            lines,
+            seen,
+            generation,
+            privileged,
+            open: None,
+            pends,
+            primed: true,
+            trap: None,
+            loaded: [0; 16],
+            nloaded: 0,
+            deferred: None,
+            target: 0,
+            declined: false,
+            leave: false,
+            pending_idle: None,
+            idle_on,
+            idle_hit: false,
+            code_page: pc & !(lift::PAGE - 1),
+            admitted: pc & !(lift::PAGE - 1),
+            dirty: DirtyPages::new(),
+            steps: 0,
+        }
+    }
+
+    /// A block at `pc` is about to run.
+    #[inline]
+    fn enter_block(&mut self, pc: u32) {
+        self.code_page = pc & !(lift::PAGE - 1);
+    }
+
+    /// Open the step of the instruction at `pc`.
+    #[inline]
+    fn open(&mut self, pc: u32) {
+        self.exec.begin_insn(pc);
+        self.open = Some(pc);
+        self.nloaded = 0;
+        if !core::mem::take(&mut self.primed) {
+            let sys = &self.exec.state().sys;
+            self.pends = sevonpend_armed(sys).then(|| pend_bits(sys));
+        }
+    }
+
+    /// Close the step under way, which ended at `after` — `None` at an exit,
+    /// where the PC is the block's to publish.
+    #[inline]
+    fn close(&mut self, after: Option<u32>) {
+        let Some(before) = self.open.take() else {
+            return;
+        };
+        // `Exec::step`'s epilogue. A SysTick that wraps into a pend is an
+        // exception the next prologue may take, so the block leaves for it.
+        let was = self.exec.state().sys.is_pending(Exception::SYSTICK);
+        self.exec.step_epilogue(self.pends.as_ref());
+        if !was && self.exec.state().sys.is_pending(Exception::SYSTICK) {
+            self.leave = true;
+        }
+        self.steps += 1;
+        if self.idle_on {
+            let n = self.exec.used();
+            match after {
+                Some(a) if !self.exec.idle_needs_state(before, a) => {
+                    self.exec.idle_step_between(before, a, n);
+                }
+                Some(_) => {
+                    self.pending_idle = Some((before, n));
+                    self.leave = true;
+                }
+                None => self.pending_idle = Some((before, n)),
+            }
+        }
+    }
+
+    /// After every access: an input that moved, or a topology that did, is
+    /// the interpreter's step loop's to see.
+    #[inline]
+    fn after_access(&mut self) {
+        if self.lines.version() != self.seen || self.exec.space().generation() != self.generation {
+            self.leave = true;
+        }
+    }
+}
+
+impl IrHost for Host<'_, '_> {
+    fn read_slot(&mut self, slot: RegSlot) -> u128 {
+        let state = self.exec.state();
+        u128::from(match slot.0 {
+            0..=15 => state.r[usize::from(slot.0)],
+            16..=19 => (state.xpsr >> (31 - (slot.0 - 16))) & 1,
+            20 => u32::from(state.itstate()),
+            21 => self.target,
+            _ => 0,
+        })
+    }
+
+    fn write_slot(&mut self, slot: RegSlot, value: u128) {
+        let v = value as u32;
+        match slot.0 {
+            0..=15 => self.exec.state_mut().r[usize::from(slot.0)] = v,
+            16..=19 => {
+                let bit = 1u32 << (31 - (slot.0 - 16));
+                let state = self.exec.state_mut();
+                if v & 1 != 0 {
+                    state.xpsr |= bit;
+                } else {
+                    state.xpsr &= !bit;
+                }
+            }
+            20 => self.exec.state_mut().set_itstate(v as u8),
+            21 => self.target = v,
+            _ => {}
+        }
+    }
+
+    fn load(&mut self, mem: &MemOp, addr: u64) -> MemResult<u64> {
+        let check = lift::alignment_check(mem);
+        let bytes = mem.size.bytes() as u32;
+        let read = self
+            .exec
+            .lifted_load(addr as u32, bytes, check, self.privileged);
+        self.after_access();
+        match read {
+            Ok(v) => {
+                if let Some(slot) = self.loaded.get_mut(self.nloaded) {
+                    *slot = v;
+                    self.nloaded += 1;
+                }
+                Ok(u64::from(v))
+            }
+            Err(trap) => {
+                self.trap = Some(trap);
+                Err(BusError::BadAccess)
+            }
+        }
+    }
+
+    fn store(&mut self, mem: &MemOp, addr: u64, value: u64) -> MemResult {
+        let check = lift::alignment_check(mem);
+        let bytes = mem.size.bytes() as u32;
+        let addr = addr as u32;
+        let wrote = self
+            .exec
+            .lifted_store(addr, bytes, value as u32, check, self.privileged);
+        if let Some((lo, hi)) = self.exec.take_written() {
+            self.dirty.note(lo, hi - lo);
+            let page = u64::from(self.code_page);
+            if lo < page + u64::from(lift::PAGE) && hi > page {
+                self.leave = true;
+            }
+        }
+        // The private peripheral bus: anything in the System Control Space
+        // may have changed what the next step's prologue decides — a pend,
+        // an enable, a priority, the MPU, `CCR`, `SCR`, a reset request.
+        if addr >> 20 == 0xe00 {
+            self.leave = true;
+        }
+        self.after_access();
+        wrote.map_err(|trap| {
+            self.trap = Some(trap);
+            BusError::BadAccess
+        })
+    }
+
+    #[inline]
+    fn charge(&mut self, ticks: u64) {
+        self.exec.charge(ticks);
+    }
+
+    fn insn_start(&mut self, mark: &InsnStart) {
+        if lift::is_exit(mark) {
+            self.close(None);
+            return;
+        }
+        if let Some(width) = lift::deferred_width(mark.next_pc) {
+            // The instruction's step stays open: the engine finishes it.
+            self.deferred = Some((mark.pc as u32, width));
+            return;
+        }
+        if mark.next_pc == lift::DECLINED {
+            self.declined = true;
+            return;
+        }
+        let pc = mark.pc as u32;
+        self.close(Some(pc));
+        self.open(pc);
+    }
+
+    #[inline]
+    fn spent(&self) -> bool {
+        // Monotone, as the seam asks: every flag only latches, and the
+        // allowance only shrinks against a count that only grows.
+        self.leave
+            || self.declined
+            || self.deferred.is_some()
+            || self.exec.stretch_used() >= self.exec.room()
+    }
+}
+
+impl StoreLog for Host<'_, '_> {
+    fn drain_dirty(&mut self, sink: &mut dyn FnMut(u64)) {
+        self.dirty.drain_dirty(sink);
+    }
+}
+
+/// Nothing is inlined: every access is the interpreter's own, because an
+/// access to plain RAM still publishes the core's position — which can
+/// catch a lazily advanced device up and raise an interrupt — and feeds the
+/// spin detector and the idle tracker. A plan that served RAM from generated
+/// code would have to reproduce all three, and is the next thing to measure.
+impl FastMem for Host<'_, '_> {}

@@ -189,6 +189,18 @@ secondary reference for the exception model.
   implementing bits `[29:7]`, the layout CMSIS `core_sc300.h` gives it. Its
   anti-tampering features and `SFCR` are not modelled;
   `tests/conformance/ledgers/cpu-arm-v7m.txt` says so.
+- **The ARMv7-M IR frontend lifts the integer Thumb-2 set and nothing else**
+  (`src/cpu/arm/v7m/lift.rs` has the exact list). System instructions, the
+  exclusives, `LDRT`/`STRT`, floating point, the DSP extension and `SSAT`/`USAT`
+  end a block in front of them and run on the interpreter; divides do too where
+  the host backend does not lower one, so they do not push a whole block onto
+  the IR interpreter. The engine admits blocks only on ARMv7-M parts, in Thumb
+  state, with no Cortex-M7 data-cache lines, from a page every fetch of which
+  the MPU (or the default map) allows and a fetch-cache span covers. A second
+  bus master rewriting translated code is seen at the next `ISB`, reset or
+  snapshot load, which is what the architecture requires of the guest
+  (DDI 0403E.b A3.7.3). FP and the DSP extension are the next passes; both need
+  slots the frontend does not have yet (`S0`–`S31`/`FPSCR`, `Q`/`GE`).
 - **The boot vector table is the SoC's.** `cpu.arm.v7m`'s `vtor` property is
   `VTOR`'s reset value and where every reset, warm or cold, reads `SP` and
   `PC`. It is zero on a part that boots from zero; an STM32U5 boots from

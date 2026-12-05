@@ -192,6 +192,20 @@ pub mod fpisa;
 mod dsp;
 mod exec;
 
+#[cfg(feature = "cpu-arm-v7m-lift")]
+#[cfg_attr(docsrs, doc(cfg(feature = "cpu-arm-v7m-lift")))]
+pub mod lift;
+
+// The engine runs what `lift` produces on `jit`'s dispatcher, so it exists
+// only where both are compiled — the shape every translated core has.
+#[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
+mod engine;
+
+// The lifter against the interpreter, in lockstep (`ROADMAP.md` §0's
+// bit-identical state hash, checked rather than claimed).
+#[cfg(all(test, feature = "std", feature = "cpu-arm-v7m-lift", feature = "jit"))]
+mod liftdiff;
+
 #[cfg(feature = "cpu-arm-v8m")]
 #[cfg_attr(docsrs, doc(cfg(feature = "cpu-arm-v8m")))]
 pub mod v8m;
@@ -528,6 +542,49 @@ pub enum Arch {
     #[cfg_attr(docsrs, doc(cfg(feature = "cpu-arm-v6m")))]
     V6m,
 }
+
+/// Which execution engine a core runs on.
+///
+/// A construction property, as every translated core's is: one build of
+/// rsemu runs the same board both ways, which is what makes *"a
+/// bit-identical state hash across the interpreter and the JIT for the same
+/// guest"* (`ROADMAP.md` §0) something a test asserts rather than a claim
+/// about two builds. The engines are indistinguishable to the guest, so this
+/// is a speed knob and never a semantic one; `engine`'s module docs say what
+/// keeping that true costs.
+///
+/// `#[non_exhaustive]`: a later engine is a new variant, appended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub enum Engine {
+    /// The interpreter, and the oracle everything else is measured against
+    /// (CLAUDE.md, "CPU cores"). The default.
+    #[default]
+    Interp,
+    /// Thumb-2 lifted into `ir::Block`s ([`lift`]) and run on `jit`'s
+    /// dispatcher — the block cache with chaining and the store filter —
+    /// executed by the **portable** IR backend.
+    ///
+    /// Only in a build with `cpu-arm-v7m-lift` and `jit`, so a build that
+    /// cannot run it cannot be asked to and interpret silently instead.
+    #[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
+    #[cfg_attr(docsrs, doc(cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))))]
+    Jit,
+    /// [`Jit`](Engine::Jit) with the **host code generator** attached: a
+    /// block the backend takes runs as native code, one it refuses on the
+    /// portable backend. A build or host without one gets
+    /// [`Jit`](Engine::Jit), the degradation `ROADMAP.md` §9 asks for.
+    #[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
+    #[cfg_attr(docsrs, doc(cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))))]
+    JitHost,
+}
+
+/// The names `engine` takes, in [`Engine`]'s order.
+const ENGINES: &[&str] = &["interp", "jit", "jit-host"];
+
+#[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
+#[cfg_attr(docsrs, doc(cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))))]
+pub use engine::Stats as JitStats;
 
 /// Which revision of the floating-point extension a part has.
 ///
@@ -1632,6 +1689,14 @@ impl Outputs {
         }
     }
 
+    /// Whether a step that leaves nothing behind would have nothing to note:
+    /// nothing is wired, or nothing is busy.
+    #[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
+    #[inline]
+    fn at_rest(&self) -> bool {
+        !self.wired.load(Ordering::Relaxed) || !self.busy.load(Ordering::Relaxed)
+    }
+
     /// Work `busy` out from the four flags it summarises. Called after
     /// anything has written one of them.
     fn settle(&self) {
@@ -1876,6 +1941,13 @@ struct Session {
     /// What is attached to `CP0`-`CP7` ([`coproc`]). Wiring: a snapshot
     /// restore keeps it, and the coprocessor's state is its own device's.
     coprocessors: exec::Coprocessors,
+    /// The translated engine's runtime, on a core whose [`Engine`] is not
+    /// the interpreter: built on first use, and **derived state** — in no
+    /// snapshot, and dropped by a reset, a snapshot load and a new address
+    /// space, every one of which can change what the bytes it translated
+    /// mean (CLAUDE.md, "Devices").
+    #[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
+    jit: Option<alloc::boxed::Box<engine::Runtime>>,
 }
 
 impl fmt::Debug for Session {
@@ -1913,6 +1985,10 @@ pub struct ArmV7m {
     /// The `interleave` property: zero, or the slice in cycles this core is
     /// coupled to the board's other runnables at ([`ArmV7m::set_interleave`]).
     interleave: u64,
+    /// Which execution engine this core runs on. Fixed at construction and
+    /// not snapshotted: a snapshot taken under one engine restores under the
+    /// other (`ROADMAP.md` §0).
+    engine: Engine,
 }
 
 impl ArmV7m {
@@ -1991,10 +2067,13 @@ impl ArmV7m {
                     stops: None,
                     requester: cfg.requester,
                     coprocessors: [const { None }; coproc::COPROCESSORS],
+                    #[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
+                    jit: None,
                 },
             ),
             cp_links: [const { None }; coproc::COPROCESSORS],
             interleave: 0,
+            engine: Engine::Interp,
         }
     }
 
@@ -2075,6 +2154,7 @@ impl ArmV7m {
         }
         let idle_skip = r.or("idle-skip", false)?;
         let interleave = r.or_range("interleave", 0u64, 0..=u64::MAX)?;
+        let engine = r.or_enum("engine", "interp", ENGINES)?;
         let mut cp_links = [const { None }; coproc::COPROCESSORS];
         let mut coprocessors = 0u8;
         for (n, name) in CP_PROPS.iter().enumerate() {
@@ -2195,11 +2275,64 @@ impl ArmV7m {
             .with_sau_regions(sau_regions)
             .with_idau(idau)
             .with_coprocessors(coprocessors);
-        let mut cpu = ArmV7m::new(cfg);
+        // Refused rather than degraded: an engine that is silently not the
+        // one asked for is how a translation path stays unmeasured.
+        #[cfg(not(all(feature = "cpu-arm-v7m-lift", feature = "jit")))]
+        if engine != "interp" {
+            return Err(Error::Property(alloc::format!(
+                "property `engine`: `{engine}` needs a build with the `cpu-arm-v7m-lift` and \
+                 `jit` features; refused rather than interpreted silently"
+            )));
+        }
+        #[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
+        let engine = match engine {
+            "interp" => Engine::Interp,
+            _ if cfg.arch != Arch::V7m => {
+                return Err(Error::Property(alloc::format!(
+                    "property `engine`: `{engine}` is ARMv7-M only, and {part} is not; the \
+                     frontend lifts nothing for it (`cpu::arm::v7m::lift`)"
+                )));
+            }
+            "jit-host" => Engine::JitHost,
+            _ => Engine::Jit,
+        };
+        #[cfg(not(all(feature = "cpu-arm-v7m-lift", feature = "jit")))]
+        let engine = Engine::Interp;
+        let mut cpu = ArmV7m::new(cfg).with_engine(engine);
         cpu.cp_links = cp_links;
         cpu.set_idle_skip(idle_skip);
         cpu.set_interleave(interleave);
         Ok(cpu)
+    }
+
+    /// Which execution engine this core runs on.
+    #[must_use]
+    pub fn engine(&self) -> Engine {
+        self.engine
+    }
+
+    /// The same core, running on `engine`.
+    ///
+    /// A consuming builder because an engine is chosen when a core is built;
+    /// a machine file reaches the same place through `engine = "jit"`. A part
+    /// that is not ARMv7-M lifts nothing, so on a translated engine every
+    /// one of its instructions is interpreted — correct, and no faster.
+    #[must_use]
+    pub fn with_engine(mut self, engine: Engine) -> ArmV7m {
+        self.engine = engine;
+        self
+    }
+
+    /// What this core's translated engine has done, or `None` on a core
+    /// that is not running one or has not run since it was last reset or
+    /// restored.
+    ///
+    /// A statistic and never a behaviour, so nothing here is in a snapshot.
+    #[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
+    #[cfg_attr(docsrs, doc(cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))))]
+    #[must_use]
+    pub fn jit_stats(&self) -> Option<JitStats> {
+        self.session.lock().jit.as_ref().map(|rt| rt.stats())
     }
 
     /// Put `coprocessor` on coprocessor number `cp` (0-7); see [`coproc`].
@@ -2429,6 +2562,10 @@ impl ArmV7m {
         let mut session = self.session.lock();
         session.space = Some(space);
         session.caches.rehome();
+        #[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
+        {
+            session.jit = None;
+        }
     }
 
     /// The address space this core executes from, if one is attached.
@@ -2904,9 +3041,22 @@ impl ArmV7m {
             stops,
             requester,
             coprocessors,
+            #[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
+            jit,
         } = session;
         let Some(space) = space.as_deref() else {
             return Paused::STOP;
+        };
+        #[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
+        let mut jit = match self.engine {
+            Engine::Interp => None,
+            engine => Some(jit.get_or_insert_with(|| {
+                alloc::boxed::Box::new(engine::Runtime::new(
+                    engine,
+                    self.cfg.arch,
+                    self.cfg.ext.dsp,
+                ))
+            })),
         };
         let reset_vtor = *reset_vtor;
         let live = cursor.as_ref().zip(*live_offset);
@@ -2960,6 +3110,12 @@ impl ArmV7m {
                 *used += 1;
                 continue;
             }
+            #[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
+            let (n, idle, flush) = match jit.as_deref_mut() {
+                Some(rt) => self.advance_exec(rt, &mut exec, reset_vtor, nmi, reset, version),
+                None => self.step_exec(&mut exec, reset_vtor, nmi, reset),
+            };
+            #[cfg(not(all(feature = "cpu-arm-v7m-lift", feature = "jit")))]
             let (n, idle, flush) = self.step_exec(&mut exec, reset_vtor, nmi, reset);
             *used += n;
             let stop = n == 0;
@@ -3005,6 +3161,47 @@ impl ArmV7m {
             return (n, false, flush);
         }
         (n, exec.idle_step(before, n), flush)
+    }
+
+    /// [`step_exec`](ArmV7m::step_exec) on a translated engine: one call's
+    /// worth of it, which is a chain of blocks or one interpreted step
+    /// (`engine::advance`). `seen` is the inputs' version as just sampled.
+    ///
+    /// The outputs are noted once, after it: no lifted instruction executes
+    /// `SEV`, and a store that could change what they would be — to `SCR` or
+    /// `AIRCR` — ends the block it is in. A core whose outputs are not at
+    /// rest steps the interpreter's way, so that each step is noted as the
+    /// interpreter notes it.
+    #[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
+    #[inline]
+    fn advance_exec(
+        &self,
+        rt: &mut engine::Runtime,
+        exec: &mut Exec<'_>,
+        reset_vtor: u32,
+        nmi: bool,
+        reset: bool,
+        seen: u32,
+    ) -> (u64, bool, bool) {
+        if !self.outs.at_rest() {
+            return self.step_exec(exec, reset_vtor, nmi, reset);
+        }
+        let state = exec.state_mut();
+        if reset {
+            state.reset_pending = true;
+        }
+        if state.reset_pending {
+            state.sys.vtor = reset_vtor;
+        }
+        let before = state.r[15];
+        let (n, idle) = engine::advance(rt, exec, &self.lines, seen, nmi);
+        let sev = exec.sev();
+        let flush = self.outs.note(exec.state_mut(), sev);
+        let idle = match idle {
+            Some(idle) => idle,
+            None => exec.idle_enabled() && exec.idle_step(before, n),
+        };
+        (n, idle, flush)
     }
 
     /// Turn idle skipping ([`core::idle`](crate::core::idle)) on or off.
@@ -3481,6 +3678,12 @@ pub static CLASS: DeviceClass = DeviceClass {
             summary: "skip the time asleep in WFI/WFE and the iterations of a confirmed idle loop, exactly (core::idle); off by default",
         },
         PropertySpec {
+            name: "engine",
+            kind: ValueKind::Str,
+            required: false,
+            summary: "the execution engine: `interp` (the default), `jit` (Thumb-2 lifted into the IR and run on its portable backend) or `jit-host` (the host code generator where there is one); all three reach the same state hash (needs `cpu-arm-v7m-lift` and `jit`)",
+        },
+        PropertySpec {
             name: "interleave",
             kind: ValueKind::Uint,
             required: false,
@@ -3673,6 +3876,10 @@ impl Device for ArmV7m {
         {
             let mut session = self.session.lock();
             session.idle.reset();
+            #[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
+            {
+                session.jit = None;
+            }
             if kind.is_power_on() {
                 session.state = State::new(&self.cfg);
             } else {
@@ -3874,6 +4081,13 @@ impl Device for ArmV7m {
             let mut session = self.session.lock();
             session.state = state;
             session.idle.reset();
+            // A restore is how a debugger's write into guest code reaches
+            // the core (`MachineTarget::invalidate_translations`), and the
+            // memory under every translation may be another program's.
+            #[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
+            {
+                session.jit = None;
+            }
             // Folded into the state by `save`.
             self.lines.take_rxev();
             self.lines.restore(&lines);
@@ -4236,6 +4450,7 @@ pub fn schema() -> crate::machine::validate::ClassSchema {
         .prop(PropSchema::new("idau", ValueKind::Str).values(IDAUS))
         .prop(PropSchema::new("idle-skip", ValueKind::Bool))
         .prop(PropSchema::new("interleave", ValueKind::Uint))
+        .prop(PropSchema::new("engine", ValueKind::Str).values(ENGINES))
         .prop(PropSchema::new("part", ValueKind::Str).values(PARTS))
         .prop(PropSchema::new("big-endian", ValueKind::Bool))
         .prop(PropSchema::new("priority-bits", ValueKind::Uint).range(0, 8))
