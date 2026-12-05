@@ -83,6 +83,21 @@ const ANCHORS: [u32; 10] = [
 
 /// A PMSAv7 `RASR`: mostly enabled, mostly small, sometimes huge, with
 /// random sub-regions, permissions, execute-never and attributes.
+
+/// Whether `sys` is an Armv8-M system: the field exists only with
+/// `cpu-arm-v8m`, and without it every part is Armv7-M.
+fn is_v8m(sys: &Sys) -> bool {
+    #[cfg(feature = "cpu-arm-v8m")]
+    {
+        sys.v8m
+    }
+    #[cfg(not(feature = "cpu-arm-v8m"))]
+    {
+        let _ = sys;
+        false
+    }
+}
+
 fn random_rasr(rng: &mut Rng) -> u32 {
     let enable = u32::from(rng.chance(85));
     let size = if rng.chance(85) {
@@ -129,7 +144,7 @@ fn random_addr(rng: &mut Rng, sys: &Sys) -> u32 {
         0 | 1 => {
             let n = rng.below(8) as usize;
             let base = sys.mpu_rbar[n] & !0x1f;
-            let edge = if sys.v8m {
+            let edge = if is_v8m(sys) {
                 if rng.chance(50) {
                     base
                 } else {
@@ -160,7 +175,7 @@ fn random_addr(rng: &mut Rng, sys: &Sys) -> u32 {
 /// `CTRL`, `RNR`, `RBAR` (with and without `VALID` on PMSAv7), `RASR` or
 /// `RLAR`, and the aliases.
 fn reconfigure(rng: &mut Rng, sys: &mut Sys) {
-    let v8 = sys.v8m;
+    let v8 = is_v8m(sys);
     let (addr, value) = match rng.below(6) {
         0 => (MPU_CTRL, rng.word() & 7 | u32::from(rng.chance(80))),
         1 => (MPU_RNR, rng.below(8) as u32),
@@ -244,6 +259,7 @@ const ACCESSES: [Access; 3] = [Access::Read, Access::Write, Access::Fetch];
 /// a granule at a time.
 #[test]
 fn the_kept_mpu_answers_are_the_region_walks() {
+    #[cfg_attr(not(feature = "cpu-arm-v8m"), allow(unused_mut))]
     let mut parts = alloc::vec![false];
     #[cfg(feature = "cpu-arm-v8m")]
     parts.push(true);
@@ -454,7 +470,7 @@ fn guest_core(cfg: Config, engine: Engine, ops: &[Op]) -> Arc<ArmV7m> {
     cpu.set_reg(4, TABLE);
     cpu.set_reg(7, TABLE + 12 * ops.len() as u32);
     cpu.set_reg(5, 1);
-    let v8 = cpu.with_sys(|s| s.v8m);
+    let v8 = cpu.with_sys(|s| is_v8m(s));
     cpu.with_sys(|s| {
         // MemManage, BusFault, UsageFault and (v8) SecureFault handled
         // as themselves.
@@ -644,6 +660,7 @@ fn finish(cpu: &ArmV7m, stepped: bool) {
 
 #[test]
 fn a_guest_under_a_changing_mpu_sees_the_same_with_and_without_kept_answers() {
+    #[cfg_attr(not(feature = "cpu-arm-v8m"), allow(unused_mut))]
     let mut configs = alloc::vec![(Config::CORTEX_M4, false)];
     #[cfg(feature = "cpu-arm-v8m")]
     configs.extend([
