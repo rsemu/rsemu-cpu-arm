@@ -2142,6 +2142,7 @@ impl ArmV7m {
         let priority_bits = r.or_range("priority-bits", 0u64, 0..=8)?;
         let dsp_override = r.or("dsp", true)?;
         let mpu_override = r.or("mpu", true)?;
+        let bit_band_override = r.or("bit-band", true)?;
         let fp_override = r.or("fp", true)?;
         let vtor = r.or_range("vtor", 0u64, 0..=0xffff_ff80)?;
         let cpuid = if props.contains("cpuid") {
@@ -2281,6 +2282,11 @@ impl ArmV7m {
             reset_vtor: vtor as u32,
             cpuid: cpuid.unwrap_or(base.cpuid),
             syst_calib,
+            // Like `mpu`, only ever subtracts: a Cortex-M4 integrator may
+            // leave the bit-band out (the SAM D5x does, DS60001507N §10.1.3,
+            // which puts peripherals at 0x42000000 where the alias would be),
+            // and no part gains one it does not have.
+            bit_band: base.bit_band && bit_band_override,
             ..base
         };
         if priority_bits != 0 {
@@ -3676,6 +3682,13 @@ pub static CLASS: DeviceClass = DeviceClass {
             summary: "whether the memory protection unit (PMSAv7, or PMSAv8 on an Armv8-M part) is present",
         },
         PropertySpec {
+            name: "bit-band",
+            kind: ValueKind::Bool,
+            required: false,
+            summary: "whether the bit-band alias windows are present (default: as the part has them; \
+                      `false` leaves them out, as an integrator may)",
+        },
+        PropertySpec {
             name: "mpu-regions",
             kind: ValueKind::Uint,
             required: false,
@@ -4508,6 +4521,7 @@ pub fn schema() -> crate::machine::validate::ClassSchema {
         .prop(PropSchema::new("priority-bits", ValueKind::Uint).range(0, 8))
         .prop(PropSchema::new("dsp", ValueKind::Bool))
         .prop(PropSchema::new("mpu", ValueKind::Bool))
+        .prop(PropSchema::new("bit-band", ValueKind::Bool))
         .prop(PropSchema::new("fp", ValueKind::Bool))
         .prop(PropSchema::new("vtor", ValueKind::Uint).range(0, 0xffff_ff80))
         .prop(PropSchema::new("cpuid", ValueKind::Uint).range(0, 0xffff_ffff))
