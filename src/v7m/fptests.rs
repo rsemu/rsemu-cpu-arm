@@ -1726,3 +1726,17 @@ fn the_part_property_selects_the_unit() {
     let cpu = ArmV7m::from_props(&props).unwrap();
     assert_eq!(cpu.config().ext.fp, FpUnit::None);
 }
+
+#[test]
+fn a_fixed_point_vcvt_with_more_fraction_bits_than_bits_is_no_instruction() {
+    // `VCVT.S16.F32 s12, s12, #fbits` with `imm5` at thirty-one: sixteen
+    // minus thirty-one fraction bits, UNPREDICTABLE, and refused rather than
+    // computed — the subtraction used to overflow, a panic in a debug build.
+    assert_eq!(fpisa::decode(0xeebe, 0x6a6f), None);
+    assert!(matches!(decode(0xeebe, 0x6a6f), Insn::Coproc { .. }));
+    // The largest in range, `imm5` sixteen, is zero fraction bits.
+    assert!(matches!(
+        fpisa::decode(0xeebe, 0x6a48),
+        Some(fpisa::FpInsn::CvtFixed { frac: 0, .. })
+    ));
+}

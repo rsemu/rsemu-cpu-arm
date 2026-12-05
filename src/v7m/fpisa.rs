@@ -571,14 +571,13 @@ fn decode_data_other(w: u32) -> Option<FpInsn> {
         // `1 op 1 U`: fixed point, with `op` in bit 18 and `U` in bit 16.
         0b1010 | 0b1011 | 0b1110 | 0b1111 => {
             let wide = opc3_high;
-            let size = if wide { 32 } else { 16 };
+            let size: u32 = if wide { 32 } else { 16 };
             let imm5 = (field(w, 3, 0) << 1) | u32::from(bit(w, 5));
-            let frac = size - imm5;
             // `frac_bits` below zero is UNPREDICTABLE; refusing it is the only
-            // answer that cannot silently shift by a negative amount.
-            if frac > size {
-                return None;
-            }
+            // answer that cannot silently shift by a negative amount. Checked
+            // rather than wrapped and compared: a sixteen-bit form's `imm5`
+            // reaches thirty-one, and the subtraction overflows.
+            let frac = size.checked_sub(imm5)?;
             Some(FpInsn::CvtFixed {
                 d,
                 to_fixed: bit(w, 18),
