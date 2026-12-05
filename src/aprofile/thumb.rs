@@ -790,9 +790,9 @@ fn decode_misc(raw: u16, ext: &Extensions) -> Thumb {
             let op = match firstcond {
                 0 => HintOp::Nop,
                 1 if ext.v6k => HintOp::Yield,
-                2 if ext.v6k => HintOp::Wfe,
-                3 if ext.v6k => HintOp::Wfi,
-                4 if ext.v6k => HintOp::Sev,
+                2 if ext.v6k && ext.wait_hints => HintOp::Wfe,
+                3 if ext.v6k && ext.wait_hints => HintOp::Wfi,
+                4 if ext.v6k && ext.wait_hints => HintOp::Sev,
                 n => HintOp::Other(n),
             };
             Thumb::Common(Insn::Hint { op })

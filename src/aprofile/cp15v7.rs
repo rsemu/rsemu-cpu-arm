@@ -79,6 +79,28 @@
 //! otherwise an inner-shareable flush on one core leaves the others' TLBs
 //! stale.
 //!
+//! # The ARM1176JZF-S
+//!
+//! [`Cp15v7::arm1176`] builds the same register file as an ARM1176JZF-S's
+//! CP15 (`cpu = "arm1176jzf-s"`), because VMSAv7's short-descriptor format
+//! *is* VMSAv6's ARMv6 format — the one `SCTLR.XP` selects — and most of the
+//! register map is shared. What differs is handled by part, not forked:
+//!
+//! | | ARM1176JZF-S |
+//! | --- | --- |
+//! | c0 | the part's `MIDR`, the ARMv6 `CTR` format (16 KiB, 4-way, 32-byte lines each side), no TCMs, eight lockable TLB entries, the feature registers of TRM table 3-2; any other `c0, c0` encoding reads `MIDR` (TRM 3.2.2); no `CCSIDR`/`CLIDR`/`CSSELR`, which ARMv6 does not have |
+//! | c1 | `SCTLR` with ARMv6's `U` (unaligned access, live), `XP` (page-table format, live), `S`/`R` (the deprecated permission bits, live), `B`, `L4`, `FI`, `VE` (stored); no `TE`, no `NMFI` |
+//! | translation | `XP` set: the short-descriptor walk above. `XP` clear: the backwards-compatible format — coarse tables only, large and small pages with four subpage permissions, extended small pages, no execute-never and no access flag (TRM 6.11.1) |
+//! | c7 | `c7, c0, 4` **waits for interrupt**: the core halts, which is how this part idles — its `WFI` *instruction* is a `NOP` ([`Extensions::wait_hints`](super::Extensions::wait_hints)). The ARMv6 cache, prefetch-buffer and branch-target operations, `DSB`/`DMB`, the cache-dirty status (reads zero) and the `MCRR` range operations are accepted |
+//! | c9, c10, c11 | cache lockdown and the cache behaviour override stored; no TCM regions; no DMA channels (c11 reads zero, ignores writes) |
+//! | c13 | `FCSEIDR` live: a virtual address below 32 MiB is relocated by the process ID before the walk, with the MMU on (TRM 3.2.46) |
+//! | CP14 | the v6.1 debug registers (TRM 13.3): `DIDR` with the part's configuration, `DSCR`, vector catch, six breakpoint and two watchpoint pairs — stored; no debug event is ever generated. The same object is installed as coprocessor 14 |
+//! | c15 | the performance monitor (TRM 3.2.51–3.2.54): `PMNC`, the cycle counter and two event counters. The cycle counter **counts** — the core's own cycles, every one or every 64th — and an event counter given event `0xff` counts cycles too; the other events are cache and pipeline effects this model has no source for, and do not count. Overflow sets the flags; the interrupt output `nPMUIRQ` is not wired, because a BCM2835 routes it nowhere the ARM documentation names. The access validation register gates User access; peripheral port remap is stored |
+//!
+//! TrustZone: as on the A9, one bank of everything and the core never leaves
+//! the Secure state it resets into. A Raspberry Pi's firmware enters the
+//! kernel there and never executes `SMC`.
+//!
 //! # Sources
 //!
 //! *ARM Architecture Reference Manual, ARMv7-A and ARMv7-R edition* (ARM DDI
@@ -89,8 +111,12 @@
 //! the individual registers. The identification values, `SCTLR`'s reset value,
 //! the cache geometry, `ACTLR`, `CBAR` and the power control register are from
 //! the *Cortex-A9 Technical Reference Manual* (ARM DDI 0388), chapter 4, and
-//! the *Cortex-A9 MPCore TRM* (ARM DDI 0407). No emulator source of any licence
-//! was consulted (`ROADMAP.md` §1).
+//! the *Cortex-A9 MPCore TRM* (ARM DDI 0407). For the ARM1176JZF-S, the
+//! *ARM1176JZF-S Technical Reference Manual* (ARM DDI 0301H): chapter 3 for
+//! every register (table 3-2 for the map and the reset values), chapter 6 for
+//! the two page-table formats, the access permissions with `S` and `R`, and
+//! the fault checks. No emulator source of any licence was consulted
+//! (`ROADMAP.md` §1).
 
 use alloc::fmt;
 use alloc::sync::Arc;
@@ -114,6 +140,13 @@ pub mod sctlr {
     pub const A: u32 = 1 << 1;
     /// `C`, bit 2: data and unified caches. Stored; no cache is modelled.
     pub const C: u32 = 1 << 2;
+    /// `B`, bit 7 (ARMv6): a big-endian word-invariant memory system. Stored.
+    pub const B: u32 = 1 << 7;
+    /// `S`, bit 8 (ARMv6, deprecated): system protection — with `R`, what
+    /// `AP == 0b00` grants. Live on an ARM1176.
+    pub const S: u32 = 1 << 8;
+    /// `R`, bit 9 (ARMv6, deprecated): ROM protection. Live on an ARM1176.
+    pub const R: u32 = 1 << 9;
     /// `SW`, bit 10: `SWP`/`SWPB` enable. Stored.
     pub const SW: u32 = 1 << 10;
     /// `Z`, bit 11: branch prediction. Stored.
@@ -124,6 +157,19 @@ pub mod sctlr {
     pub const V: u32 = 1 << 13;
     /// `RR`, bit 14: round-robin cache replacement. Stored.
     pub const RR: u32 = 1 << 14;
+    /// `L4`, bit 15 (ARMv6): loads to the PC do not set `T`. Stored.
+    pub const L4: u32 = 1 << 15;
+    /// `FI`, bit 21 (ARMv6): the low-interrupt-latency configuration. Stored.
+    pub const FI: u32 = 1 << 21;
+    /// `U`, bit 22 (ARMv6): unaligned data accesses are performed rather than
+    /// rotated. Live on an ARM1176; reads as one on ARMv7.
+    pub const U: u32 = 1 << 22;
+    /// `XP`, bit 23 (ARMv6): the ARMv6 page-table format, with the subpage
+    /// permissions off. Live on an ARM1176; reads as one on ARMv7.
+    pub const XP: u32 = 1 << 23;
+    /// `VE`, bit 24 (ARMv6): interrupt vectors from a VIC port. Stored: no
+    /// VIC is attached.
+    pub const VE: u32 = 1 << 24;
     /// `EE`, bit 25: exceptions are taken big-endian, and the table walk is
     /// big-endian. Only the first half is live; see [`super::Cp15v7`]'s walk.
     pub const EE: u32 = 1 << 25;
@@ -146,6 +192,18 @@ pub mod sctlr {
 
     /// The bits a write can change on a Cortex-A9.
     pub const WRITABLE: u32 = M | A | C | SW | Z | I | V | RR | EE | TRE | AFE | TE;
+
+    /// The ARM1176's should-be-one bits: 6..4, `W` (3, not implemented, read
+    /// as one) and the deprecated TCM enables `DT` (16) and `IT` (18). With
+    /// everything else clear that is the part's reset value `0x00050078`
+    /// (ARM1176JZF-S TRM, table 3-39).
+    pub const READ_AS_ONE_1176: u32 = 0x0005_0078;
+
+    /// The bits a write can change on an ARM1176 (TRM table 3-39). Bit 29 is
+    /// the part's `FA`, "force AP", which is the access-flag enable ARMv7
+    /// renamed `AFE`; bit 28 is `TR`, TEX remap.
+    pub const WRITABLE_1176: u32 =
+        M | A | C | B | S | R | Z | I | V | RR | L4 | FI | U | XP | VE | EE | TRE | AFE;
 }
 
 /// Indices into the register file. Private: the public surface is the named
@@ -191,7 +249,30 @@ mod reg {
     pub(super) const TPIDRPRW: usize = 45;
     pub(super) const POWER: usize = 46;
     pub(super) const DIAGNOSTIC: usize = 47;
-    pub(super) const COUNT: usize = 48;
+    /// Where a Cortex-A9's register file, and so its snapshot, ends. The
+    /// registers after it are the ARM1176's own, and only that part writes
+    /// them.
+    pub(super) const A9_COUNT: usize = 48;
+    pub(super) const FCSEIDR: usize = 48;
+    pub(super) const WFAR: usize = 49;
+    pub(super) const DCACHE_LOCKDOWN: usize = 50;
+    pub(super) const ICACHE_LOCKDOWN: usize = 51;
+    pub(super) const CBOR: usize = 52;
+    pub(super) const PPMRR: usize = 53;
+    pub(super) const AVCR: usize = 54;
+    /// The core cycle the ARM1176's counters were last settled at, low and
+    /// high halves.
+    pub(super) const PM_ANCHOR_LO: usize = 55;
+    pub(super) const PM_ANCHOR_HI: usize = 56;
+    /// The ARM1176's CP14 debug registers: `DSCR`, `VCR`, six breakpoint
+    /// value/control pairs, two watchpoint value/control pairs.
+    pub(super) const DSCR: usize = 57;
+    pub(super) const VCR: usize = 58;
+    pub(super) const BVR: usize = 59;
+    pub(super) const BCR: usize = 65;
+    pub(super) const WVR: usize = 71;
+    pub(super) const WCR: usize = 73;
+    pub(super) const COUNT: usize = 75;
 }
 
 /// How many event counters the A9's performance monitor has (`PMCR.N`).
@@ -267,6 +348,62 @@ pub mod id {
     /// `PMCR`'s read-only half: implementer ARM, ID code `0x09`, six
     /// counters.
     pub const PMCR: u32 = 0x4109_0000 | (super::PMU_COUNTERS << 11);
+}
+
+/// The ARM1176JZF-S's identification values (ARM1176JZF-S TRM, DDI 0301H,
+/// table 3-2 and 3.2.2–3.2.6), as revision r0p7.
+pub mod id1176 {
+    /// `MIDR`: implementer ARM, variant 0, architecture "see the CPUID
+    /// registers" (`0xf`), part `0xb76`, revision 7.
+    pub const MIDR: u32 = 0x410f_b767;
+    /// `CTR`: the ARMv6 format (TRM 3.2.3, table 3-8) — write-back, format C
+    /// lockdown, separate caches, and on each side 16 KiB, four ways and
+    /// 32-byte lines: the BCM2835's L1.
+    pub const CTR: u32 = 0x1d15_2152;
+    /// `TCMTR`: no data and no instruction TCM banks.
+    pub const TCMTR: u32 = 0;
+    /// `TLBTR`: a unified TLB with eight lockable entries.
+    pub const TLBTR: u32 = 0x0000_0800;
+    /// `ID_PFR0`: ARM, Thumb-1 and Jazelle states.
+    pub const ID_PFR0: u32 = 0x0000_0111;
+    /// `ID_PFR1`: the Security Extensions and the ARMv4 programmers' model.
+    pub const ID_PFR1: u32 = 0x0000_0011;
+    /// `ID_DFR0`: v6.1 debug through CP14, Secure and Non-secure. The part's
+    /// own value, because unlike the A9 this core answers CP14: a kernel
+    /// reads `DIDR` on an ARMv6 part whatever `ID_DFR0` says.
+    pub const ID_DFR0: u32 = 0x0000_0033;
+    /// `DIDR` (CP14 c0): two watchpoint pairs, six breakpoint pairs, two with
+    /// context-ID matching, debug architecture v6.1 with the TrustZone
+    /// revision, and the part's variant and revision (TRM 13.3.2).
+    pub const DIDR: u32 = 0x1512_1007;
+    /// `ID_MMFR0`: VMSAv6 and the TCM/DMA and auxiliary-register fields.
+    pub const ID_MMFR0: u32 = 0x0113_0003;
+    /// `ID_MMFR1`.
+    pub const ID_MMFR1: u32 = 0x1003_0302;
+    /// `ID_MMFR2`.
+    pub const ID_MMFR2: u32 = 0x0122_2100;
+    /// `ID_ISAR0`.
+    pub const ID_ISAR0: u32 = 0x0014_0011;
+    /// `ID_ISAR1`.
+    pub const ID_ISAR1: u32 = 0x1200_2111;
+    /// `ID_ISAR2`.
+    pub const ID_ISAR2: u32 = 0x1123_1121;
+    /// `ID_ISAR3`.
+    pub const ID_ISAR3: u32 = 0x0110_2131;
+    /// `ID_ISAR4`.
+    pub const ID_ISAR4: u32 = 0x0000_1141;
+    /// The data and instruction cache lockdown registers out of reset: no way
+    /// locked (TRM 3.2.24).
+    pub const CACHE_LOCKDOWN: u32 = 0xffff_fff0;
+}
+
+/// Which part a [`Cp15v7`] describes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Part {
+    /// A Cortex-A9 (ARMv7-A).
+    CortexA9,
+    /// An ARM1176JZF-S (ARMv6KZ).
+    Arm1176,
 }
 
 /// One of the three access-permission outcomes.
@@ -355,6 +492,10 @@ impl PhysMem for NoMem {
 /// reads three or four of these per miss, and there is no invariant between
 /// two registers that a lock would be protecting.
 pub struct Cp15v7 {
+    /// Which part this is: the register map and a few rules follow it.
+    part: Part,
+    /// `MIDR`.
+    midr: u32,
     regs: [AtomicU32; reg::COUNT],
     /// What [`reset`](Cp15v7::reset) puts back.
     reset: [u32; reg::COUNT],
@@ -378,6 +519,10 @@ pub struct Cp15v7 {
     /// Touched only by a `c8, c3` operation and by [`join`](Cp15v7::join),
     /// so a lock is fine here.
     peers: sync::Mutex<Vec<Arc<Watched>>>,
+    /// The core's cycle count as last heard through
+    /// [`Coprocessor::observe_cycles`]. Derived: the core says it again
+    /// before every register transfer, so it is never serialized.
+    now: AtomicU64,
 }
 
 /// What a core's interpreter watches for change, and a peer may move.
@@ -404,6 +549,7 @@ impl Watched {
 impl fmt::Debug for Cp15v7 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Cp15v7")
+            .field("part", &self.part)
             .field("sctlr", &self.sctlr())
             .field("ttbr0", &self.ttbr0())
             .field("ttbr1", &self.ttbr1())
@@ -459,6 +605,8 @@ impl Cp15v7 {
         reset[reg::CPACR] = one;
 
         Cp15v7 {
+            part: Part::CortexA9,
+            midr: id::MIDR,
             regs: core::array::from_fn(|i| AtomicU32::new(reset[i])),
             reset,
             // Bit 31 set: the multiprocessor format. `U` (bit 30) clear: part
@@ -470,6 +618,73 @@ impl Cp15v7 {
             lines: None,
             watched: Arc::new(Watched::default()),
             peers: sync::Mutex::with_rank(LockRank::LEAF, Vec::new()),
+            now: AtomicU64::new(0),
+        }
+    }
+
+    /// An ARM1176JZF-S CP15 with `cfg`'s straps as its reset state.
+    ///
+    /// `high-vectors` is `VINITHI` and `alignment-faults` sets `SCTLR.A`, as
+    /// on the A9. `big-endian` sets `SCTLR.EE` together with `U` — the
+    /// `UBITINIT`/`BIGENDINIT` combination of TRM table 3-41 that gives a
+    /// big-endian *byte-invariant* part — and a little-endian part resets
+    /// with `U` and `XP` clear, which is the TRM's reset value. There is no
+    /// `MPIDR`, so `cpu-id` and `periphbase` are not read.
+    #[must_use]
+    pub fn arm1176(cfg: &Config) -> Cp15v7 {
+        let mut sctlr = sctlr::READ_AS_ONE_1176;
+        if cfg.high_vectors {
+            sctlr |= sctlr::V;
+        }
+        if cfg.alignment_faults {
+            sctlr |= sctlr::A;
+        }
+        if cfg.endian == Endian::Big {
+            sctlr |= sctlr::EE | sctlr::U;
+        }
+        let mut reset = [0u32; reg::COUNT];
+        reset[reg::SCTLR] = sctlr;
+        // ACTLR: return stack, dynamic and static branch prediction on
+        // (TRM 3.2.8).
+        reset[reg::ACTLR] = 0x7;
+        reset[reg::PRRR] = id::PRRR;
+        reset[reg::NMRR] = id::NMRR;
+        reset[reg::DCACHE_LOCKDOWN] = id1176::CACHE_LOCKDOWN;
+        reset[reg::ICACHE_LOCKDOWN] = id1176::CACHE_LOCKDOWN;
+        // CPACR (TRM 3.2.9): a field per coprocessor; only cp10 and cp11,
+        // the VFP, exist to be enabled. No ARMv7 D32/NEON disable bits.
+        let writable = if cfg.arch.ext.vfp.is_some() {
+            0x00f0_0000
+        } else {
+            0
+        };
+        Cp15v7 {
+            part: Part::Arm1176,
+            midr: id1176::MIDR,
+            regs: core::array::from_fn(|i| AtomicU32::new(reset[i])),
+            reset,
+            mpidr: 0,
+            periphbase: 0,
+            cpacr_writable: writable,
+            cpacr_one: 0,
+            lines: None,
+            watched: Arc::new(Watched::default()),
+            peers: sync::Mutex::with_rank(LockRank::LEAF, Vec::new()),
+            now: AtomicU64::new(0),
+        }
+    }
+
+    /// Whether this is an ARM1176's coprocessor rather than a Cortex-A9's.
+    #[must_use]
+    pub fn is_arm1176(&self) -> bool {
+        self.part == Part::Arm1176
+    }
+
+    /// How many registers the part has, and so how many its snapshot holds.
+    fn count(&self) -> usize {
+        match self.part {
+            Part::CortexA9 => reg::A9_COUNT,
+            Part::Arm1176 => reg::COUNT,
         }
     }
 
@@ -507,6 +722,13 @@ impl Cp15v7 {
     #[inline]
     fn get(&self, r: usize) -> u32 {
         self.regs[r].load(Ordering::Acquire)
+    }
+
+    /// Store a register nothing in [`Mmu::regime`] reads, without moving the
+    /// stamp: the performance monitor, settled on every register transfer,
+    /// would otherwise make the core re-read its regime after each one.
+    fn put(&self, r: usize, value: u32) {
+        self.regs[r].store(value, Ordering::Release);
     }
 
     /// Store one register. The only way a register is written outside
@@ -587,10 +809,38 @@ impl Cp15v7 {
         self.get(reg::CONTEXTIDR)
     }
 
-    /// `MPIDR`.
+    /// `MPIDR`. Zero on an ARM1176, which has none.
     #[must_use]
     pub fn mpidr(&self) -> u32 {
         self.mpidr
+    }
+
+    /// `MIDR`.
+    #[must_use]
+    pub fn midr(&self) -> u32 {
+        self.midr
+    }
+
+    /// `FCSEIDR`: the ARM1176's fast context switch process ID, bits 31..25.
+    /// Zero on a Cortex-A9.
+    #[must_use]
+    pub fn fcse_pid(&self) -> u32 {
+        if self.part == Part::Arm1176 {
+            self.get(reg::FCSEIDR)
+        } else {
+            0
+        }
+    }
+
+    /// The ARM1176's cycle counter, as of the last cycle count the core
+    /// reported. Zero on a Cortex-A9, whose monitor does not count.
+    #[must_use]
+    pub fn cycle_counter(&self) -> u32 {
+        if self.part == Part::Arm1176 {
+            self.get(reg::PMCCNTR)
+        } else {
+            0
+        }
     }
 
     /// `CBAR`: where the SCU, the GIC and the private timers are.
@@ -690,6 +940,12 @@ enum Special {
     PmSwinc,
     PmEventType,
     PmEventCount,
+    /// The ARM1176's `c7, c0, 4`: wait for interrupt. Write-only.
+    Wfi,
+    /// The ARM1176's performance monitor control register.
+    Pmnc,
+    /// One of the ARM1176's three counters, by register index.
+    PmCounter(usize),
 }
 
 impl Cp15v7 {
@@ -701,6 +957,9 @@ impl Cp15v7 {
         use Special as S;
         use Target::{Const, Raz, Stored};
 
+        if self.part == Part::Arm1176 {
+            return self.target_1176(op, write);
+        }
         let t = match (op.opc1, op.crn, op.crm, op.opc2) {
             // ---- c0: identification (DDI 0406C B4.1.105, B3.18.1) ----
             (0, 0, 0, 0 | 4 | 7) => Target::Special(S::Midr),
@@ -864,6 +1123,194 @@ impl Cp15v7 {
         user.then_some(t)
     }
 
+    /// [`target`](Cp15v7::target) for an ARM1176JZF-S (TRM table 3-2).
+    fn target_1176(&self, op: CpOp, write: bool) -> Option<Target> {
+        use Special as S;
+        use Target::{Const, Raz, Stored};
+
+        let t = match (op.opc1, op.crn, op.crm, op.opc2) {
+            // ---- c0: identification (TRM 3.2.2-3.2.6) ----
+            (0, 0, 0, 0) => Target::Special(S::Midr),
+            (0, 0, 0, 1) => Const(id1176::CTR),
+            (0, 0, 0, 2) => Const(id1176::TCMTR),
+            (0, 0, 0, 3) => Const(id1176::TLBTR),
+            // "an unimplemented or reserved ID register with CRm equal to c0
+            // and Opcode_1 = 0 ... returns the value of the main ID
+            // register" (TRM 3.2.2) — so an ARMv7 kernel's MPIDR probe reads
+            // MIDR here, as it does on the silicon.
+            (0, 0, 0, 4..=7) => Target::Special(S::Midr),
+            (0, 0, 1, 0) => Const(id1176::ID_PFR0),
+            (0, 0, 1, 1) => Const(id1176::ID_PFR1),
+            (0, 0, 1, 2) => Const(id1176::ID_DFR0),
+            (0, 0, 1, 3) => Const(0), // ID_AFR0
+            (0, 0, 1, 4) => Const(id1176::ID_MMFR0),
+            (0, 0, 1, 5) => Const(id1176::ID_MMFR1),
+            (0, 0, 1, 6) => Const(id1176::ID_MMFR2),
+            (0, 0, 1, 7) => Const(0), // ID_MMFR3
+            (0, 0, 2, 0) => Const(id1176::ID_ISAR0),
+            (0, 0, 2, 1) => Const(id1176::ID_ISAR1),
+            (0, 0, 2, 2) => Const(id1176::ID_ISAR2),
+            (0, 0, 2, 3) => Const(id1176::ID_ISAR3),
+            (0, 0, 2, 4) => Const(id1176::ID_ISAR4),
+            (0, 0, 2, 5..=7) | (0, 0, 3..=7, _) => Const(0),
+
+            // ---- c1: system control (TRM 3.2.7-3.2.12) ----
+            (0, 1, 0, 0) => Target::Special(S::Sctlr),
+            // ACTLR: the branch-prediction, cache and low-power controls.
+            // Stored; none of them changes what this model does.
+            (0, 1, 0, 1) => Stored(reg::ACTLR, 0xf000_007f),
+            (0, 1, 0, 2) => Target::Special(S::Cpacr),
+            (0, 1, 1, 0) => Stored(reg::SCR, 0x7f),
+            (0, 1, 1, 1) => Stored(reg::SDER, 0x3),
+            (0, 1, 1, 2) => Stored(reg::NSACR, 0x0007_3fff),
+
+            // ---- c2, c3: translation table control (TRM 3.2.13-3.2.16) ----
+            (0, 2, 0, 0) => Target::Special(S::TableBase(reg::TTBR0, 0xffff_ff9f)),
+            (0, 2, 0, 1) => Target::Special(S::TableBase(reg::TTBR1, 0xffff_c01f)),
+            (0, 2, 0, 2) => Target::Special(S::TableBase(reg::TTBCR, 0x37)),
+            (0, 3, 0, 0) => Target::Special(S::TableBase(reg::DACR, u32::MAX)),
+
+            // ---- c5, c6: faults (TRM 3.2.17-3.2.21) ----
+            (0, 5, 0, 0) => Stored(reg::DFSR, 0x1dff),
+            (0, 5, 0, 1) => Stored(reg::IFSR, 0x140f),
+            (0, 6, 0, 0) => Stored(reg::DFAR, u32::MAX),
+            (0, 6, 0, 1) => Stored(reg::WFAR, u32::MAX),
+            (0, 6, 0, 2) => Stored(reg::IFAR, u32::MAX),
+
+            // ---- c7: cache operations (TRM 3.2.22) ----
+            (0, 7, 0, 4) => Target::Special(S::Wfi),
+            (0, 7, 4, 0) => Stored(reg::PAR, u32::MAX),
+            (0, 7, 8, opc2) => Target::Special(S::Translate {
+                write: opc2 & 1 != 0,
+                user: opc2 & 2 != 0,
+            }),
+            // No cache, so nothing is ever dirty.
+            (0, 7, 10, 6) => Const(0),
+            // Invalidate I (all, by MVA, by index), flush the prefetch buffer,
+            // flush the branch target cache (all, by MVA); invalidate D (all,
+            // by MVA, by index); invalidate both; clean D (all, by MVA, by
+            // index), DSB, DMB; prefetch an I line; clean and invalidate D.
+            (0, 7, 5, 0 | 1 | 2 | 4 | 6 | 7)
+            | (0, 7, 6, 0..=2)
+            | (0, 7, 7, 0)
+            | (0, 7, 10, 0 | 1 | 2 | 4 | 5)
+            | (0, 7, 13, 1)
+            | (0, 7, 14, 0..=2)
+            // The architecture's unified-cache operations, which a Harvard
+            // part executes as no-ops (TRM 3.2.22): c7, c7, 1-7; c7, c11, *;
+            // c7, c15, *. An ARMv6 kernel built for several cores cleans
+            // and invalidates through c7, c15, 0.
+            | (0, 7, 7, 1..=7)
+            | (0, 7, 11, _)
+            | (0, 7, 15, _) => Target::Special(S::Maintenance),
+
+            // ---- c8: TLB operations (TRM 3.2.23) ----
+            (0, 8, 5..=7, 0..=2) => Target::Special(S::Tlb { shareable: false }),
+
+            // ---- c9: lockdown and TCMs (TRM 3.2.24-3.2.30) ----
+            (0, 9, 0, 0) => Stored(reg::DCACHE_LOCKDOWN, u32::MAX),
+            (0, 9, 0, 1) => Stored(reg::ICACHE_LOCKDOWN, u32::MAX),
+            // No TCM banks (`TCMTR` says so): the region, access and
+            // selection registers have nothing to describe.
+            (0, 9, 1, 0..=3) | (0, 9, 2, 0) => Raz,
+            (0, 9, 8, 0) => Stored(reg::CBOR, 0x0000_ffff),
+
+            // ---- c10: TLB lockdown and remap (TRM 3.2.31, 3.2.32) ----
+            (0, 10, 0, 0) => Stored(reg::TLB_LOCKDOWN, u32::MAX),
+            (0, 10, 2, 0) => Stored(reg::PRRR, u32::MAX),
+            (0, 10, 2, 1) => Stored(reg::NMRR, u32::MAX),
+
+            // ---- c11: the L1 DMA (TRM 3.2.33-3.2.42) ----
+            // No channels: the identification registers read zero, which is
+            // how a part without them says so, and the rest ignore writes.
+            (0, 11, _, _) => Raz,
+
+            // ---- c12: vectors and interrupt status (TRM 3.2.43-3.2.45) ----
+            (0, 12, 0, 0) => Stored(reg::VBAR, 0xffff_ffe0),
+            (0, 12, 0, 1) => Stored(reg::MVBAR, 0xffff_ffe0),
+            (0, 12, 1, 0) => Target::Special(S::Isr),
+
+            // ---- c13: process and thread IDs (TRM 3.2.46-3.2.48) ----
+            (0, 13, 0, 0) => Target::Special(S::TableBase(reg::FCSEIDR, 0xfe00_0000)),
+            (0, 13, 0, 1) => Target::Special(S::TableBase(reg::CONTEXTIDR, u32::MAX)),
+            (0, 13, 0, 2) => Stored(reg::TPIDRURW, u32::MAX),
+            (0, 13, 0, 3) => Stored(reg::TPIDRURO, u32::MAX),
+            (0, 13, 0, 4) => Stored(reg::TPIDRPRW, u32::MAX),
+
+            // ---- c15 (TRM 3.2.49-3.2.60) ----
+            (0, 15, 2, 4) => Stored(reg::PPMRR, 0xffff_f01f),
+            (0, 15, 9, 0) => Stored(reg::AVCR, 1),
+            (0, 15, 12, 0) => Target::Special(S::Pmnc),
+            (0, 15, 12, 1) => Target::Special(S::PmCounter(reg::PMCCNTR)),
+            (0, 15, 12, 2) => Target::Special(S::PmCounter(reg::PMXEVCNTR)),
+            (0, 15, 12, 3) => Target::Special(S::PmCounter(reg::PMXEVCNTR + 1)),
+            // System validation, cache master valid and TLB lockdown access:
+            // test windows into structures this model does not have. RAZ/WI,
+            // for the reason the A9's c15 windows are.
+            (_, 15, _, _) => Raz,
+
+            _ => return None,
+        };
+
+        if op.privileged {
+            return Some(t);
+        }
+        // User mode: the prefetch flush and the two barriers (TRM table
+        // 3-2's c7 entries marked for User), the thread IDs, and the
+        // performance monitor when the access validation register's `V`
+        // bit allows it (TRM 3.2.50).
+        let user = match (op.opc1, op.crn, op.crm, op.opc2) {
+            (0, 7, 5, 4) | (0, 7, 10, 4 | 5) => true,
+            (0, 13, 0, 2) => true,
+            (0, 13, 0, 3) => !write,
+            (0, 15, 12, 0..=3) => self.get(reg::AVCR) & 1 != 0,
+            _ => false,
+        };
+        user.then_some(t)
+    }
+
+    /// Bring the ARM1176's counters up to core cycle `now`.
+    ///
+    /// The cycle counter adds the cycles since the last settlement — or the
+    /// number of 64-cycle boundaries crossed, with `PMNC.D` — and an event
+    /// counter set to event `0xff` ("an increment each cycle", TRM table
+    /// 3-137) adds the cycles. Every other event is a cache, TLB or pipeline
+    /// effect with no source here and adds nothing. A counter that wraps sets
+    /// its overflow flag.
+    fn settle(&self, now: u64) {
+        let anchor =
+            (u64::from(self.get(reg::PM_ANCHOR_HI)) << 32) | u64::from(self.get(reg::PM_ANCHOR_LO));
+        let pmnc = self.get(reg::PMCR);
+        if pmnc & 1 != 0 && now > anchor {
+            let elapsed = now - anchor;
+            let ticks = if pmnc & (1 << 3) != 0 {
+                now / 64 - anchor / 64
+            } else {
+                elapsed
+            };
+            let mut flags = 0;
+            let bump = |r: usize, by: u64, flag: u32, flags: &mut u32| {
+                let old = u64::from(self.get(r));
+                let new = old + by;
+                if new > u64::from(u32::MAX) {
+                    *flags |= flag;
+                }
+                self.put(r, new as u32);
+            };
+            bump(reg::PMCCNTR, ticks, 1 << 10, &mut flags);
+            for (n, event) in [(0, (pmnc >> 20) & 0xff), (1, (pmnc >> 12) & 0xff)] {
+                if event == 0xff {
+                    bump(reg::PMXEVCNTR + n, elapsed, 1 << (8 + n), &mut flags);
+                }
+            }
+            if flags != 0 {
+                self.regs[reg::PMCR].fetch_or(flags, Ordering::AcqRel);
+            }
+        }
+        self.put(reg::PM_ANCHOR_LO, now as u32);
+        self.put(reg::PM_ANCHOR_HI, (now >> 32) as u32);
+    }
+
     /// The `ATS1C**` operations: walk as the named privilege would, and
     /// leave the answer in `PAR` rather than taking an abort (DDI 0406C
     /// B4.2.6 and B4.1.112).
@@ -904,18 +1351,66 @@ impl Cp15v7 {
     }
 }
 
-impl Coprocessor for Cp15v7 {
-    fn mrc(&self, op: CpOp) -> CpResult<u32> {
-        if op.cp != 15 {
-            return Err(CpFault::Undefined);
+impl Cp15v7 {
+    /// The ARM1176's CP14 debug register at `op`, if it is one (TRM 13.3.1,
+    /// table 13-2): `{opc2, CRm}` is the register number, `opc1` and `CRn`
+    /// are zero.
+    ///
+    /// The registers are what a debugger and a kernel's breakpoint code read
+    /// and write; **no debug event is ever generated**, so a breakpoint or a
+    /// watchpoint programmed here is stored and never fires. `DTR`, the
+    /// debug-state cache and MMU controls and the reserved numbers read as
+    /// zero and ignore writes.
+    fn debug_target(&self, op: CpOp, write: bool) -> Option<Target> {
+        use Target::{Const, Raz, Stored};
+        if self.part != Part::Arm1176 || op.opc1 != 0 || op.crn != 0 {
+            return None;
         }
-        let target = self.target(op, false).ok_or(CpFault::Undefined)?;
+        let t = match (op.opc2, op.crm) {
+            (0, 0) => Const(id1176::DIDR),
+            // DSCR: the writable controls (monitor and halting debug-mode
+            // enables, the DCC and vector-catch controls) stored; the status
+            // bits read as stored.
+            (0, 1) => Stored(reg::DSCR, 0x0000_fffc),
+            (0, 6) => Stored(reg::WFAR, u32::MAX),
+            (0, 7) => Stored(reg::VCR, 0x0000_00df),
+            (4, n @ 0..=5) => Stored(reg::BVR + usize::from(n), 0xffff_fffc),
+            (5, n @ 0..=5) => Stored(reg::BCR + usize::from(n), 0x007f_c1e7),
+            (6, n @ 0..=1) => Stored(reg::WVR + usize::from(n), 0xffff_fffc),
+            (7, n @ 0..=1) => Stored(reg::WCR + usize::from(n), 0x001f_c1ff),
+            _ => Raz,
+        };
+        // User mode may read the ID, status and data-transfer registers.
+        (op.privileged || (!write && op.opc2 == 0 && matches!(op.crm, 0 | 1 | 5))).then_some(t)
+    }
+}
+
+impl Coprocessor for Cp15v7 {
+    fn observe_cycles(&self, cycles: u64) {
+        if self.part == Part::Arm1176 {
+            self.now.store(cycles, Ordering::Relaxed);
+            self.settle(cycles);
+        }
+    }
+
+    fn mcrr(&self, cp: u8, opc: u8, crm: u8, value: u64) -> CpResult<CpEffect> {
+        let _ = value;
+        self.mcrr_1176(cp, opc, crm)
+    }
+
+    fn mrc(&self, op: CpOp) -> CpResult<u32> {
+        let target = match op.cp {
+            15 => self.target(op, false),
+            14 => self.debug_target(op, false),
+            _ => None,
+        }
+        .ok_or(CpFault::Undefined)?;
         Ok(match target {
             Target::Stored(r, _) => self.get(r),
             Target::Const(value) => value,
             Target::Raz => 0,
             Target::Special(special) => match special {
-                Special::Midr => id::MIDR,
+                Special::Midr => self.midr,
                 Special::Mpidr => self.mpidr,
                 Special::Ccsidr => self.ccsidr(),
                 Special::Isr => self.isr(),
@@ -938,8 +1433,11 @@ impl Coprocessor for Cp15v7 {
                         0
                     }
                 }
+                Special::Pmnc => self.get(reg::PMCR),
+                Special::PmCounter(r) => self.get(r),
                 // Write-only operations: reading one is Undefined.
-                Special::Maintenance
+                Special::Wfi
+                | Special::Maintenance
                 | Special::Translate { .. }
                 | Special::Tlb { .. }
                 | Special::PmSwinc => return Err(CpFault::Undefined),
@@ -959,10 +1457,12 @@ impl Coprocessor for Cp15v7 {
     }
 
     fn mcr_with(&self, op: CpOp, value: u32, mem: &dyn PhysMem) -> CpResult<CpEffect> {
-        if op.cp != 15 {
-            return Err(CpFault::Undefined);
+        let target = match op.cp {
+            15 => self.target(op, true),
+            14 => self.debug_target(op, true),
+            _ => None,
         }
-        let target = self.target(op, true).ok_or(CpFault::Undefined)?;
+        .ok_or(CpFault::Undefined)?;
         match target {
             Target::Stored(r, mask) => self.set(r, value & mask),
             // A write to a read-only register is Undefined on ARMv7.
@@ -974,11 +1474,13 @@ impl Coprocessor for Cp15v7 {
                 }
                 Special::Sctlr => {
                     let old = self.sctlr();
-                    let kept = old & sctlr::NMFI;
-                    self.set(
-                        reg::SCTLR,
-                        (value & sctlr::WRITABLE) | sctlr::READ_AS_ONE | kept,
-                    );
+                    let new = match self.part {
+                        Part::CortexA9 => {
+                            (value & sctlr::WRITABLE) | sctlr::READ_AS_ONE | (old & sctlr::NMFI)
+                        }
+                        Part::Arm1176 => (value & sctlr::WRITABLE_1176) | sctlr::READ_AS_ONE_1176,
+                    };
+                    self.set(reg::SCTLR, new);
                     // `M`, `A`, `AFE` and `V` all change what the core would
                     // decide; one bump covers every one of them.
                     self.invalidate();
@@ -1033,6 +1535,24 @@ impl Coprocessor for Cp15v7 {
                 }
                 // Nothing counts, so there is nothing to increment.
                 Special::PmSwinc => {}
+                // The core halts until an interrupt; this is the ARM1176's
+                // only way to wait (TRM 3.2.22, "Wait For Interrupt").
+                Special::Wfi => return Ok(CpEffect::HALT),
+                Special::Pmnc => {
+                    // EvtCount0/1, X, the three interrupt enables, D and E
+                    // are stored; C and P are strobes; the three overflow
+                    // flags clear where a one is written (TRM table 3-136).
+                    let flags = self.get(reg::PMCR) & 0x700 & !(value & 0x700);
+                    self.put(reg::PMCR, (value & 0x0fff_f879) | flags);
+                    if value & (1 << 2) != 0 {
+                        self.put(reg::PMCCNTR, 0);
+                    }
+                    if value & (1 << 1) != 0 {
+                        self.put(reg::PMXEVCNTR, 0);
+                        self.put(reg::PMXEVCNTR + 1, 0);
+                    }
+                }
+                Special::PmCounter(r) => self.put(r, value),
                 Special::PmEventType | Special::PmEventCount => {
                     let (base, mask) = if special == Special::PmEventType {
                         (reg::PMXEVTYPER, 0xff)
@@ -1050,6 +1570,17 @@ impl Coprocessor for Cp15v7 {
     }
 }
 
+impl Cp15v7 {
+    /// `MCRR`: the ARM1176's cache range operations (TRM table 3-3). With no
+    /// cache they have nothing to do; every other `MCRR` is Undefined.
+    fn mcrr_1176(&self, cp: u8, opc: u8, crm: u8) -> CpResult<CpEffect> {
+        match (cp, opc, crm) {
+            (15, 0, 5 | 6 | 12 | 14) if self.part == Part::Arm1176 => Ok(CpEffect::NONE),
+            _ => Err(CpFault::Undefined),
+        }
+    }
+}
+
 impl Mmu for Cp15v7 {
     fn regime(&self) -> Regime {
         let sctlr = self.sctlr();
@@ -1058,10 +1589,12 @@ impl Mmu for Cp15v7 {
             translating: sctlr & sctlr::M != 0,
             high_vectors: sctlr & sctlr::V != 0,
             alignment_faults: sctlr & sctlr::A != 0,
-            // ARMv7 always performs unaligned accesses (`SCTLR.U` is RAO).
-            unaligned: true,
+            // ARMv7 always performs unaligned accesses (`SCTLR.U` is RAO); an
+            // ARM1176 does when `U` says so.
+            unaligned: self.part == Part::CortexA9 || sctlr & sctlr::U != 0,
             vector_base: self.vbar(),
-            thumb_exceptions: sctlr & sctlr::TE != 0,
+            // ARMv6 has no `TE`: exceptions are taken in ARM state.
+            thumb_exceptions: self.part == Part::CortexA9 && sctlr & sctlr::TE != 0,
             big_endian_exceptions: sctlr & sctlr::EE != 0,
             cp_access: self.cpacr(),
         }
@@ -1121,7 +1654,13 @@ impl Cp15v7 {
     /// about the ARMv5 `B` bit), and a big-endian A9 guest is a board
     /// nobody has asked for.
     fn walk(&self, mem: &dyn PhysMem, va: Va, checks: Checks) -> core::result::Result<Leaf, Fault> {
-        let va = va.0;
+        let mut va = va.0;
+        let legacy = self.part == Part::Arm1176 && self.sctlr() & sctlr::XP == 0;
+        if self.part == Part::Arm1176 && va < 0x0200_0000 {
+            // FCSE (TRM 3.2.46): the bottom 32 MiB is relocated by the
+            // process ID before anything else sees the address.
+            va |= self.get(reg::FCSEIDR) & 0xfe00_0000;
+        }
         let ttbcr = self.ttbcr();
         let n = ttbcr & 7;
 
@@ -1146,6 +1685,9 @@ impl Cp15v7 {
             base | (((va << n) >> (n + 20)) << 2)
         };
         let descriptor = mem.read_u32(Pa(first)).ok_or(Fault::EXTERNAL_L1)?;
+        if legacy {
+            return self.walk_legacy(mem, va, descriptor, checks);
+        }
 
         match descriptor & 0b11 {
             // Nothing mapped. `0b11` is reserved on a part without LPAE's PXN
@@ -1207,6 +1749,76 @@ impl Cp15v7 {
         }
     }
 
+    /// The ARM1176's backwards-compatible walk (`SCTLR.XP` clear; TRM 6.11.1
+    /// and figures 6-4 and 6-5), from the first-level `descriptor`.
+    ///
+    /// Sections and supersections as in the ARMv6 format but with no `APX`,
+    /// `XN`, `nG` or `S`; coarse page tables only (a first-level `0b11` is
+    /// reserved and faults); large pages and small pages with four subpage
+    /// permissions, selected by VA[15:14] and VA[11:10]; and extended small
+    /// pages with one. Everything is global and executable, and the access
+    /// flag does not apply.
+    fn walk_legacy(
+        &self,
+        mem: &dyn PhysMem,
+        va: u32,
+        descriptor: u32,
+        checks: Checks,
+    ) -> core::result::Result<Leaf, Fault> {
+        match descriptor & 0b11 {
+            0b00 | 0b11 => Err(Fault::TRANSLATION_SECTION),
+            0b01 => {
+                let domain = ((descriptor >> 5) & 0xf) as u8;
+                let non_secure = descriptor & (1 << 3) != 0;
+                let second = (descriptor & 0xffff_fc00) | (((va >> 12) & 0xff) << 2);
+                let entry = mem
+                    .read_u32(Pa(second))
+                    .ok_or_else(|| Fault::EXTERNAL_L2.in_domain(domain))?;
+                let (pa, ap) = match entry & 0b11 {
+                    0b00 => return Err(Fault::TRANSLATION_PAGE.in_domain(domain)),
+                    0b01 => (
+                        (entry & 0xffff_0000) | (va & 0x0000_ffff),
+                        (entry >> (4 + 2 * ((va >> 14) & 3))) & 0b11,
+                    ),
+                    0b10 => (
+                        (entry & 0xffff_f000) | (va & 0x0000_0fff),
+                        (entry >> (4 + 2 * ((va >> 10) & 3))) & 0b11,
+                    ),
+                    _ => (
+                        (entry & 0xffff_f000) | (va & 0x0000_0fff),
+                        (entry >> 4) & 0b11,
+                    ),
+                };
+                self.check_with(checks, domain, ap, false, Level::Page, false)?;
+                Ok(Leaf {
+                    pa: Pa(pa),
+                    supersection: false,
+                    non_secure,
+                    shareable: false,
+                })
+            }
+            _ => {
+                let supersection = descriptor & (1 << 18) != 0;
+                let (pa, domain) = if supersection {
+                    ((descriptor & 0xff00_0000) | (va & 0x00ff_ffff), 0)
+                } else {
+                    (
+                        (descriptor & 0xfff0_0000) | (va & 0x000f_ffff),
+                        ((descriptor >> 5) & 0xf) as u8,
+                    )
+                };
+                let ap = (descriptor >> 10) & 0b11;
+                self.check_with(checks, domain, ap, false, Level::Section, false)?;
+                Ok(Leaf {
+                    pa: Pa(pa),
+                    supersection,
+                    non_secure: descriptor & (1 << 19) != 0,
+                    shareable: false,
+                })
+            }
+        }
+    }
+
     /// The access flag, the domain, the permissions and execute-never, for a
     /// leaf the walk found.
     fn check(
@@ -1217,12 +1829,32 @@ impl Cp15v7 {
         xn: bool,
         level: Level,
     ) -> core::result::Result<(), Fault> {
+        self.check_with(checks, domain, ap, xn, level, true)
+    }
+
+    /// [`check`](Cp15v7::check), saying whether the access flag can apply at
+    /// all: it cannot in the ARM1176's backwards-compatible format, whose
+    /// descriptors have no `APX` for the simplified model to use.
+    fn check_with(
+        &self,
+        checks: Checks,
+        domain: u8,
+        ap: u32,
+        xn: bool,
+        level: Level,
+        access_flag: bool,
+    ) -> core::result::Result<(), Fault> {
         let Checks::Guest(kind, privileged) = checks else {
             // A debugger asked where the page is, not whether it may touch
             // it.
             return Ok(());
         };
-        let afe = self.sctlr() & sctlr::AFE != 0;
+        let sctlr = self.sctlr();
+        let afe = access_flag && sctlr & sctlr::AFE != 0;
+        // ARMv6's deprecated `S` and `R` decide what `AP == 0b000` grants on
+        // an ARM1176 (TRM table 6-1); ARMv7 has neither.
+        let sr =
+            (self.part == Part::Arm1176).then_some((sctlr & sctlr::S != 0, sctlr & sctlr::R != 0));
         // With AFE set, AP[0] is the access flag, and a clear one faults on
         // any access — whatever the domain says (B3.7.3).
         if afe && ap & 1 == 0 {
@@ -1234,7 +1866,7 @@ impl Cp15v7 {
             // (B3.7.2, B3.7.4).
             0b11 => Ok(()),
             0b01 => {
-                let allowed = permits(ap, afe, kind, privileged);
+                let allowed = permits(ap, afe, sr, kind, privileged);
                 if allowed && !(xn && kind.is_fetch()) {
                     Ok(())
                 } else {
@@ -1249,8 +1881,16 @@ impl Cp15v7 {
     }
 }
 
-/// The `AP[2:0]` table (DDI 0406C B3.7.1, tables B3-8 and B3-9).
-fn permits(ap: u32, afe: bool, kind: AccessKind, privileged: bool) -> bool {
+/// The `AP[2:0]` table (DDI 0406C B3.7.1, tables B3-8 and B3-9), and with
+/// `sr` the ARMv6 `S` and `R` bits' reading of `AP == 0b000` (ARM1176JZF-S
+/// TRM table 6-1).
+fn permits(
+    ap: u32,
+    afe: bool,
+    sr: Option<(bool, bool)>,
+    kind: AccessKind,
+    privileged: bool,
+) -> bool {
     use Allow::{None, Read, Write};
     let (pl1, pl0) = if afe {
         // The simplified model: AP[0] was the access flag, AP[2:1] decide.
@@ -1268,6 +1908,13 @@ fn permits(ap: u32, afe: bool, kind: AccessKind, privileged: bool) -> bool {
             0b101 => (Read, None),
             // 0b110 is the deprecated encoding of 0b111.
             0b110 | 0b111 => (Read, Read),
+            // `S` alone, or `R` alone, makes it read-only for PL1; `R` alone
+            // makes it read-only for User too.
+            0b000 => match sr {
+                Some((true, false)) => (Read, None),
+                Some((false, true)) => (Read, Read),
+                _ => (None, None),
+            },
             // 0b000 is no access; 0b100 is reserved and treated the same.
             _ => (None, None),
         }
@@ -1287,7 +1934,7 @@ impl Cp15v7 {
     ///
     /// If the sink refuses a write.
     pub fn save(&self, w: &mut ChunkWriter<'_>) -> Result<()> {
-        for reg in &self.regs {
+        for reg in &self.regs[..self.count()] {
             w.write_u32(reg.load(Ordering::Acquire))?;
         }
         Ok(())
@@ -1299,7 +1946,7 @@ impl Cp15v7 {
     ///
     /// If the chunk is short.
     pub fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
-        for reg in &self.regs {
+        for reg in &self.regs[..self.count()] {
             reg.store(r.read_u32()?, Ordering::Release);
         }
         self.invalidate();
@@ -1328,3 +1975,5 @@ impl fmt::Display for Cp15v7 {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_1176;

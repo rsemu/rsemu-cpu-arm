@@ -454,9 +454,9 @@ pub(super) fn decode_hint(raw: u32, ext: &Extensions) -> Option<Insn> {
         op: match op {
             0 => HintOp::Nop,
             1 => HintOp::Yield,
-            2 => HintOp::Wfe,
-            3 => HintOp::Wfi,
-            4 => HintOp::Sev,
+            2 if ext.wait_hints => HintOp::Wfe,
+            3 if ext.wait_hints => HintOp::Wfi,
+            4 if ext.wait_hints => HintOp::Sev,
             0xf0..=0xff if ext.v7 => HintOp::Dbg(op & 0xf),
             _ => HintOp::Other(op),
         },

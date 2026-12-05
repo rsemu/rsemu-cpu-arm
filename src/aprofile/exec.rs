@@ -2762,6 +2762,7 @@ impl<'a> Exec<'a> {
             self.undefined_instruction();
             return;
         };
+        coprocessor.observe_cycles(self.state.cycles);
         if load {
             match coprocessor.mrc(op) {
                 Ok(value) => {

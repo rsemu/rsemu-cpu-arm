@@ -132,6 +132,17 @@ pub struct Extensions {
     pub vfp: Option<Vfp>,
     /// Advanced SIMD (NEON). Requires [`vfp`](Extensions::vfp).
     pub neon: bool,
+    /// `WFE`, `WFI` and `SEV` execute as the instructions ARMv6K defines —
+    /// sleep and wake — rather than as `NOP`s.
+    ///
+    /// A part property inside one architecture version rather than an
+    /// extension of its own: the ARM1176JZF-S is an ARMv6K part with the
+    /// v6K exclusives, but "WFI is a valid instruction but is treated as a
+    /// NOP" there, and every hint but `YIELD` behaves as `NOP` (ARM1176JZF-S
+    /// TRM, DDI 0301H, 2.4 and the NOP-compatible hint description); the part
+    /// waits for an interrupt through CP15's `c7, c0, 4` instead. Only
+    /// meaningful with [`v6k`](Extensions::v6k).
+    pub wait_hints: bool,
 }
 
 impl Extensions {
@@ -149,6 +160,7 @@ impl Extensions {
         idiv_arm: false,
         vfp: None,
         neon: false,
+        wait_hints: false,
     };
 }
 
@@ -198,6 +210,32 @@ impl Arch {
             idiv_arm: false,
             vfp: Some(Vfp::V3_D32),
             neon: false,
+            wait_hints: true,
+        },
+    };
+
+    /// An ARM1176JZF-S (ARMv6KZ): Thumb, the DSP extensions, the ARMv6 media
+    /// instructions and the ARMv6K exclusives, the Security Extensions and a
+    /// VFPv2 unit (VFP11) — and no Thumb-2, no ARMv7 additions, no hardware
+    /// divide (ARM1176JZF-S TRM, DDI 0301H, 1.1 and 2.4; chapter 20 for the
+    /// VFP11). Jazelle is trivial, as on the ARM926EJ-S. Its hints other than
+    /// `YIELD` are `NOP`s ([`Extensions::wait_hints`]).
+    pub const ARM1176JZFS: Arch = Arch {
+        version: Version::V6K,
+        ext: Extensions {
+            thumb: true,
+            dsp: true,
+            v6: true,
+            v6k: true,
+            thumb2: false,
+            v7: false,
+            mp: false,
+            security: true,
+            idiv_thumb: false,
+            idiv_arm: false,
+            vfp: Some(Vfp::V2),
+            neon: false,
+            wait_hints: false,
         },
     };
 
@@ -244,5 +282,10 @@ mod tests {
         assert!(a9.alu_write_pc_interworks());
         assert_eq!(a9.ext.vfp, Some(Vfp::V3_D32));
         assert!(!a9.ext.idiv_arm, "Cortex-A9 has no divider");
+        let arm11 = Arch::ARM1176JZFS;
+        assert!(arm11.has_unaligned() && arm11.ext.v6k && arm11.ext.security);
+        assert!(!arm11.ext.thumb2 && !arm11.alu_write_pc_interworks());
+        assert_eq!(arm11.ext.vfp, Some(Vfp::V2));
+        assert!(!arm11.ext.wait_hints, "the 1176 waits through CP15");
     }
 }

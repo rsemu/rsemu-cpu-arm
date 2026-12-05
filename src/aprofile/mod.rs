@@ -26,6 +26,16 @@
 //! The PSR gains `GE`, `E`, `A`, `J` and the IT state, with ARMv6's `MSR`
 //! write rules and exception entry.
 //!
+//! Between the two sits the ARM1176JZF-S ([`Config::ARM1176JZFS`],
+//! `cpu = "arm1176jzf-s"`), the core of the BCM2835: ARMv6KZ — the media
+//! instructions, `CPS`/`SRS`/`RFE`/`SETEND`, the exclusives with the v6K
+//! byte, halfword and doubleword forms and `CLREX` — but no Thumb-2 and none
+//! of ARMv7's additions, unaligned access only when `SCTLR.U` says so, a
+//! VFPv2 unit, and hint instructions that are `NOP`s, because the part waits
+//! for an interrupt through CP15 instead. Its CP15 is [`cp15v7`]'s register
+//! file configured as that part (the VMSAv6 MMU in both page-table formats,
+//! the c15 performance monitor), not a third coprocessor.
+//!
 //! Thumb state grows with it: the ARMv6 16-bit additions (`REV`, the
 //! extends, `CPS`, `SETEND`), and on a part with Thumb-2 the whole 32-bit
 //! T32 encoding space, `IT` blocks, `CBZ`/`CBNZ` and the 16-bit hints
@@ -666,6 +676,21 @@ impl Config {
         ..Config::ARM926EJS
     };
 
+    /// An ARM1176JZF-S: ARMv6KZ with its CP15 — the VMSAv6 MMU in both its
+    /// page-table formats, the part's identification registers, the cache and
+    /// TLB maintenance operations, CP15 wait-for-interrupt and the performance
+    /// monitor — and, with `cpu-arm-aprofile-vfp`, a VFPv2 unit. The core of a
+    /// BCM2835 (Raspberry Pi Zero, A, B, B+).
+    ///
+    /// The MMU is off out of reset, `SCTLR.U` and `SCTLR.XP` are clear (the
+    /// `UBITINIT` strap low), and the core is in the Secure state it never
+    /// leaves; see [`cp15v7`]'s notes on the ARM1176.
+    pub const ARM1176JZFS: Config = Config {
+        system: System::Arm1176,
+        arch: Arch::ARM1176JZFS,
+        ..Config::ARM926EJS
+    };
+
     /// An ARM7TDMI-shaped configuration: the same core, but storing `R15` as
     /// the instruction plus twelve.
     ///
@@ -878,6 +903,14 @@ pub enum System {
     /// MPCore registers. What `cpu = "cortex-a9"` gets unless the machine
     /// says otherwise. See [`cp15v7`].
     CortexA9,
+    /// An ARM1176JZF-S CP15: the VMSAv6 MMU — the ARMv6 page-table format
+    /// (`SCTLR.XP` set), which is the VMSAv7 short-descriptor format, and the
+    /// backwards-compatible one with subpage permissions (`XP` clear) — the
+    /// ARMv6 cache, TLB and barrier operations, `c7, c0, 4` wait for
+    /// interrupt, the c15 performance monitor with a counting cycle counter,
+    /// and the part's identification registers. What
+    /// `cpu = "arm1176jzf-s"` gets. Built on [`cp15v7::Cp15v7`].
+    Arm1176,
 }
 
 impl System {
@@ -888,11 +921,12 @@ impl System {
             System::None => "none",
             System::Arm926EjS => "arm926ejs",
             System::CortexA9 => "cortex-a9",
+            System::Arm1176 => "arm1176",
         }
     }
 
     /// Every name the `cp15` property accepts.
-    pub const NAMES: &'static [&'static str] = &["none", "arm926ejs", "cortex-a9"];
+    pub const NAMES: &'static [&'static str] = &["none", "arm926ejs", "cortex-a9", "arm1176"];
 
     /// Parse one of [`NAMES`](System::NAMES).
     ///
@@ -905,6 +939,7 @@ impl System {
             "none" => Some(System::None),
             "arm926ejs" => Some(System::Arm926EjS),
             "cortex-a9" => Some(System::CortexA9),
+            "arm1176" => Some(System::Arm1176),
             _ => None,
         }
     }
@@ -1098,6 +1133,9 @@ impl Arm {
             System::CortexA9 => Some(SystemCp::V7(Arc::new(
                 Cp15v7::cortex_a9(&cfg).with_lines(Arc::clone(&lines)),
             ))),
+            System::Arm1176 => Some(SystemCp::V7(Arc::new(
+                Cp15v7::arm1176(&cfg).with_lines(Arc::clone(&lines)),
+            ))),
         };
         // `Option<Arc<_>>` is not `Copy`, so the array cannot be written
         // `[None; 16]`.
@@ -1109,6 +1147,10 @@ impl Arm {
             }
             Some(SystemCp::V7(cp)) => {
                 coprocessors[15] = Some(Arc::clone(cp) as Arc<dyn Coprocessor>);
+                // The ARM1176's CP14 debug registers live in the same object.
+                if cp.is_arm1176() {
+                    coprocessors[14] = Some(Arc::clone(cp) as Arc<dyn Coprocessor>);
+                }
                 Arc::clone(cp) as Arc<dyn Mmu>
             }
             // With no CP15 the flat map carries the board's straps, because the
@@ -1236,7 +1278,8 @@ impl Arm {
     }
 
     /// This core's ARMv7 system control coprocessor, if it was built with
-    /// one ([`System::CortexA9`]).
+    /// one ([`System::CortexA9`]) — or the ARM1176's ([`System::Arm1176`]),
+    /// which is the same register file configured as that part.
     #[must_use]
     pub fn cp15v7(&self) -> Option<&Arc<Cp15v7>> {
         match &self.cp15 {
@@ -1273,12 +1316,13 @@ impl Arm {
         let alignment_faults = r.or("alignment-faults", false)?;
         let store_pc_offset = r.or_range("store-pc-offset", 8u64, 8..=12)?;
         let part = r.or_enum("cpu", "arm926ejs", PARTS)?;
-        // A Cortex-A9 without its CP15 is not a part anyone built, so naming
-        // the part brings the coprocessor; `cp15 = "none"` still removes it.
-        let default_system = if part == "cortex-a9" {
-            "cortex-a9"
-        } else {
-            "none"
+        // A Cortex-A9 or an ARM1176 without its CP15 is not a part anyone
+        // built, so naming the part brings the coprocessor; `cp15 = "none"`
+        // still removes it.
+        let default_system = match part {
+            "cortex-a9" => "cortex-a9",
+            "arm1176jzf-s" => "arm1176",
+            _ => "none",
         };
         let system = r.or_enum("cp15", default_system, System::NAMES)?;
         let cpu_id = r.or_range("cpu-id", 0u64, 0..=3)?;
@@ -1303,18 +1347,19 @@ impl Arm {
         // Each CP15 describes one architecture's MMU and one part's identity;
         // an ARMv5 core reporting a Cortex-A9's ID registers, or the reverse,
         // is a machine file mistake and not a configuration.
-        match (system, part) {
-            (System::CortexA9, "arm926ejs") => {
-                return Err(Error::Property(
-                    "cp15 = \"cortex-a9\" needs cpu = \"cortex-a9\"".into(),
-                ));
-            }
-            (System::Arm926EjS, "cortex-a9") => {
-                return Err(Error::Property(
-                    "cp15 = \"arm926ejs\" needs cpu = \"arm926ejs\"".into(),
-                ));
-            }
-            _ => {}
+        let own = match system {
+            System::None => None,
+            System::Arm926EjS => Some("arm926ejs"),
+            System::CortexA9 => Some("cortex-a9"),
+            System::Arm1176 => Some("arm1176jzf-s"),
+        };
+        if let Some(own) = own
+            && own != part
+        {
+            return Err(Error::Property(alloc::format!(
+                "cp15 = \"{}\" needs cpu = \"{own}\"",
+                system.as_str()
+            )));
         }
         let core = Arm::try_new(Config {
             requester: RequesterId::ANONYMOUS,
@@ -1887,13 +1932,14 @@ impl Arm {
 
 /// Every name the `cpu` property accepts: the part whose architecture the
 /// core implements.
-pub const PARTS: &[&str] = &["arm926ejs", "cortex-a9"];
+pub const PARTS: &[&str] = &["arm926ejs", "cortex-a9", "arm1176jzf-s"];
 
 /// The architecture a part name selects. `or_enum` has already rejected
 /// anything not in [`PARTS`].
 fn part_arch(part: &str) -> Arch {
     match part {
         "cortex-a9" => Arch::CORTEX_A9,
+        "arm1176jzf-s" => Arch::ARM1176JZFS,
         _ => Arch::V5TE,
     }
 }
@@ -1923,7 +1969,7 @@ pub static CLASS: DeviceClass = DeviceClass {
     //    bytes, last; the v6 step in `migrations` appends what a v6 core
     //    implied (not held, the architectural vector, translated fetches).
     version: 7,
-    summary: "A-profile 32-bit ARM CPU core: ARMv5TE (ARM926EJ-S) with Thumb, or ARMv7-A (Cortex-A9) with A32 and Thumb-2",
+    summary: "A-profile 32-bit ARM CPU core: ARMv5TE (ARM926EJ-S) with Thumb, ARMv6KZ (ARM1176JZF-S), or ARMv7-A (Cortex-A9) with A32 and Thumb-2",
     properties: &[
         PropertySpec {
             name: "big-endian",
@@ -1947,7 +1993,7 @@ pub static CLASS: DeviceClass = DeviceClass {
             name: "cp15",
             kind: ValueKind::Str,
             required: false,
-            summary: "the system control coprocessor: `none`, `arm926ejs` (VMSAv5) or `cortex-a9` (VMSAv7); defaults to the part's own",
+            summary: "the system control coprocessor: `none`, `arm926ejs` (VMSAv5), `cortex-a9` (VMSAv7) or `arm1176` (VMSAv6); defaults to the part's own",
         },
         PropertySpec {
             name: "cpu-id",
@@ -1971,7 +2017,7 @@ pub static CLASS: DeviceClass = DeviceClass {
             name: "cpu",
             kind: ValueKind::Str,
             required: false,
-            summary: "which part's architecture: `arm926ejs` (ARMv5TE) or `cortex-a9` (ARMv7-A)",
+            summary: "which part's architecture: `arm926ejs` (ARMv5TE), `cortex-a9` (ARMv7-A) or `arm1176jzf-s` (ARMv6KZ)",
         },
         PropertySpec {
             name: "store-pc-offset",

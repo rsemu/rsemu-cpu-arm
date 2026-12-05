@@ -179,6 +179,19 @@ pub trait Coprocessor: Send + Sync + fmt::Debug {
         self.mcr(op, value)
     }
 
+    /// Hear the core's cycle count, just before an `MCR` or `MRC` reaches
+    /// this coprocessor.
+    ///
+    /// A performance monitor's cycle counter is the one register whose value
+    /// is the core's own progress, and the coprocessor cannot reach into the
+    /// core to read it. So the core says it, at the only moments the counter
+    /// can be observed or changed — a register transfer — and the
+    /// coprocessor settles its counters lazily from that. The default
+    /// forgets it, which is what every coprocessor without a counter wants.
+    fn observe_cycles(&self, cycles: u64) {
+        let _ = cycles;
+    }
+
     /// `MRC`: move a coprocessor register into an ARM register.
     ///
     /// Writing `R15` with an `MRC` moves bits 31..28 of the result into the
