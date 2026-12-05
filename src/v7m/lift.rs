@@ -36,9 +36,10 @@
 //! * the hints that do nothing on this core: `NOP`, `YIELD`, `DBG`, `PLD`;
 //! * the floating-point unit where the part has one and `ExecuteFPCheck`
 //!   would do nothing ([`lift`]'s `fp_ready`): every FPv4-SP data-processing
-//!   form, `VSQRT`, `VCMP`/`VCMPE`, `VMOV` in all its forms, `VMRS`/`VMSR`
-//!   of `FPSCR` and `APSR_nzcv`, `VLDR`/`VSTR`, `VLDM`/`VSTM`/`VPUSH`/`VPOP`,
-//!   and on an FPv5 part `VSEL`, `VMAXNM`/`VMINNM` and `VRINTR/Z/X`.
+//!   form, `VCMP`/`VCMPE`, every `VCVT` (integer, fixed point, half
+//!   precision, `VCVTR`), `VMOV` in all its forms, `VMRS`/`VMSR` of `FPSCR`
+//!   and `APSR_nzcv`, `VLDR`/`VSTR`, `VLDM`/`VSTM`/`VPUSH`/`VPOP`, and on an
+//!   FPv5 part `VSEL`, `VMAXNM`/`VMINNM`, `VRINT*` and `VCVTA/N/P/M`.
 //!
 //! Rounding, flushing, NaNs and the cumulative flags are not computed here.
 //! They are a pure helper call (`super::helpers`) into the interpreter's own
@@ -49,7 +50,7 @@
 //! Everything else ends the block in front of it and hands it to the
 //! interpreter: `MSR`, `MRS`, `CPS`, `WFI`, `WFE`, `SEV`, `SVC`, `BKPT`,
 //! `UDF`, the barriers, the exclusives, `LDRT`/`STRT`, every other
-//! coprocessor encoding, `VMRS` of an ID register, the conversions, `SSAT`/`USAT` (which
+//! coprocessor encoding, `VMRS` of an ID register, `SSAT`/`USAT` (which
 //! write `Q`), the DSP extension, a floating-point encoding the part does
 //! not have (UNDEFINED), and any floating-point
 //! instruction while the unit is disabled (`NOCP`), owes a lazy state
@@ -623,11 +624,6 @@ impl Lifter {
         match f {
             FpInsn::Sys { reg, .. } if reg != 1 => Some("VMRS/VMSR of an ID register"),
             FpInsn::Multi { count: 0, .. } => Some("VLDM/VSTM of nothing"),
-            FpInsn::CvtInt { .. }
-            | FpInsn::CvtMode { .. }
-            | FpInsn::RintMode { .. }
-            | FpInsn::CvtFixed { .. }
-            | FpInsn::CvtHalf { .. } => Some("floating-point conversion"),
             _ => None,
         }
     }
@@ -2064,6 +2060,39 @@ impl Lifter {
                 let out = self.b.call_pure(Type::I32, None, id, &[a, b, fpscr]).0;
                 self.ext.fpscr = Some(out);
             }
+            FpInsn::CvtInt {
+                d,
+                m,
+                to_int,
+                signed,
+                round_zero,
+            } => {
+                let args = [self.s(m), self.fpscr()];
+                self.fp_helper(helpers::fp_cvt_int(to_int, signed, round_zero), d, &args);
+            }
+            FpInsn::CvtMode { mode, d, m, signed } => {
+                let args = [self.s(m), self.fpscr()];
+                self.fp_helper(helpers::fp_cvt_mode(mode, signed), d, &args);
+            }
+            FpInsn::RintMode { mode, d, m } => {
+                let args = [self.s(m), self.fpscr()];
+                self.fp_helper(helpers::fp_rint_mode(mode), d, &args);
+            }
+            FpInsn::CvtFixed {
+                d,
+                to_fixed,
+                unsigned,
+                wide,
+                frac,
+            } => {
+                let args = [self.s(d), self.fpscr()];
+                let id = helpers::fp_cvt_fixed(to_fixed, unsigned, wide, frac);
+                self.fp_helper(id, d, &args);
+            }
+            FpInsn::CvtHalf { d, m, to_half, top } => {
+                let args = [self.s(m), self.s(d), self.fpscr()];
+                self.fp_helper(helpers::fp_cvt_half(to_half, top), d, &args);
+            }
             FpInsn::Sel { cond, d, n, m } => {
                 // The *integer* flags, not `FPSCR`'s: `VSEL` reads `APSR`.
                 let a = self.s(n);
@@ -2200,7 +2229,6 @@ impl Lifter {
                     self.set_reg(rn, updated);
                 }
             }
-            other => unreachable!("{other:?} was refused before it was lifted"),
         }
         Flow::Next
     }

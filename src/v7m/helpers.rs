@@ -4,7 +4,7 @@
 //! It is arithmetic too wide for an IR opcode — a soft-float operation is
 //! hundreds of instructions — and it is already written once, as functions
 //! of register values, for the interpreter: [`fp`](super::fp)'s `data`,
-//! `unary` and `compare`. So a block does not compute it; it calls
+//! `unary`, `cvt_*` and `compare`. So a block does not compute it; it calls
 //! the interpreter's own
 //! function through an [`Opcode::CALL_HELPER`](crate::ir::Opcode::CALL_HELPER)
 //! marked [`HELPER_PURE`](crate::ir::HELPER_PURE), and the result is the
@@ -29,7 +29,7 @@
 #[cfg(feature = "cpu-arm-v7m-fp")]
 use super::fp;
 #[cfg(feature = "cpu-arm-v7m-fp")]
-use super::fpisa::{DataOp, UnaryOp};
+use super::fpisa::{DataOp, RoundMode, UnaryOp};
 
 /// `(Sd, Sn, Sm, FPSCR)` to `(Sd', FPSCR')`: [`fp::data`].
 #[cfg(feature = "cpu-arm-v7m-fp")]
@@ -40,6 +40,21 @@ const FP_UNARY: u32 = 0x02 << 16;
 /// `(Sd, Sm, FPSCR)` to `(FPSCR',)`: [`fp::compare`] into `FPSCR.NZCV`.
 #[cfg(feature = "cpu-arm-v7m-fp")]
 const FP_CMP: u32 = 0x03 << 16;
+/// `(Sm, FPSCR)` to `(Sd', FPSCR')`: [`fp::cvt_int`].
+#[cfg(feature = "cpu-arm-v7m-fp")]
+const FP_CVT_INT: u32 = 0x04 << 16;
+/// `(Sm, FPSCR)` to `(Sd', FPSCR')`: [`fp::cvt_mode`].
+#[cfg(feature = "cpu-arm-v7m-fp")]
+const FP_CVT_MODE: u32 = 0x05 << 16;
+/// `(Sm, FPSCR)` to `(Sd', FPSCR')`: [`fp::rint_mode`].
+#[cfg(feature = "cpu-arm-v7m-fp")]
+const FP_RINT_MODE: u32 = 0x06 << 16;
+/// `(Sd, FPSCR)` to `(Sd', FPSCR')`: [`fp::cvt_fixed`].
+#[cfg(feature = "cpu-arm-v7m-fp")]
+const FP_CVT_FIXED: u32 = 0x07 << 16;
+/// `(Sm, Sd, FPSCR)` to `(Sd', FPSCR')`: [`fp::cvt_half`].
+#[cfg(feature = "cpu-arm-v7m-fp")]
+const FP_CVT_HALF: u32 = 0x08 << 16;
 /// The family an id is in.
 const FAMILY: u32 = 0xff << 16;
 
@@ -75,6 +90,15 @@ const UNARY_OPS: [UnaryOp; 7] = [
     UnaryOp::RintX,
 ];
 
+/// The explicit rounding modes, likewise.
+#[cfg(feature = "cpu-arm-v7m-fp")]
+const ROUND_MODES: [RoundMode; 4] = [
+    RoundMode::Away,
+    RoundMode::Nearest,
+    RoundMode::Plus,
+    RoundMode::Minus,
+];
+
 /// Where `x` is in `all`, which holds every value of its type.
 #[cfg(feature = "cpu-arm-v7m-fp")]
 fn index<T: PartialEq>(all: &[T], x: &T) -> u32 {
@@ -104,6 +128,36 @@ pub(super) fn fp_unary(op: UnaryOp) -> u32 {
 #[cfg(feature = "cpu-arm-v7m-fp")]
 pub(super) const fn fp_cmp(signal_all: bool) -> u32 {
     FP_CMP | bit(signal_all, 0)
+}
+
+/// [`FP_CVT_INT`].
+#[cfg(feature = "cpu-arm-v7m-fp")]
+pub(super) const fn fp_cvt_int(to_int: bool, signed: bool, round_zero: bool) -> u32 {
+    FP_CVT_INT | bit(to_int, 0) | bit(signed, 1) | bit(round_zero, 2)
+}
+
+/// [`FP_CVT_MODE`].
+#[cfg(feature = "cpu-arm-v7m-fp")]
+pub(super) fn fp_cvt_mode(mode: RoundMode, signed: bool) -> u32 {
+    FP_CVT_MODE | index(&ROUND_MODES, &mode) | bit(signed, 2)
+}
+
+/// [`FP_RINT_MODE`].
+#[cfg(feature = "cpu-arm-v7m-fp")]
+pub(super) fn fp_rint_mode(mode: RoundMode) -> u32 {
+    FP_RINT_MODE | index(&ROUND_MODES, &mode)
+}
+
+/// [`FP_CVT_FIXED`].
+#[cfg(feature = "cpu-arm-v7m-fp")]
+pub(super) const fn fp_cvt_fixed(to_fixed: bool, unsigned: bool, wide: bool, frac: u8) -> u32 {
+    FP_CVT_FIXED | bit(to_fixed, 0) | bit(unsigned, 1) | bit(wide, 2) | ((frac as u32) << 3)
+}
+
+/// [`FP_CVT_HALF`].
+#[cfg(feature = "cpu-arm-v7m-fp")]
+pub(super) const fn fp_cvt_half(to_half: bool, top: bool) -> u32 {
+    FP_CVT_HALF | bit(to_half, 0) | bit(top, 1)
 }
 
 /// Run the helper `id` names on `args`, or `None` for an id no lifter
@@ -140,6 +194,39 @@ pub(super) fn eval(id: u32, args: &[u128]) -> Option<(u64, u64)> {
             let mut out = (fpscr & !fp::fpscr::FLAGS) | nzcv;
             fp::accumulate(&mut out, f);
             Some((u64::from(out), 0))
+        }
+        #[cfg(feature = "cpu-arm-v7m-fp")]
+        FP_CVT_INT => {
+            let fpscr = arg(1)?;
+            let (v, f) = fp::cvt_int(arg(0)?, flag(0), flag(1), flag(2), fp::env(fpscr));
+            Some(fp_result(v, fpscr, f))
+        }
+        #[cfg(feature = "cpu-arm-v7m-fp")]
+        FP_CVT_MODE => {
+            let mode = *ROUND_MODES.get((low & 3) as usize)?;
+            let fpscr = arg(1)?;
+            let (v, f) = fp::cvt_mode(mode, arg(0)?, flag(2), fp::env(fpscr));
+            Some(fp_result(v, fpscr, f))
+        }
+        #[cfg(feature = "cpu-arm-v7m-fp")]
+        FP_RINT_MODE => {
+            let mode = *ROUND_MODES.get((low & 3) as usize)?;
+            let fpscr = arg(1)?;
+            let (v, f) = fp::rint_mode(mode, arg(0)?, fp::env(fpscr));
+            Some(fp_result(v, fpscr, f))
+        }
+        #[cfg(feature = "cpu-arm-v7m-fp")]
+        FP_CVT_FIXED => {
+            let fpscr = arg(1)?;
+            let frac = (low >> 3) as u8;
+            let (v, f) = fp::cvt_fixed(arg(0)?, flag(0), flag(1), flag(2), frac, fp::env(fpscr));
+            Some(fp_result(v, fpscr, f))
+        }
+        #[cfg(feature = "cpu-arm-v7m-fp")]
+        FP_CVT_HALF => {
+            let fpscr = arg(2)?;
+            let (v, f) = fp::cvt_half(arg(0)?, arg(1)?, flag(0), flag(1), fp::env(fpscr));
+            Some(fp_result(v, fpscr, f))
         }
         _ => None,
     }
