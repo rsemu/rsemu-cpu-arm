@@ -196,6 +196,11 @@ mod exec;
 #[cfg_attr(docsrs, doc(cfg(feature = "cpu-arm-v7m-lift")))]
 pub mod lift;
 
+// The floating-point arithmetic `lift`'s blocks call, by id: the
+// interpreter's own functions behind a pure helper.
+#[cfg(feature = "cpu-arm-v7m-lift")]
+mod helpers;
+
 // The engine runs what `lift` produces on `jit`'s dispatcher, so it exists
 // only where both are compiled — the shape every translated core has.
 #[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]

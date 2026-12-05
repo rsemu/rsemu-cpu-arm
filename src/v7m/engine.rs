@@ -78,7 +78,9 @@
 //! # Floating point
 //!
 //! `S0`–`S31` and `FPSCR` are slots like the registers, filled when a run
-//! starts and written back with them.
+//! starts and written back with them. Their arithmetic is a pure helper
+//! (`super::helpers`) into the interpreter's own function for the form,
+//! called from generated code like any other value.
 //!
 //! What a floating-point instruction does before its arithmetic —
 //! `ExecuteFPCheck`: the `NOCP` fault, a deferred lazy push, `CONTROL.FPCA`
@@ -341,6 +343,8 @@ impl Runtime {
         #[allow(unused_mut)]
         let mut divide = true;
         #[allow(unused_mut)]
+        let mut helpers = true;
+        #[allow(unused_mut)]
         let mut tlb = None;
         #[cfg(any(
             all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
@@ -355,6 +359,9 @@ impl Runtime {
                 // interpreter, so a divide it does not lower is left to the
                 // instruction interpreter instead (`lift::Features::divide`).
                 divide = crate::jit::host::compiles(crate::ir::Opcode::DIV_U);
+                // And the same for the floating-point arithmetic, which
+                // is pure helper calls (`super::helpers`).
+                helpers = crate::jit::host::compiles(crate::ir::Opcode::CALL_HELPER);
                 tlb = Some(Fast {
                     tlb: Tlb::with_entries(Arc::clone(space), TLB_ENTRIES),
                     filled: false,
@@ -369,10 +376,13 @@ impl Runtime {
             disp,
             fetches: ReadCache::new(),
             unlifted: Unlifted::new(),
-            features: Features::new(arch, ext.dsp).with_divide(divide).with_fp(
-                cfg!(feature = "cpu-arm-v7m-fp") && ext.fp.present(),
-                ext.fp.has_v5(),
-            ),
+            features: Features::new(arch, ext.dsp)
+                .with_divide(divide)
+                .with_fp(
+                    cfg!(feature = "cpu-arm-v7m-fp") && ext.fp.present(),
+                    ext.fp.has_v5(),
+                )
+                .with_helpers(helpers),
             local: Stats::default(),
             tlb,
         }
@@ -1240,6 +1250,17 @@ impl IrHost for Host<'_, '_> {
     #[inline]
     fn charge(&mut self, ticks: u64) {
         self.exec.charge(ticks);
+    }
+
+    /// The floating-point arithmetic (`super::helpers`): the
+    /// interpreter's own functions, pure, so nothing here reads or writes
+    /// the core.
+    fn call_helper(&mut self, id: u32, args: &[u128]) -> Result<(u128, u128)> {
+        super::helpers::eval(id, args)
+            .map(|(a, b)| (u128::from(a), u128::from(b)))
+            .ok_or(crate::core::error::Error::Unimplemented(
+                "a v7-M helper id no lifter emits",
+            ))
     }
 
     fn insn_start(&mut self, mark: &InsnStart) {

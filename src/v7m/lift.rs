@@ -34,28 +34,36 @@
 //!   load that writes the PC;
 //! * `IT` and the blocks it governs;
 //! * the hints that do nothing on this core: `NOP`, `YIELD`, `DBG`, `PLD`;
-//! * the floating-point unit's moves and transfers where the part has one
-//!   and `ExecuteFPCheck` would do nothing ([`lift`]'s `fp_ready`): `VMOV`
-//!   in all its forms, `VABS` and `VNEG` (bit operations, which raise
-//!   nothing), `VMRS`/`VMSR` of `FPSCR` and `APSR_nzcv`, `VLDR`/`VSTR`,
-//!   `VLDM`/`VSTM`/`VPUSH`/`VPOP`, and on an FPv5 part `VSEL`.
+//! * the floating-point unit where the part has one and `ExecuteFPCheck`
+//!   would do nothing ([`lift`]'s `fp_ready`): every FPv4-SP data-processing
+//!   form, `VSQRT`, `VCMP`/`VCMPE`, `VMOV` in all its forms, `VMRS`/`VMSR`
+//!   of `FPSCR` and `APSR_nzcv`, `VLDR`/`VSTR`, `VLDM`/`VSTM`/`VPUSH`/`VPOP`,
+//!   and on an FPv5 part `VSEL`, `VMAXNM`/`VMINNM` and `VRINTR/Z/X`.
+//!
+//! Rounding, flushing, NaNs and the cumulative flags are not computed here.
+//! They are a pure helper call (`super::helpers`) into the interpreter's own
+//! function for the form — `fp::data` — with `FPSCR` in and out as a
+//! value, so a result is the interpreter's to the bit on every host and no
+//! host float is anywhere near it.
 //!
 //! Everything else ends the block in front of it and hands it to the
 //! interpreter: `MSR`, `MRS`, `CPS`, `WFI`, `WFE`, `SEV`, `SVC`, `BKPT`,
 //! `UDF`, the barriers, the exclusives, `LDRT`/`STRT`, every other
-//! coprocessor encoding, `VMRS` of an ID register, the floating-point
-//! arithmetic and conversions, `SSAT`/`USAT` (which write `Q`), the DSP
-//! extension, a floating-point encoding the part does not have (UNDEFINED),
-//! and any floating-point instruction while the unit is disabled (`NOCP`),
-//! owes a lazy state preservation or has `CONTROL.FPCA` still to set. The
-//! arithmetic and the DSP extension are the next passes.
+//! coprocessor encoding, `VMRS` of an ID register, the conversions, `SSAT`/`USAT` (which
+//! write `Q`), the DSP extension, a floating-point encoding the part does
+//! not have (UNDEFINED), and any floating-point
+//! instruction while the unit is disabled (`NOCP`), owes a lazy state
+//! preservation or has `CONTROL.FPCA` still to set. A host backend that does
+//! not call helpers ([`Features::helpers`]) leaves the arithmetic to the
+//! interpreter too, and keeps the moves and transfers.
 //!
 //! # Ticks
 //!
 //! `exec`'s timing model is a table of four rows, and three of them are
 //! static: one cycle per instruction, charged before its fetch; two more for
 //! any write of the PC; one more for a long multiply or a `VMOV` of two core
-//! registers, and two for a divide (`fp::extra_cycles` for the first).
+//! registers, two for a divide or a floating-point multiply-accumulate, and
+//! thirteen for `VDIV` and `VSQRT` (`fp::extra_cycles`).
 //! The fourth — one per data access, plus whatever a device stalls it for —
 //! is charged by the access itself, through the host, inside the
 //! interpreter's own load and store. So a block charges exactly the static
@@ -102,9 +110,8 @@
 //! computed and then *selected*: each slot it wrote takes
 //! [`Opcode::MOVCOND`] of the new value and the old, so the block runs
 //! straight through. One that accesses memory, writes the PC, or charges a
-//! cycle of its own beyond the instruction's (a long multiply, a `VMOV` of
-//! two core registers, which `exec` charges only when they execute) cannot
-//! be selected after the
+//! cycle of its own beyond the instruction's (a long multiply, `VDIV`,
+//! which `exec` charges only when they execute) cannot be selected after the
 //! fact, so the instruction's cycle is charged and a side exit leaves the
 //! block on the skipped path, standing at the next instruction with
 //! `ITSTATE` advanced — what `exec` leaves behind for a skipped instruction.
@@ -141,6 +148,8 @@ use super::Arch;
 use super::exec::{needs_dsp, suppress_flags};
 #[cfg(feature = "cpu-arm-v7m-fp")]
 use super::fpisa::{FpInsn, UnaryOp};
+#[cfg(feature = "cpu-arm-v7m-fp")]
+use super::helpers;
 use super::isa::{
     BarrierOp, BitfieldOp, Cond, DpOp, ExtendOp, HintOp, Insn, MemOffset, MiscOp, Operand, Shift,
     ShiftType, Size, decode_for, is_32bit,
@@ -270,11 +279,16 @@ pub struct Features {
     /// And it is an FPv5 unit, so `VSEL`, `VMAXNM`/`VMINNM`, `VCVTA/N/P/M`
     /// and `VRINT*` exist.
     pub fp_v5: bool,
+    /// Whether pure helper calls are lifted — the floating-point
+    /// arithmetic. For the same reason as
+    /// [`Features::divide`]: a host backend that does not lower them would
+    /// run every block holding one on the IR interpreter.
+    pub helpers: bool,
 }
 
 impl Features {
     /// What a part with this architecture and DSP extension lifts, divides
-    /// included, and no floating point.
+    /// and helpers included, and no floating point.
     #[must_use]
     pub const fn new(arch: Arch, dsp: bool) -> Features {
         Features {
@@ -283,6 +297,7 @@ impl Features {
             divide: true,
             fp: false,
             fp_v5: false,
+            helpers: true,
         }
     }
 
@@ -298,6 +313,13 @@ impl Features {
     pub const fn with_fp(mut self, fp: bool, v5: bool) -> Features {
         self.fp = fp;
         self.fp_v5 = fp && v5;
+        self
+    }
+
+    /// The same, with pure helper calls lifted or not.
+    #[must_use]
+    pub const fn with_helpers(mut self, helpers: bool) -> Features {
+        self.helpers = helpers;
         self
     }
 }
@@ -514,6 +536,9 @@ impl Lifter {
         if needs_dsp(insn) {
             return Some("DSP");
         }
+        if !self.features.helpers && Self::calls_helper(insn) {
+            return Some("a helper the backend does not call");
+        }
         Some(match insn {
             Insn::DataProc { .. }
             | Insn::ShiftReg { .. }
@@ -567,6 +592,15 @@ impl Lifter {
         })
     }
 
+    /// Whether lifting `insn` calls a helper (`super::helpers`).
+    fn calls_helper(insn: Insn) -> bool {
+        match insn {
+            #[cfg(feature = "cpu-arm-v7m-fp")]
+            Insn::Fp(f) => fp_calls_helper(f),
+            _ => false,
+        }
+    }
+
     /// Why a floating-point instruction is not lifted here, or `None`.
     ///
     /// Everything `ExecuteFPCheck` might do is the interpreter's: a block
@@ -589,18 +623,11 @@ impl Lifter {
         match f {
             FpInsn::Sys { reg, .. } if reg != 1 => Some("VMRS/VMSR of an ID register"),
             FpInsn::Multi { count: 0, .. } => Some("VLDM/VSTM of nothing"),
-            FpInsn::Data { .. }
-            | FpInsn::Cmp { .. }
-            | FpInsn::CvtInt { .. }
+            FpInsn::CvtInt { .. }
             | FpInsn::CvtMode { .. }
             | FpInsn::RintMode { .. }
             | FpInsn::CvtFixed { .. }
-            | FpInsn::CvtHalf { .. } => Some("floating-point arithmetic"),
-            FpInsn::Unary { op, .. }
-                if !matches!(op, UnaryOp::Mov | UnaryOp::Abs | UnaryOp::Neg) =>
-            {
-                Some("floating-point arithmetic")
-            }
+            | FpInsn::CvtHalf { .. } => Some("floating-point conversion"),
             _ => None,
         }
     }
@@ -1156,7 +1183,7 @@ impl Lifter {
     /// Whether `insn` only writes registers and flags and charges nothing
     /// beyond its own cycle, so that a condition can select its results
     /// rather than branch around it. An instruction with a cycle of its own
-    /// to charge — a long multiply, a `VMOV` of two core registers — charges it
+    /// to charge — a long multiply, `VDIV` — charges it
     /// only when it executes, so it is branched around like an access.
     fn selectable(insn: Insn) -> bool {
         match insn {
@@ -1960,15 +1987,36 @@ impl Lifter {
 // Floating point
 // ---------------------------------------------------------------------------
 
+/// Whether lifting `f` calls a helper: everything that rounds or raises an
+/// exception does; the moves, the bit operations and the transfers do not.
+#[cfg(feature = "cpu-arm-v7m-fp")]
+const fn fp_calls_helper(f: FpInsn) -> bool {
+    match f {
+        FpInsn::Data { .. }
+        | FpInsn::Cmp { .. }
+        | FpInsn::CvtInt { .. }
+        | FpInsn::CvtMode { .. }
+        | FpInsn::RintMode { .. }
+        | FpInsn::CvtFixed { .. }
+        | FpInsn::CvtHalf { .. } => true,
+        FpInsn::Unary { op, .. } => !matches!(op, UnaryOp::Mov | UnaryOp::Abs | UnaryOp::Neg),
+        _ => false,
+    }
+}
+
 #[cfg(feature = "cpu-arm-v7m-fp")]
 impl Lifter {
     /// One floating-point instruction, `exec`'s `fp_instruction` with
     /// `ExecuteFPCheck` already known to be a no-op (`fp_ready`).
     ///
-    /// Only what moves bits: the moves, `VABS` and `VNEG` (which raise
-    /// nothing and leave a signaling NaN signaling), `VMRS`/`VMSR`, and the
-    /// transfers, whose accesses are the ones `exec` makes — a word each,
-    /// alignment always checked (DDI 0403E.b A7.7.230, A7.7.231).
+    /// The arithmetic is a pure helper calling `fp`'s own function for the
+    /// form, with `FPSCR` in and `FPSCR` out — its `RMode`, `FZ` and `DN`
+    /// choose the environment and its cumulative bits take the exceptions —
+    /// so a result and its flags are the interpreter's on every host. What
+    /// only moves bits is lifted inline: the moves, `VABS` and `VNEG` (which
+    /// raise nothing and leave a signaling NaN signaling), `VMRS`/`VMSR`, and
+    /// the transfers, whose accesses are the ones `exec` makes — a word
+    /// each, alignment always checked (DDI 0403E.b A7.7.230, A7.7.231).
     fn fp(&mut self, f: FpInsn, pc: u32) -> Flow {
         let extra = crate::cpu::arm::v7m::fp::extra_cycles(f);
         if extra != 0 {
@@ -1976,6 +2024,10 @@ impl Lifter {
             self.b.charge(extra);
         }
         match f {
+            FpInsn::Data { op, d, n, m } => {
+                let args = [self.s(d), self.s(n), self.s(m), self.fpscr()];
+                self.fp_helper(helpers::fp_data(op), d, &args);
+            }
             FpInsn::Unary { op, d, m } => {
                 let a = self.s(m);
                 match op {
@@ -1989,12 +2041,28 @@ impl Lifter {
                         let v = self.bin(Opcode::XOR, a, k);
                         self.set_s(d, v);
                     }
-                    _ => unreachable!("{op:?} was refused before it was lifted"),
+                    _ => {
+                        let fpscr = self.fpscr();
+                        self.fp_helper(helpers::fp_unary(op), d, &[a, fpscr]);
+                    }
                 }
             }
             FpInsn::MovImm { d, imm } => {
                 let t = self.k32(imm);
                 self.set_s(d, t);
+            }
+            FpInsn::Cmp {
+                d,
+                m,
+                with_zero,
+                signal_all,
+            } => {
+                let a = self.s(d);
+                let b = if with_zero { self.k32(0) } else { self.s(m) };
+                let fpscr = self.fpscr();
+                let id = helpers::fp_cmp(signal_all);
+                let out = self.b.call_pure(Type::I32, None, id, &[a, b, fpscr]).0;
+                self.ext.fpscr = Some(out);
             }
             FpInsn::Sel { cond, d, n, m } => {
                 // The *integer* flags, not `FPSCR`'s: `VSEL` reads `APSR`.
@@ -2136,6 +2204,13 @@ impl Lifter {
         }
         Flow::Next
     }
+
+    /// A helper of `(…, FPSCR)` to `(Sd, FPSCR)`, bound.
+    fn fp_helper(&mut self, id: u32, d: u8, args: &[Temp]) {
+        let (v, fpscr) = self.b.call_pure(Type::I32, Some(Type::I32), id, args);
+        self.set_s(d, v);
+        self.ext.fpscr = fpscr;
+    }
 }
 
 #[cfg(test)]
@@ -2254,8 +2329,8 @@ mod tests {
     #[cfg(feature = "cpu-arm-v7m-fp")]
     #[test]
     fn floating_point_is_lifted_only_where_the_unit_owes_nothing() {
-        // `VMOV s0, r0; VMOV r1, s0`.
-        let code = [0xee00, 0x0a10, 0xee10, 0x1a10];
+        // `VADD.F32 s0, s0, s1; VMOV r0, s0`.
+        let code = [0xee30, 0x0a20, 0xee10, 0x0a10];
         let run = |features: Features, ready: bool| {
             lift(
                 features,
@@ -2273,9 +2348,20 @@ mod tests {
         let out = run(fpu, true);
         assert_eq!(out.insns, 2);
         verify(&out.block).expect("a lifted block verifies");
+        assert!(
+            out.block
+                .insts()
+                .iter()
+                .any(|i| { i.op == Opcode::CALL_HELPER && crate::ir::helper_is_pure(i.aux) })
+        );
         assert_eq!(out.block.key, key(0, true));
         for (features, ready, why) in [
             (fpu, false, "floating point not ready"),
+            (
+                fpu.with_helpers(false),
+                true,
+                "a helper the backend does not call",
+            ),
             (
                 Features::new(Arch::V7m, true),
                 true,
@@ -2285,6 +2371,20 @@ mod tests {
             let out = run(features, ready);
             assert_eq!((out.insns, out.declined), (0, Some(why)));
         }
+        // Without helpers the move is still lifted, and the block stops in
+        // front of the arithmetic.
+        let out = lift(
+            fpu.with_helpers(false),
+            0x1000,
+            0,
+            true,
+            &mut Words {
+                base: 0x1000,
+                halves: &[0xee10, 0x0a10, 0xee30, 0x0a20],
+            },
+            MAX_INSNS,
+        );
+        assert_eq!(out.insns, 1);
     }
 
     #[test]
