@@ -376,7 +376,11 @@ const SUBSET_SLOTS: usize = 65536;
 /// four minutes of guest time.
 #[cfg(any(
     all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-    all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+    all(
+        feature = "jit-arm64",
+        any(target_os = "linux", target_os = "macos"),
+        target_arch = "aarch64"
+    )
 ))]
 const CODE_BUFFER: u64 = 256 << 20;
 
@@ -458,7 +462,11 @@ impl Jit {
         let disp = Dispatcher::with_cache(BlockCache::with_capacity(BLOCKS));
         #[cfg(any(
             all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-            all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+            all(
+                feature = "jit-arm64",
+                any(target_os = "linux", target_os = "macos"),
+                target_arch = "aarch64"
+            )
         ))]
         let disp = match host_code
             .then(|| crate::jit::host::Engine::with_capacity(CODE_BUFFER))
@@ -504,7 +512,11 @@ impl Jit {
     fn fast(&self) -> (u64, u64) {
         #[cfg(any(
             all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-            all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+            all(
+                feature = "jit-arm64",
+                any(target_os = "linux", target_os = "macos"),
+                target_arch = "aarch64"
+            )
         ))]
         {
             self.disp
@@ -514,7 +526,11 @@ impl Jit {
         }
         #[cfg(not(any(
             all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-            all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+            all(
+                feature = "jit-arm64",
+                any(target_os = "linux", target_os = "macos"),
+                target_arch = "aarch64"
+            )
         )))]
         {
             (0, 0)
@@ -533,14 +549,22 @@ impl Jit {
     pub(super) fn wants_shadow(&self) -> bool {
         #[cfg(any(
             all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-            all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+            all(
+                feature = "jit-arm64",
+                any(target_os = "linux", target_os = "macos"),
+                target_arch = "aarch64"
+            )
         ))]
         {
             self.disp.backend().is_some()
         }
         #[cfg(not(any(
             all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-            all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+            all(
+                feature = "jit-arm64",
+                any(target_os = "linux", target_os = "macos"),
+                target_arch = "aarch64"
+            )
         )))]
         {
             false
@@ -2975,7 +2999,7 @@ mod tests {
         ),
         all(
             feature = "jit-arm64",
-            target_os = "linux",
+            any(target_os = "linux", target_os = "macos"),
             target_arch = "aarch64"
         )
     ));

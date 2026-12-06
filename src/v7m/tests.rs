@@ -5250,7 +5250,7 @@ fn the_engine_property_never_picks_an_engine_slower_than_the_interpreter() {
             ),
             all(
                 feature = "jit-arm64",
-                target_os = "linux",
+                any(target_os = "linux", target_os = "macos"),
                 target_arch = "aarch64"
             )
         )),

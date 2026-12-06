@@ -317,6 +317,8 @@ pub(super) struct Verdict {
     pub(super) inlined: u64,
     /// Blocks that went back to their own entry with no call.
     pub(super) self_linked: u64,
+    /// Blocks the `jit-host` subject executed as host code.
+    pub(super) compiled: u64,
     /// Reset pulses the oracle's firewall sent, for a case with a [`Fence`].
     #[cfg(feature = "dev-stm32-firewall")]
     pub(super) resets: u32,
@@ -356,8 +358,11 @@ pub(super) fn compare_until(case: &Case, stop: impl Fn(&Rig) -> bool) -> Result<
     if let Some(fenced) = &oracle.fenced {
         verdict.resets = fenced.resets();
     }
-    for subject in &subjects {
+    for (engine, subject) in SUBJECTS.iter().zip(&subjects) {
         if let Some(stats) = subject.cpu.jit_stats() {
+            if *engine == Engine::JitHost {
+                verdict.compiled += stats.compiled;
+            }
             verdict.lifted += stats.retired;
             verdict.interpreted += stats.interpreted;
             verdict.batched += stats.batched;
@@ -1579,10 +1584,45 @@ mod tests {
         // nothing to count and the agreement above is the whole test.
         #[cfg(any(
             all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-            all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+            all(
+                feature = "jit-arm64",
+                any(target_os = "linux", target_os = "macos"),
+                target_arch = "aarch64"
+            )
         ))]
         assert!(batched > 0, "no run was taken whole");
         let _ = batched;
+    }
+
+    /// Wherever this build has a host backend — aarch64 macOS as much as the
+    /// two Linux hosts — a machine file's `engine = "jit-host"` resolves to
+    /// it, and the subject the lockstep compares really runs native blocks
+    /// rather than quietly falling back to the portable engine (a code
+    /// buffer the host refused to map, say `MAP_JIT` without the
+    /// entitlement, would do exactly that and still agree). Everywhere else
+    /// the request resolves to the interpreter and nothing runs as host code.
+    #[test]
+    fn the_host_backend_is_the_engine_in_use() {
+        let host = cfg!(any(
+            all(
+                feature = "jit-x86",
+                target_os = "linux",
+                target_arch = "x86_64"
+            ),
+            all(
+                feature = "jit-arm64",
+                any(target_os = "linux", target_os = "macos"),
+                target_arch = "aarch64"
+            )
+        ));
+        let want = if host {
+            Engine::JitHost
+        } else {
+            Engine::Interp
+        };
+        assert_eq!(Engine::JitHost.effective(), want);
+        let v = agreed(&looped("host engine", Setup::default(), &alu_run(), &[]));
+        assert_eq!(v.compiled > 0, host, "host code run by jit-host: {v:?}");
     }
 
     #[test]
@@ -1652,7 +1692,11 @@ mod tests {
         // nothing to count and the agreement above is the whole test.
         #[cfg(any(
             all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-            all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+            all(
+                feature = "jit-arm64",
+                any(target_os = "linux", target_os = "macos"),
+                target_arch = "aarch64"
+            )
         ))]
         assert!(batched > 0, "no run was taken whole");
         let _ = batched;
@@ -1698,7 +1742,11 @@ mod tests {
         }
         #[cfg(any(
             all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-            all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+            all(
+                feature = "jit-arm64",
+                any(target_os = "linux", target_os = "macos"),
+                target_arch = "aarch64"
+            )
         ))]
         assert!(linked > 0, "no block went back to itself without a call");
         let _ = linked;
@@ -1763,7 +1811,11 @@ mod tests {
         }
         #[cfg(any(
             all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-            all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+            all(
+                feature = "jit-arm64",
+                any(target_os = "linux", target_os = "macos"),
+                target_arch = "aarch64"
+            )
         ))]
         assert!(batched > 0, "no run was taken whole");
         let _ = batched;
@@ -1912,7 +1964,11 @@ mod tests {
         }
         #[cfg(any(
             all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-            all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+            all(
+                feature = "jit-arm64",
+                any(target_os = "linux", target_os = "macos"),
+                target_arch = "aarch64"
+            )
         ))]
         assert!(inlined > 0, "no access was served by generated code");
         let _ = inlined;

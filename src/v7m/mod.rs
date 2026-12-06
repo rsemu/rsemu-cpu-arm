@@ -601,13 +601,14 @@ impl Engine {
     ///   speed on x86-64 — so it resolves to [`Interp`](Engine::Interp).
     /// * [`JitHost`](Engine::JitHost) stays itself only where this build has
     ///   a host code generator (`jit::host`: `jit-x86` on x86-64 Linux,
-    ///   `jit-arm64` on aarch64 Linux) that compiles what the lift needs
-    ///   to keep divides and the floating-point and DSP arithmetic in native
-    ///   blocks. Anywhere else — macOS, Windows, wasm, or a backend that
-    ///   leaves those to the interpreter — it is the portable backend, or
-    ///   native blocks that end at every divide and every helper, and both
-    ///   measured below the interpreter (the second on the divide, DSP and
-    ///   floating-point guests), so it resolves to the interpreter too.
+    ///   `jit-arm64` on aarch64 Linux and macOS) that compiles what the lift
+    ///   needs to keep divides and the floating-point and DSP arithmetic in
+    ///   native blocks. Anywhere else — Windows, Intel macOS, wasm, or a
+    ///   backend that leaves those to the interpreter — it is the portable
+    ///   backend, or native blocks that end at every divide and every helper,
+    ///   and both measured below the interpreter (the second on the divide,
+    ///   DSP and floating-point guests), so it resolves to the interpreter
+    ///   too.
     ///
     /// [`ArmV7m::with_engine`] takes the engine it is given as it is, which
     /// is what the differential harnesses and the benchmarks need; a machine

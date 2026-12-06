@@ -170,7 +170,11 @@ const BLOCKS: usize = 8192;
 /// How much memory `engine = "jit-host"` reserves for generated code.
 #[cfg(any(
     all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-    all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+    all(
+        feature = "jit-arm64",
+        any(target_os = "linux", target_os = "macos"),
+        target_arch = "aarch64"
+    )
 ))]
 const CODE_BUFFER: u64 = 32 << 20;
 
@@ -184,7 +188,11 @@ const EXIT_TICKS: u64 = 8;
 /// small enough that emptying it ([`Fast::empty`]) is a few kilobytes.
 #[cfg(any(
     all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-    all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+    all(
+        feature = "jit-arm64",
+        any(target_os = "linux", target_os = "macos"),
+        target_arch = "aarch64"
+    )
 ))]
 const TLB_ENTRIES: u64 = 256;
 
@@ -297,7 +305,11 @@ impl Unlifted {
 pub(super) fn host_pays() -> bool {
     #[cfg(any(
         all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-        all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+        all(
+            feature = "jit-arm64",
+            any(target_os = "linux", target_os = "macos"),
+            target_arch = "aarch64"
+        )
     ))]
     {
         crate::jit::host::compiles(crate::ir::Opcode::DIV_U)
@@ -306,7 +318,11 @@ pub(super) fn host_pays() -> bool {
     }
     #[cfg(not(any(
         all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-        all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+        all(
+            feature = "jit-arm64",
+            any(target_os = "linux", target_os = "macos"),
+            target_arch = "aarch64"
+        )
     )))]
     {
         false
@@ -395,7 +411,11 @@ impl Runtime {
         let mut tlb = None;
         #[cfg(any(
             all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-            all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+            all(
+                feature = "jit-arm64",
+                any(target_os = "linux", target_os = "macos"),
+                target_arch = "aarch64"
+            )
         ))]
         let disp = match (engine == Engine::JitHost)
             .then(|| crate::jit::host::Engine::with_capacity(CODE_BUFFER))
