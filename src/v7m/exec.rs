@@ -813,6 +813,8 @@ pub(super) struct Caches {
     fetches: ReadCache,
     /// The decoder's memo ([`Decoded`]).
     decoded: Decoded,
+    /// What an enabled MPU was last found to allow ([`MpuMemo`]).
+    mpu: MpuMemo,
 }
 
 impl Caches {
@@ -822,6 +824,7 @@ impl Caches {
             data: AccessCache::new(),
             fetches: ReadCache::new(),
             decoded: Decoded::new(),
+            mpu: MpuMemo::new(),
         }
     }
 
@@ -950,15 +953,6 @@ pub(super) struct Exec<'a> {
     /// ends the range ends this with it. `NO_PAGE` when there is none.
     fetch_page: u32,
     fetch_span: Option<DirectSpan>,
-    /// What an enabled MPU was last found to allow around a program
-    /// counter, by privilege and by page ([`Exec::mpu_fetch_run`]): the
-    /// runs `fetch_range` is taken from when execution comes back to a
-    /// page. Emptied by a write to the System Control Space and by a change
-    /// of security state.
-    mpu_runs: [[(u32, u32); MPU_RUNS]; 2],
-    /// What an enabled MPU was last found to decide for data accesses and
-    /// fetches, by span ([`MpuSpans`]). Emptied with `mpu_runs`.
-    mpu_spans: MpuSpans,
     /// Whether stores report what they touch (`Exec::watch_stores`): the
     /// translated engine's self-modifying-code filter, off for every core
     /// that is not running one.
@@ -970,7 +964,106 @@ pub(super) struct Exec<'a> {
     wrote: (u64, u64),
 }
 
-/// How many pages' worth of [`Exec::mpu_runs`] are kept per privilege level.
+/// Everything an enabled MPU's answer is computed from beside the address,
+/// the access, the privilege and the execution priority: `MPU_CTRL`, every
+/// region's registers, and — on a part with two — which security state's
+/// MPU is the one in force. [`MpuKey::OFF`] while the MPU refuses nothing,
+/// whatever its registers hold.
+///
+/// What [`MpuMemo`] and the translated engine's software TLB are kept
+/// against: a memo of the MPU's answers stays good exactly as long as this
+/// does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct MpuKey {
+    ctrl: u32,
+    rbar: [u32; super::sys::MPU_SLOTS],
+    rasr: [u32; super::sys::MPU_SLOTS],
+    secure: bool,
+}
+
+impl MpuKey {
+    /// The MPU refuses nothing.
+    pub(super) const OFF: MpuKey = MpuKey {
+        ctrl: 0,
+        rbar: [0; super::sys::MPU_SLOTS],
+        rasr: [0; super::sys::MPU_SLOTS],
+        secure: false,
+    };
+
+    /// The key for `sys` as it stands, in security state `secure`.
+    #[inline]
+    pub(super) fn of(sys: &Sys, secure: bool) -> MpuKey {
+        if !sys.mpu_enabled() {
+            return MpuKey::OFF;
+        }
+        MpuKey {
+            ctrl: sys.mpu_ctrl,
+            rbar: sys.mpu_rbar,
+            rasr: sys.mpu_rasr,
+            secure,
+        }
+    }
+}
+
+/// What an enabled MPU was last found to allow — the runs a fetch is
+/// served from ([`Exec::mpu_fetch_run`]) and the per-span answers for
+/// loads, stores and fetches ([`MpuSpans`]) — kept with the core's other
+/// derived caches from one stretch of steps to the next, against the
+/// [`MpuKey`] it was found under.
+///
+/// It used to live in the [`Exec`] and so started empty every stretch,
+/// which a core that is in and out of the scheduler — a status poll ended
+/// at every idle skip — paid for as a span walk and three region walks for
+/// each page it touched, every stretch. Kept, it is checked against the
+/// key when a stretch starts ([`MpuMemo::sync`]), which covers every
+/// change made between stretches — a debugger, `with_sys`, a snapshot
+/// load, a reset — and emptied inside one exactly where it always was
+/// ([`Exec::forget_fetch_runs`]). Derived state: in no snapshot.
+#[derive(Debug, Clone)]
+pub(super) struct MpuMemo {
+    key: MpuKey,
+    /// What an enabled MPU was last found to allow around a program
+    /// counter, by privilege and by page: the runs `fetch_range` is taken
+    /// from when execution comes back to a page.
+    runs: [[(u32, u32); MPU_RUNS]; 2],
+    /// What it was last found to decide for data accesses and fetches, by
+    /// span.
+    spans: MpuSpans,
+}
+
+impl Default for MpuMemo {
+    fn default() -> MpuMemo {
+        MpuMemo::new()
+    }
+}
+
+impl MpuMemo {
+    /// Nothing kept.
+    pub(super) const fn new() -> MpuMemo {
+        MpuMemo {
+            key: MpuKey::OFF,
+            runs: [[NO_RANGE; MPU_RUNS]; 2],
+            spans: MpuSpans::new(),
+        }
+    }
+
+    /// Forget everything kept.
+    fn forget(&mut self) {
+        self.runs = [[NO_RANGE; MPU_RUNS]; 2];
+        self.spans.forget();
+    }
+
+    /// Forget everything kept unless it was kept under `key`.
+    #[inline]
+    fn sync(&mut self, key: &MpuKey) {
+        if self.key != *key {
+            self.key = *key;
+            self.forget();
+        }
+    }
+}
+
+/// How many pages' worth of [`MpuMemo::runs`] are kept per privilege level.
 const MPU_RUNS: usize = 16;
 
 /// No range: nothing is inside a length of zero.
@@ -1032,13 +1125,14 @@ impl MpuSpan {
 /// Two spans a page, the last two asked about: almost every page is one
 /// span, and one a region edge or a sub-region cuts is usually two.
 ///
-/// Derived state, never saved. It lives in the [`Exec`] — one stretch of
-/// steps — so it starts empty whenever anything outside a step (a snapshot
-/// load, a debugger, a test's `with_sys`) could have changed what it was
-/// built from, and inside the stretch it is emptied with the fetch runs
-/// ([`Exec::forget_fetch_runs`]): by a store to the System Control Space,
-/// where every MPU register and alias is, by a reset, and by a change of
-/// security state, which swaps the other state's MPU in.
+/// Derived state, never saved. It is kept with the core's caches across
+/// stretches of steps ([`MpuMemo`]) against the [`MpuKey`] it was built
+/// under, so a snapshot load, a debugger or a test's `with_sys` that changes
+/// the MPU empties it before the next stretch reads it; inside a stretch it
+/// is emptied with the fetch runs ([`Exec::forget_fetch_runs`]): by a store
+/// to the System Control Space, where every MPU register and alias is, by a
+/// reset, and by a change of security state, which swaps the other state's
+/// MPU in.
 #[derive(Debug, Clone)]
 pub(super) struct MpuSpans {
     spans: [[[MpuSpan; 2]; MPU_SPANS]; 2],
@@ -1213,6 +1307,7 @@ impl<'a> Exec<'a> {
         let attrs = MemAttrs::DEFAULT
             .with_requester(cfg.requester)
             .with_secure(secure);
+        caches.mpu.sync(&MpuKey::of(&state.sys, secure));
         Exec {
             state,
             space,
@@ -1246,8 +1341,6 @@ impl<'a> Exec<'a> {
             fetch_range: NO_RANGE,
             fetch_page: NO_PAGE,
             fetch_span: None,
-            mpu_runs: [[NO_RANGE; MPU_RUNS]; 2],
-            mpu_spans: MpuSpans::new(),
             #[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
             watch: false,
             #[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
@@ -2009,7 +2102,9 @@ impl<'a> Exec<'a> {
     fn check_mpu_enabled(&mut self, addr: u32, bytes: u32, access: Access, privileged: bool) -> Ex {
         let state = &*self.state;
         if self
-            .mpu_spans
+            .caches
+            .mpu
+            .spans
             .check(&state.sys, addr, bytes, access, privileged, || {
                 state.execution_priority()
             })
@@ -2028,9 +2123,11 @@ impl<'a> Exec<'a> {
     fn mpu_kept_allows(&self, addr: u32, access: Access, privileged: bool) -> bool {
         // Aligned and at most a word, so inside the 32-byte granule `addr`
         // is in, and inside its span.
-        let allowed = self.mpu_spans.kept(addr, access, privileged) == Some(true);
+        let allowed = self.caches.mpu.spans.kept(addr, access, privileged) == Some(true);
         if allowed {
-            self.mpu_spans
+            self.caches
+                .mpu
+                .spans
                 .verify(&self.state.sys, addr, access, privileged, allowed);
         }
         allowed
@@ -3006,14 +3103,16 @@ impl<'a> Exec<'a> {
         }
         let privileged = self.state.privileged();
         let slot = (pc >> 12) as usize & (MPU_RUNS - 1);
-        let kept = self.mpu_runs[usize::from(privileged)][slot];
+        let kept = self.caches.mpu.runs[usize::from(privileged)][slot];
         if pc.wrapping_sub(kept.0) < kept.1 {
             return Some(kept);
         }
         let found = self
-            .mpu_spans
+            .caches
+            .mpu
+            .spans
             .fetch_run(&self.state.sys, pc, run, privileged)?;
-        self.mpu_runs[usize::from(privileged)][slot] = found;
+        self.caches.mpu.runs[usize::from(privileged)][slot] = found;
         Some(found)
     }
 
@@ -3021,8 +3120,7 @@ impl<'a> Exec<'a> {
     /// Control Space: the range, and what the MPU was found to allow.
     pub(super) fn forget_fetch_runs(&mut self) {
         self.fetch_range = NO_RANGE;
-        self.mpu_runs = [[NO_RANGE; MPU_RUNS]; 2];
-        self.mpu_spans.forget();
+        self.caches.mpu.forget();
     }
 
     // -----------------------------------------------------------------
@@ -5358,6 +5456,12 @@ impl<'a> Exec<'a> {
             return (false, false);
         }
         (!self.idle.recording(), !self.idle.watching_stores())
+    }
+
+    /// The MPU configuration in force ([`MpuKey`]).
+    #[inline]
+    pub(super) fn mpu_key(&self) -> MpuKey {
+        MpuKey::of(&self.state.sys, self.attrs.secure)
     }
 
     /// Whether an enabled MPU allows `access` — a data read or write — at

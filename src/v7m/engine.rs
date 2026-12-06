@@ -139,7 +139,7 @@ use crate::jit::{
     SlotPlan, SlotStorePlan, Stop, StoreLog, Tlb, Translation,
 };
 
-use super::exec::{Exec, Pends, Trap, pend_bits, sevonpend_armed};
+use super::exec::{Exec, MpuKey, Pends, Trap, pend_bits, sevonpend_armed};
 use super::isa::{Insn, decode_for, is_32bit};
 use super::lift::{self, Features};
 use super::sys::Exception;
@@ -218,49 +218,6 @@ fn world(mpu: bool, privileged: bool) -> Context {
     Context {
         level: if mpu { 1 + u8::from(privileged) } else { 0 },
         translating: false,
-    }
-}
-
-/// Everything an enabled MPU's answer for a data access is computed from,
-/// beside the address and the privilege: `MPU_CTRL` and every region's
-/// registers (an Armv8-M MPU's attributes decide nothing an access is
-/// allowed or refused by). [`MpuKey::OFF`] when the MPU
-/// refuses nothing, whatever its registers hold.
-///
-/// The table is filled with a page only where the MPU allowed the whole
-/// page for that access at that privilege ([`Host::fill_page`]), so what an
-/// entry says stays true for exactly as long as this does. It is compared
-/// when a run starts — which covers every change made from outside a block:
-/// the interpreter's own `MSR`s and stores between runs, a debugger, a
-/// snapshot — and after every store a block makes to the private
-/// peripheral bus, where the MPU's registers are. A difference empties the
-/// table in place, before any access is served under the old answer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct MpuKey {
-    ctrl: u32,
-    rbar: [u32; super::sys::MPU_SLOTS],
-    rasr: [u32; super::sys::MPU_SLOTS],
-}
-
-impl MpuKey {
-    /// The MPU refuses nothing.
-    const OFF: MpuKey = MpuKey {
-        ctrl: 0,
-        rbar: [0; super::sys::MPU_SLOTS],
-        rasr: [0; super::sys::MPU_SLOTS],
-    };
-
-    /// The key for `sys` as it stands.
-    #[inline]
-    fn of(sys: &super::sys::Sys) -> MpuKey {
-        if !sys.mpu_enabled() {
-            return MpuKey::OFF;
-        }
-        MpuKey {
-            ctrl: sys.mpu_ctrl,
-            rbar: sys.mpu_rbar,
-            rasr: sys.mpu_rasr,
-        }
     }
 }
 
@@ -416,15 +373,46 @@ struct Fast {
     ram: bool,
     /// The MPU configuration everything in the table was filled under.
     mpu: MpuKey,
+    /// The last few pages found uncacheable, per access kind (load, store),
+    /// kept beside the table rather than in it ([`Tlb::fill_cacheable`]): a
+    /// device page sharing a RAM page's slot would otherwise evict it every
+    /// time it is refused. [`NO_PAGE`] for none. Emptied with the table.
+    refused: [[u32; REFUSED]; 2],
+    /// Where the next refusal of each kind is kept.
+    next_refused: [usize; 2],
 }
+
+/// How many uncacheable pages per access kind [`Fast::refused`] keeps.
+const REFUSED: usize = 4;
 
 impl Fast {
     /// Empty the table, in place, if it holds anything.
     #[inline]
     fn empty(&mut self) {
+        self.forget_refused();
         if core::mem::take(&mut self.filled) {
             self.tlb.flush();
         }
+    }
+
+    /// Forget the pages found uncacheable.
+    #[inline]
+    fn forget_refused(&mut self) {
+        self.refused = [[NO_PAGE; REFUSED]; 2];
+    }
+
+    /// Whether `page` was found uncacheable for `kind`.
+    #[inline]
+    fn is_refused(&self, kind: AccessKind, page: u32) -> bool {
+        self.refused[usize::from(kind == AccessKind::Store)].contains(&page)
+    }
+
+    /// Remember that `page` is uncacheable for `kind`.
+    fn note_refused(&mut self, kind: AccessKind, page: u32) {
+        let k = usize::from(kind == AccessKind::Store);
+        let at = self.next_refused[k];
+        self.refused[k][at] = page;
+        self.next_refused[k] = (at + 1) % REFUSED;
     }
 
     /// Empty the table if the MPU configuration is no longer `key`, and
@@ -440,21 +428,26 @@ impl Fast {
     }
 
     /// Resolve the page holding `addr` for `kind`, noting — and answering —
-    /// whether it was RAM.
+    /// whether it was RAM. A page that is not is remembered as refused, and
+    /// the slot it would have taken keeps what it held.
     fn fill(&mut self, kind: AccessKind, addr: u64, ctx: Context) -> bool {
-        let refused = self.tlb.stats().refused;
-        self.tlb.fill(kind, addr, addr, ctx);
-        let ram = self.tlb.stats().refused == refused;
+        let ram = self.tlb.fill_cacheable(kind, addr, addr, ctx);
         if ram {
             self.filled = true;
             self.ram = true;
+        } else {
+            self.note_refused(kind, (addr as u32) & !0xfff);
         }
         ram
     }
 
-    /// Remember that the page holding `addr` takes the call for `kind`.
+    /// Remember that the page holding `addr` takes the call for `kind`: a
+    /// page this core has its own say about, which the space would resolve.
+    /// Its slot is overwritten — it may hold this very page, filled under a
+    /// rule that has just stopped allowing it — and the page remembered.
     fn refuse(&mut self, kind: AccessKind, addr: u64, ctx: Context) {
         self.tlb.refuse(kind, addr, ctx);
+        self.note_refused(kind, (addr as u32) & !0xfff);
     }
 }
 
@@ -501,6 +494,8 @@ impl Runtime {
                     filled: false,
                     ram: false,
                     mpu: MpuKey::OFF,
+                    refused: [[NO_PAGE; REFUSED]; 2],
+                    next_refused: [0; 2],
                 });
                 disp.with_backend(host)
             }
@@ -1089,9 +1084,10 @@ impl<'h, 'e> Host<'h, 'e> {
                 translation: 0,
             }) {
                 fast.filled = false;
+                fast.forget_refused();
             }
             // And under the MPU configuration it sees.
-            fast.sync_mpu(&MpuKey::of(&exec.state().sys));
+            fast.sync_mpu(&exec.mpu_key());
         }
         let slots = slots_of(exec.state());
         Host {
@@ -1465,7 +1461,7 @@ impl<'h, 'e> Host<'h, 'e> {
     /// on the private peripheral bus — every access takes the call.
     #[inline(never)]
     fn mpu_moved(&mut self) {
-        let key = MpuKey::of(&self.exec.state().sys);
+        let key = self.exec.mpu_key();
         if let Some(fast) = self.tlb.as_deref_mut()
             && fast.sync_mpu(&key)
         {
@@ -1488,19 +1484,22 @@ impl<'h, 'e> Host<'h, 'e> {
             return;
         }
         let addr64 = u64::from(addr);
+        let known =
+            |fast: &Fast, ctx| fast.tlb.caches(kind, addr64, ctx) || fast.is_refused(kind, page);
         if self
             .tlb
             .as_deref()
-            .is_none_or(|fast| !fast.tlb.caches(kind, addr64, self.ctx))
+            .is_none_or(|fast| !known(fast, self.ctx))
         {
             self.fill_page(kind, addr);
         }
-        // Only a page the table now holds is remembered: one refused here
-        // for the deadline or the topology is asked about again.
+        // Only a page the table now holds, or now knows it refuses, is
+        // remembered: one refused here for the deadline or the topology is
+        // asked about again.
         if self
             .tlb
             .as_deref()
-            .is_some_and(|fast| fast.tlb.caches(kind, addr64, self.ctx))
+            .is_some_and(|fast| known(fast, self.ctx))
         {
             self.resolved[k] = page;
         }
@@ -1537,10 +1536,12 @@ impl<'h, 'e> Host<'h, 'e> {
         // space already, and walking the MPU's spans for it every time the
         // table is emptied near the cursor's deadline was a few percent of
         // a polling loop.
-        let refused = !plain
-            || (fast.fill(kind, addr64, ctx)
-                && !self.exec.mpu_allows_page(addr, access, self.privileged));
-        if refused {
+        if !plain {
+            fast.note_refused(kind, addr & !0xfff);
+        } else if fast.fill(kind, addr64, ctx)
+            && !self.exec.mpu_allows_page(addr, access, self.privileged)
+        {
+            // Filled, and not the MPU's to allow: the entry just written goes.
             fast.refuse(kind, addr64, ctx);
         }
     }
