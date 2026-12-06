@@ -5340,23 +5340,56 @@ impl<'a> Exec<'a> {
     /// lets generated code serve RAM itself.
     ///
     /// Each condition is one of those functions' own tests, or one that
-    /// would make the access more than that: the MPU, the idle tracker
-    /// recording (loads) or watching stores, an armed spin detector (whose
-    /// load hook wants the value), a core whose byte order is not the
-    /// memory's, and a Cortex-M7 data cache. None moves inside a block: the
-    /// MPU and the cache are System Control Space stores, which end it; the
-    /// tracker starts recording or watching only at a step that needs the
-    /// registers, which ends it too; and the detector is armed between
-    /// rounds.
+    /// would make the access more than that: the idle tracker recording
+    /// (loads) or watching stores, an armed spin detector (whose load hook
+    /// wants the value), a core whose byte order is not the memory's, and a
+    /// Cortex-M7 data cache. None moves inside a block: the cache is a
+    /// System Control Space store, which ends it; the tracker starts
+    /// recording or watching only at a step that needs the registers, which
+    /// ends it too; and the detector is armed between rounds.
+    ///
+    /// An enabled MPU is not one of them. It is a question about the page,
+    /// asked where the engine fills its table ([`Exec::mpu_allows_page`]),
+    /// and the engine keys and empties the table by what that answer is
+    /// computed from.
     pub(super) fn fast_mem(&self) -> (bool, bool) {
-        if self.state.sys.mpu_enabled()
-            || self.state.dcache.is_some()
-            || self.cfg.endian != Endian::Little
-            || self.spin.is_armed()
+        if self.state.dcache.is_some() || self.cfg.endian != Endian::Little || self.spin.is_armed()
         {
             return (false, false);
         }
         (!self.idle.recording(), !self.idle.watching_stores())
+    }
+
+    /// Whether an enabled MPU allows `access` — a data read or write — at
+    /// every address of the page holding `addr`, at `privileged`, whatever
+    /// the execution priority: the MPU allows the access, at a non-negative
+    /// priority, in every span of the page ([`Sys::mpu_span`], over each of
+    /// which its answer is one). A region's sub-regions cut a page into
+    /// spans even where they are all enabled, so the page is walked span by
+    /// span rather than asked to be one. A negative priority with `HFNMIENA` clear
+    /// bypasses the MPU, which allows every data access, so an access
+    /// allowed at a non-negative one is allowed at every priority
+    /// (DDI 0403E.b B3.5.3). Always, with the MPU off.
+    ///
+    /// The translated engine fills its software TLB with a page only where
+    /// this holds, so that an access generated code serves from it is one
+    /// [`Exec::check_mpu`] would have let through.
+    pub(super) fn mpu_allows_page(&self, addr: u32, access: Access, privileged: bool) -> bool {
+        let sys = &self.state.sys;
+        if !sys.mpu_enabled() {
+            return true;
+        }
+        let page = addr & !0xfff;
+        let end = u64::from(page) + 0x1000;
+        let mut at = u64::from(page);
+        while at < end {
+            let (first, len) = sys.mpu_span(at as u32);
+            if len == 0 || !sys.mpu_permits(first, access, privileged, 0) {
+                return false;
+            }
+            at = u64::from(first) + u64::from(len);
+        }
+        true
     }
 
     /// Whether every access to the page holding `addr` is one

@@ -1344,6 +1344,110 @@ mod tests {
     }
 
     #[test]
+    fn plain_memory_under_a_changing_mpu_and_privilege_agrees() {
+        // Generated code serves plain RAM with the MPU on, from a table
+        // filled only with pages the MPU allows whole and tagged by
+        // privilege. A loop that loads and stores through a page whose
+        // region it rewrites every round — privileged-only, unprivileged
+        // read-only, read-only for all, the region off, and sub-regions that
+        // split the page — with no barrier, so the access right after the
+        // change is in the same block; and an `SVC` every round whose
+        // handler flips `CONTROL.nPRIV`, so the loop runs privileged and
+        // not by turns (an unprivileged store to the MPU is a BusFault the
+        // scaffold steps over, so the region is rewritten every other round
+        // and the table pairs up with each privilege). SysTick interrupts
+        // the loop at every point of it for some reloads.
+        const SVC_HANDLER: u32 = 0x700;
+        const TABLE: u32 = DATA_BASE + 0x100;
+        let table = [
+            0x0100_0017u32,
+            0x0200_0017,
+            0x0600_0017,
+            0x0000_0016,
+            0x0000_0219,
+        ];
+        let mut inlined = 0;
+        for reload in [0u32, 7, 23, 61, 400] {
+            let mut a = scaffold();
+            if reload != 0 {
+                a.mov32(0, 0xe000_e010)
+                    .mov32(1, reload)
+                    .str_imm(1, 0, 4)
+                    .mov32(1, 0)
+                    .str_imm(1, 0, 8)
+                    .mov32(1, 7)
+                    .str_imm(1, 0, 0);
+            }
+            a.mov32(3, TABLE);
+            for (k, &rasr) in table.iter().enumerate() {
+                a.mov32(1, rasr).str_imm(1, 3, 4 * k as u32);
+            }
+            a.mov32(0, 0xe000_ed94);
+            for (n, base, rasr) in [
+                (0, 0x0000_0000, 0x0300_001f),
+                (1, DATA_BASE, 0x0300_001f),
+                (2, DATA_BASE + 0x4000, 0x0300_0017),
+            ] {
+                a.mov32(1, n)
+                    .str_imm(1, 0, 4)
+                    .mov32(1, base)
+                    .str_imm(1, 0, 8)
+                    .mov32(1, rasr)
+                    .str_imm(1, 0, 12);
+            }
+            a.mov32(1, 5).str_imm(1, 0, 0);
+            a.mov32(4, 0)
+                .mov32(PTR_A, DATA_BASE + 0x4000)
+                .mov32(PTR_B, DATA_BASE + 0x8000);
+            let head = a.here(CODE_BASE);
+            a.h(0x6832) // ldr r2, [r6]
+                .h(0x3201) // adds r2, #1
+                .h(0x6032) // str r2, [r6]
+                .w(0xf8d6, 0x2400) // ldr.w r2, [r6, #0x400]
+                .h(0x603a) // str r2, [r7]
+                .h(0x3404) // adds r4, #4
+                .h(0x2c14) // cmp r4, #20
+                .h(0xbf28) // it hs
+                .h(0x2400) // movhs r4, #0
+                .h(0x5919) // ldr r1, [r3, r4]
+                .h(0x60c1) // str r1, [r0, #12]: MPU_RASR
+                .h(0x6832) // ldr r2, [r6]
+                .h(0x6072) // str r2, [r6, #4]
+                .h(0xdf00); // svc #0
+            let from = a.here(CODE_BASE) + 4;
+            a.h(0xe000 | ((head.wrapping_sub(from) >> 1) & 0x7ff) as u16);
+            while a.here(CODE_BASE) < SVC_HANDLER {
+                a.spin();
+            }
+            a.w(0xf3ef, 0x8014) // mrs r0, control
+                .h(0x2101) // movs r1, #1
+                .h(0x4048) // eors r0, r1
+                .w(0xf380, 0x8814) // msr control, r0
+                .h(0x4770); // bx lr
+            // The SVCall vector.
+            a.halves[22] = (SVC_HANDLER | 1) as u16;
+            a.halves[23] = 0;
+            let case = Case {
+                name: format!("mpu churn systick {reload}"),
+                code: a.bytes(),
+                data: (0..DATA_SIZE).map(|i| (i * 7 + 3) as u8).collect(),
+                part: Config::CORTEX_M4,
+                idle_skip: false,
+                slices: vec![1000, 37, 1, 4000],
+                total: 30_000,
+                fence: None,
+            };
+            inlined += agreed(&case).inlined;
+            if reload == 23 {
+                every_budget(&case, 40);
+            }
+        }
+        #[cfg(all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"))]
+        assert!(inlined > 0, "generated code served nothing with the MPU on");
+        let _ = inlined;
+    }
+
+    #[test]
     fn a_bit_band_store_and_load_agree() {
         // The alias of bit 2 of the word at PTR_A (DDI 0403E.b B3.1).
         let body = halves(|a| {

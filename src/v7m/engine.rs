@@ -205,13 +205,64 @@ const FAST_MARGIN: u64 = 256;
 /// No page: page addresses have their low twelve bits clear.
 const NO_PAGE: u32 = 1;
 
-/// The one world the TLB is tagged with: an M-profile core has no
-/// translation, and with the MPU off — the only time a plan is published —
-/// privilege changes nothing a plain access does.
-const WORLD: Context = Context {
-    level: 0,
-    translating: false,
-};
+/// The world the TLB is tagged with. An M-profile core has no translation,
+/// so the only thing an access's answer can depend on that a block cannot
+/// change is the privilege it is made at — and that only with the MPU on,
+/// which is what decides by privilege (DDI 0403E.b B3.5.3). With it off
+/// every access shares one world; with it on, privileged and unprivileged
+/// accesses are tagged apart, so an entry filled at one level is never
+/// served at the other. What the MPU itself decides is the configuration
+/// [`MpuKey`] fingerprints, and a change to that empties the table.
+#[inline]
+fn world(mpu: bool, privileged: bool) -> Context {
+    Context {
+        level: if mpu { 1 + u8::from(privileged) } else { 0 },
+        translating: false,
+    }
+}
+
+/// Everything an enabled MPU's answer for a data access is computed from,
+/// beside the address and the privilege: `MPU_CTRL` and every region's
+/// registers (an Armv8-M MPU's attributes decide nothing an access is
+/// allowed or refused by). [`MpuKey::OFF`] when the MPU
+/// refuses nothing, whatever its registers hold.
+///
+/// The table is filled with a page only where the MPU allowed the whole
+/// page for that access at that privilege ([`Host::fill_page`]), so what an
+/// entry says stays true for exactly as long as this does. It is compared
+/// when a run starts — which covers every change made from outside a block:
+/// the interpreter's own `MSR`s and stores between runs, a debugger, a
+/// snapshot — and after every store a block makes to the private
+/// peripheral bus, where the MPU's registers are. A difference empties the
+/// table in place, before any access is served under the old answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MpuKey {
+    ctrl: u32,
+    rbar: [u32; super::sys::MPU_SLOTS],
+    rasr: [u32; super::sys::MPU_SLOTS],
+}
+
+impl MpuKey {
+    /// The MPU refuses nothing.
+    const OFF: MpuKey = MpuKey {
+        ctrl: 0,
+        rbar: [0; super::sys::MPU_SLOTS],
+        rasr: [0; super::sys::MPU_SLOTS],
+    };
+
+    /// The key for `sys` as it stands.
+    #[inline]
+    fn of(sys: &super::sys::Sys) -> MpuKey {
+        if !sys.mpu_enabled() {
+            return MpuKey::OFF;
+        }
+        MpuKey {
+            ctrl: sys.mpu_ctrl,
+            rbar: sys.mpu_rbar,
+            rasr: sys.mpu_rasr,
+        }
+    }
+}
 
 /// How many entry PCs [`Unlifted`] remembers. Direct-mapped and lossy: a
 /// miss costs one lift that produces nothing.
@@ -363,6 +414,8 @@ struct Fast {
     /// is a device — one behind a filter that publishes nothing clear —
     /// would otherwise pay a probe that always misses.
     ram: bool,
+    /// The MPU configuration everything in the table was filled under.
+    mpu: MpuKey,
 }
 
 impl Fast {
@@ -374,20 +427,34 @@ impl Fast {
         }
     }
 
-    /// Resolve the page holding `addr` for `kind`, noting whether it was
-    /// RAM.
-    fn fill(&mut self, kind: AccessKind, addr: u64) {
+    /// Empty the table if the MPU configuration is no longer `key`, and
+    /// remember `key`. Answers whether it was emptied.
+    #[inline]
+    fn sync_mpu(&mut self, key: &MpuKey) -> bool {
+        if self.mpu == *key {
+            return false;
+        }
+        self.mpu = *key;
+        self.empty();
+        true
+    }
+
+    /// Resolve the page holding `addr` for `kind`, noting — and answering —
+    /// whether it was RAM.
+    fn fill(&mut self, kind: AccessKind, addr: u64, ctx: Context) -> bool {
         let refused = self.tlb.stats().refused;
-        self.tlb.fill(kind, addr, addr, WORLD);
-        if self.tlb.stats().refused == refused {
+        self.tlb.fill(kind, addr, addr, ctx);
+        let ram = self.tlb.stats().refused == refused;
+        if ram {
             self.filled = true;
             self.ram = true;
         }
+        ram
     }
 
     /// Remember that the page holding `addr` takes the call for `kind`.
-    fn refuse(&mut self, kind: AccessKind, addr: u64) {
-        self.tlb.refuse(kind, addr, WORLD);
+    fn refuse(&mut self, kind: AccessKind, addr: u64, ctx: Context) {
+        self.tlb.refuse(kind, addr, ctx);
     }
 }
 
@@ -433,6 +500,7 @@ impl Runtime {
                     tlb: Tlb::with_entries(Arc::clone(space), TLB_ENTRIES),
                     filled: false,
                     ram: false,
+                    mpu: MpuKey::OFF,
                 });
                 disp.with_backend(host)
             }
@@ -920,6 +988,11 @@ struct Host<'h, 'e> {
     /// exception entry or return, or a write to `CONTROL`, changes it, and
     /// none of those happens inside a block.
     privileged: bool,
+    /// The world the software TLB is tagged with for this run ([`world`]).
+    /// Constant with it: the privilege is, and whether the MPU is on
+    /// changes only at a store to the private peripheral bus, after which
+    /// the block leaves and no further access is served from the table.
+    ctx: Context,
     /// The instruction whose step is open.
     open: Option<u32>,
     /// That step's `SCR.SEVONPEND` snapshot ([`Exec::step_prologue`]).
@@ -1008,6 +1081,7 @@ impl<'h, 'e> Host<'h, 'e> {
         let generation = exec.space().generation();
         let idle_on = exec.idle_enabled();
         let live = exec.is_live();
+        let mpu = exec.state().sys.mpu_enabled();
         if let Some(fast) = tlb.as_deref_mut() {
             // Before anything is filled under the topology this run sees.
             if fast.tlb.sync(Epoch {
@@ -1016,6 +1090,8 @@ impl<'h, 'e> Host<'h, 'e> {
             }) {
                 fast.filled = false;
             }
+            // And under the MPU configuration it sees.
+            fast.sync_mpu(&MpuKey::of(&exec.state().sys));
         }
         let slots = slots_of(exec.state());
         Host {
@@ -1024,6 +1100,7 @@ impl<'h, 'e> Host<'h, 'e> {
             seen,
             generation,
             privileged,
+            ctx: world(mpu, privileged),
             open: None,
             pends,
             primed: true,
@@ -1382,6 +1459,21 @@ impl<'h, 'e> Host<'h, 'e> {
         }
     }
 
+    /// After a store to the private peripheral bus: if it changed the MPU,
+    /// nothing the table holds may be served again. The block leaves at its
+    /// next boundary; until then — the rest of a multiple store, which stays
+    /// on the private peripheral bus — every access takes the call.
+    #[inline(never)]
+    fn mpu_moved(&mut self) {
+        let key = MpuKey::of(&self.exec.state().sys);
+        if let Some(fast) = self.tlb.as_deref_mut()
+            && fast.sync_mpu(&key)
+        {
+            self.resolved = [NO_PAGE; 2];
+            self.plans = None;
+        }
+    }
+
     /// Remember how the page an access the interpreter just made
     /// successfully resolves, so generated code can serve the next one —
     /// where it is plain memory the core has nothing of its own to say
@@ -1399,7 +1491,7 @@ impl<'h, 'e> Host<'h, 'e> {
         if self
             .tlb
             .as_deref()
-            .is_none_or(|fast| !fast.tlb.caches(kind, addr64, WORLD))
+            .is_none_or(|fast| !fast.tlb.caches(kind, addr64, self.ctx))
         {
             self.fill_page(kind, addr);
         }
@@ -1408,7 +1500,7 @@ impl<'h, 'e> Host<'h, 'e> {
         if self
             .tlb
             .as_deref()
-            .is_some_and(|fast| fast.tlb.caches(kind, addr64, WORLD))
+            .is_some_and(|fast| fast.tlb.caches(kind, addr64, self.ctx))
         {
             self.resolved[k] = page;
         }
@@ -1430,14 +1522,26 @@ impl<'h, 'e> Host<'h, 'e> {
         {
             return;
         }
+        let access = if kind == AccessKind::Store {
+            super::sys::Access::Write
+        } else {
+            super::sys::Access::Read
+        };
         let plain = self.exec.plain_page(addr);
+        let ctx = self.ctx;
         let Some(fast) = self.tlb.as_deref_mut() else {
             return;
         };
-        if plain {
-            fast.fill(kind, addr64);
-        } else {
-            fast.refuse(kind, addr64);
+        // The MPU is asked only of a page the space resolved to RAM: a
+        // device page — a status register a poll reads — is refused by the
+        // space already, and walking the MPU's spans for it every time the
+        // table is emptied near the cursor's deadline was a few percent of
+        // a polling loop.
+        let refused = !plain
+            || (fast.fill(kind, addr64, ctx)
+                && !self.exec.mpu_allows_page(addr, access, self.privileged));
+        if refused {
+            fast.refuse(kind, addr64, ctx);
         }
     }
 }
@@ -1500,6 +1604,7 @@ impl IrHost for Host<'_, '_> {
         // an enable, a priority, the MPU, `CCR`, `SCR`, a reset request.
         if addr >> 20 == 0xe00 {
             self.leave = true;
+            self.mpu_moved();
         }
         self.after_access();
         self.guard();
@@ -1748,11 +1853,20 @@ impl StoreLog for Host<'_, '_> {
 /// * **the hooks** have nothing to do unless the detector is armed or the
 ///   tracker recording or watching stores, and then no plan is published
 ///   (`Exec::fast_mem`);
-/// * **everything the core says about an address** — the MPU, the private
+/// * **everything the core says about an address** — the private
 ///   peripheral bus, bit-banding, a Cortex-M7's data cache, BE-8 — keeps the
-///   access on the interpreter's path: no plan with the MPU on, the cache
-///   present or a big-endian core, and a page that is not plain to the core
-///   is refused rather than filled (`Exec::plain_page`);
+///   access on the interpreter's path: no plan with the cache present or a
+///   big-endian core, and a page that is not plain to the core is refused
+///   rather than filled (`Exec::plain_page`);
+/// * **an enabled MPU** is asked where a page is filled: only a page it
+///   allows whole, for that kind of access at the run's privilege, is
+///   filled (`Exec::mpu_allows_page`), and everything else is refused and
+///   faults, or not, on the interpreter's path. Entries are tagged with the
+///   privilege ([`world`]), so a page filled for privileged code is never
+///   served to unprivileged code, and the table is emptied whenever the
+///   MPU's configuration differs from the one it was filled under
+///   ([`MpuKey`]) — checked when a run starts and after every store a block
+///   makes to the private peripheral bus, which ends the block;
 /// * **what the space says** is `jit::Tlb::fill`'s: one direct RAM leaf
 ///   over the whole page, with the permission and no constraint — or, on
 ///   the STM32L496 and L4S5, whose core sits behind the firewall's filter,
@@ -1785,7 +1899,7 @@ impl FastMem for Host<'_, '_> {
         let (loads, stores) = self.exec.fast_mem();
         let plans = match self.tlb.as_deref_mut() {
             Some(fast) if fast.ram && (loads || stores) => {
-                let (l, s) = fast.tlb.plans(WORLD);
+                let (l, s) = fast.tlb.plans(self.ctx);
                 (loads.then_some(l), stores.then_some(s))
             }
             _ => (None, None),
