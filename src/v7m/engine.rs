@@ -198,9 +198,12 @@ const TLB_ENTRIES: u64 = 256;
 
 /// How far ahead of the core's position [`Host`] keeps the cursor's deadline
 /// before it lets generated code serve memory (`Exec::fast_room`): more than
-/// a block's static charges, which are what can pass between two of the
-/// host's chances to look (`MAX_INSNS` instructions of at most three each).
-const FAST_MARGIN: u64 = 256;
+/// a block can charge between two of the host's chances to look — at a
+/// block's entry, which is all a block whose loads defer their bookkeeping
+/// gives it ([`FastMem::defers_loads`]). `MAX_INSNS` instructions, each at
+/// most its cycle, a branch's two and a load or store of each of the
+/// thirty-two words a `VLDM` can move, is under 1 200.
+const FAST_MARGIN: u64 = 2048;
 
 /// No page: page addresses have their low twelve bits clear.
 const NO_PAGE: u32 = 1;
@@ -650,6 +653,7 @@ pub(super) fn advance(
         loaded,
         nloaded,
         fast_loaded,
+        deferred_fast,
         deferred,
         declined,
         pending_idle,
@@ -689,14 +693,15 @@ pub(super) fn advance(
                 let trap = trap.expect("a block faults only where an access did");
                 local.faults += 1;
                 // `exec::block_transfer` binds each register as it loads it.
-                correct_block_load(
-                    exec,
-                    fetches,
-                    features.arch,
-                    at,
-                    &loaded[..nloaded],
-                    fast_loaded,
-                );
+                let (words, fast) = match deferred_fast {
+                    Some(mask) => interleave(&loaded[..nloaded], mask),
+                    None => {
+                        let mut words = [0u32; 32];
+                        words[..nloaded].copy_from_slice(&loaded[..nloaded]);
+                        (words, (nloaded, fast_loaded))
+                    }
+                };
+                correct_block_load(exec, fetches, features.arch, at, &words[..fast.0], fast.1);
                 exec.deliver(at, trap);
                 exec.step_epilogue(pends.as_ref());
                 idle_on && exec.idle_step(at, exec.used())
@@ -836,6 +841,31 @@ fn correct_block_load(
             state.r[usize::from(index)] = value;
         }
     }
+}
+
+/// The words of a multiple load that faulted, as [`correct_block_load`]
+/// takes them, for a host whose generated code serves loads without telling
+/// it ([`FastMem::defers_loads`]): `slow` is what the loads made through the
+/// host returned, in order, and bit `k` of `mask` says the `k`-th load of the
+/// instruction was served by generated code. Answers the words in place
+/// order — a served one as a zero placeholder, which `reread` reads back —
+/// their count and the served ones' bits.
+fn interleave(slow: &[u32], mask: u64) -> ([u32; 32], (usize, u32)) {
+    let mut words = [0u32; 32];
+    let mut fast = 0u32;
+    let mut next = slow.iter();
+    let mut n = 0usize;
+    for (k, word) in words.iter_mut().enumerate() {
+        if mask & (1 << k) != 0 {
+            fast |= 1 << k;
+        } else if let Some(&v) = next.next() {
+            *word = v;
+        } else {
+            break;
+        }
+        n = k + 1;
+    }
+    (words, (n, fast))
 }
 
 /// What a multiple load's words were, for [`correct_block_load`]: each from
@@ -1005,6 +1035,9 @@ struct Host<'h, 'e> {
     /// per entry: the value never reached this host, and is read back from
     /// the memory it came from if the instruction faults later.
     fast_loaded: u32,
+    /// The same, as the run reports it at a fault when generated code
+    /// served loads without telling this host ([`FastMem::fast_loads`]).
+    deferred_fast: Option<u64>,
     /// The core's [`Exec::fp_ready`] when the run started, which nothing
     /// inside a run moves: part of every block's key.
     fp_ready: bool,
@@ -1104,6 +1137,7 @@ impl<'h, 'e> Host<'h, 'e> {
             loaded: [0; 32],
             nloaded: 0,
             fast_loaded: 0,
+            deferred_fast: None,
             fp_ready,
             deferred: None,
             declined: false,
@@ -1944,6 +1978,23 @@ impl FastMem for Host<'_, '_> {
     #[inline]
     fn links(&self) -> bool {
         true
+    }
+
+    /// A load generated code serves is a cycle and nothing else here: the
+    /// table is empty whenever the core stands within [`FAST_MARGIN`] —
+    /// more than a block can charge — of the cursor's deadline, checked at
+    /// every block's entry, so no position a hit would have published
+    /// catches a device up; `Exec::note_fast_access`'s stall and stop
+    /// questions have nothing to answer after plain memory; and
+    /// [`correct_block_load`] is handed which loads were served
+    /// ([`FastMem::fast_loads`]).
+    #[inline]
+    fn defers_loads(&self) -> bool {
+        true
+    }
+
+    fn fast_loads(&mut self, mask: u64) {
+        self.deferred_fast = Some(mask);
     }
 
     /// [`IrHost::headroom`], which already holds a run below the

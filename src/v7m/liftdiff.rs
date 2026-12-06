@@ -1914,6 +1914,55 @@ mod tests {
     }
 
     #[test]
+    fn loads_that_do_not_leave_generated_code_agree_at_every_budget() {
+        // Under a host backend a load the TLB serves makes no call: its tick
+        // is replayed with its region's, and a miss replays the region up to
+        // it first. Loads from SRAM at 0x2000_0000 and literal loads from the
+        // code at 0x0 share a TLB slot, so the two take turns missing in the
+        // middle of every region; SysTick reloads that pend at every point
+        // of the loop, idle tracking off and on, every budget to 60.
+        let body = [
+            0x682a, // ldr r2, [r5]
+            0x3201, // adds r2, #1
+            0x686b, // ldr r3, [r5, #4]
+            0x6831, // ldr r1, [r6]
+            0x1889, // adds r1, r1, r2
+            0x4801, // ldr r0, [pc, #4]
+            0x4048, // eors r0, r1
+            0x682b, // ldr r3, [r5]
+            0x18c9, // adds r1, r1, r3
+            0x60b1, // str r1, [r6, #8]
+        ];
+        let mut inlined = 0;
+        for reload in [0u32, 7, 19, 64] {
+            for idle_skip in [false, true] {
+                let case = Case {
+                    idle_skip,
+                    slices: vec![1000, 37, 1, 4000],
+                    total: 12_000,
+                    ..looped(
+                        &format!("deferred loads systick {reload} idle {idle_skip}"),
+                        Setup {
+                            reload,
+                            tickint: true,
+                            cyccnt: true,
+                            r5: DATA_BASE + 0x100,
+                            ..Setup::default()
+                        },
+                        &body,
+                        &[],
+                    )
+                };
+                inlined += agreed(&case).inlined;
+                if !idle_skip {
+                    every_budget(&case, 60);
+                }
+            }
+        }
+        let _ = inlined;
+    }
+
+    #[test]
     fn owed_epilogues_are_run_before_anything_reads_them() {
         // A host backend's runs of arithmetic close their steps without
         // running the steps' epilogues, and run them once, later — before
