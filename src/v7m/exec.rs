@@ -2272,7 +2272,12 @@ impl<'a> Exec<'a> {
         let value = self.read_data(addr, bytes, privileged)?;
         if tracked {
             // And what it read, after the read: a device is caught up by it.
-            if aligned(addr, bytes) {
+            if aligned(addr, bytes) && self.cfg.endian == Endian::Little {
+                // The value as memory holds it: a little-endian core's
+                // load is the bytes in address order, zero-extended.
+                self.idle
+                    .loaded_value(u64::from(addr), bytes as u8, u64::from(value));
+            } else if aligned(addr, bytes) {
                 self.idle.loaded(u64::from(addr), bytes as u8, self.space);
             } else {
                 for k in 0..bytes {

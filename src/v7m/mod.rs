@@ -1982,6 +1982,12 @@ struct Session {
     /// (`core::sched::Stops`). Taken once per call rather than found again
     /// after every access; `None` beside a `live_offset` of `None`.
     stops: Option<Stops>,
+    /// For the length of one [`ArmV7m::run_budget`] call, the device
+    /// deadline an idle skip last asked for (`TickCursor::next_device_event`),
+    /// in the core's own position. Only ever used to *refuse* a skip without
+    /// asking again — see [`ArmV7m::idle_skip_locked`] — so it cannot be
+    /// stale in the direction that matters.
+    idle_deadline: Option<u64>,
     /// The identity every access carries in `MemAttrs::requester`:
     /// [`Config::requester`], or — when that is anonymous — the id the machine
     /// layer assigned this core at realize. Wiring, like `cursor`.
@@ -2113,6 +2119,7 @@ impl ArmV7m {
                     cursor: None,
                     live_offset: None,
                     stops: None,
+                    idle_deadline: None,
                     requester: cfg.requester,
                     coprocessors: [const { None }; coproc::COPROCESSORS],
                     #[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
@@ -3096,6 +3103,7 @@ impl ArmV7m {
             cursor,
             live_offset,
             stops,
+            idle_deadline: _,
             requester,
             coprocessors,
             #[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
@@ -3400,7 +3408,16 @@ impl ArmV7m {
                 _ => return 0,
             }
         };
-        let mut room = max_cycles;
+        // The last iteration before the end of the budget is always run, not
+        // skipped: a device that records when it was last looked at (a USART
+        // noting when it last found its host port empty) then ends the
+        // budget with the record spinning would have left it.
+        let iterations = (max_cycles / period).saturating_sub(1);
+        // The bounds below need no iteration of margin: every load of a
+        // skipped iteration happens before the iteration ends, and the
+        // iteration after the skip — the one that may see the change — is
+        // run.
+        let mut room = u64::MAX;
         // SysTick counts the cycles skipped; stop short of its wrap, which
         // pends its exception (and sets COUNTFLAG).
         let sys = &state.sys;
@@ -3412,20 +3429,38 @@ impl ArmV7m {
         if sys.bank.syst_csr & 1 != 0 && sys.bank.syst_rvr & 0x00ff_ffff != 0 {
             room = room.min(u64::from(sys.bank.syst_cvr & 0x00ff_ffff).saturating_sub(1));
         }
-        // A lazily-advanced device's own next event is caught up when the
-        // core's published position crosses it: stop short.
+        let iterations = iterations.min(room / period);
+        if iterations == 0 {
+            return 0;
+        }
+        // A lazily-advanced device's own next event, or the next change a
+        // read of one would see, is caught up when the core's published
+        // position crosses it: stop short, so that every load a skipped
+        // iteration makes is before it.
+        let mut iterations = iterations;
         if let (Some(cursor), Some(offset)) = (&session.cursor, session.live_offset) {
             let at = offset.wrapping_add(state.cycles);
+            // Asking walks every lazily-advanced device, a lock each. A
+            // deadline asked for earlier in this call that is still ahead and
+            // leaves no room for an iteration refuses this skip without
+            // asking again: a refused skip is always exact — the iterations
+            // are run instead — whichever way the true deadline has moved
+            // since. Only a skip that is made is bounded by a deadline asked
+            // for now. What this saves is the attempts a poll makes at its
+            // head on the last iterations before the change it waits for.
+            if let Some(kept) = session.idle_deadline
+                && kept > at
+                && (kept - at - 1) / period == 0
+            {
+                return 0;
+            }
             let deadline = cursor.next_device_event(at);
+            session.idle_deadline = Some(deadline);
             if deadline != u64::MAX {
-                room = room.min(deadline.saturating_sub(at).saturating_sub(1));
+                iterations = iterations.min(deadline.saturating_sub(at).saturating_sub(1) / period);
             }
         }
-        // The last iteration before the bound is always run, not skipped: a
-        // device that records when it was last looked at (a USART noting
-        // when it last found its host port empty) then ends the budget with
-        // the record spinning would have left it.
-        let n = (room / period).saturating_sub(1) * period;
+        let n = iterations * period;
         if n == 0 {
             return 0;
         }
@@ -3492,6 +3527,7 @@ impl ArmV7m {
                     .wrapping_sub(session.state.cycles)
             });
             session.stops = session.cursor.as_ref().and_then(TickCursor::stops);
+            session.idle_deadline = None;
             owed
         };
         if owed >= ticks {
