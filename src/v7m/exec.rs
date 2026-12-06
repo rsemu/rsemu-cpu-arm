@@ -335,6 +335,7 @@ impl State {
         sys.vtor_mask = cfg.vtor_mask;
         sys.vtor = cfg.reset_vtor & cfg.vtor_mask;
         sys.syst_calib = cfg.syst_calib;
+        sys.systick_ref_div = cfg.systick_ref_div;
         State {
             r: [0; 16],
             sp_other: 0,
@@ -1788,6 +1789,8 @@ impl<'a> Exec<'a> {
             let secure = self.state.ns;
             self.pend_systick(secure);
         }
+        // Both timers have counted the reference's edges in this span.
+        self.state.sys.advance_systick_reference(self.used);
     }
 
     /// Pend the SysTick exception of the timer that just wrapped.

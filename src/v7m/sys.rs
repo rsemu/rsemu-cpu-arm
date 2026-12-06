@@ -520,6 +520,19 @@ pub struct Sys {
     ///
     /// [`Config::syst_calib`]: super::Config::syst_calib
     pub syst_calib: u32,
+    /// How many processor clocks one cycle of SysTick's external reference
+    /// clock is ([`Config::systick_ref_div`]): what `SYST_CSR.CLKSOURCE = 0`
+    /// counts. Zero for a part with no reference, where both settings count
+    /// the processor clock.
+    ///
+    /// [`Config::systick_ref_div`]: super::Config::systick_ref_div
+    pub systick_ref_div: u32,
+    /// How many processor clocks have been counted since the reference's
+    /// last edge: below [`Sys::systick_ref_div`], and zero with no
+    /// reference. Advanced by [`Sys::advance_systick_reference`], once per
+    /// span of clocks the counters are given, so that counting `a` clocks
+    /// then `b` sees the edges one count of `a + b` does.
+    pub systick_ref_phase: u32,
 
     /// `DEMCR` at `0xE000EDFC` (DDI 0403 C1.6.5).
     ///
@@ -1058,6 +1071,8 @@ impl Sys {
             syst_cvr: 0,
             // NOREF | SKEW.
             syst_calib: SYST_CALIB_UNKNOWN,
+            systick_ref_div: 0,
+            systick_ref_phase: 0,
             demcr: 0,
             dwt_ctrl: DWT_CTRL_FIXED,
             dwt_cyccnt: 0,
@@ -2096,12 +2111,13 @@ impl Sys {
             if csr & 0b11 != 0b11 || rvr == 0 {
                 return u64::MAX;
             }
-            match cvr & 0x00ff_ffff {
+            let counts = match cvr & 0x00ff_ffff {
                 // A zero counter reloads on the next clock and then counts
                 // down from the reload value.
                 0 => 1 + u64::from(rvr & 0x00ff_ffff),
                 cur => u64::from(cur),
-            }
+            };
+            self.systick_clocks(csr, counts)
         };
         let main = one(self.syst_csr, self.syst_rvr, self.syst_cvr);
         #[cfg(feature = "cpu-arm-v8m")]
@@ -2113,20 +2129,80 @@ impl Sys {
         main
     }
 
+    /// Whether a timer whose `SYST_CSR` is `csr` counts the external
+    /// reference rather than the processor clock: `CLKSOURCE` clear on a
+    /// part that has one.
+    #[inline]
+    const fn counts_reference(&self, csr: u32) -> bool {
+        csr & 0b100 == 0 && self.systick_ref_div > 1
+    }
+
+    /// How many counts a timer whose `SYST_CSR` is `csr` makes in the next
+    /// `ticks` processor clocks: the clocks themselves, or the reference's
+    /// edges among them.
+    #[inline]
+    fn systick_counts(&self, csr: u32, ticks: u64) -> u64 {
+        if self.counts_reference(csr) {
+            (u64::from(self.systick_ref_phase) + ticks) / u64::from(self.systick_ref_div)
+        } else {
+            ticks
+        }
+    }
+
+    /// How many processor clocks a timer whose `SYST_CSR` is `csr` takes to
+    /// make `counts` counts, `counts` being at least one: the inverse of
+    /// [`Sys::systick_counts`]. The first reference edge is
+    /// `div - phase` clocks away and each after it `div` more.
+    #[inline]
+    pub(super) fn systick_clocks(&self, csr: u32, counts: u64) -> u64 {
+        if self.counts_reference(csr) {
+            counts
+                .saturating_mul(u64::from(self.systick_ref_div))
+                .saturating_sub(u64::from(self.systick_ref_phase))
+        } else {
+            counts
+        }
+    }
+
+    /// Move the external reference on by `ticks` processor clocks: called
+    /// once for each span the timers are given, after both have counted it.
+    ///
+    /// Only while a timer is counting it. The reference's phase is
+    /// unobservable otherwise, and keeping it still then means a core whose
+    /// SysTick is off — and an idle skip that runs no step — carries no
+    /// state the per-step path would not (`core::idle`).
+    #[inline]
+    pub fn advance_systick_reference(&mut self, ticks: u64) {
+        #[cfg(feature = "cpu-arm-v8m")]
+        let other = self.bank.syst_csr & 1 != 0 && self.counts_reference(self.bank.syst_csr);
+        #[cfg(not(feature = "cpu-arm-v8m"))]
+        let other = false;
+        let counting = self.syst_csr & 1 != 0 && self.counts_reference(self.syst_csr);
+        if counting || other {
+            let div = u64::from(self.systick_ref_div);
+            self.systick_ref_phase =
+                ((u64::from(self.systick_ref_phase) + ticks % div) % div) as u32;
+        }
+    }
+
     /// Advance SysTick by `ticks` processor clocks, returning whether it
     /// wrapped.
     ///
     /// The scheduler owns time (`ROADMAP.md` §4.2), and SysTick counts the
     /// *processor* clock, so the core drives it from the cycles it charged
-    /// rather than from anything resembling a wall clock. `CLKSOURCE` selects
-    /// an external reference on real parts; with no reference modelled, both
-    /// settings count the same clock and `SYST_CALIB.NOREF` says so.
+    /// rather than from anything resembling a wall clock. `CLKSOURCE = 0`
+    /// selects the part's external reference: on an STM32 the RCC feeds it
+    /// HCLK / 8 (RM0090 §6.2, RM0432 §6.2), which a board says with
+    /// `systick-ref-div`, and the timer then counts that clock's edges among
+    /// the `ticks` — [`Sys::advance_systick_reference`] moves the edges on
+    /// afterwards. With no reference, both settings count the processor
+    /// clock and `SYST_CALIB.NOREF` says so.
     pub fn tick_systick(&mut self, ticks: u64) -> bool {
         if self.syst_csr & 1 == 0 || self.syst_rvr == 0 {
             return false;
         }
         let mut wrapped = false;
-        let mut left = ticks;
+        let mut left = self.systick_counts(self.syst_csr, ticks);
         while left > 0 {
             let cur = self.syst_cvr & 0x00ff_ffff;
             if cur == 0 {

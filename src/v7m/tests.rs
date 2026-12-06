@@ -2282,6 +2282,45 @@ fn systick_counts_down_and_reloads() {
     assert_eq!(sys.syst_csr & (1 << 16), 0);
 }
 
+/// Issue #163: with `CLKSOURCE` clear, SysTick counts the part's external
+/// reference — HCLK / 8 on an STM32 (RM0432 §6.2) — and with it set, the
+/// processor clock. Split spans see the edges one span of the same length
+/// does.
+#[test]
+fn systick_counts_the_reference_with_clksource_clear() {
+    let tick = |sys: &mut Sys, n: u64| {
+        let wrapped = sys.tick_systick(n);
+        sys.advance_systick_reference(n);
+        wrapped
+    };
+    let mut sys = Sys::new(CPUID_CORTEX_M4, 8, 8);
+    sys.systick_ref_div = 8;
+    sys.syst_rvr = 100;
+    sys.syst_cvr = 100;
+    sys.syst_csr = 1; // ENABLE, CLKSOURCE = 0: the reference
+    tick(&mut sys, 7);
+    assert_eq!(sys.syst_cvr, 100, "seven clocks: no edge yet");
+    tick(&mut sys, 1);
+    assert_eq!(sys.syst_cvr, 99, "the eighth is the first edge");
+    for _ in 0..80 {
+        tick(&mut sys, 1);
+    }
+    assert_eq!(
+        sys.syst_cvr, 89,
+        "eighty clocks a clock at a time: ten edges"
+    );
+    tick(&mut sys, 80);
+    assert_eq!(sys.syst_cvr, 79, "and in one span");
+    tick(&mut sys, 3);
+    tick(&mut sys, 5);
+    assert_eq!(sys.syst_cvr, 78);
+    assert_eq!(sys.systick_clocks(sys.syst_csr, 2), 16);
+    sys.syst_csr = 0b101; // CLKSOURCE = 1: the processor clock
+    tick(&mut sys, 8);
+    assert_eq!(sys.syst_cvr, 70);
+    assert_eq!(sys.systick_clocks(sys.syst_csr, 2), 2);
+}
+
 #[test]
 fn aircr_ignores_a_write_without_its_key() {
     let mut sys = Sys::new(CPUID_CORTEX_M4, 8, 8);

@@ -771,6 +771,13 @@ pub struct Config {
     /// zero). Every preset uses [`SYST_CALIB_UNKNOWN`]; a board sets its
     /// own with the `syst-calib` property.
     pub syst_calib: u32,
+    /// How many processor clocks one cycle of SysTick's external reference
+    /// clock is: what `SYST_CSR.CLKSOURCE = 0` counts. The SoC's, as
+    /// [`Config::syst_calib`] is: every STM32's RCC feeds it HCLK / 8 (ST
+    /// RM0090 §6.2, RM0432 §6.2), so an STM32 board says 8. Zero — every
+    /// preset — for a part with no reference, where both `CLKSOURCE`
+    /// settings count the processor clock.
+    pub systick_ref_div: u32,
     /// How many MPU regions the part has, when [`Extensions::mpu`] says it
     /// has an MPU: eight in every preset, up to sixteen on an Armv8-M part
     /// (see [`Config::with_mpu_regions`]).
@@ -808,6 +815,7 @@ impl Config {
         reset_vtor: 0,
         vtor_mask: 0xffff_ff80,
         syst_calib: SYST_CALIB_UNKNOWN,
+        systick_ref_div: 0,
         mpu_regions: sys::MPU_REGIONS as u8,
         sau_regions: 0,
         idau: Idau::NONE,
@@ -924,6 +932,7 @@ impl Config {
         reset_vtor: 0,
         vtor_mask: 0,
         syst_calib: SYST_CALIB_UNKNOWN,
+        systick_ref_div: 0,
         mpu_regions: sys::MPU_REGIONS as u8,
         sau_regions: 0,
         idau: Idau::NONE,
@@ -2160,6 +2169,7 @@ impl ArmV7m {
         };
         let syst_calib =
             r.or_range("syst-calib", u64::from(SYST_CALIB_UNKNOWN), 0..=0xffff_ffff)? as u32;
+        let systick_ref_div = r.or_range("systick-ref-div", 0u64, 0..=0xffff)? as u32;
         let security = if props.contains("security") {
             match r.require_enum("security", SECURITY)? {
                 "secure-only" => Security::SecureOnly,
@@ -2290,6 +2300,7 @@ impl ArmV7m {
             reset_vtor: vtor as u32,
             cpuid: cpuid.unwrap_or(base.cpuid),
             syst_calib,
+            systick_ref_div,
             // Like `mpu`, only ever subtracts: a Cortex-M4 integrator may
             // leave the bit-band out (the SAM D5x does, DS60001507N §10.1.3,
             // which puts peripherals at 0x42000000 where the alias would be),
@@ -2618,6 +2629,7 @@ impl ArmV7m {
             0 => reload + 1,
             current => current,
         };
+        let wraps = sys.systick_clocks(sys.syst_csr, wraps);
         Some(state.debt.saturating_add(wraps))
     }
 
@@ -3421,13 +3433,17 @@ impl ArmV7m {
         // SysTick counts the cycles skipped; stop short of its wrap, which
         // pends its exception (and sets COUNTFLAG).
         let sys = &state.sys;
+        let before_wrap = |csr: u32, cvr: u32| match u64::from(cvr & 0x00ff_ffff) {
+            0 => 0,
+            counts => sys.systick_clocks(csr, counts) - 1,
+        };
         if sys.syst_csr & 1 != 0 && sys.syst_rvr & 0x00ff_ffff != 0 {
-            room = room.min(u64::from(sys.syst_cvr & 0x00ff_ffff).saturating_sub(1));
+            room = room.min(before_wrap(sys.syst_csr, sys.syst_cvr));
         }
         // And the other security state's, on a part with two.
         #[cfg(feature = "cpu-arm-v8m")]
         if sys.bank.syst_csr & 1 != 0 && sys.bank.syst_rvr & 0x00ff_ffff != 0 {
-            room = room.min(u64::from(sys.bank.syst_cvr & 0x00ff_ffff).saturating_sub(1));
+            room = room.min(before_wrap(sys.bank.syst_csr, sys.bank.syst_cvr));
         }
         let iterations = iterations.min(room / period);
         if iterations == 0 {
@@ -3478,6 +3494,7 @@ impl ArmV7m {
                 "an idle skip ran the other SysTick through its wrap"
             );
         }
+        state.sys.advance_systick_reference(n);
         n
     }
 
@@ -3675,6 +3692,12 @@ pub static CLASS: DeviceClass = DeviceClass {
             kind: ValueKind::Str,
             required: false,
             summary: "the Armv8-M Security Extension: absent (default), secure-only (implemented, the PE stays in Secure state) or trustzone (both security states, attribution enforced); Armv8-M parts only",
+        },
+        PropertySpec {
+            name: "systick-ref-div",
+            kind: ValueKind::Uint,
+            required: false,
+            summary: "SysTick's external reference as a divisor of the core clock, what CLKSOURCE = 0 counts (8 on an STM32: HCLK / 8; default 0, no reference)",
         },
         PropertySpec {
             name: "syst-calib",
@@ -4100,13 +4123,23 @@ impl Device for ArmV7m {
         // After it, on the same terms, whether the core is asleep in `WFE`
         // rather than `WFI`: it decides what wakes it. An older snapshot has
         // neither, and its sleeper restores as a `WFI` one.
+        //
+        // After those, on the same terms, how far SysTick's external
+        // reference is into its cycle (`Sys::systick_ref_phase`): written
+        // only when it is not zero, with both the fields before it then
+        // written out whatever they hold. An older snapshot has none, and
+        // its reference restores at an edge.
         let reset = self.lines.reset.load(Ordering::Acquire);
         let wfe = state.asleep && state.wfe;
-        if reset || wfe {
+        let phase = state.sys.systick_ref_phase;
+        if reset || wfe || phase != 0 {
             w.write_bool(reset)?;
         }
-        if wfe {
-            w.write_bool(true)?;
+        if wfe || phase != 0 {
+            w.write_bool(wfe)?;
+        }
+        if phase != 0 {
+            w.write_u32(phase)?;
         }
         Ok(())
     }
@@ -4179,6 +4212,10 @@ impl Device for ArmV7m {
         let nmi = r.read_bool()?;
         let reset = r.remaining() > 0 && r.read_bool()?;
         state.wfe = r.remaining() > 0 && r.read_bool()?;
+        if r.remaining() > 0 {
+            let div = state.sys.systick_ref_div.max(1);
+            state.sys.systick_ref_phase = r.read_u32()? % div;
+        }
         {
             let mut session = self.session.lock();
             session.state = state;
@@ -4563,6 +4600,7 @@ pub fn schema() -> crate::machine::validate::ClassSchema {
         .prop(PropSchema::new("vtor", ValueKind::Uint).range(0, 0xffff_ff80))
         .prop(PropSchema::new("cpuid", ValueKind::Uint).range(0, 0xffff_ffff))
         .prop(PropSchema::new("syst-calib", ValueKind::Uint).range(0, 0xffff_ffff))
+        .prop(PropSchema::new("systick-ref-div", ValueKind::Uint).range(0, 0xffff))
         .prop(PropSchema::new("security", ValueKind::Str).values(SECURITY))
         .prop(PropSchema::new("cache", ValueKind::Str).values(CACHE_MODES))
         .prop(PropSchema::new("icache", ValueKind::Size))
