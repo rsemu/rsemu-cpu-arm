@@ -175,7 +175,7 @@ use crate::core::device::{
 use crate::core::error::{Error, Result};
 use crate::core::props::{Props, ValueKind};
 use crate::core::registry::Registry;
-use crate::core::sched::{Budget, Consumed};
+use crate::core::sched::{Budget, Consumed, TickCursor};
 use crate::core::space::{AddressSpace, MemAttrs, RequesterId};
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{self, AtomicBool, AtomicU32, AtomicU64, LockRank, Ordering};
@@ -1048,6 +1048,13 @@ pub struct Arm {
     /// die on the way out of [`Device::sink`] and the wire would silently
     /// deliver to nothing.
     pins: sync::Mutex<Pins>,
+    /// The cursor the machine layer hands every runnable device: where this
+    /// core publishes its position before each instruction, so a
+    /// lazily-advanced device it reads mid-budget -- a free-running counter,
+    /// the BCM2835's system timer -- reads the tick of the access rather than
+    /// the tick the budget began on (`core::sched::TickCursor`). Wiring, not
+    /// guest state.
+    cursor: sync::Mutex<Option<TickCursor>>,
 }
 
 /// A locked session, ready to step.
@@ -1182,6 +1189,7 @@ impl Arm {
             idle: AtomicBool::new(false),
             monitor_link: None,
             pins: sync::Mutex::new(Pins::default()),
+            cursor: sync::Mutex::new(None),
         }
     }
 
@@ -1800,9 +1808,22 @@ impl Arm {
             return ticks;
         }
         let allowance = ticks - owed;
+        // Where this core stands in its own domain: where the forest says the
+        // call began, plus the cycles already run that this budget still owes.
+        let cursor = self.cursor.lock().clone();
+        let live = cursor.map(|c| {
+            let offset = c
+                .anchor()
+                .wrapping_add(owed)
+                .wrapping_sub(session.state.cycles);
+            (c, offset)
+        });
         let mut runner = self.runner(&mut session, &cfg);
         let mut used = 0u64;
         while used < allowance {
+            if let Some((cursor, offset)) = &live {
+                cursor.set(offset.wrapping_add(runner.parts().0.cycles));
+            }
             let n = self.step_runner(&mut runner);
             if n == 0 {
                 // No address space. Stop — retrying would spin.
@@ -2377,6 +2398,10 @@ impl Device for Arm {
 
     fn run(&self, budget: Budget) -> Consumed {
         Consumed::new(self.run_budget(budget.ticks))
+    }
+
+    fn attach_cursor(&self, cursor: TickCursor) {
+        *self.cursor.lock() = Some(cursor);
     }
 }
 
