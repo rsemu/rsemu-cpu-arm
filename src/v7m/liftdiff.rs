@@ -1753,6 +1753,63 @@ mod tests {
     }
 
     #[test]
+    fn a_loop_with_a_conditional_back_edge_agrees_round_by_round() {
+        // `movs r5, #n; inner: <alu>; subs r5, #1; bne inner`, closed by
+        // the backward `B` to the `movs`: the inner block's back edge is a
+        // `brcond` whose taken side is the `goto_tb` to its own entry, which
+        // a host backend goes round without a call, with the branch's flush
+        // moved onto both of its edges. Inner trip counts that leave the
+        // loop on its first round and after many; SysTick reloads that pend
+        // at every instruction of a round, so interrupts arrive at the back
+        // edge and in the fall-through, interrupting and not, with
+        // DWT_CYCCNT counting; idle tracking off and on; every budget to 60
+        // for some of them.
+        let mut linked = 0;
+        for len in [1usize, 3, 7] {
+            for trips in [1u16, 2, 9, 200] {
+                let mut body: Vec<u16> = alloc::vec![0x2500 | trips.min(255)];
+                body.extend(alu_run().into_iter().take(len));
+                body.push(0x3d01); // subs r5, #1
+                // bne inner: `inner` is the second halfword of the body.
+                let back = -((body.len() as i32) + 1);
+                body.push(0xd100 | (back as u16 & 0xff));
+                for reload in [0u32, 5, 13, 64, 1000] {
+                    for (idle_skip, tickint) in [(false, true), (true, true), (false, false)] {
+                        let case = Case {
+                            idle_skip,
+                            slices: vec![1000, 37, 1, 4000],
+                            total: 12_000,
+                            ..looped(
+                                &format!(
+                                    "cond {len} trips {trips} systick {reload} idle {idle_skip} {tickint}"
+                                ),
+                                Setup {
+                                    reload,
+                                    tickint,
+                                    cyccnt: true,
+                                    ..Setup::default()
+                                },
+                                &body,
+                                &[],
+                            )
+                        };
+                        linked += agreed(&case).self_linked;
+                        if reload == 13 && !idle_skip && trips != 200 {
+                            every_budget(&case, 60);
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"))]
+        assert!(
+            linked > 0,
+            "no conditional loop went back to itself without a call"
+        );
+        let _ = linked;
+    }
+
+    #[test]
     fn owed_epilogues_are_run_before_anything_reads_them() {
         // A host backend's runs of arithmetic close their steps without
         // running the steps' epilogues, and run them once, later — before
