@@ -153,6 +153,11 @@ pub(super) struct State {
     /// involves a translation. See the monitor's module docs for why the
     /// shared half is deliberately not serialized.
     pub exclusive: Option<u64>,
+    /// Where the last single-register load-exclusive read, how many bytes,
+    /// and what it found: the value a store-exclusive compares the word against before it
+    /// stores (`Exec::store_exchange`). Derived, like a cache: not in the
+    /// snapshot, and a restored core's first store-exclusive stores plainly.
+    pub exclusive_value: Option<(u64, u64, u64)>,
     /// Bus accesses since reset.
     pub cycles: u64,
     /// Cycles already executed past the last budget, owed to the next one.
@@ -183,6 +188,7 @@ impl State {
             pc: cfg.reset_vector,
             sys,
             exclusive: None,
+            exclusive_value: None,
             cycles: 0,
             debt: 0,
             wfi: false,
@@ -1166,6 +1172,60 @@ impl<'a> Exec<'a> {
             .write_phys(self.space, pa, width, value, self.base_attrs())
         {
             Ok(()) => Ok(()),
+            Err(_) => {
+                self.st.faults = self.st.faults.wrapping_add(1);
+                Err(self.data_abort(va, mmu::Fault::External, Access::Store))
+            }
+        }
+    }
+
+    /// The store of a locked read-modify-write — an LSE atomic, a
+    /// store-exclusive — that read `expected` from the naturally aligned
+    /// `bytes` at `va` under the bus lock: store `value` there **only if it
+    /// still holds `expected`**, as one host compare-exchange where it is
+    /// plain RAM (`SpaceView::compare_exchange_ram`). Returns whether it
+    /// stored.
+    ///
+    /// What the bus lock leaves open: it excludes the other locked
+    /// instructions and not a sibling's plain store, which could land
+    /// between this instruction's read and its write and be overwritten —
+    /// Linux's arm64 spinlock, taken with `LDADDA` and released with a plain
+    /// `STLRH`, loses its release that way and stays locked. `false` is that
+    /// store having landed; the caller reads again, or reports the
+    /// store-exclusive as failed. Where the location is not plain RAM, or
+    /// the store cannot do it in one host operation, it is the plain store
+    /// it always was, and `true`.
+    ///
+    /// Everything else is [`Exec::store`]'s, in its order: the local
+    /// monitor, the translation, the charge, the page noted.
+    fn store_exchange(
+        &mut self,
+        va: u64,
+        bytes: u64,
+        expected: u64,
+        value: u64,
+    ) -> Result<bool, Trap> {
+        self.check_align(va, bytes, Access::Store, false)?;
+        self.break_reservation(va);
+        let width = Width::from_bytes(bytes).ok_or_else(Trap::undefined)?;
+        let pa = self
+            .translate(va, Access::Store)
+            .map_err(|f| self.data_abort(va, f, Access::Store))?;
+        self.charge();
+        self.note_write(pa);
+        let space = self.space;
+        let exchanged = space
+            .try_view()
+            .and_then(|view| view.compare_exchange_ram(pa, width, expected, value));
+        let done = match exchanged {
+            Some(done) => done,
+            None => self
+                .tlb
+                .write_phys(self.space, pa, width, value, self.base_attrs())
+                .map(|()| true),
+        };
+        match done {
+            Ok(stored) => Ok(stored),
             Err(_) => {
                 self.st.faults = self.st.faults.wrapping_add(1);
                 Err(self.data_abort(va, mmu::Fault::External, Access::Store))
@@ -2698,6 +2758,9 @@ impl<'a> Exec<'a> {
             // half of the argument.
             let elem = Width::from_bytes(bytes).ok_or_else(Trap::undefined)?;
             let value = self.reserve_then_read(addr, elem)?;
+            // What the store-exclusive will compare the word against
+            // (`Exec::store_exchange`).
+            self.st.exclusive_value = Some((addr, bytes, value));
             // No fence for `LDAXR`'s `o0`, for the reason the rest of this
             // family gives: the guard closes after the read with a `SeqCst`
             // fence of its own, which is where an acquire's would have gone
@@ -2738,13 +2801,30 @@ impl<'a> Exec<'a> {
         // the fences it replaces — a release that fenced only on the successful
         // path would order the guest's earlier accesses on some iterations of a
         // retry loop and not on others.
-        if matched {
+        // Stored only if the word still holds what the load-exclusive read,
+        // where that is known (`Exec::store_exchange`): a sibling's plain
+        // store that landed after the monitor was consulted fails the pair
+        // as having broken it, rather than being overwritten. Unknown — a
+        // restored snapshot, a load-exclusive of another width — it is the
+        // plain store it always was. Another address in the granule, which
+        // the architecture leaves unpredictable, likewise.
+        let stored = if matched {
             let value = self.read_reg(t, 64, false);
-            self.store(addr, bytes, value)?;
-        }
+            match self.st.exclusive_value {
+                Some((at, read, expected)) if at == addr && read == bytes => {
+                    self.store_exchange(addr, bytes, expected, value)?
+                }
+                _ => {
+                    self.store(addr, bytes, value)?;
+                    true
+                }
+            }
+        } else {
+            false
+        };
         // The monitor is cleared by the attempt, successful or not.
         self.drop_reservation();
-        self.write_reg(status_reg, 32, false, u64::from(!matched));
+        self.write_reg(status_reg, 32, false, u64::from(!stored));
         Ok(())
     }
 
@@ -2854,15 +2934,18 @@ impl<'a> Exec<'a> {
     /// and it is why every path out of a locked instruction, a trap included,
     /// gives the bus back before anything else happens.
     ///
-    /// # What it still does not close
+    /// # What it does not close, and what does
     ///
-    /// A **plain** store by a sibling landing between the read and the write,
-    /// which is `BusLock`'s own documented residual: closing it would mean
-    /// every store in the machine taking this lock. A guest that races a plain
-    /// store against an atomic on the same word has a data race in its own
-    /// terms — DDI 0487 B2.9's atomicity is between atomic accesses and the
-    /// architecture's ordering rules, not a defence against unsynchronised
-    /// traffic.
+    /// A **plain** store by a sibling landing between the read and the write:
+    /// closing that with the lock would mean every store in the machine taking
+    /// it. It is not a data race a guest can be blamed for — a kernel's lock
+    /// is taken with an atomic and released with a plain `STLR`, and the
+    /// release landing inside a waiter's `SWP` must not be lost (DDI 0487
+    /// B2.2.1: the atomic's read and write are one access to every observer).
+    /// So the store half of every locked read-modify-write here is a
+    /// compare-exchange against what the read returned
+    /// ([`Exec::store_exchange`]), and one that finds the word changed goes
+    /// round again — the store-exclusive reports failure instead.
     ///
     /// # Cost
     ///
@@ -3054,13 +3137,23 @@ impl<'a> Exec<'a> {
         // release) at bit 15, because bit 23 is fixed in its encoding.
         let cas = matches!(op, Op::CasB | Op::CasH | Op::CasW | Op::CasX);
 
+        // Each form reads, works out its store, and stores only if the word
+        // still holds what it read (`Exec::store_exchange`): a sibling's
+        // plain store that landed in between sends it round again, with the
+        // value that store left. Under the bus lock nothing else can, so on
+        // one host thread the first trip is the only one.
         if cas {
             let compare = elem(self.read_reg(s, width, false));
-            let old = self.load(addr, bytes)?;
-            if old == compare {
+            let old = loop {
+                let old = self.load(addr, bytes)?;
+                if old != compare {
+                    break old;
+                }
                 let new = self.read_reg(t, width, false);
-                self.store(addr, bytes, new)?;
-            }
+                if self.store_exchange(addr, bytes, old, new)? {
+                    break old;
+                }
+            };
             // `Rs` is both the comparand and the destination, and it is
             // written with the old value whether or not the swap happened —
             // zero-extended from the element to the register.
@@ -3069,31 +3162,35 @@ impl<'a> Exec<'a> {
         }
 
         let operand = elem(self.read_reg(s, width, false));
-        let old = self.load(addr, bytes)?;
         // `o3` (bit 15) with `opc == 0` is `SWP`; otherwise `opc` (bits 14:12)
         // names the read-modify-write.
         let swap = isa::bit(word, 15) && isa::field(word, 14, 12) == 0;
-        let new = if swap {
-            operand
-        } else {
-            match isa::field(word, 14, 12) {
-                0 => old.wrapping_add(operand),
-                1 => old & !operand,
-                2 => old ^ operand,
-                3 => old | operand,
-                4 => {
-                    let (a, b) = (isa::sext(old, esize), isa::sext(operand, esize));
-                    a.max(b) as u64
+        let old = loop {
+            let old = self.load(addr, bytes)?;
+            let new = if swap {
+                operand
+            } else {
+                match isa::field(word, 14, 12) {
+                    0 => old.wrapping_add(operand),
+                    1 => old & !operand,
+                    2 => old ^ operand,
+                    3 => old | operand,
+                    4 => {
+                        let (a, b) = (isa::sext(old, esize), isa::sext(operand, esize));
+                        a.max(b) as u64
+                    }
+                    5 => {
+                        let (a, b) = (isa::sext(old, esize), isa::sext(operand, esize));
+                        a.min(b) as u64
+                    }
+                    6 => old.max(operand),
+                    _ => old.min(operand),
                 }
-                5 => {
-                    let (a, b) = (isa::sext(old, esize), isa::sext(operand, esize));
-                    a.min(b) as u64
-                }
-                6 => old.max(operand),
-                _ => old.min(operand),
+            };
+            if self.store_exchange(addr, bytes, old, new)? {
+                break old;
             }
         };
-        self.store(addr, bytes, new)?;
         // `Rt == 31` is the `ST<op>` spelling, which discards the old value —
         // and `XZR` discarding it is exactly what `write_reg` already does.
         self.write_reg(t, width, false, old);
