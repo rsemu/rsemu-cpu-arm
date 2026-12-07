@@ -271,7 +271,7 @@ use crate::core::error::{Error, Result};
 use crate::core::idle;
 use crate::core::props::{Props, ValueKind};
 use crate::core::registry::Registry;
-use crate::core::sched::{Budget, Consumed, Stops, TickCursor};
+use crate::core::sched::{Budget, Consumed, Peers, Stops, TickCursor};
 use crate::core::space::{AddressSpace, MemAttrs, RequesterId};
 use crate::core::spin;
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
@@ -1920,6 +1920,10 @@ fn exception_row(n: u32) -> (alloc::string::String, bool) {
 /// seven microseconds of a 150 MHz core, stepped instead.
 const SKIP_BACKOFF_MAX: u64 = 1024;
 
+/// How often, in instructions, a core with peers says where it has got to
+/// (`core::sched::TickCursor::progress`).
+const PROGRESS_EVERY: u32 = 64;
+
 /// Why [`ArmV7m::run_stretch`] handed back to its caller.
 #[derive(Debug, Clone, Copy)]
 struct Paused {
@@ -1991,6 +1995,9 @@ struct Session {
     /// (`core::sched::Stops`). Taken once per call rather than found again
     /// after every access; `None` beside a `live_offset` of `None`.
     stops: Option<Stops>,
+    /// The cores executing beside this one in a dispatched round, for the
+    /// budget under way (`core::sched::Peers`).
+    peers: Option<Peers>,
     /// For the length of one [`ArmV7m::run_budget`] call, the device
     /// deadline an idle skip last asked for (`TickCursor::next_device_event`),
     /// in the core's own position. Only ever used to *refuse* a skip without
@@ -2128,6 +2135,7 @@ impl ArmV7m {
                     cursor: None,
                     live_offset: None,
                     stops: None,
+                    peers: None,
                     idle_deadline: None,
                     requester: cfg.requester,
                     coprocessors: [const { None }; coproc::COPROCESSORS],
@@ -2509,6 +2517,9 @@ impl ArmV7m {
         // This core ends a budget at an event a device takes on while it
         // runs (`run_stretch`), so the scheduler builds it the means to ask.
         cursor.stop_at_new_events();
+        // And a sleep in a dispatched round keeps no further ahead than the
+        // other core awake (`run_steps`, `core::sched::Peers`).
+        cursor.pace_against_peers();
         if self.interleave != 0 {
             // Weak, because the cursor is kept by the inputs it lets go of.
             let lines = Arc::downgrade(&self.lines);
@@ -2965,7 +2976,8 @@ impl ArmV7m {
     /// loop behind both doors, so they cannot come to disagree.
     fn step_tracked(&self) -> (u64, bool) {
         let mut used = 0;
-        let paused = self.run_stretch(&mut self.session.lock(), &mut 1, &mut used, 0);
+        let mut sampled = 0;
+        let paused = self.run_stretch(&mut self.session.lock(), &mut 1, &mut used, 0, &mut sampled);
         if paused.flush {
             self.outs.flush();
         }
@@ -3001,8 +3013,18 @@ impl ArmV7m {
         // (`SKIP_BACKOFF_MAX`).
         let mut ask_from = 0u64;
         let mut backoff = 1u64;
+        // The inputs' write count as the stretch last sampled them: what a
+        // sleep paced against peers wakes on a change from, so that a signal
+        // that landed between that sample and the sleep is not slept through.
+        let mut sampled = self.lines.version();
         while used < allowance {
-            let paused = self.run_stretch(&mut session, &mut allowance, &mut used, ask_from);
+            let paused = self.run_stretch(
+                &mut session,
+                &mut allowance,
+                &mut used,
+                ask_from,
+                &mut sampled,
+            );
             if paused.flush {
                 drop(session);
                 self.outs.flush();
@@ -3025,10 +3047,37 @@ impl ArmV7m {
                 break;
             }
             if paused.idle && used < allowance {
+                let mut room = allowance - used;
+                // In a dispatched round with peers, no further than the
+                // slowest one awake has got (`core::sched::Peers`): asleep,
+                // waiting for it with the session lock released; in a loop,
+                // only as far as it is, the rest of the loop stepped.
+                let mut ends = false;
+                if let Some((peers, cursor, here)) = Self::paced(&session) {
+                    if session.state.asleep {
+                        drop(session);
+                        let (to, end) =
+                            peers.sleep(&cursor, here, here.saturating_add(room), || {
+                                self.lines.version() != sampled
+                            });
+                        session = self.session.lock();
+                        ends = end;
+                        // One more than the cycles to sleep: the skip always
+                        // leaves its last one to be stepped.
+                        room = room.min(to.saturating_sub(here).saturating_add(1));
+                    } else if let Some(bound) = peers.awake_bound() {
+                        room = room.min(bound.saturating_sub(here));
+                    }
+                }
                 let external = self.lines.snapshot();
                 let nmi = self.lines.nmi();
-                let n = Self::idle_skip_locked(&mut session, &external, nmi, allowance - used);
+                let n = Self::idle_skip_locked(&mut session, &external, nmi, room);
                 used += n;
+                if ends {
+                    // The round closes where a peer stopped, and this core
+                    // with it.
+                    allowance = allowance.min(used);
+                }
                 if n == 0 {
                     ask_from = used.saturating_add(backoff);
                     backoff = (backoff * 2).min(SKIP_BACKOFF_MAX);
@@ -3088,6 +3137,7 @@ impl ArmV7m {
         allowance: &mut u64,
         used: &mut u64,
         ask_from: u64,
+        sampled: &mut u32,
     ) -> Paused {
         if session.space.is_none() {
             // Nowhere to run, so the step is refused — but not before it
@@ -3115,6 +3165,7 @@ impl ArmV7m {
             cursor,
             live_offset,
             stops,
+            peers,
             idle_deadline: _,
             requester,
             coprocessors,
@@ -3150,6 +3201,8 @@ impl ArmV7m {
         // else — the reset latch least of all — while it is asserted.
         let mut seen = None;
         let mut held = false;
+        // Instructions since the core last told its peers where it is.
+        let mut quiet = 0u32;
         let mut levels = [0u32; IRQ_WORDS];
         let mut nmi = false;
         // The allowance is the step's to lower (`Exec::settle`), so it is
@@ -3166,6 +3219,7 @@ impl ArmV7m {
             let mut reset = false;
             if seen != Some(version) {
                 seen = Some(version);
+                *sampled = version;
                 held = self.lines.held();
                 if !held {
                     let asserted = self.lines.sample(&mut levels);
@@ -3197,6 +3251,32 @@ impl ArmV7m {
             #[cfg(not(all(feature = "cpu-arm-v7m-lift", feature = "jit")))]
             let (n, idle, flush) = self.step_exec(&mut exec, reset_vtor, nmi, reset);
             *used += n;
+            if peers.is_some() {
+                quiet += 1;
+                if quiet >= PROGRESS_EVERY {
+                    quiet = 0;
+                    if let (Some(cursor), Some(offset)) = (cursor.as_ref(), *live_offset) {
+                        let here = offset.wrapping_add(exec.state_mut().cycles);
+                        cursor.progress(here);
+                        // A peer returned short of where this budget ends:
+                        // it stopped at an event and the round closes there,
+                        // so this core stops too
+                        // (`core::sched::Peers::gone_bound`).
+                        let end = here.saturating_add(exec.room().saturating_sub(*used));
+                        if peers
+                            .as_ref()
+                            .and_then(Peers::gone_bound)
+                            .is_some_and(|gone| gone < end)
+                        {
+                            break Paused {
+                                stop: true,
+                                flush,
+                                idle: false,
+                            };
+                        }
+                    }
+                }
+            }
             let stop = n == 0;
             let idle = idle && *used > ask_from;
             if stop || flush || idle {
@@ -3391,6 +3471,19 @@ impl ArmV7m {
         Self::idle_skip_locked(&mut session, &external, nmi, max_cycles)
     }
 
+    /// The peers this budget paces itself against, the cursor, and where
+    /// the core stands: `Some` only in a dispatched round that gave it peers
+    /// (`core::sched::Peers`), with the world not stopping.
+    fn paced(session: &Session) -> Option<(Peers, TickCursor, u64)> {
+        let peers = session.peers.as_ref()?;
+        let cursor = session.cursor.as_ref()?;
+        if cursor.exit_requested() {
+            return None;
+        }
+        let here = session.live_offset?.wrapping_add(session.state.cycles);
+        Some((peers.clone(), cursor.clone(), here))
+    }
+
     fn idle_skip_locked(
         session: &mut Session,
         external: &[u32],
@@ -3544,6 +3637,7 @@ impl ArmV7m {
                     .wrapping_sub(session.state.cycles)
             });
             session.stops = session.cursor.as_ref().and_then(TickCursor::stops);
+            session.peers = session.cursor.as_ref().and_then(TickCursor::peers);
             session.idle_deadline = None;
             owed
         };
@@ -3552,6 +3646,7 @@ impl ArmV7m {
             session.state.debt = owed - ticks;
             session.live_offset = None;
             session.stops = None;
+            session.peers = None;
             return ticks;
         }
         // `allowance` comes back lower than `ticks - owed` when a device the
@@ -3562,6 +3657,7 @@ impl ArmV7m {
         let mut session = self.session.lock();
         session.live_offset = None;
         session.stops = None;
+        session.peers = None;
         if used >= allowance {
             session.state.debt = used - allowance;
             owed + allowance
