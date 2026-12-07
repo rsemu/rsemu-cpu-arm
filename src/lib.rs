@@ -77,9 +77,10 @@ pub mod t32;
 
 // Every core is optional, and a build with none still compiles this module.
 #[allow(unused_variables)]
-/// Register every Arm core this build has with a [`Catalog`](crate::machine::Catalog), under the
-/// family key `cpu-arm`: classes, bindings, schemas and snapshot migrations
-/// (`docs/split/design.md` §2.1). A second call is a no-op.
+/// Register every Arm core this build has with a
+/// [`Catalog`](crate::machine::Catalog), under the family key `cpu-arm`: its
+/// classes, bindings, schemas and snapshot migrations (`docs/split/design.md`
+/// §2.1). A second call is a no-op.
 ///
 /// # Errors
 ///
