@@ -1129,7 +1129,11 @@ fn a_v3_snapshot_loads_through_the_shipped_migration() {
         .step_by(2)
         .map(|i| u8::from_str_radix(&V3_FIXTURE[i..i + 2], 16).unwrap())
         .collect();
-    let migrations = crate::machine::default_migrations().unwrap();
+    let migrations = {
+        let mut m = crate::core::state::Migrations::new();
+        crate::cpu::arm::aprofile::migrations(&mut m).expect("the component's migrations");
+        m
+    };
     // No VFP: a v3 build had none, so no v3 chunk carries a register file.
     let cpu = Arm::new(Config {
         arch: a9_integer_arch(),

@@ -203,7 +203,7 @@ mod engine;
 // The lifter against the interpreter, in lockstep (`ROADMAP.md` §0's
 // bit-identical state hash, checked rather than claimed).
 #[cfg(all(test, feature = "std", feature = "cpu-arm-v7m-lift", feature = "jit"))]
-mod liftdiff;
+pub(crate) mod liftdiff;
 
 #[cfg(feature = "cpu-arm-v8m")]
 #[cfg_attr(docsrs, doc(cfg(feature = "cpu-arm-v8m")))]

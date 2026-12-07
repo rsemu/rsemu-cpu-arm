@@ -1013,7 +1013,11 @@ fn an_arm926_snapshot_is_the_same_bytes_it_always_was_and_a_v3_one_still_loads()
     }
     let v3 = writer.to_vec().unwrap();
 
-    let migrations = crate::machine::default_migrations().unwrap();
+    let migrations = {
+        let mut m = crate::core::state::Migrations::new();
+        crate::cpu::arm::aprofile::migrations(&mut m).expect("the component's migrations");
+        m
+    };
     let reader = StateReader::new(&v3).unwrap();
     let chunk = reader
         .load("cpu", CLASS.name, CLASS.version, &migrations)

@@ -45,20 +45,22 @@
 //! * The built conformance corpus (`conformance`), run in lockstep the same
 //!   way wherever there is a `clang`.
 //!
-//! # Behind a firewall
+//! # Behind a fence
 //!
-//! A case may put an `st.firewall` in the core's bus path ([`Fence`]), as an
-//! STM32L496 or L4S5 has it: the core's space is nothing but the firewall's
-//! `bus` filter over the memory, and the firewall's snapshot and the reset
-//! pulses it sent are compared with the core's. What the filter publishes
-//! clear is served from the memory behind it by the core's caches and by
-//! `jit-host`'s software TLB, and everything else — the call gate, the
-//! segments while closed, every fetch that may close it — still reaches the
-//! filter, so the cases below hold the three engines to the filter's
-//! verdicts as well as to each other.
+//! A case may put a bus filter in the core's bus path ([`Fence`]): the core's
+//! space is nothing but the filter over the memory, and what the filter
+//! observes (its snapshot, the reset pulses it sent) is compared with the
+//! core's. What the filter publishes clear is served from the memory behind
+//! it by the core's caches and by `jit-host`'s software TLB, and everything
+//! else still reaches the filter, so such cases hold the three engines to the
+//! filter's verdicts as well as to each other. The STM32 firewall's cases are
+//! `dev/stm32/firewall/liftdiff.rs`: a core cannot name a device without
+//! closing a cycle once the families are crates (`docs/split/design.md`
+//! §2.5), so the device side brings the filter and this side only runs it.
 //!
 //! No emulator source of any licence was consulted (`ROADMAP.md` §1).
 
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -73,58 +75,57 @@ use super::isa::{Insn, decode, is_32bit};
 use super::{ArmV7m, Config, Engine};
 
 /// Where the program is: a vector table, then code.
-pub(super) const CODE_BASE: u32 = 0x0000_0000;
+pub(crate) const CODE_BASE: u32 = 0x0000_0000;
 /// How big the code region is.
-pub(super) const CODE_SIZE: u64 = 0x1_0000;
+pub(crate) const CODE_SIZE: u64 = 0x1_0000;
 /// Where data lives, and the stack at its top.
-pub(super) const DATA_BASE: u32 = 0x2000_0000;
+pub(crate) const DATA_BASE: u32 = 0x2000_0000;
 /// How big the data region is.
-pub(super) const DATA_SIZE: u64 = 0x1_0000;
+pub(crate) const DATA_SIZE: u64 = 0x1_0000;
 
 /// One core under one engine, on its own copy of the memory.
-pub(super) struct Rig {
-    pub(super) cpu: ArmV7m,
-    pub(super) code: Arc<RamStore>,
-    pub(super) data: Arc<RamStore>,
-    /// The firewall in the core's bus path, for a case with a [`Fence`].
-    #[cfg(feature = "dev-stm32-firewall")]
-    fenced: Option<fence::Fenced>,
+pub(crate) struct Rig {
+    pub(crate) cpu: ArmV7m,
+    pub(crate) code: Arc<RamStore>,
+    pub(crate) data: Arc<RamStore>,
+    /// The filter in the core's bus path, for a case with a [`Fence`].
+    fenced: Option<Box<dyn Fenced>>,
 }
 
-/// An `st.firewall` between the core and its memory, armed as this says
-/// before the core leaves reset.
-///
-/// The segment registers are what `FW_CSSA` through `FW_VDSL` are written
-/// with: the two flash segments' starts are offsets from [`CODE_BASE`] (the
-/// code region stands for the flash) and the volatile one's from
-/// [`DATA_BASE`]. The firewall's own registers are at [`fence::REGS`], where
-/// a program writes `FW_CR`.
-#[derive(Clone, Copy, Debug)]
-#[cfg_attr(not(feature = "dev-stm32-firewall"), allow(dead_code))]
-pub(super) struct Fence {
-    /// `FW_CSSA`, `FW_CSL`, `FW_NVDSSA`, `FW_NVDSL`, `FW_VDSSA`, `FW_VDSL`.
-    pub(super) segments: [u32; 6],
-    /// Whether `FWDIS` is cleared, which switches the firewall on.
-    pub(super) enabled: bool,
+/// A bus filter put between the core and its memory, armed before the core
+/// leaves reset.
+pub(crate) trait Fence: Send + Sync {
+    /// Put the filter in front of `mem` and return the space the core sees
+    /// (nothing but the filter) and what observes the filter afterwards.
+    fn build(&self, mem: Arc<AddressSpace>) -> (Arc<AddressSpace>, Box<dyn Fenced>);
+}
+
+/// What a fenced rig keeps of its filter.
+pub(crate) trait Fenced {
+    /// The reset pulses the filter has sent.
+    fn resets(&self) -> u32;
+
+    /// The filter's state, as bytes, compared between the engines.
+    fn observe(&self) -> Vec<u8>;
 }
 
 /// A program, and how to run it.
 #[derive(Clone)]
-pub(super) struct Case {
-    pub(super) name: String,
-    pub(super) code: Vec<u8>,
-    pub(super) data: Vec<u8>,
-    pub(super) part: Config,
-    pub(super) idle_skip: bool,
+pub(crate) struct Case {
+    pub(crate) name: String,
+    pub(crate) code: Vec<u8>,
+    pub(crate) data: Vec<u8>,
+    pub(crate) part: Config,
+    pub(crate) idle_skip: bool,
     /// The budgets, in order; the run repeats them until `total` cycles.
-    pub(super) slices: Vec<u64>,
-    pub(super) total: u64,
-    /// A firewall in the core's bus path, if any.
-    pub(super) fence: Option<Fence>,
+    pub(crate) slices: Vec<u64>,
+    pub(crate) total: u64,
+    /// A filter in the core's bus path, if any.
+    pub(crate) fence: Option<Arc<dyn Fence>>,
 }
 
 /// Build one core.
-pub(super) fn rig(case: &Case, engine: Engine) -> Rig {
+pub(crate) fn rig(case: &Case, engine: Engine) -> Rig {
     let code = Arc::new(RamStore::new(CODE_SIZE));
     code.write_at(0, &case.code).expect("the program fits");
     let data = Arc::new(RamStore::new(DATA_SIZE));
@@ -138,16 +139,13 @@ pub(super) fn rig(case: &Case, engine: Engine) -> Rig {
             .expect("data fits");
     }
     let space = space.into_shared();
-    #[cfg(feature = "dev-stm32-firewall")]
-    let (space, fenced) = match case.fence {
+    let (space, fenced) = match &case.fence {
         Some(f) => {
-            let (bus, fenced) = fence::build(f, space);
+            let (bus, fenced) = f.build(space);
             (bus, Some(fenced))
         }
         None => (space, None),
     };
-    #[cfg(not(feature = "dev-stm32-firewall"))]
-    assert!(case.fence.is_none(), "a fence needs `dev-stm32-firewall`");
     let cpu = ArmV7m::new(case.part).with_engine(engine);
     cpu.attach_space(space);
     Device::reset(&cpu, ResetKind::Cold);
@@ -156,125 +154,45 @@ pub(super) fn rig(case: &Case, engine: Engine) -> Rig {
         cpu,
         code,
         data,
-        #[cfg(feature = "dev-stm32-firewall")]
         fenced,
     }
 }
 
-/// The firewall half of a [`Rig`].
-#[cfg(feature = "dev-stm32-firewall")]
-pub(super) mod fence {
-    use alloc::sync::Arc;
-    use alloc::vec::Vec;
-
-    use crate::core::device::Device;
-    use crate::core::space::{AddressSpace, Mapping, MemAttrs, Perms};
-    use crate::core::state::{ChunkWriter, MachineShape, StateWriter};
-    use crate::core::sync::{AtomicU32, Ordering};
-    use crate::core::value::Width;
-    use crate::core::wire::{Level, Wire, WireId, WireIdAllocator, WireSink, WireSource};
-    use crate::dev::stm32::firewall::{CLASS, Firewall};
-
-    use super::{CODE_BASE, DATA_BASE, Fence};
-
-    /// Where the firewall's registers are, in the memory behind it as on
-    /// the part (RM0351 §4.4).
-    pub(in super::super) const REGS: u32 = 0x4001_1c00;
-
-    /// Counts rising edges on the firewall's reset line: what a violation
-    /// sends, and with no board here, all it does.
-    #[derive(Debug, Default)]
-    struct Pulses(AtomicU32);
-
-    impl WireSink for Pulses {
-        fn set_level(&self, _src: WireId, _line: u32, level: Level) {
-            if level.is_high() {
-                self.0.fetch_add(1, Ordering::Relaxed);
-            }
-        }
+/// `case` agreed: [`compare`] found no divergence, or the test panics with
+/// the one it found.
+#[track_caller]
+pub(crate) fn agreed(case: &Case) -> Verdict {
+    match compare(case) {
+        Ok(v) => v,
+        Err(d) => panic!("{d}"),
     }
+}
 
-    /// What a fenced rig keeps of its firewall.
-    pub(in super::super) struct Fenced {
-        pub(in super::super) fw: Arc<Firewall>,
-        pulses: Arc<Pulses>,
-        /// The memory behind the filter, which the filter holds weakly.
-        _mem: Arc<AddressSpace>,
+/// Every budget from one cycle to `n`, so that some budget ends at
+/// every boundary of a block.
+pub(crate) fn every_budget(case: &Case, n: u64) {
+    for slice in 1..=n {
+        agreed(&Case {
+            slices: vec![slice, 3 * slice + 1],
+            total: 400,
+            ..case.clone()
+        });
     }
+}
 
-    impl Fenced {
-        /// The reset pulses the firewall has sent.
-        pub(in super::super) fn resets(&self) -> u32 {
-            self.pulses.0.load(Ordering::Relaxed)
-        }
-
-        /// The firewall's snapshot and its pulse count, as bytes.
-        pub(in super::super) fn observe(&self) -> Vec<u8> {
-            let mut writer = StateWriter::new(MachineShape::new());
-            {
-                let mut chunk: ChunkWriter<'_> = writer
-                    .chunk("fw", CLASS.name, CLASS.version)
-                    .expect("a chunk");
-                Device::save(self.fw.as_ref(), &mut chunk).expect("saves");
-            }
-            let mut bytes = writer.to_vec().expect("serialises");
-            bytes.extend_from_slice(&self.resets().to_le_bytes());
-            bytes
-        }
-    }
-
-    /// Put a firewall in front of `mem`, armed as `fence` says, and return
-    /// the space the core sees: nothing but the filter.
-    pub(in super::super) fn build(
-        fence: Fence,
-        mem: Arc<AddressSpace>,
-    ) -> (Arc<AddressSpace>, Fenced) {
-        let fw = Arc::new(Firewall::build(
-            u64::from(CODE_BASE),
-            u64::from(DATA_BASE),
-            1 << 32,
-        ));
-        mem.topology()
-            .map(
-                Device::region(fw.as_ref(), "regs").expect("regs"),
-                u64::from(REGS),
-            )
-            .expect("the registers fit");
-        fw.attach_bus(&mem);
-        for (k, value) in fence.segments.iter().enumerate() {
-            mem.write(
-                u64::from(REGS) + 4 * k as u64,
-                Width::U32,
-                u64::from(*value),
-                MemAttrs::DEFAULT,
-            )
-            .expect("a segment register");
-        }
-        let ids = WireIdAllocator::new();
-        let id = ids.alloc();
-        let pulses = Arc::new(Pulses::default());
-        let wire = Wire::builder()
-            .source(id)
-            .sink(Arc::clone(&pulses) as Arc<dyn WireSink>, 0)
-            .build_shared();
-        Device::connect(fw.as_ref(), "reset", WireSource::new(wire, id)).expect("reset");
-        fw.set_fwdis(!fence.enabled);
-        let bus = AddressSpace::new("cpubus", 32).into_shared();
-        bus.topology()
-            .map_with(
-                Mapping::new(Device::region(fw.as_ref(), "bus").expect("bus"), 0)
-                    .with_perms(Perms::RWX),
-            )
-            .expect("the filter covers the bus");
-        (
-            bus,
-            Fenced {
-                fw,
-                pulses,
-                _mem: mem,
-            },
-        )
-    }
+/// `BL` from the instruction at `from` to `to`, as two halfwords
+/// (DDI 0403E.b A7.7.18, encoding T1).
+pub(crate) fn bl(from: u32, to: u32) -> [u16; 2] {
+    let off = to.wrapping_sub(from + 4);
+    let s = (off >> 24) & 1;
+    let i1 = (off >> 23) & 1;
+    let i2 = (off >> 22) & 1;
+    let j1 = (!(i1 ^ s)) & 1;
+    let j2 = (!(i2 ^ s)) & 1;
+    [
+        (0xf000 | (s << 10) | ((off >> 12) & 0x3ff)) as u16,
+        (0xd000 | (j1 << 13) | (j2 << 11) | ((off >> 1) & 0x7ff)) as u16,
+    ]
 }
 
 /// Everything about a rig the comparison looks at, as bytes.
@@ -286,9 +204,7 @@ fn observe(rig: &Rig) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
             .expect("a chunk");
         Device::save(&rig.cpu, &mut chunk).expect("saves");
     }
-    #[allow(unused_mut)]
     let mut snapshot = writer.to_vec().expect("serialises");
-    #[cfg(feature = "dev-stm32-firewall")]
     if let Some(fenced) = &rig.fenced {
         snapshot.extend(fenced.observe());
     }
@@ -300,34 +216,35 @@ fn observe(rig: &Rig) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
 }
 
 /// The engines compared against the interpreter.
-pub(super) const SUBJECTS: [Engine; 2] = [Engine::Jit, Engine::JitHost];
+pub(crate) const SUBJECTS: [Engine; 2] = [Engine::Jit, Engine::JitHost];
 
 /// What a lockstep run did.
 #[derive(Debug, Default, Clone, Copy)]
-pub(super) struct Verdict {
+pub(crate) struct Verdict {
     /// Budgets compared.
-    pub(super) slices: u64,
+    pub(crate) slices: u64,
     /// Guest instructions the subjects retired inside blocks.
-    pub(super) lifted: u64,
+    pub(crate) lifted: u64,
     /// And left to the interpreter.
-    pub(super) interpreted: u64,
+    pub(crate) interpreted: u64,
     /// Of `lifted`, those whose boundaries were taken a run at a time.
-    pub(super) batched: u64,
+    pub(crate) batched: u64,
     /// Accesses the subjects' generated code served itself.
-    pub(super) inlined: u64,
+    pub(crate) inlined: u64,
     /// Blocks that went back to their own entry with no call.
-    pub(super) self_linked: u64,
+    pub(crate) self_linked: u64,
     /// Blocks the `jit-host` subject executed as host code.
-    pub(super) compiled: u64,
-    /// Reset pulses the oracle's firewall sent, for a case with a [`Fence`].
-    #[cfg(feature = "dev-stm32-firewall")]
-    pub(super) resets: u32,
+    pub(crate) compiled: u64,
+    /// Reset pulses the oracle's filter sent, for a case with a [`Fence`].
+    /// Only the fenced cases read it, and those are the device's.
+    #[allow(dead_code)]
+    pub(crate) resets: u32,
 }
 
 /// Run `case` on the interpreter and on every engine in [`SUBJECTS`], and
 /// compare after every budget. `stop` is asked after each budget whether the
 /// program is done.
-pub(super) fn compare_until(case: &Case, stop: impl Fn(&Rig) -> bool) -> Result<Verdict, String> {
+pub(crate) fn compare_until(case: &Case, stop: impl Fn(&Rig) -> bool) -> Result<Verdict, String> {
     let oracle = rig(case, Engine::Interp);
     let subjects: Vec<Rig> = SUBJECTS.iter().map(|&e| rig(case, e)).collect();
     let mut verdict = Verdict::default();
@@ -354,7 +271,6 @@ pub(super) fn compare_until(case: &Case, stop: impl Fn(&Rig) -> bool) -> Result<
             break;
         }
     }
-    #[cfg(feature = "dev-stm32-firewall")]
     if let Some(fenced) = &oracle.fenced {
         verdict.resets = fenced.resets();
     }
@@ -374,7 +290,7 @@ pub(super) fn compare_until(case: &Case, stop: impl Fn(&Rig) -> bool) -> Result<
 }
 
 /// [`compare_until`] for the whole of `case.total`.
-pub(super) fn compare(case: &Case) -> Result<Verdict, String> {
+pub(crate) fn compare(case: &Case) -> Result<Verdict, String> {
     compare_until(case, |_| false)
 }
 
@@ -422,29 +338,29 @@ fn divergence(
 
 /// A Thumb program being written.
 #[derive(Default)]
-pub(super) struct Asm {
-    pub(super) halves: Vec<u16>,
+pub(crate) struct Asm {
+    pub(crate) halves: Vec<u16>,
 }
 
 impl Asm {
     /// The address of the next halfword, with the program based at `base`.
-    pub(super) fn here(&self, base: u32) -> u32 {
+    pub(crate) fn here(&self, base: u32) -> u32 {
         base + 2 * self.halves.len() as u32
     }
 
-    pub(super) fn h(&mut self, h: u16) -> &mut Self {
+    pub(crate) fn h(&mut self, h: u16) -> &mut Self {
         self.halves.push(h);
         self
     }
 
-    pub(super) fn w(&mut self, first: u16, second: u16) -> &mut Self {
+    pub(crate) fn w(&mut self, first: u16, second: u16) -> &mut Self {
         self.halves.push(first);
         self.halves.push(second);
         self
     }
 
     /// `MOVW rd, #imm16` and, where the top half is not zero, `MOVT`.
-    pub(super) fn mov32(&mut self, rd: u8, value: u32) -> &mut Self {
+    pub(crate) fn mov32(&mut self, rd: u8, value: u32) -> &mut Self {
         let half = |top: bool, imm: u32| -> (u16, u16) {
             let base: u16 = if top { 0xf2c0 } else { 0xf240 };
             let first = base | ((((imm >> 11) & 1) as u16) << 10) | ((imm >> 12) & 0xf) as u16;
@@ -462,34 +378,34 @@ impl Asm {
     }
 
     /// `STR rt, [rn, #imm]`, word-scaled `imm` below 128.
-    pub(super) fn str_imm(&mut self, rt: u8, rn: u8, imm: u32) -> &mut Self {
+    pub(crate) fn str_imm(&mut self, rt: u8, rn: u8, imm: u32) -> &mut Self {
         self.h(0x6000 | (((imm / 4) as u16) << 6) | (u16::from(rn) << 3) | u16::from(rt))
     }
 
     /// `MSR APSR_nzcvq, rn`.
-    pub(super) fn msr_apsr(&mut self, rn: u8) -> &mut Self {
+    pub(crate) fn msr_apsr(&mut self, rn: u8) -> &mut Self {
         self.w(0xf380 | u16::from(rn), 0x8800)
     }
 
     /// `B .`
-    pub(super) fn spin(&mut self) -> &mut Self {
+    pub(crate) fn spin(&mut self) -> &mut Self {
         self.h(0xe7fe)
     }
 
-    pub(super) fn bytes(&self) -> Vec<u8> {
+    pub(crate) fn bytes(&self) -> Vec<u8> {
         self.halves.iter().flat_map(|h| h.to_le_bytes()).collect()
     }
 }
 
 /// A small xorshift generator: the corpus is a function of its seed.
-pub(super) struct Rng(u64);
+pub(crate) struct Rng(u64);
 
 impl Rng {
-    pub(super) fn new(seed: u64) -> Rng {
+    pub(crate) fn new(seed: u64) -> Rng {
         Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1)
     }
 
-    pub(super) fn next(&mut self) -> u64 {
+    pub(crate) fn next(&mut self) -> u64 {
         let mut x = self.0;
         x ^= x << 13;
         x ^= x >> 7;
@@ -498,11 +414,11 @@ impl Rng {
         x.wrapping_mul(0x2545_f491_4f6c_dd1d)
     }
 
-    pub(super) fn below(&mut self, n: u64) -> u64 {
+    pub(crate) fn below(&mut self, n: u64) -> u64 {
         self.next() % n
     }
 
-    pub(super) fn chance(&mut self, percent: u64) -> bool {
+    pub(crate) fn chance(&mut self, percent: u64) -> bool {
         self.below(100) < percent
     }
 }
@@ -515,11 +431,11 @@ const ENTRY: u32 = 0x100;
 const TICKS: u32 = DATA_BASE + 0xfff0;
 /// The two data pointers the stream addresses memory through, which nothing
 /// in it overwrites but a write-back.
-const PTR_A: u8 = 6;
-const PTR_B: u8 = 7;
+pub(crate) const PTR_A: u8 = 6;
+pub(crate) const PTR_B: u8 = 7;
 
 /// The vector table, the handlers, and `entry` as the reset vector.
-pub(super) fn scaffold() -> Asm {
+pub(crate) fn scaffold() -> Asm {
     let mut a = Asm::default();
     // The vector table: the stack at the top of data, reset at ENTRY, every
     // fault to FAULT_HANDLER, SysTick to TICK_HANDLER, and the rest of the
@@ -695,7 +611,7 @@ fn random_insn(rng: &mut Rng) -> (Vec<u16>, Insn) {
 }
 
 /// One random program, seeded.
-pub(super) fn random_program(seed: u64, part: Config) -> Case {
+pub(crate) fn random_program(seed: u64, part: Config) -> Case {
     let mut rng = Rng::new(seed);
     let mut a = scaffold();
 
@@ -841,7 +757,7 @@ pub(super) fn random_program(seed: u64, part: Config) -> Case {
 /// decides between, the edges of every integer a `VCVT` can produce, and the
 /// edges of half precision.
 #[cfg(feature = "cpu-arm-v7m-fp")]
-pub(super) const FP_EDGES: [u32; 40] = [
+pub(crate) const FP_EDGES: [u32; 40] = [
     0x0000_0000, // +0
     0x8000_0000, // -0
     0x7f80_0000, // +inf
@@ -913,7 +829,7 @@ fn fp_data(rng: &mut Rng) -> Vec<u8> {
 
 impl Asm {
     /// A 32-bit encoding, first halfword in the high half.
-    pub(super) fn wide(&mut self, encoding: u32) -> &mut Self {
+    pub(crate) fn wide(&mut self, encoding: u32) -> &mut Self {
         self.w((encoding >> 16) as u16, encoding as u16)
     }
 }
@@ -921,20 +837,20 @@ impl Asm {
 #[cfg(feature = "cpu-arm-v7m-fp")]
 impl Asm {
     /// `VMOV S<s>, R<r>`.
-    pub(super) fn vmov_s_r(&mut self, s: u8, r: u8) -> &mut Self {
+    pub(crate) fn vmov_s_r(&mut self, s: u8, r: u8) -> &mut Self {
         let vn = u16::from(s >> 1);
         let n = u16::from(s & 1);
         self.w(0xee00 | vn, (u16::from(r) << 12) | 0x0a10 | (n << 7))
     }
 
     /// `VMSR FPSCR, R<r>`.
-    pub(super) fn vmsr(&mut self, r: u8) -> &mut Self {
+    pub(crate) fn vmsr(&mut self, r: u8) -> &mut Self {
         self.w(0xeee1, (u16::from(r) << 12) | 0x0a10)
     }
 
     /// `CPACR.CP10`/`CP11` to full access, or to none: through `r0` and
     /// `r1`.
-    pub(super) fn cpacr(&mut self, on: bool) -> &mut Self {
+    pub(crate) fn cpacr(&mut self, on: bool) -> &mut Self {
         self.mov32(0, 0xe000_ed88)
             .mov32(1, if on { 0xf << 20 } else { 0 })
             .str_imm(1, 0, 0)
@@ -1042,7 +958,7 @@ fn fp_scaffold(tick_fp: bool) -> Asm {
 /// the integer instructions, in `IT` blocks, and with `VMRS APSR_nzcv`
 /// feeding conditional branches.
 #[cfg(feature = "cpu-arm-v7m-fp")]
-pub(super) fn random_fp_program(seed: u64, part: Config) -> Case {
+pub(crate) fn random_fp_program(seed: u64, part: Config) -> Case {
     let mut rng = Rng::new(seed ^ 0xf10a_7f10_a7f1_0a7f);
     let tick_fp = rng.chance(40);
     let mut a = fp_scaffold(tick_fp);
