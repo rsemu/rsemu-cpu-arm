@@ -74,3 +74,32 @@ pub mod v7m;
 // them, and a build with neither does not compile them.
 #[cfg(any(feature = "cpu-arm-aprofile", feature = "cpu-arm-v7m"))]
 pub mod t32;
+
+// Every core is optional, and a build with none still compiles this module.
+#[allow(unused_variables)]
+/// Register every Arm core this build has with a [`Catalog`](crate::machine::Catalog), under the
+/// family key `cpu-arm`: classes, bindings, schemas and snapshot migrations
+/// (`docs/split/design.md` §2.1). A second call is a no-op.
+///
+/// # Errors
+///
+/// If another family already claimed one of the classes or migration steps.
+pub fn register(c: &mut crate::machine::Catalog) -> crate::core::Result<()> {
+    c.family("cpu-arm", |c| {
+        #[cfg(feature = "cpu-arm-a64")]
+        c.add_classes(a64::register, a64::bind, [a64::schema()])?;
+        #[cfg(feature = "cpu-arm-aprofile")]
+        {
+            c.add_classes(aprofile::register, aprofile::bind, [aprofile::schema()])?;
+            c.add_classes(
+                aprofile::exclusive::register,
+                aprofile::exclusive::bind,
+                [aprofile::exclusive::schema()],
+            )?;
+            aprofile::migrations(c.migrations_mut())?;
+        }
+        #[cfg(feature = "cpu-arm-v7m")]
+        c.add_classes(v7m::register, v7m::bind, [v7m::schema()])?;
+        Ok(())
+    })
+}
