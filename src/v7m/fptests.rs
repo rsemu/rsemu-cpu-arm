@@ -2486,3 +2486,41 @@ fn the_double_precision_rules_agree_with_the_a64_core() {
         }
     }
 }
+
+#[test]
+fn a_single_fixed_point_result_is_extended_to_the_word_and_never_overflows() {
+    // `VCVT.S16.F32 s0, s0, #4` of -1.5 is -24, and `Sd` gets it
+    // sign-extended to thirty-two bits — `S[d] = SignExtend(result, 32)`
+    // (DDI 0403E A7.7) — not the bare halfword 0x0000FFE8. Converting back
+    // reads the low sixteen bits only.
+    const VMOV_S2_S0: u32 = 0xeeb0_1a40;
+    let (v, f) = compute(
+        Config::CORTEX_M4F,
+        (-1.5f32).to_bits(),
+        0,
+        0,
+        &[0xeebe_0a46, VMOV_S2_S0],
+    );
+    assert_eq!((v, f & fpscr::CUMULATIVE), (0xffff_ffe8, 0));
+    let (v, _) = compute(
+        Config::CORTEX_M4F,
+        0x7777_ffe8,
+        0,
+        0,
+        &[0xeeba_0a46, VMOV_S2_S0],
+    );
+    assert_eq!(v, (-1.5f32).to_bits());
+    // `VCVT.S32.F32 s0, s0, #32` of 3e38: the real `3e38 * 2^32` is out of
+    // range, so the result saturates with invalid alone. Scaling in binary32
+    // first would have overflowed to an infinity and raised overflow and
+    // inexact as well, which the pseudocode's infinite-precision scaling
+    // never does.
+    let (v, f) = compute(
+        Config::CORTEX_M4F,
+        3e38f32.to_bits(),
+        0,
+        0,
+        &[0xeebe_0ac0, VMOV_S2_S0],
+    );
+    assert_eq!((v, f & fpscr::CUMULATIVE), (0x7fff_ffff, fpscr::IOC));
+}

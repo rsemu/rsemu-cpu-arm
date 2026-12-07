@@ -608,94 +608,32 @@ pub fn single_to_half(value: u32, env: Env) -> (u16, Flags) {
 ///
 /// Out of range saturates and a NaN gives zero, both with invalid raised —
 /// [`float::IntOverflow::SaturateNanZero`], which `Env::ARM` already carries.
-/// The result is returned in the low `bits` of a word because that is where a
-/// `VCVT` leaves it in `Sd`.
+/// The result is returned extended to the whole word, as `VCVT` writes it to
+/// `Sd`: zero-extended when unsigned, sign-extended when signed — `S[d] = if
+/// unsigned then ZeroExtend(result, 32) else SignExtend(result, 32)` (DDI
+/// 0403E A7.7, `VCVT (between floating-point and fixed-point)`).
+///
+/// The pseudocode scales the *unpacked real* by `2^fbits`, which cannot
+/// overflow, so neither does this: the scaling moves the exponent, and a value
+/// near the top of the format saturates with invalid alone rather than first
+/// overflowing to an infinity and raising overflow and inexact beside it.
 #[must_use]
 pub fn to_fixed(value: u32, bits: u32, unsigned: bool, fbits: u32, env: Env) -> (u32, Flags) {
-    let (scaled, mut flags) = scale_by_pow2(value, fbits as i32, env);
-    let out = if unsigned {
-        let (v, f) = float::to_unsigned::<B32>(u64::from(scaled), bits, env);
-        flags |= f;
-        v as u32
-    } else {
-        let (v, f) = float::to_signed::<B32>(u64::from(scaled), bits, env);
-        flags |= f;
-        v as u32
-    };
-    let mask = if bits >= 32 {
-        u32::MAX
-    } else {
-        (1 << bits) - 1
-    };
-    (out & mask, flags)
+    let (v, f) = to_fixed_g::<B32>(u64::from(value), bits, unsigned, fbits, env);
+    (v as u32, f)
 }
 
-/// `FixedToFP`: a `bits`-wide integer scaled by `2^-fbits`, to a single.
-///
-/// The two steps round once between them for every width this core can name:
-/// a 32-bit integer rounds to binary32 in [`float::from_signed`], and the
-/// subsequent scaling by a power of two is exact, because no `VCVT` encoding
-/// can express an `fbits` large enough to push the result into the subnormal
-/// range.
+/// `FixedToFP`: the low `bits` of `value`, as a signed or unsigned integer,
+/// scaled by `2^-fbits` and rounded once to a single.
 #[must_use]
 pub fn from_fixed(value: u32, bits: u32, unsigned: bool, fbits: u32, env: Env) -> (u32, Flags) {
-    let (v, mut flags) = if unsigned {
-        let masked = if bits >= 32 {
-            u64::from(value)
-        } else {
-            u64::from(value) & ((1 << bits) - 1)
-        };
-        single(float::from_unsigned::<B32>(masked, bits, env))
-    } else {
-        single(float::from_signed::<B32>(
-            sign_extend(value, bits),
-            bits,
-            env,
-        ))
-    };
-    let (out, f) = scale_by_pow2(v, -(fbits as i32), env);
-    flags |= f;
-    (out, flags)
-}
-
-/// Sign-extend the low `bits` of `value` to a full `i64`.
-///
-/// `bits` is 16 or 32 — the two fixed-point container widths a `VCVT` can
-/// name — so the shift is always in range.
-const fn sign_extend(value: u32, bits: u32) -> i64 {
-    if bits >= 32 {
-        return value as i32 as i64;
-    }
-    let v = (value as u64) << (64 - bits);
-    (v as i64) >> (64 - bits)
-}
-
-/// Scale by `2^shift`, for the fixed-point conversions.
-///
-/// A real multiply rather than an exponent poke, because the overflow and
-/// underflow a conversion at an extreme scale genuinely can produce then come
-/// out of the same rounding step as everything else. `FixedToFP` and
-/// `FPToFixed` both spell it as a multiplication too. The count is at most
-/// thirty-two, so the loop is bounded by the encoding.
-#[must_use]
-pub fn scale_by_pow2(value: u32, shift: i32, env: Env) -> (u32, Flags) {
-    /// `2.0`.
-    const TWO: u32 = 0x4000_0000;
-    /// `0.5`.
-    const HALF: u32 = 0x3f00_0000;
-    let (step, count) = if shift >= 0 {
-        (TWO, shift)
-    } else {
-        (HALF, -shift)
-    };
-    let mut out = value;
-    let mut flags = Flags::NONE;
-    for _ in 0..count {
-        let (v, f) = mul(out, step, env);
-        out = v;
-        flags |= f;
-    }
-    (out, flags)
+    single(from_fixed_g::<B32>(
+        u64::from(value),
+        bits,
+        unsigned,
+        fbits,
+        env,
+    ))
 }
 
 /// `VFPExpandImm` for single precision (DDI 0403E A7.7.239).
