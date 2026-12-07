@@ -77,6 +77,9 @@ pub mod v7m;
 ))]
 pub mod gdb;
 
+#[cfg(all(feature = "cpu-arm-a64", feature = "cpu-arm-a64-lift", feature = "jit"))]
+pub mod trace;
+
 // The profile-independent T32 rules: both cores that execute Thumb-2 use
 // them, and a build with neither does not compile them.
 #[cfg(any(feature = "cpu-arm-aprofile", feature = "cpu-arm-v7m"))]
@@ -98,6 +101,8 @@ pub fn register(c: &mut crate::machine::Catalog) -> crate::core::Result<()> {
         {
             c.add_classes(a64::register, a64::bind, [a64::schema()])?;
             c.add_gdb_arch(&gdb::A64);
+            #[cfg(all(feature = "cpu-arm-a64-lift", feature = "jit"))]
+            c.add_trace_hook(trace::HOOK);
         }
         #[cfg(feature = "cpu-arm-aprofile")]
         {
