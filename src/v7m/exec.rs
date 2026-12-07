@@ -4510,8 +4510,8 @@ impl<'a> Exec<'a> {
             // A coprocessor this core does not have is `NOCP`. Ten and
             // eleven are the floating-point unit: on a part that has one and
             // has it enabled, an encoding the decoder did not recognise is a
-            // *defined-but-absent* instruction — a double-precision `VADD` on
-            // a single-precision part, say — and that is UNDEFINED, not
+            // *defined-but-absent* instruction — an Advanced SIMD encoding no
+            // M-profile part has, say — and that is UNDEFINED, not
             // `NOCP`.
             //
             // Zero to seven are the SoC's (`super::coproc`). `CPACR` is
@@ -5699,7 +5699,7 @@ impl Exec<'_> {
 // The floating-point interpreter
 // ---------------------------------------------------------------------------
 
-/// The FPv4-SP / FPv5-SP half of the interpreter.
+/// The floating-point half of the interpreter, at both precisions.
 ///
 /// Kept in its own `impl` so the whole extension is one `#[cfg]` rather than
 /// twenty. The *arithmetic* is [`super::fp`]'s and, under it,
@@ -5728,7 +5728,9 @@ impl Exec<'_> {
             #[cfg(feature = "cpu-arm-v8m")]
             {
                 self.cp_check(10)?;
-                if insn.needs_v5() && !self.cfg.ext.fp.has_v5() {
+                if insn.needs_v5() && !self.cfg.ext.fp.has_v5()
+                    || insn.needs_dp() && !self.cfg.ext.fp.has_dp()
+                {
                     return Err(Trap::UNDEFINED);
                 }
                 self.fp_check_tz()?;
@@ -5737,7 +5739,11 @@ impl Exec<'_> {
             if !self.state.sys.fp_enabled(self.state.privileged()) {
                 return Err(Trap::NOCP);
             }
-            if insn.needs_v5() && !self.cfg.ext.fp.has_v5() {
+            // A double-precision encoding on a single-precision part is
+            // UNDEFINED the same way, after the same `CPACR` check.
+            if insn.needs_v5() && !self.cfg.ext.fp.has_v5()
+                || insn.needs_dp() && !self.cfg.ext.fp.has_dp()
+            {
                 return Err(Trap::UNDEFINED);
             }
             // The rest of `ExecuteFPCheck`: resolve a deferred lazy push,
@@ -5755,21 +5761,61 @@ impl Exec<'_> {
         // every instruction is charged are `fp::extra_cycles`.
         self.cycle(fp::extra_cycles(insn));
         match insn {
-            FpInsn::Data { op, d, n, m } => {
+            FpInsn::Data {
+                op,
+                d,
+                n,
+                m,
+                double: false,
+            } => {
                 let (a, b, c) = (self.state.fp.s(d), self.state.fp.s(n), self.state.fp.s(m));
                 let (value, flags) = fp::data(op, a, b, c, env);
                 self.state.fp.finish(d, value, flags);
                 Ok(())
             }
 
-            FpInsn::Unary { op, d, m } => {
+            FpInsn::Data {
+                op,
+                d,
+                n,
+                m,
+                double: true,
+            } => {
+                let fpu = &self.state.fp;
+                let (a, b, c) = (fpu.pair(d), fpu.pair(n), fpu.pair(m));
+                let (value, flags) = fp::data64(op, a, b, c, env);
+                self.state.fp.finish_pair(d, value, flags);
+                Ok(())
+            }
+
+            FpInsn::Unary {
+                op,
+                d,
+                m,
+                double: false,
+            } => {
                 let (value, flags) = fp::unary(op, self.state.fp.s(m), env);
                 self.state.fp.finish(d, value, flags);
                 Ok(())
             }
 
-            FpInsn::MovImm { d, imm } => {
-                self.state.fp.set_s(d, imm);
+            FpInsn::Unary {
+                op,
+                d,
+                m,
+                double: true,
+            } => {
+                let (value, flags) = fp::unary64(op, self.state.fp.pair(m), env);
+                self.state.fp.finish_pair(d, value, flags);
+                Ok(())
+            }
+
+            FpInsn::MovImm { d, imm, double } => {
+                if double {
+                    self.state.fp.set_pair(d, imm);
+                } else {
+                    self.state.fp.set_s(d, imm as u32);
+                }
                 Ok(())
             }
 
@@ -5778,10 +5824,17 @@ impl Exec<'_> {
                 m,
                 with_zero,
                 signal_all,
+                double,
             } => {
-                let a = self.state.fp.s(d);
-                let b = if with_zero { 0 } else { self.state.fp.s(m) };
-                let (nzcv, flags) = fp::compare(a, b, signal_all, env);
+                let (nzcv, flags) = if double {
+                    let a = self.state.fp.pair(d);
+                    let b = if with_zero { 0 } else { self.state.fp.pair(m) };
+                    fp::compare64(a, b, signal_all, env)
+                } else {
+                    let a = self.state.fp.s(d);
+                    let b = if with_zero { 0 } else { self.state.fp.s(m) };
+                    fp::compare(a, b, signal_all, env)
+                };
                 // The result lands in `FPSCR`'s own condition flags; getting
                 // it into `APSR` takes a `VMRS APSR_nzcv, FPSCR`.
                 self.state.fp.fpscr = (self.state.fp.fpscr & !fp::fpscr::FLAGS) | nzcv;
@@ -5795,6 +5848,7 @@ impl Exec<'_> {
                 to_int,
                 signed,
                 round_zero,
+                double: false,
             } => {
                 let a = self.state.fp.s(m);
                 let (value, flags) = fp::cvt_int(a, to_int, signed, round_zero, env);
@@ -5802,15 +5856,51 @@ impl Exec<'_> {
                 Ok(())
             }
 
-            FpInsn::CvtMode { mode, d, m, signed } => {
-                let (value, flags) = fp::cvt_mode(mode, self.state.fp.s(m), signed, env);
+            // A double to an integer in `Sd`, or an integer in `Sm` to a
+            // double: the integer is always a single register.
+            FpInsn::CvtInt {
+                d,
+                m,
+                to_int,
+                signed,
+                round_zero,
+                double: true,
+            } => {
+                if to_int {
+                    let a = self.state.fp.pair(m);
+                    let (value, flags) = fp::to_int64(a, signed, round_zero, env);
+                    self.state.fp.finish(d, value, flags);
+                } else {
+                    let (value, flags) = fp::from_int64(self.state.fp.s(m), signed, env);
+                    self.state.fp.finish_pair(d, value, flags);
+                }
+                Ok(())
+            }
+
+            FpInsn::CvtMode {
+                mode,
+                d,
+                m,
+                signed,
+                double,
+            } => {
+                let (value, flags) = if double {
+                    fp::cvt_mode64(mode, self.state.fp.pair(m), signed, env)
+                } else {
+                    fp::cvt_mode(mode, self.state.fp.s(m), signed, env)
+                };
                 self.state.fp.finish(d, value, flags);
                 Ok(())
             }
 
-            FpInsn::RintMode { mode, d, m } => {
-                let (value, flags) = fp::rint_mode(mode, self.state.fp.s(m), env);
-                self.state.fp.finish(d, value, flags);
+            FpInsn::RintMode { mode, d, m, double } => {
+                if double {
+                    let (value, flags) = fp::rint_mode64(mode, self.state.fp.pair(m), env);
+                    self.state.fp.finish_pair(d, value, flags);
+                } else {
+                    let (value, flags) = fp::rint_mode(mode, self.state.fp.s(m), env);
+                    self.state.fp.finish(d, value, flags);
+                }
                 Ok(())
             }
 
@@ -5820,10 +5910,28 @@ impl Exec<'_> {
                 unsigned,
                 wide,
                 frac,
+                double,
             } => {
-                let a = self.state.fp.s(d);
-                let (value, flags) = fp::cvt_fixed(a, to_fixed, unsigned, wide, frac, env);
-                self.state.fp.finish(d, value, flags);
+                if double {
+                    let a = self.state.fp.pair(d);
+                    let (value, flags) = fp::cvt_fixed64(a, to_fixed, unsigned, wide, frac, env);
+                    self.state.fp.finish_pair(d, value, flags);
+                } else {
+                    let a = self.state.fp.s(d);
+                    let (value, flags) = fp::cvt_fixed(a, to_fixed, unsigned, wide, frac, env);
+                    self.state.fp.finish(d, value, flags);
+                }
+                Ok(())
+            }
+
+            FpInsn::CvtPrec { d, m, to_double } => {
+                if to_double {
+                    let (value, flags) = fp::single_to_double(self.state.fp.s(m), env);
+                    self.state.fp.finish_pair(d, value, flags);
+                } else {
+                    let (value, flags) = fp::double_to_single(self.state.fp.pair(m), env);
+                    self.state.fp.finish(d, value, flags);
+                }
                 Ok(())
             }
 
@@ -5834,18 +5942,27 @@ impl Exec<'_> {
                 Ok(())
             }
 
-            FpInsn::Sel { cond, d, n, m } => {
+            FpInsn::Sel {
+                cond,
+                d,
+                n,
+                m,
+                double,
+            } => {
                 // The *integer* flags, not `FPSCR`'s: `VSEL` reads `APSR`.
-                let value = if cond.passes(self.state.xpsr) {
-                    self.state.fp.s(n)
+                let pick = if cond.passes(self.state.xpsr) { n } else { m };
+                if double {
+                    let value = self.state.fp.pair(pick);
+                    self.state.fp.set_pair(d, value);
                 } else {
-                    self.state.fp.s(m)
-                };
-                self.state.fp.set_s(d, value);
+                    let value = self.state.fp.s(pick);
+                    self.state.fp.set_s(d, value);
+                }
                 Ok(())
             }
 
-            FpInsn::MovCore { to_fp, rt, n } => {
+            // The scalar form moves the same word.
+            FpInsn::MovCore { to_fp, rt, n, .. } => {
                 if to_fp {
                     let value = self.reg(rt);
                     self.state.fp.set_s(n, value);

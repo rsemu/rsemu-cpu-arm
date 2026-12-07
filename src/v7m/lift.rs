@@ -650,6 +650,14 @@ impl Lifter {
         if f.needs_v5() && !self.features.fp_v5 {
             return Some("FPv5");
         }
+        // Double precision is the interpreter's on every part: on a
+        // single-precision one it is UNDEFINED, and on a double-precision
+        // one a helper would have to carry a 64-bit operand and result
+        // through the pure-call ABI, which takes and returns words. The
+        // interpreter computes it with the same `fp` functions.
+        if f.needs_dp() {
+            return Some("double precision");
+        }
         match f {
             FpInsn::Sys { reg, .. } if reg != 1 => Some("VMRS/VMSR of an ID register"),
             FpInsn::Multi { count: 0, .. } => Some("VLDM/VSTM of nothing"),
@@ -2287,18 +2295,23 @@ impl Lifter {
     /// raise nothing and leave a signaling NaN signaling), `VMRS`/`VMSR`, and
     /// the transfers, whose accesses are the ones `exec` makes — a word
     /// each, alignment always checked (DDI 0403E.b A7.7.230, A7.7.231).
+    ///
+    /// Never called for double-precision arithmetic, which
+    /// [`Lifter::refuses_fp`] leaves to the interpreter; the single-precision
+    /// arms below match it with `..` and are not reached for it.
     fn fp(&mut self, f: FpInsn, pc: u32) -> Flow {
+        debug_assert!(!f.needs_dp(), "double precision reached the lifter");
         let extra = crate::cpu::arm::v7m::fp::extra_cycles(f);
         if extra != 0 {
             self.ticks += extra;
             self.b.charge(extra);
         }
         match f {
-            FpInsn::Data { op, d, n, m } => {
+            FpInsn::Data { op, d, n, m, .. } => {
                 let args = [self.s(d), self.s(n), self.s(m), self.fpscr()];
                 self.fp_helper(helpers::fp_data(op), d, &args);
             }
-            FpInsn::Unary { op, d, m } => {
+            FpInsn::Unary { op, d, m, .. } => {
                 let a = self.s(m);
                 match op {
                     UnaryOp::Mov => self.set_s(d, a),
@@ -2317,8 +2330,8 @@ impl Lifter {
                     }
                 }
             }
-            FpInsn::MovImm { d, imm } => {
-                let t = self.k32(imm);
+            FpInsn::MovImm { d, imm, .. } => {
+                let t = self.k32(imm as u32);
                 self.set_s(d, t);
             }
             FpInsn::Cmp {
@@ -2326,6 +2339,7 @@ impl Lifter {
                 m,
                 with_zero,
                 signal_all,
+                ..
             } => {
                 let a = self.s(d);
                 let b = if with_zero { self.k32(0) } else { self.s(m) };
@@ -2340,15 +2354,18 @@ impl Lifter {
                 to_int,
                 signed,
                 round_zero,
+                ..
             } => {
                 let args = [self.s(m), self.fpscr()];
                 self.fp_helper(helpers::fp_cvt_int(to_int, signed, round_zero), d, &args);
             }
-            FpInsn::CvtMode { mode, d, m, signed } => {
+            FpInsn::CvtMode {
+                mode, d, m, signed, ..
+            } => {
                 let args = [self.s(m), self.fpscr()];
                 self.fp_helper(helpers::fp_cvt_mode(mode, signed), d, &args);
             }
-            FpInsn::RintMode { mode, d, m } => {
+            FpInsn::RintMode { mode, d, m, .. } => {
                 let args = [self.s(m), self.fpscr()];
                 self.fp_helper(helpers::fp_rint_mode(mode), d, &args);
             }
@@ -2358,6 +2375,7 @@ impl Lifter {
                 unsigned,
                 wide,
                 frac,
+                ..
             } => {
                 let args = [self.s(d), self.fpscr()];
                 let id = helpers::fp_cvt_fixed(to_fixed, unsigned, wide, frac);
@@ -2367,7 +2385,9 @@ impl Lifter {
                 let args = [self.s(m), self.s(d), self.fpscr()];
                 self.fp_helper(helpers::fp_cvt_half(to_half, top), d, &args);
             }
-            FpInsn::Sel { cond, d, n, m } => {
+            // Refused with the rest of double precision; nothing to lift.
+            FpInsn::CvtPrec { .. } => {}
+            FpInsn::Sel { cond, d, n, m, .. } => {
                 // The *integer* flags, not `FPSCR`'s: `VSEL` reads `APSR`.
                 let a = self.s(n);
                 let v = match self.cond_holds(cond) {
@@ -2379,7 +2399,7 @@ impl Lifter {
                 };
                 self.set_s(d, v);
             }
-            FpInsn::MovCore { to_fp, rt, n } => {
+            FpInsn::MovCore { to_fp, rt, n, .. } => {
                 if to_fp {
                     let v = self.reg(rt, pc);
                     self.set_s(n, v);

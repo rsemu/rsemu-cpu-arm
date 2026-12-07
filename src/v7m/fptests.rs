@@ -1,4 +1,4 @@
-//! Unit tests for the FPv4-SP / FPv5-SP extension.
+//! Unit tests for the FPv4-SP / FPv5-SP / FPv5-DP extension.
 //!
 //! Three kinds, deliberately separated:
 //!
@@ -1104,10 +1104,12 @@ fn a_coprocessor_encoding_the_fpu_does_not_claim_stays_a_coprocessor_encoding() 
         decode(0xee00, 0x0e10),
         Insn::Coproc { cp: 14, .. }
     ));
-    // Coprocessor eleven: the double-precision half of the FPU, not decoded.
+    // Coprocessor eleven is the double-precision half of the FPU, and decodes
+    // whatever the part: whether it then runs is the configuration's call
+    // (`FpInsn::needs_dp`), as it is for the FPv5 group.
     assert!(matches!(
         decode(0xee30, 0x1b01),
-        Insn::Coproc { cp: 11, .. }
+        Insn::Fp(f) if f.needs_dp()
     ));
 }
 
@@ -1739,4 +1741,748 @@ fn a_fixed_point_vcvt_with_more_fraction_bits_than_bits_is_no_instruction() {
         fpisa::decode(0xeebe, 0x6a48),
         Some(fpisa::FpInsn::CvtFixed { frac: 0, .. })
     ));
+}
+
+// ---------------------------------------------------------------------------
+// Double precision: FPv5-DP-D16, the Cortex-M7 unit an STM32H7 has
+// ---------------------------------------------------------------------------
+//
+// Every encoding below is `llvm-mc -triple=thumbv7em -mattr=+fp-armv8d16
+// --show-encoding` output, and every expected value is IEEE 754-2019 worked
+// by hand (with a host `f64` only where round-to-nearest makes it the same
+// number, to keep the expectations readable — the implementation never
+// sees one).
+
+/// `VMOV D0, R0, R1`.
+const VMOV_D0_R0_R1: u32 = 0xec41_0b10;
+/// `VMOV D1, R2, R3`.
+const VMOV_D1_R2_R3: u32 = 0xec43_2b11;
+/// `VMOV D2, R4, R5`.
+const VMOV_D2_R4_R5: u32 = 0xec45_4b12;
+/// `VMOV R0, R1, D2`.
+const VMOV_R0_R1_D2: u32 = 0xec51_0b12;
+/// `VADD.F64 D2, D0, D1`.
+const VADD_D2_D0_D1: u32 = 0xee30_2b01;
+/// `VSUB.F64 D2, D0, D1`.
+const VSUB_D2_D0_D1: u32 = 0xee30_2b41;
+/// `VMUL.F64 D2, D0, D1`.
+const VMUL_D2_D0_D1: u32 = 0xee20_2b01;
+/// `VDIV.F64 D2, D0, D1`.
+const VDIV_D2_D0_D1: u32 = 0xee80_2b01;
+/// `VMLA.F64 D2, D0, D1`.
+const VMLA_D2_D0_D1: u32 = 0xee00_2b01;
+/// `VFMA.F64 D2, D0, D1`.
+const VFMA_D2_D0_D1: u32 = 0xeea0_2b01;
+/// `VNMUL.F64 D2, D0, D1`.
+const VNMUL_D2_D0_D1: u32 = 0xee20_2b41;
+/// `VSQRT.F64 D2, D0`.
+const VSQRT_D2_D0: u32 = 0xeeb1_2bc0;
+/// `VNEG.F64 D2, D0`.
+const VNEG_D2_D0: u32 = 0xeeb1_2b40;
+/// `VABS.F64 D2, D0`.
+const VABS_D2_D0: u32 = 0xeeb0_2bc0;
+/// `VMOV.F64 D2, D0`.
+const VMOV_D2_D0: u32 = 0xeeb0_2b40;
+/// `VCMP.F64 D0, D1`.
+const VCMP_D0_D1: u32 = 0xeeb4_0b41;
+/// `VCMPE.F64 D0, D1`.
+const VCMPE_D0_D1: u32 = 0xeeb4_0bc1;
+/// `VCMP.F64 D0, #0.0`.
+const VCMP_D0_ZERO: u32 = 0xeeb5_0b40;
+/// `VCVT.F32.F64 S4, D0`.
+const VCVT_S4_D0: u32 = 0xeeb7_2bc0;
+/// `VCVT.F64.F32 D2, S0`.
+const VCVT_D2_S0: u32 = 0xeeb7_2ac0;
+/// `VCVT.S32.F64 S4, D0` — round toward zero.
+const VCVT_S32_S4_D0: u32 = 0xeebd_2bc0;
+/// `VCVTR.S32.F64 S4, D0` — the `FPSCR` mode.
+const VCVTR_S32_S4_D0: u32 = 0xeebd_2b40;
+/// `VCVT.U32.F64 S4, D0`.
+const VCVT_U32_S4_D0: u32 = 0xeebc_2bc0;
+/// `VCVT.F64.S32 D2, S0`.
+const VCVT_D2_S32_S0: u32 = 0xeeb8_2bc0;
+/// `VCVT.F64.U32 D2, S0`.
+const VCVT_D2_U32_S0: u32 = 0xeeb8_2b40;
+/// `VCVT.S16.F64 D0, D0, #4`.
+const VCVT_S16_D0_4: u32 = 0xeebe_0b46;
+/// `VCVT.F64.S16 D0, D0, #4`.
+const VCVT_D0_S16_4: u32 = 0xeeba_0b46;
+/// `VCVT.U32.F64 D0, D0, #8`.
+const VCVT_U32_D0_8: u32 = 0xeebf_0bcc;
+/// `VRINTA.F64 D2, D0`.
+const VRINTA_D2_D0: u32 = 0xfeb8_2b40;
+/// `VRINTM.F64 D2, D0`.
+const VRINTM_D2_D0: u32 = 0xfebb_2b40;
+/// `VRINTX.F64 D2, D0`.
+const VRINTX_D2_D0: u32 = 0xeeb7_2b40;
+/// `VRINTR.F64 D2, D0`.
+const VRINTR_D2_D0: u32 = 0xeeb6_2b40;
+/// `VRINTZ.F64 D2, D0`.
+const VRINTZ_D2_D0: u32 = 0xeeb6_2bc0;
+/// `VCVTA.S32.F64 S4, D0`.
+const VCVTA_S4_D0: u32 = 0xfebc_2bc0;
+/// `VCVTM.S32.F64 S4, D0`.
+const VCVTM_S4_D0: u32 = 0xfebf_2bc0;
+/// `VSELEQ.F64 D2, D0, D1`.
+const VSELEQ_D2_D0_D1: u32 = 0xfe00_2b01;
+/// `VMAXNM.F64 D2, D0, D1`.
+const VMAXNM_D2_D0_D1: u32 = 0xfe80_2b01;
+/// `VMINNM.F64 D2, D0, D1`.
+const VMINNM_D2_D0_D1: u32 = 0xfe80_2b41;
+/// `VMOV.F64 D2, #1.0`.
+const VMOV_D2_ONE: u32 = 0xeeb7_2b00;
+/// `VMOV.F64 D2, #-0.125`.
+const VMOV_D2_MINUS_EIGHTH: u32 = 0xeebc_2b00;
+/// `VMOV.32 D2[1], R0`.
+const VMOV_D2_1_R0: u32 = 0xee22_0b10;
+/// `VMOV.32 R0, D0[1]`.
+const VMOV_R0_D0_1: u32 = 0xee30_0b10;
+
+/// `+1.0`.
+const ONE: u64 = 0x3ff0_0000_0000_0000;
+/// The default NaN at double precision.
+const DNAN: u64 = 0x7ff8_0000_0000_0000;
+
+/// Host `f64` bits, for the round-to-nearest expectations only.
+fn dbl(v: f64) -> u64 {
+    v.to_bits()
+}
+
+/// A Cortex-M7 with the double-precision unit, coprocessor enabled.
+fn m7fd(code: &[u16]) -> Harness {
+    let h = Harness::new(Config::CORTEX_M7FD, code);
+    h.enable_fp();
+    h
+}
+
+/// Run `body` on a Cortex-M7 with FPv5-DP-D16, with `D0 = a`, `D1 = b`,
+/// `D2 = c` and `FPSCR = mode` beforehand, and answer `D2` and `FPSCR`'s
+/// flags afterwards. `D2`'s low half is `S4`, where the conversions to a single or
+/// an integer leave their result.
+fn compute64(a: u64, b: u64, c: u64, mode: u32, body: &[u32]) -> (u64, u32) {
+    let mut words = alloc::vec![VMSR_R0, VMOV_D0_R0_R1, VMOV_D1_R2_R3, VMOV_D2_R4_R5];
+    words.extend_from_slice(body);
+    words.push(VMOV_R0_R1_D2);
+    let mut halves = program(&words);
+    halves.push(PARK);
+    let h = m7fd(&halves);
+    h.enable_usage_fault();
+    h.cpu.set_reg(0, mode);
+    h.steps(1);
+    for (n, v) in [a, b, c].into_iter().enumerate() {
+        h.cpu.set_reg(2 * n as u8, v as u32);
+        h.cpu.set_reg(2 * n as u8 + 1, (v >> 32) as u32);
+    }
+    h.steps(4 + body.len());
+    assert_eq!(h.cpu.xpsr() & 0x1ff, 0, "no fault: still in Thread mode");
+    let d2 = u64::from(h.cpu.reg(0)) | (u64::from(h.cpu.reg(1)) << 32);
+    // The mode bits went in as `mode`; what comes out is what the
+    // instructions wrote — the condition flags and the cumulative bits.
+    (d2, h.cpu.fpscr() & (fpscr::FLAGS | fpscr::CUMULATIVE))
+}
+
+/// [`compute64`] with no third operand and round-to-nearest.
+fn op64(a: u64, b: u64, body: &[u32]) -> (u64, u32) {
+    compute64(a, b, 0, 0, body)
+}
+
+#[test]
+fn double_precision_encodings_decode_as_the_assembler_writes_them() {
+    // `llvm-mc --show-encoding` for each, in this core's spelling.
+    let table: &[(u32, &str)] = &[
+        (0xee38_8b07, "VADD.F64 d8, d8, d7"),
+        (0xee32_1b43, "VSUB.F64 d1, d2, d3"),
+        (0xee2e_fb0d, "VMUL.F64 d15, d14, d13"),
+        (0xee81_0b02, "VDIV.F64 d0, d1, d2"),
+        (0xeeb1_4b45, "VNEG.F64 d4, d5"),
+        (0xeeb0_6bc7, "VABS.F64 d6, d7"),
+        (0xeeb1_8bc9, "VSQRT.F64 d8, d9"),
+        (0xeea2_1b03, "VFMA.F64 d1, d2, d3"),
+        (0xeea2_1b43, "VFMS.F64 d1, d2, d3"),
+        (0xee92_1b43, "VFNMA.F64 d1, d2, d3"),
+        (0xee92_1b03, "VFNMS.F64 d1, d2, d3"),
+        (0xee02_1b03, "VMLA.F64 d1, d2, d3"),
+        (0xee02_1b43, "VMLS.F64 d1, d2, d3"),
+        (0xee12_1b43, "VNMLA.F64 d1, d2, d3"),
+        (0xee12_1b03, "VNMLS.F64 d1, d2, d3"),
+        (0xee22_1b43, "VNMUL.F64 d1, d2, d3"),
+        (0xeeb4_1b42, "VCMP.F64 d1, d2"),
+        (0xeeb4_1bc2, "VCMPE.F64 d1, d2"),
+        (0xeeb5_3b40, "VCMP.F64 d3, #0.0"),
+        (0xeeb5_3bc0, "VCMPE.F64 d3, #0.0"),
+        (0xeeb8_2b04, "VMOV.F64 d2, #0xc004000000000000"),
+        (0xeeb7_2b00, "VMOV.F64 d2, #0x3ff0000000000000"),
+        (0xeeb0_3b44, "VMOV.F64 d3, d4"),
+        (0xeeb7_0ae0, "VCVT.F64.F32 d0, s1"),
+        (0xeef7_0bc2, "VCVT.F32.F64 s1, d2"),
+        (0xeefd_1bc4, "VCVT.S32.F64 s3, d4"),
+        (0xeefc_1bc4, "VCVT.U32.F64 s3, d4"),
+        (0xeefd_1b44, "VCVTR.S32.F64 s3, d4"),
+        (0xeefc_1b44, "VCVTR.U32.F64 s3, d4"),
+        (0xeeb8_5be3, "VCVT.F64.S32 d5, s7"),
+        (0xeeb8_5b63, "VCVT.F64.U32 d5, s7"),
+        (0xeebe_6b66, "VCVT.S16.F64 d6, d6, #3"),
+        (0xeebf_6bc6, "VCVT.U32.F64 d6, d6, #20"),
+        (0xeeba_6be0, "VCVT.F64.S32 d6, d6, #31"),
+        (0xeebb_6b67, "VCVT.F64.U16 d6, d6, #1"),
+        (0xeeb6_1b42, "VRINTR.F64 d1, d2"),
+        (0xeeb6_1bc2, "VRINTZ.F64 d1, d2"),
+        (0xeeb7_1b42, "VRINTX.F64 d1, d2"),
+        (0xfeb8_1b42, "VRINTA.F64 d1, d2"),
+        (0xfeb9_1b42, "VRINTN.F64 d1, d2"),
+        (0xfeba_1b42, "VRINTP.F64 d1, d2"),
+        (0xfebb_1b42, "VRINTM.F64 d1, d2"),
+        (0xfefc_0bc2, "VCVTA.S32.F64 s1, d2"),
+        (0xfefd_0b42, "VCVTN.U32.F64 s1, d2"),
+        (0xfefe_0bc2, "VCVTP.S32.F64 s1, d2"),
+        (0xfeff_0b42, "VCVTM.U32.F64 s1, d2"),
+        (0xfe02_1b03, "VSELEQ.F64 d1, d2, d3"),
+        (0xfe12_1b03, "VSELVS.F64 d1, d2, d3"),
+        (0xfe22_1b03, "VSELGE.F64 d1, d2, d3"),
+        (0xfe32_1b03, "VSELGT.F64 d1, d2, d3"),
+        (0xfe82_1b03, "VMAXNM.F64 d1, d2, d3"),
+        (0xfe82_1b43, "VMINNM.F64 d1, d2, d3"),
+    ];
+    for &(encoding, text) in table {
+        assert_eq!(disasm(encoding), text, "{encoding:#010x}");
+        let [hw1, hw2] = wide(encoding);
+        let insn = fpisa::decode(hw1, hw2).unwrap();
+        assert!(insn.needs_dp(), "{text} is double-precision arithmetic");
+    }
+    // The scalar moves are data movement, which a single-precision unit has
+    // too: `D3[1]` is `S7`, `D15[1]` is `S31`.
+    for (encoding, text) in [
+        (0xee23_4b10u32, "VMOV.32 d3[1], r4"),
+        (0xee16_5b10, "VMOV.32 r5, d6[0]"),
+        (0xee2f_4b10, "VMOV.32 d15[1], r4"),
+        (0xee3f_5b10, "VMOV.32 r5, d15[1]"),
+    ] {
+        assert_eq!(disasm(encoding), text, "{encoding:#010x}");
+        let [hw1, hw2] = wide(encoding);
+        assert!(!fpisa::decode(hw1, hw2).unwrap().needs_dp(), "{text}");
+    }
+    assert!(matches!(
+        fpisa::decode(0xee23, 0x4b10),
+        Some(fpisa::FpInsn::MovCore {
+            to_fp: true,
+            rt: 4,
+            n: 7,
+            scalar: true
+        })
+    ));
+}
+
+#[test]
+fn a_double_register_above_d15_is_undefined() {
+    // `VADD.F64 d8, d8, d7` with the top bit of each register number set in
+    // turn — `D`, `N`, `M` — names D24 or D23, which a `-D16` unit does not
+    // have. So does a scalar `VMOV` to D16 and up.
+    let [hw1, hw2] = wide(0xee38_8b07);
+    assert!(fpisa::decode(hw1, hw2).is_some());
+    assert_eq!(fpisa::decode(hw1 | 0x40, hw2), None, "D");
+    assert_eq!(fpisa::decode(hw1, hw2 | 0x80), None, "N");
+    assert_eq!(fpisa::decode(hw1, hw2 | 0x20), None, "M");
+    assert_eq!(fpisa::decode(0xee23, 0x4b90), None, "VMOV.32 d19[1], r4");
+    // `VCVT.F32.F64 s1, d2`: the `D` bit is the low bit of the *single*
+    // destination here, so setting it is `s1`, not D18.
+    assert_eq!(disasm(0xeef7_0bc2), "VCVT.F32.F64 s1, d2");
+    // The half-precision conversions have no `.F64` form on ARMv7-M.
+    assert_eq!(fpisa::decode(0xeeb2, 0x0b40), None);
+}
+
+#[test]
+fn double_precision_is_undefined_on_both_single_precision_parts() {
+    // On an FPv4-SP and an FPv5-SP part alike: a defined instruction the
+    // part does not implement, so UNDEFINSTR, not `NOCP`.
+    for cfg in [Config::CORTEX_M4F, Config::CORTEX_M7F] {
+        for encoding in [VADD_D2_D0_D1, VCVT_D2_S0, VMOV_D2_ONE, VSELEQ_D2_D0_D1] {
+            let h = Harness::new(cfg, &wide(encoding));
+            h.enable_fp();
+            h.enable_usage_fault();
+            h.cpu.step();
+            assert_eq!(h.cpu.xpsr() & 0x1ff, u32::from(Exception::USAGE_FAULT.0));
+            assert!(h.cpu.with_sys(|s| s.cfsr & fsr::UF_UNDEFINSTR != 0));
+            assert!(h.cpu.with_sys(|s| s.cfsr & fsr::UF_NOCP == 0));
+        }
+    }
+    // The scalar move is not arithmetic and works on a single-precision
+    // part: `VMOV.32 D2[1], R0` is `S5`.
+    let mut halves = program(&[VMOV_D2_1_R0]);
+    halves.push(PARK);
+    let h = Harness::m7f(&halves);
+    h.cpu.set_reg(0, 0x1234_5678);
+    h.cpu.step();
+    assert_eq!(h.cpu.s(5), 0x1234_5678);
+}
+
+#[test]
+fn a_disabled_coprocessor_is_nocp_for_double_precision_too() {
+    let h = Harness::new(Config::CORTEX_M7FD, &wide(VADD_D2_D0_D1));
+    h.enable_usage_fault();
+    h.cpu.step();
+    assert!(h.cpu.with_sys(|s| s.cfsr & fsr::UF_NOCP != 0));
+    assert!(h.cpu.with_sys(|s| s.cfsr & fsr::UF_UNDEFINSTR == 0));
+}
+
+#[test]
+fn the_feature_registers_name_the_double_precision_part() {
+    // Cortex-M7 TRM, the FPU's `MVFR0`–`MVFR2`: `D_Precision` (bits 11:8) is
+    // two with the double-precision unit and zero without it.
+    let h = Harness::new(Config::CORTEX_M7FD, &[PARK]);
+    let read = |addr| h.cpu.with_sys(|s| s.read_word(addr, false));
+    assert_eq!(read(0xe000_ef40), Some(0x1011_0221), "MVFR0");
+    assert_eq!(read(0xe000_ef44), Some(0x1200_0011), "MVFR1");
+    assert_eq!(read(0xe000_ef48), Some(0x0000_0040), "MVFR2");
+    let h = Harness::new(Config::CORTEX_M7F, &[PARK]);
+    let read = |addr| h.cpu.with_sys(|s| s.read_word(addr, false));
+    assert_eq!(read(0xe000_ef40), Some(0x1011_0021), "MVFR0, single only");
+
+    // And through `VMRS`, as firmware reads them.
+    let mut halves = program(&[0xeef7_0a10, 0xeef6_1a10, 0xeef5_2a10]);
+    halves.push(PARK);
+    let h = m7fd(&halves);
+    h.steps(3);
+    assert_eq!(
+        [h.cpu.reg(0), h.cpu.reg(1), h.cpu.reg(2)],
+        FpUnit::V5Dp.mvfr()
+    );
+    assert!(FpUnit::V5Dp.has_v5() && FpUnit::V5Dp.has_dp());
+    assert!(!FpUnit::V5Sp.has_dp() && !FpUnit::V4Sp.has_dp());
+}
+
+#[test]
+fn the_part_property_selects_the_double_precision_unit() {
+    use crate::core::props::{Props, Value};
+    let props = Props::new().with("part", Value::from("cortex-m7fd"));
+    let cpu = ArmV7m::from_props(&props).unwrap();
+    assert_eq!(cpu.config().ext.fp, FpUnit::V5Dp);
+    assert_eq!(cpu.config().cpuid, Config::CORTEX_M7.cpuid);
+    let props = Props::new().with("part", Value::from("cortex-m7f"));
+    let cpu = ArmV7m::from_props(&props).unwrap();
+    assert_eq!(cpu.config().ext.fp, FpUnit::V5Sp, "cortex-m7f stays single");
+    let props = Props::new()
+        .with("part", Value::from("cortex-m7fd"))
+        .with("fp", Value::from(false));
+    let cpu = ArmV7m::from_props(&props).unwrap();
+    assert_eq!(cpu.config().ext.fp, FpUnit::None);
+}
+
+#[test]
+fn the_issue_s_vadd_f64_runs() {
+    // `vadd.f64 d8, d8, d7` (ee38 8b07), the instruction MicroPython built
+    // `-mfpu=fpv5-d16` faulted on, with `d8`/`d7` loaded by `VLDR` as there.
+    let mut halves = program(&[
+        0xed90_8b00, // vldr d8, [r0]
+        0xed90_7b02, // vldr d7, [r0, #8]
+        0xee38_8b07, // vadd.f64 d8, d8, d7
+    ]);
+    halves.push(PARK);
+    let h = m7fd(&halves);
+    h.enable_usage_fault();
+    h.set_word(0x800, 0);
+    h.set_word(0x804, 0x3ff8_0000); // 1.5
+    h.set_word(0x808, 0);
+    h.set_word(0x80c, 0x4004_0000); // 2.5
+    h.cpu.set_reg(0, 0x800);
+    h.steps(3);
+    assert_eq!(h.cpu.xpsr() & 0x1ff, 0, "no UsageFault");
+    assert_eq!((h.cpu.s(16), h.cpu.s(17)), (0, 0x4010_0000), "d8 = 4.0");
+}
+
+#[test]
+fn double_precision_arithmetic_produces_the_ieee_results() {
+    let (a, b) = (dbl(1.5), dbl(2.25));
+    assert_eq!(op64(a, b, &[VADD_D2_D0_D1]), (dbl(3.75), 0));
+    assert_eq!(op64(a, b, &[VSUB_D2_D0_D1]), (dbl(-0.75), 0));
+    assert_eq!(op64(a, b, &[VMUL_D2_D0_D1]), (dbl(3.375), 0));
+    assert_eq!(op64(dbl(3.375), b, &[VDIV_D2_D0_D1]), (a, 0));
+    assert_eq!(op64(a, b, &[VNMUL_D2_D0_D1]), (dbl(-3.375), 0));
+    assert_eq!(op64(dbl(2.0), 0, &[VSQRT_D2_D0]).0, 0x3ff6_a09e_667f_3bcd);
+    assert_eq!(op64(dbl(2.0), 0, &[VSQRT_D2_D0]).1, fpscr::IXC);
+    // The exceptional cases, one cumulative bit each.
+    assert_eq!(
+        op64(ONE, 0, &[VDIV_D2_D0_D1]),
+        (0x7ff0_0000_0000_0000, fpscr::DZC)
+    );
+    assert_eq!(op64(0, 0, &[VDIV_D2_D0_D1]), (DNAN, fpscr::IOC));
+    assert_eq!(
+        op64(dbl(-1.0), 0, &[VSQRT_D2_D0]),
+        (DNAN, fpscr::IOC),
+        "the square root of a negative number"
+    );
+    assert_eq!(
+        op64(0x7fef_ffff_ffff_ffff, dbl(2.0), &[VMUL_D2_D0_D1]),
+        (0x7ff0_0000_0000_0000, fpscr::OFC | fpscr::IXC),
+        "the largest finite double, doubled"
+    );
+    // The smallest normal halved is exact as a subnormal: no underflow,
+    // because underflow is tininess *and* inexactness without `FZ`.
+    assert_eq!(
+        op64(0x0010_0000_0000_0000, dbl(0.5), &[VMUL_D2_D0_D1]),
+        (0x0008_0000_0000_0000, 0)
+    );
+    // `VMOV`, `VNEG` and `VABS` are bit operations: a signaling NaN stays
+    // signaling and nothing is raised.
+    let snan = 0x7ff0_0000_0000_0001u64;
+    assert_eq!(op64(snan, 0, &[VMOV_D2_D0]), (snan, 0));
+    assert_eq!(op64(snan, 0, &[VNEG_D2_D0]), (snan | 1 << 63, 0));
+    assert_eq!(op64(snan | 1 << 63, 0, &[VABS_D2_D0]), (snan, 0));
+    // `VMOV.F64` immediate is `VFPExpandImm` at double precision.
+    assert_eq!(op64(0, 0, &[VMOV_D2_ONE]).0, ONE);
+    assert_eq!(op64(0, 0, &[VMOV_D2_MINUS_EIGHTH]).0, 0xbfc0_0000_0000_0000);
+}
+
+#[test]
+fn double_precision_rounds_in_every_fpscr_mode() {
+    // 1/3: ties-to-even, toward minus infinity and toward zero all truncate
+    // the binary expansion here; toward plus infinity rounds up. Its
+    // negation separates toward-minus from toward-zero.
+    let third =
+        |a: u64, mode: u32| compute64(a, dbl(3.0), 0, mode << fpscr::RMODE_SHIFT, &[VDIV_D2_D0_D1]);
+    assert_eq!(third(ONE, 0b00), (0x3fd5_5555_5555_5555, fpscr::IXC));
+    assert_eq!(third(ONE, 0b01), (0x3fd5_5555_5555_5556, fpscr::IXC));
+    assert_eq!(third(ONE, 0b10), (0x3fd5_5555_5555_5555, fpscr::IXC));
+    assert_eq!(third(ONE, 0b11), (0x3fd5_5555_5555_5555, fpscr::IXC));
+    let minus_one = dbl(-1.0);
+    assert_eq!(third(minus_one, 0b10).0, 0xbfd5_5555_5555_5556);
+    assert_eq!(third(minus_one, 0b11).0, 0xbfd5_5555_5555_5555);
+    // Overflow in a directed mode stops at the largest finite value when the
+    // direction is toward zero.
+    let max = 0x7fef_ffff_ffff_ffffu64;
+    let (v, f) = compute64(max, dbl(2.0), 0, RZ, &[VMUL_D2_D0_D1]);
+    assert_eq!((v, f), (max, fpscr::OFC | fpscr::IXC));
+}
+
+#[test]
+fn a_chained_double_multiply_accumulate_rounds_twice_and_a_fused_one_does_not() {
+    // (1 + 2^-52)^2 = 1 + 2^-51 + 2^-104. `VMLA` rounds the product to
+    // 1 + 2^-51 first, which the addend cancels exactly; `VFMA` keeps the
+    // 2^-104.
+    let a = 0x3ff0_0000_0000_0001u64;
+    let addend = 0xbff0_0000_0000_0002u64; // -(1 + 2^-51)
+    assert_eq!(compute64(a, a, addend, 0, &[VMLA_D2_D0_D1]).0, 0);
+    assert_eq!(
+        compute64(a, a, addend, 0, &[VFMA_D2_D0_D1]).0,
+        0x3970_0000_0000_0000,
+        "2^-104"
+    );
+}
+
+#[test]
+fn flush_to_zero_and_default_nan_apply_to_doubles() {
+    let tiny = 1u64; // the smallest positive subnormal double
+    // `FZ` clear: used exactly. Set: a zero of the same sign, with `IDC`.
+    assert_eq!(compute64(tiny, ONE, 0, 0, &[VMUL_D2_D0_D1]), (tiny, 0));
+    assert_eq!(
+        compute64(tiny, ONE, 0, fpscr::FZ, &[VMUL_D2_D0_D1]),
+        (0, fpscr::IDC)
+    );
+    assert_eq!(
+        compute64(tiny | 1 << 63, ONE, 0, fpscr::FZ, &[VMUL_D2_D0_D1]).0,
+        1 << 63
+    );
+    // A result below the normal range is flushed too, raising `UFC` alone.
+    assert_eq!(
+        compute64(
+            0x0010_0000_0000_0000,
+            dbl(0.5),
+            0,
+            fpscr::FZ,
+            &[VMUL_D2_D0_D1]
+        ),
+        (0, fpscr::UFC)
+    );
+    // Under `FZ` a subnormal compares equal to zero.
+    let (_, f) = compute64(tiny, 0, 0, fpscr::FZ, &[VCMP_D0_ZERO, VMRS_APSR]);
+    assert_eq!(f >> 28, 0b0110, "equal");
+
+    // `DN` clear propagates the payload, quietened; set, the default NaN.
+    let qnan = 0x7ff8_0000_0000_1234u64;
+    let snan = 0x7ff0_0000_0000_1234u64;
+    assert_eq!(compute64(qnan, ONE, 0, 0, &[VADD_D2_D0_D1]), (qnan, 0));
+    assert_eq!(
+        compute64(ONE, snan, 0, 0, &[VADD_D2_D0_D1]),
+        (qnan, fpscr::IOC)
+    );
+    assert_eq!(
+        compute64(qnan, ONE, 0, fpscr::DN, &[VADD_D2_D0_D1]),
+        (DNAN, 0)
+    );
+    // A signaling NaN wins over a quiet one, whichever operand it is.
+    assert_eq!(
+        compute64(qnan | 0x55, snan, 0, 0, &[VADD_D2_D0_D1]),
+        (qnan, fpscr::IOC)
+    );
+}
+
+#[test]
+fn double_vcmp_is_four_way_and_vcmpe_signals_on_a_quiet_nan() {
+    let run = |a: u64, b: u64, op: u32| {
+        let (_, f) = compute64(a, b, 0, 0, &[op]);
+        (f >> 28, f & fpscr::CUMULATIVE)
+    };
+    assert_eq!(run(ONE, dbl(2.0), VCMP_D0_D1), (0b1000, 0));
+    assert_eq!(run(ONE, ONE, VCMP_D0_D1), (0b0110, 0));
+    assert_eq!(run(dbl(2.0), ONE, VCMP_D0_D1), (0b0010, 0));
+    assert_eq!(run(DNAN, ONE, VCMP_D0_D1), (0b0011, 0));
+    assert_eq!(run(DNAN, ONE, VCMPE_D0_D1), (0b0011, fpscr::IOC));
+    assert_eq!(
+        run(0x7ff0_0000_0000_0001, ONE, VCMP_D0_D1),
+        (0b0011, fpscr::IOC),
+        "a signaling NaN raises invalid even for VCMP"
+    );
+    assert_eq!(run(1 << 63, 0, VCMP_D0_ZERO), (0b0110, 0), "-0 == +0");
+}
+
+#[test]
+fn the_precision_conversions_round_and_raise_as_fpscr_says() {
+    // Single to double is exact: 0.1f widened.
+    let (v, f) = compute64(0x3dcc_cccd, 0, 0, 0, &[VCVT_D2_S0]);
+    assert_eq!((v, f), (0x3fb9_9999_a000_0000, 0));
+    // A signaling single NaN comes back quiet, payload shifted up 29 bits.
+    let (v, f) = compute64(0x7f80_0001, 0, 0, 0, &[VCVT_D2_S0]);
+    assert_eq!((v, f), (0x7ff8_0000_2000_0000, fpscr::IOC));
+    // A subnormal single under `FZ` is flushed on the way in.
+    let (v, f) = compute64(0x0000_0001, 0, 0, fpscr::FZ, &[VCVT_D2_S0]);
+    assert_eq!((v, f), (0, fpscr::IDC));
+
+    // Double to single rounds: 0.1 is just above 0x3dcccccc.
+    let narrow = |a: u64, mode: u32| {
+        let (v, f) = compute64(a, 0, 0, mode, &[VCVT_S4_D0]);
+        (v as u32, f)
+    };
+    let tenth = dbl(0.1);
+    assert_eq!(narrow(tenth, RN), (0x3dcc_cccd, fpscr::IXC));
+    assert_eq!(narrow(tenth, RZ), (0x3dcc_cccc, fpscr::IXC));
+    assert_eq!(narrow(tenth, RM), (0x3dcc_cccc, fpscr::IXC));
+    assert_eq!(narrow(tenth, RP), (0x3dcc_cccd, fpscr::IXC));
+    // Out of the single range: infinity, overflow and inexact.
+    assert_eq!(
+        narrow(dbl(1e300), RN),
+        (0x7f80_0000, fpscr::OFC | fpscr::IXC)
+    );
+    // Below it: zero, underflow and inexact; under `FZ`, `UFC` alone.
+    assert_eq!(narrow(dbl(1e-300), RN), (0, fpscr::UFC | fpscr::IXC));
+    assert_eq!(narrow(dbl(1e-300), fpscr::FZ), (0, fpscr::UFC));
+    // `DN` replaces a NaN being narrowed.
+    assert_eq!(narrow(0x7ff8_0000_2000_0000, fpscr::DN).0, 0x7fc0_0000);
+    assert_eq!(narrow(0x7ff8_0000_2000_0000, 0).0, 0x7fc0_0001);
+}
+
+#[test]
+fn double_to_integer_conversions_saturate_and_round_as_the_manual_says() {
+    let int = |a: u64, mode: u32, op: u32| {
+        let (v, f) = compute64(a, 0, 0, mode, &[op]);
+        (v as u32, f & fpscr::CUMULATIVE)
+    };
+    let m25 = dbl(-2.5);
+    // `VCVT` truncates whatever the mode; `VCVTR` uses it.
+    assert_eq!(int(m25, RP, VCVT_S32_S4_D0), (-2i32 as u32, fpscr::IXC));
+    assert_eq!(int(m25, RN, VCVTR_S32_S4_D0), (-2i32 as u32, fpscr::IXC));
+    assert_eq!(int(m25, RM, VCVTR_S32_S4_D0), (-3i32 as u32, fpscr::IXC));
+    // Out of range saturates with invalid alone; a NaN is zero.
+    assert_eq!(int(dbl(3e9), RN, VCVT_S32_S4_D0), (0x7fff_ffff, fpscr::IOC));
+    assert_eq!(int(dbl(3e9), RN, VCVT_U32_S4_D0), (3_000_000_000, 0));
+    assert_eq!(int(dbl(-1.0), RN, VCVT_U32_S4_D0), (0, fpscr::IOC));
+    assert_eq!(int(DNAN, RN, VCVT_S32_S4_D0), (0, fpscr::IOC));
+    // The explicit-mode forms ignore `FPSCR.RMode`.
+    assert_eq!(int(m25, RZ, VCVTA_S4_D0), (-3i32 as u32, fpscr::IXC));
+    assert_eq!(int(dbl(2.5), RP, VCVTM_S4_D0), (2, fpscr::IXC));
+
+    // Integer to double is exact for every 32-bit value.
+    let from = |s0: u32, op: u32| compute64(u64::from(s0), 0, 0, 0, &[op]);
+    assert_eq!(
+        from(-7i32 as u32, VCVT_D2_S32_S0),
+        (0xc01c_0000_0000_0000, 0)
+    );
+    assert_eq!(
+        from(u32::MAX, VCVT_D2_U32_S0),
+        (0x41ef_ffff_ffe0_0000, 0),
+        "4294967295.0"
+    );
+}
+
+#[test]
+fn double_fixed_point_conversions_extend_into_the_whole_register() {
+    // `VCVT.S16.F64 d0, d0, #4` of -1.5 is -24, written sign-extended to
+    // sixty-four bits (`D[d] = SignExtend(result, 64)`); converting back
+    // reads the low sixteen bits.
+    let mut halves = program(&[
+        VMOV_D0_R0_R1,
+        VCVT_S16_D0_4,
+        0xec51_0b10, // vmov r0, r1, d0
+        VCVT_D0_S16_4,
+        0xec53_2b10, // vmov r2, r3, d0
+        VMOV_D0_R0_R1,
+    ]);
+    halves.push(PARK);
+    let h = m7fd(&halves);
+    let m15 = dbl(-1.5);
+    h.cpu.set_reg(0, m15 as u32);
+    h.cpu.set_reg(1, (m15 >> 32) as u32);
+    h.steps(5);
+    assert_eq!((h.cpu.reg(0), h.cpu.reg(1)), (0xffff_ffe8, 0xffff_ffff));
+    assert_eq!(
+        u64::from(h.cpu.reg(2)) | u64::from(h.cpu.reg(3)) << 32,
+        m15,
+        "and back"
+    );
+    // `VCVT.U32.F64 d0, d0, #8` of 1.5 is 384, zero-extended, exact.
+    let mut halves = program(&[VMOV_D0_R0_R1, VCVT_U32_D0_8, 0xec51_0b10]);
+    halves.push(PARK);
+    let h = m7fd(&halves);
+    let v = dbl(1.5);
+    h.cpu.set_reg(0, v as u32);
+    h.cpu.set_reg(1, (v >> 32) as u32);
+    h.steps(3);
+    assert_eq!((h.cpu.reg(0), h.cpu.reg(1)), (384, 0));
+    assert_eq!(h.cpu.fpscr() & fpscr::CUMULATIVE, 0);
+}
+
+#[test]
+fn double_round_to_integral_honours_each_mode_and_only_vrintx_is_inexact() {
+    let r = |a: f64, mode: u32, op: u32| {
+        let (v, f) = compute64(dbl(a), 0, 0, mode, &[op]);
+        (v, f & fpscr::CUMULATIVE)
+    };
+    assert_eq!(r(2.5, RN, VRINTA_D2_D0), (dbl(3.0), 0), "ties away");
+    assert_eq!(r(2.5, RP, VRINTM_D2_D0), (dbl(2.0), 0), "toward -inf");
+    assert_eq!(r(2.5, RN, VRINTR_D2_D0), (dbl(2.0), 0), "ties even, exact");
+    assert_eq!(r(2.5, RN, VRINTX_D2_D0), (dbl(2.0), fpscr::IXC));
+    assert_eq!(r(2.5, RP, VRINTX_D2_D0), (dbl(3.0), fpscr::IXC));
+    assert_eq!(r(-2.5, RP, VRINTZ_D2_D0), (dbl(-2.0), 0));
+    // A value already integral, and one too large to have a fraction.
+    assert_eq!(r(4.0, RN, VRINTX_D2_D0), (dbl(4.0), 0));
+    assert_eq!(r(1e300, RN, VRINTX_D2_D0), (dbl(1e300), 0));
+}
+
+#[test]
+fn double_vsel_and_vmaxnm_pick_whole_doublewords() {
+    // `VSELEQ` reads `APSR.Z`, set here by a `VCMP.F64` and moved over.
+    let (a, b) = (0x1111_2222_3333_4444u64, 0x5555_6666_7777_8888u64);
+    let (v, _) = compute64(a, a, 0, 0, &[VCMP_D0_D1, VMRS_APSR, VSELEQ_D2_D0_D1]);
+    assert_eq!(v, a, "equal: Dn");
+    let (v, _) = compute64(a, b, 0, 0, &[VCMP_D0_D1, VMRS_APSR, VSELEQ_D2_D0_D1]);
+    assert_eq!(v, b, "unequal: Dm");
+    // A quiet NaN loses to a number in either position; a signaling one is
+    // invalid and propagates.
+    assert_eq!(op64(DNAN, ONE, &[VMAXNM_D2_D0_D1]), (ONE, 0));
+    assert_eq!(op64(ONE, DNAN, &[VMINNM_D2_D0_D1]), (ONE, 0));
+    assert_eq!(op64(dbl(-0.0), 0, &[VMAXNM_D2_D0_D1]), (0, 0), "+0 > -0");
+    assert_eq!(
+        op64(0x7ff0_0000_0000_0001, ONE, &[VMAXNM_D2_D0_D1]),
+        (0x7ff8_0000_0000_0001, fpscr::IOC)
+    );
+}
+
+#[test]
+fn scalar_moves_reach_the_right_half_of_a_doubleword() {
+    let mut halves = program(&[VMOV_D0_R0_R1, VMOV_R0_D0_1, VMOV_D2_1_R0]);
+    halves.push(PARK);
+    let h = m7fd(&halves);
+    h.cpu.set_reg(0, 0xaaaa_aaaa);
+    h.cpu.set_reg(1, 0xbbbb_bbbb);
+    h.steps(3);
+    assert_eq!(h.cpu.reg(0), 0xbbbb_bbbb, "d0[1] is s1");
+    assert_eq!(h.cpu.s(5), 0xbbbb_bbbb, "d2[1] is s5");
+    assert_eq!(h.cpu.s(4), 0, "and s4 is untouched");
+}
+
+/// Double-precision boundary values, the [`CORPUS`] of the single-precision
+/// differential at the other width.
+#[cfg(feature = "cpu-arm-a64")]
+const CORPUS64: &[u64] = &[
+    0x0000_0000_0000_0000,
+    0x8000_0000_0000_0000,
+    0x0000_0000_0000_0001,
+    0x800f_ffff_ffff_ffff,
+    0x0010_0000_0000_0000,
+    0x7fef_ffff_ffff_ffff,
+    0x3ff0_0000_0000_0000,
+    0xbff0_0000_0000_0000,
+    0x4000_0000_0000_0000,
+    0x3ff0_0000_0000_0001,
+    0x4009_21fb_5444_2d18,
+    0x7ff0_0000_0000_0000,
+    0xfff0_0000_0000_0000,
+    0x7ff8_0000_0000_1234,
+    0x7ff4_0000_0000_5678,
+    0xfff8_0000_0000_0001,
+];
+
+#[test]
+#[cfg(feature = "cpu-arm-a64")]
+fn the_double_precision_rules_agree_with_the_a64_core() {
+    use crate::cpu::arm::a64::fp as a64;
+    use fpisa::{DataOp, UnaryOp};
+    let p = a64::Prec::Double;
+    for mode in [0, RP, RM, RZ, fpscr::FZ, fpscr::DN, fpscr::FZ | fpscr::DN] {
+        let ours = fp::env(mode);
+        let theirs = a64::env(u64::from(mode), p);
+        assert_eq!(ours, theirs, "the environments differ at mode {mode:08x}");
+        for &a in CORPUS64 {
+            assert_eq!(
+                fp::unary64(UnaryOp::Sqrt, a, ours),
+                a64::sqrt(p, a, theirs),
+                "VSQRT.F64 {a:016x} at {mode:08x}"
+            );
+            assert_eq!(
+                fp::unary64(UnaryOp::RintR, a, ours),
+                a64::round_int(p, a, theirs, false),
+                "VRINTR.F64 {a:016x} at {mode:08x}"
+            );
+            for &b in CORPUS64 {
+                for (name, ours_r, theirs_r) in [
+                    (
+                        "VADD",
+                        fp::data64(DataOp::Add, 0, a, b, ours),
+                        a64::add(p, a, b, theirs),
+                    ),
+                    (
+                        "VMUL",
+                        fp::data64(DataOp::Mul, 0, a, b, ours),
+                        a64::mul(p, a, b, theirs),
+                    ),
+                    (
+                        "VDIV",
+                        fp::data64(DataOp::Div, 0, a, b, ours),
+                        a64::div(p, a, b, theirs),
+                    ),
+                    (
+                        "VMAXNM",
+                        fp::data64(DataOp::Maxnm, 0, a, b, ours),
+                        a64::max_min_num(p, a, b, false, theirs),
+                    ),
+                    (
+                        "VMINNM",
+                        fp::data64(DataOp::Minnm, 0, a, b, ours),
+                        a64::max_min_num(p, a, b, true, theirs),
+                    ),
+                ] {
+                    assert_eq!(
+                        ours_r, theirs_r,
+                        "{name}.F64 {a:016x}, {b:016x} at {mode:08x}"
+                    );
+                }
+                for &c in &[ONE, 0x7ff8_0000_0000_abcd, 0x7ff4_0000_0000_0001, 0] {
+                    assert_eq!(
+                        fp::data64(DataOp::Fma, c, a, b, ours),
+                        a64::mul_add(p, c, a, b, theirs),
+                        "VFMA.F64 {c:016x} + {a:016x} * {b:016x} at {mode:08x}"
+                    );
+                }
+                let (nzcv, flags) = fp::compare64(a, b, true, ours);
+                let (their_nzcv, their_flags) = a64::compare(p, a, b, true, theirs);
+                let expected = u32::from(their_nzcv.n()) << 31
+                    | u32::from(their_nzcv.z()) << 30
+                    | u32::from(their_nzcv.c()) << 29
+                    | u32::from(their_nzcv.v()) << 28;
+                assert_eq!(
+                    (nzcv, flags),
+                    (expected, their_flags),
+                    "VCMPE.F64 {a:016x}, {b:016x} at {mode:08x}"
+                );
+            }
+        }
+    }
 }

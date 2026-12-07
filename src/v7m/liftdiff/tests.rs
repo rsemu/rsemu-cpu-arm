@@ -1611,6 +1611,50 @@ fn the_fpv5_forms_agree_on_an_fpv5_part_and_fault_on_an_fpv4_one() {
 
 #[cfg(feature = "cpu-arm-v7m-fp")]
 #[test]
+fn double_precision_runs_interpreted_inside_lifted_code_and_faults_without_the_unit() {
+    // Double-precision arithmetic is never lifted: the lifter refuses it and
+    // the block ends in front of it, so on an FPv5-DP part each one runs on
+    // the interpreter between lifted blocks, and on a single-precision part
+    // it is UNDEFINED and stepped over. Interleaved with single-precision
+    // forms that *are* lifted, so the hand-off is exercised both ways, over
+    // edge values in every rounding mode with flush-to-zero and default NaN
+    // on and off.
+    let mut rng = Rng::new(64);
+    let mut a = Asm::default();
+    a.mov32(5, 30);
+    let head = a.halves.len();
+    a.wide(0xec96_0a20).h(0x360c); // vldmia r6, {s0-s31}; adds r6, #12
+    let mut n = 0;
+    while n < 48 {
+        let first = match rng.below(4) {
+            0 => 0xfe00,
+            _ => 0xee00,
+        } | (rng.next() as u16 & 0xff);
+        let second = (rng.next() as u16 & 0xf0ff) | 0x0b00;
+        if let Insn::Fp(f) = decode(first, second)
+            && f.needs_dp()
+        {
+            a.w(first, second);
+            n += 1;
+            if n % 4 == 0 {
+                a.wide(0xee73_1a8f); // vadd.f32 s3, s7, s30
+            }
+        }
+    }
+    a.wide(0xeca7_0a20) // vstmia r7!, {s0-s31}
+        .h(0x3d01); // subs r5, #1
+    let back = (a.halves.len() + 2 - head) as i32;
+    a.h(0xd100 | ((-back) as u16 & 0xff));
+    for part in [Config::CORTEX_M7FD, Config::CORTEX_M7F] {
+        for mode in 0..8u32 {
+            let fpscr = ((mode & 3) << 22) | (((mode >> 2) & 1) * (3 << 24));
+            agreed(&fp_case("fpv5-dp", part, fpscr, &a.halves, &[500, 3]));
+        }
+    }
+}
+
+#[cfg(feature = "cpu-arm-v7m-fp")]
+#[test]
 fn nocp_and_lazy_state_preservation_are_the_interpreter_s() {
     // The FPU switched off and on through `CPACR` between floating-point
     // instructions, so some are `NOCP` (escalated, stepped over) and
@@ -1889,10 +1933,13 @@ fn random_floating_point_programs_agree() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(120);
     for seed in 0..seeds {
-        let part = if seed % 4 == 3 {
-            Config::CORTEX_M7F
-        } else {
-            Config::CORTEX_M4F
+        // The random streams draw double-precision encodings too: UNDEFINED
+        // and stepped over on the single-precision parts, interpreted
+        // between lifted blocks on the double-precision one.
+        let part = match seed % 8 {
+            3 => Config::CORTEX_M7F,
+            7 => Config::CORTEX_M7FD,
+            _ => Config::CORTEX_M4F,
         };
         let case = random_fp_program(seed, part);
         let v = agreed(&case);

@@ -14,7 +14,7 @@ instruction sets with VFPv3; NEON to follow),
 | Arm ARM, ARMv5 and ARMv5TE (DDI 0100) | The **v5 architecture**: A32 and Thumb encodings, the seven modes, the exception model, and part B's CP15 register map, VMSAv5 translation table walk, domain model, access permissions and fault-status encodings | developer.arm.com **[browser]** |
 | ARM926EJ-S TRM (DDI 0198) | The implementation-defined half of the above: the main ID and cache type register values, the c7 `test and clean` behaviour, the TCM status register, and the instruction cycle timings | developer.arm.com **[browser]** |
 | GIC Architecture Specification (IHI 0069) | Generic Interrupt Controller v3/v4 — required by any modern ARM board | `developer.arm.com/documentation/ihi0069/latest/` **[browser]** |
-| Arm ARM for ARMv7-M (DDI 0403) | The **M profile**: T32 only, Handler/Thread modes, the exception model and `EXC_RETURN`, the NVIC/SCB/SysTick/MPU register map at `0xE000E000`, PMSAv7, and the **FPv4-SP/FPv5 extension** — A2.5 for `FPSCR` and the data types, A6.4/A7.5 for the encodings, A7.7 for the per-instruction pseudocode, B1.5.7 for `FPCCR`/`FPCAR`/`FPDSCR` and lazy state preservation | `developer.arm.com/documentation/ddi0403/latest/` **[browser]** |
+| Arm ARM for ARMv7-M (DDI 0403) | The **M profile**: T32 only, Handler/Thread modes, the exception model and `EXC_RETURN`, the NVIC/SCB/SysTick/MPU register map at `0xE000E000`, PMSAv7, and the **FPv4-SP/FPv5 extension**, FPv5-DP's `.F64` forms included — A2.5 for `FPSCR` and the data types, A6.4/A7.5 for the encodings, A7.7 for the per-instruction pseudocode, B1.5.7 for `FPCCR`/`FPCAR`/`FPDSCR` and lazy state preservation | `developer.arm.com/documentation/ddi0403/latest/` **[browser]** |
 | Armv8-M ARM (DDI 0553) | The **Cortex-M33's architecture**: the stack-limit checks (`MSPLIM`/`PSPLIM`, `UFSR.STKOF`), the v8-M `EXC_RETURN`, the load-acquire/store-release family, `TT`, PMSAv8 (base/limit regions, `MAIR`), and the Security Extension this repository does not model | `developer.arm.com/documentation/ddi0553/latest/` **[browser]** |
 | ARMv6-M ARM (DDI 0419E) | The **Cortex-M0 family's architecture**: the v6-M Thumb subset (A5's encoding tables), the one-fault exception model (B1.5), the v6-M SCB/NVIC subset, SysTick and PMSAv6 (B3), `MRS`/`MSR`/`CPS` (B4) | `developer.arm.com/documentation/ddi0419/latest/` (a free PDF) |
 | Cortex-M0 TRM (DDI 0432C), Cortex-M0+ TRM (DDI 0484C) | `CPUID`, the implementation options (VTOR, MPU, unprivileged support, SysTick, multiplier), the instruction cycle counts | developer.arm.com |
@@ -110,7 +110,10 @@ secondary reference for the exception model.
   device sees exactly one read and one write and no other master gets in
   between.
 - **The M profile's FPU is a different shape too.** FPv4-SP/FPv5 is
-  single-precision-only on the parts that matter, `FPSCR` carries the condition
+  single-precision-only on most parts that matter — the Cortex-M7 with the
+  double-precision unit (FPv5-DP-D16, `part = "cortex-m7fd"`, an STM32H7's)
+  is the exception and is modelled too, its `.F64` forms on the same
+  precision-generic rules — `FPSCR` carries the condition
   flags a `VCMP` writes (A-profile puts them in `PSTATE`), and — the part with
   no A-profile analogue at all — exception entry can *reserve* the sixteen
   register slots of the extended frame and write them later, on the first
@@ -190,7 +193,8 @@ secondary reference for the exception model.
   anti-tampering features and `SFCR` are not modelled;
   `tests/conformance/ledgers/cpu-arm-v7m.txt` says so.
 - **The ARMv7-M IR frontend lifts Thumb-2, the DSP extension and FPv4-SP/
-  FPv5-SP** (`src/cpu/arm/v7m/lift.rs` has the exact list). System
+  FPv5-SP** (`src/cpu/arm/v7m/lift.rs` has the exact list). Double-precision
+  arithmetic is the interpreter's: the block ends in front of it. System
   instructions, the exclusives and `LDRT`/`STRT` end a block in front of them
   and run on the interpreter; so does every floating-point instruction while
   `ExecuteFPCheck` would do something — the unit disabled (`NOCP`), a lazy

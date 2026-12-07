@@ -10,16 +10,17 @@
 //! registers, and the memory-mapped NVIC, SysTick, SCB and MPU at
 //! `0xE000E000`.
 //!
-//! The **FPv4-SP / FPv5-SP floating-point unit** is here too, behind the
-//! `cpu-arm-v7m-fp` feature and selected per instance by
-//! [`Config::CORTEX_M4F`] or [`Config::CORTEX_M7F`]: `S0`–`S31`, `FPSCR`, the
-//! single-precision instruction set, `CPACR` gating, `CONTROL.FPCA`, the
+//! The **FPv4-SP / FPv5-SP / FPv5-DP floating-point unit** is here too,
+//! behind the `cpu-arm-v7m-fp` feature and selected per instance by
+//! [`Config::CORTEX_M4F`], [`Config::CORTEX_M7F`] or, with double precision,
+//! [`Config::CORTEX_M7FD`] (`part = "cortex-m7fd"`): `S0`–`S31` (and
+//! `D0`–`D15` over them), `FPSCR`, the single- and double-precision
+//! instruction sets, `CPACR` gating, `CONTROL.FPCA`, the
 //! 26-word extended exception frame and **lazy state preservation**. A part
 //! configured without it — every `Config` whose `ext.fp` is [`FpUnit::None`],
 //! which includes [`Config::CORTEX_M4`] — reads `CPACR` as zero and raises a
 //! `UFSR.NOCP` UsageFault on a `VMOV`, exactly as a Cortex-M4 without the
-//! option does. Double precision is not implemented at either revision; see
-//! "Unimplemented" below and [`fp`]'s own documentation.
+//! option does. [`fp`]'s own documentation has the details.
 //!
 //! **Armv8-M Mainline** — the Cortex-M33 — is here as well, behind the
 //! `cpu-arm-v8m` feature and selected by [`Config::CORTEX_M33`] /
@@ -139,15 +140,8 @@
 //!
 //! # Unimplemented, stated plainly
 //!
-//! - **Double-precision floating point.** The two units modelled are
-//!   FPv4-SP-D16 and FPv5-SP-D16, which are real part configurations;
-//!   `MVFR0.D_Precision` reads zero and every coprocessor 11 *arithmetic*
-//!   encoding is UNDEFINED. The doubleword data movement — `VLDR`/`VSTR.64`,
-//!   D-register `VLDM`/`VSTM`/`VPUSH`/`VPOP`, `VMOV Dm, Rt, Rt2` — is present,
-//!   as it is on those parts. An FPv5-D16 Cortex-M7 with double precision is
-//!   not modelled.
-//!   `FPSCR.AHP` — the alternative half-precision format — is RES0 for the
-//!   same reason: it reads back as zero so a guest can tell.
+//! - **`FPSCR.AHP`** — the alternative half-precision format — is RES0: it
+//!   reads back as zero so a guest can tell.
 //!   `tests/conformance/ledgers/cpu-arm-v7m-fp.txt` is the full list.
 //! - **The debug architecture**, bar the one piece of it firmware runs on its
 //!   own. No halting debug, no ITM, no FPB, no TPIU, and no DWT comparators,
@@ -456,6 +450,11 @@ impl Extensions {
         fp: FpUnit::V5Sp,
         ..Extensions::CORTEX_M4
     };
+    /// A Cortex-M7 with the double-precision FPU: FPv5-DP-D16.
+    pub const CORTEX_M7FD: Extensions = Extensions {
+        fp: FpUnit::V5Dp,
+        ..Extensions::CORTEX_M4
+    };
     /// A Cortex-M33 with the DSP extension and an MPU, without the FPU.
     /// The MPU here is PMSAv8 rather than PMSAv7; [`Config::arch`] is what
     /// decides which.
@@ -640,12 +639,13 @@ pub use engine::Stats as JitStats;
 /// `MVFR2.FPMisc` advertises the FPv5 instruction group, and an FPv5 encoding
 /// executed on an FPv4 part must be UNDEFINED rather than quietly working.
 /// Firmware probes by executing, so "we decoded it anyway" is a conformance
-/// failure (`ROADMAP.md` §6.1.1).
+/// failure (`ROADMAP.md` §6.1.1). The same goes for double precision:
+/// `MVFR0.D_Precision` advertises it, and a `VADD.F64` on a single-precision
+/// part is UNDEFINED.
 ///
-/// **Both variants are single-precision.** FPv4-SP-D16 and FPv5-SP-D16 are
-/// real part configurations; an FPv5-D16 Cortex-M7 with double precision is
-/// not modelled, so `MVFR0.D_Precision` reads zero and a `VADD.F64` traps.
+/// `#[non_exhaustive]`: a further unit is a new variant, appended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
 pub enum FpUnit {
     /// No floating-point unit. `CPACR.CP10`/`CP11` are RAZ/WI and every
     /// coprocessor 10/11 encoding raises `UFSR.NOCP`.
@@ -657,6 +657,10 @@ pub enum FpUnit {
     /// FPv5-SP-D16, the single-precision Cortex-M7 unit: FPv4-SP plus the
     /// Armv8-style `VSEL`, `VMAXNM`/`VMINNM`, `VCVTA/N/P/M` and `VRINT*`.
     V5Sp,
+    /// FPv5-DP-D16, the Cortex-M7 unit with double precision (what an
+    /// STM32H7 has): FPv5-SP plus every data-processing instruction at
+    /// `.F64` and the conversions between the two precisions.
+    V5Dp,
 }
 
 impl FpUnit {
@@ -671,25 +675,35 @@ impl FpUnit {
     #[must_use]
     #[inline]
     pub const fn has_v5(self) -> bool {
-        matches!(self, FpUnit::V5Sp)
+        matches!(self, FpUnit::V5Sp | FpUnit::V5Dp)
+    }
+
+    /// Whether double-precision arithmetic is present.
+    #[must_use]
+    #[inline]
+    pub const fn has_dp(self) -> bool {
+        matches!(self, FpUnit::V5Dp)
     }
 
     /// `MVFR0`, `MVFR1` and `MVFR2`, from the Cortex-M4 and Cortex-M7
     /// Technical Reference Manuals.
     ///
-    /// `MVFR0 = 0x1011_0021`: all rounding modes, no short vectors, square
-    /// root and divide present, no trapped exceptions, **no double
-    /// precision**, single precision present, sixteen 64-bit registers.
-    /// `MVFR1` advertises fused multiply-accumulate, half-precision
-    /// conversion, default-NaN mode and flush-to-zero mode. `MVFR2.FPMisc`
-    /// is four on FPv5 — "`VSEL`, `VMAXNM`/`VMINNM`, `VRINT*` and
-    /// `VCVTA/N/P/M` are present" — and zero on FPv4.
+    /// `MVFR0 = 0x1011_0021` on a single-precision unit: all rounding modes,
+    /// no short vectors, square root and divide present, no trapped
+    /// exceptions, **no double precision**, single precision present, sixteen
+    /// 64-bit registers. The double-precision Cortex-M7 reads `0x1011_0221`,
+    /// the same with `D_Precision` (bits 11:8) at two. `MVFR1` advertises
+    /// fused multiply-accumulate, half-precision conversion, default-NaN mode
+    /// and flush-to-zero mode. `MVFR2.FPMisc` is four on FPv5 — "`VSEL`,
+    /// `VMAXNM`/`VMINNM`, `VRINT*` and `VCVTA/N/P/M` are present" — and zero
+    /// on FPv4.
     #[must_use]
     pub const fn mvfr(self) -> [u32; 3] {
         match self {
             FpUnit::None => [0; 3],
             FpUnit::V4Sp => [0x1011_0021, 0x1100_0011, 0],
             FpUnit::V5Sp => [0x1011_0021, 0x1200_0011, 0x0000_0040],
+            FpUnit::V5Dp => [0x1011_0221, 0x1200_0011, 0x0000_0040],
         }
     }
 }
@@ -855,6 +869,14 @@ impl Config {
     /// A Cortex-M7 with the single-precision FPU: FPv5-SP-D16.
     pub const CORTEX_M7F: Config = Config {
         ext: Extensions::CORTEX_M7F,
+        ..Config::CORTEX_M7
+    };
+
+    /// A Cortex-M7 with the double-precision FPU: FPv5-DP-D16, built
+    /// `-mfpu=fpv5-d16`. The FPU option is the SoC's; an STM32H7 has this one
+    /// (DS12110 / DS12117, "Arm Cortex-M7 core with double-precision FPU").
+    pub const CORTEX_M7FD: Config = Config {
+        ext: Extensions::CORTEX_M7FD,
         ..Config::CORTEX_M7
     };
 
@@ -1230,6 +1252,8 @@ const PARTS: &[&str] = &[
     "cortex-m7",
     #[cfg(feature = "cpu-arm-v7m-fp")]
     "cortex-m7f",
+    #[cfg(feature = "cpu-arm-v7m-fp")]
+    "cortex-m7fd",
     #[cfg(feature = "cpu-arm-v8m")]
     "cortex-m33",
     #[cfg(all(feature = "cpu-arm-v8m", feature = "cpu-arm-v7m-fp"))]
@@ -2251,6 +2275,7 @@ impl ArmV7m {
             "cortex-m4f" => Config::CORTEX_M4F,
             "cortex-m7" => Config::CORTEX_M7,
             "cortex-m7f" => Config::CORTEX_M7F,
+            "cortex-m7fd" => Config::CORTEX_M7FD,
             #[cfg(feature = "cpu-arm-v8m")]
             "cortex-m33" => Config::CORTEX_M33,
             #[cfg(all(feature = "cpu-arm-v8m", feature = "cpu-arm-v7m-fp"))]
@@ -3775,7 +3800,7 @@ pub static CLASS: DeviceClass = DeviceClass {
             name: "part",
             kind: ValueKind::Str,
             required: false,
-            summary: "which part to model: cortex-m0, cortex-m0plus (cortex-m0+), sc000, cortex-m3, sc300, cortex-m4[f], cortex-m7[f], cortex-m33[f] or cortex-m35p[f]",
+            summary: "which part to model: cortex-m0, cortex-m0plus (cortex-m0+), sc000, cortex-m3, sc300, cortex-m4[f], cortex-m7[f|fd], cortex-m33[f] or cortex-m35p[f]",
         },
         PropertySpec {
             name: "cpuid",
