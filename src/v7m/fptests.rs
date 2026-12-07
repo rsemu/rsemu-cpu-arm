@@ -918,26 +918,156 @@ fn eager_stacking_writes_the_registers_at_entry() {
     assert_eq!(h.word(frame + exc_return::FP_OFFSET), 0x0f0f_0f0f);
 }
 
-#[test]
-fn fpdscr_is_loaded_into_fpscr_on_entry_and_the_frame_carries_the_old_one() {
+/// The interrupted code's `FPSCR`: `N` and `C` as a `VCMP` might leave them,
+/// two cumulative flags, default NaN and round-toward-plus-infinity — every
+/// field different from [`HANDLER_FPSCR`], so a value that leaked either
+/// way is visible.
+const THREAD_FPSCR: u32 = fpscr::N | fpscr::C | fpscr::DN | (1 << fpscr::RMODE_SHIFT) | 0x11;
+/// The `FPDSCR` the tests below give a handler: flush-to-zero, round toward
+/// zero, no flags.
+const HANDLER_FPSCR: u32 = fpscr::FZ | (3 << fpscr::RMODE_SHIFT);
+
+/// A core that has run `VMSR FPSCR, R0` with [`THREAD_FPSCR`] and
+/// `VMOV S0, R0`, and is about to take an `SVC` into `handler`. `FPDSCR` is
+/// [`HANDLER_FPSCR`]; `LSPEN` is as given.
+fn thread_with_fp_context(handler: &[u16], lazy: bool) -> Harness {
     let mut halves = program(&[VMSR_R0, VMOV_S0_R0]);
     halves.push(SVC0);
     halves.push(PARK);
     let h = Harness::m4f(&halves);
-    h.handler(&[PARK]);
-    // The handler should start in round-toward-zero with flush-to-zero on,
-    // whatever the interrupted code was using.
-    h.cpu
-        .with_sys(|s| s.fpdscr = fpscr::FZ | (3 << fpscr::RMODE_SHIFT));
-    h.cpu.with_sys(|s| s.fpccr &= !fpccr::LSPEN);
-    h.cpu.set_reg(0, fpscr::DN | (1 << fpscr::RMODE_SHIFT));
-    h.steps(3);
-    assert_eq!(h.cpu.fpscr(), fpscr::FZ | (3 << fpscr::RMODE_SHIFT));
-    let frame = h.cpu.reg(13);
+    h.handler(handler);
+    h.cpu.with_sys(|s| {
+        s.fpdscr = HANDLER_FPSCR;
+        if !lazy {
+            s.fpccr &= !fpccr::LSPEN;
+        }
+    });
+    h.cpu.set_reg(0, THREAD_FPSCR);
+    h.steps(2);
+    assert_eq!(h.cpu.fpscr(), THREAD_FPSCR);
+    h
+}
+
+/// Exception entry hands the handler no floating-point context, but it does
+/// not touch `FPSCR`: `FPDSCR` is loaded by the handler's *first
+/// floating-point instruction* (`ExecuteFPCheck`, DDI 0403E.b B1.5.7), after
+/// the deferred push. Until then the register file is still the interrupted
+/// context's, and under lazy stacking the reserved frame holds nothing — so
+/// a core that loaded `FPDSCR` at entry lost the interrupted `FPSCR`
+/// outright: a handler that never used the FPU returned to code whose
+/// `VCMP` result had become `FPDSCR`'s flags (#206).
+#[test]
+fn a_handler_that_never_touches_the_fpu_leaves_fpscr_as_it_found_it() {
+    for lazy in [true, false] {
+        let h = thread_with_fp_context(&[BX_LR], lazy);
+        h.steps(1); // the SVC
+        assert_eq!(h.cpu.current_exception(), Exception::SVCALL);
+        assert_eq!(
+            h.cpu.fpscr(),
+            THREAD_FPSCR,
+            "lazy {lazy}: entry is not the handler's first FP instruction"
+        );
+        h.steps(1); // BX LR
+        assert_eq!(h.cpu.current_exception(), Exception::THREAD);
+        assert_eq!(h.cpu.fpscr(), THREAD_FPSCR, "lazy {lazy}");
+        assert_eq!(h.cpu.s(0), THREAD_FPSCR, "lazy {lazy}");
+    }
+}
+
+/// The handler's first floating-point instruction sees `FPDSCR`, the frame
+/// gets the interrupted `FPSCR` (by the deferred push, or at entry when
+/// `LSPEN` is clear), and the return brings it back.
+#[test]
+fn fpdscr_is_loaded_by_the_handlers_first_fp_instruction_and_the_frame_carries_the_old_one() {
+    for lazy in [true, false] {
+        // `VMRS R0, FPSCR`, then clobber S0 and FPSCR (`VMSR FPSCR, R0` with
+        // the value just read, plus `Z`) and return.
+        let mut handler = program(&[VMRS_R0, VMOV_S0_R0]);
+        handler.extend_from_slice(&[0xf040, 0x4080]); // ORR R0, R0, #0x40000000
+        handler.extend_from_slice(&program(&[VMSR_R0]));
+        handler.push(BX_LR);
+        let h = thread_with_fp_context(&handler, lazy);
+        h.steps(1); // the SVC
+        let frame = h.cpu.reg(13);
+        h.steps(1); // VMRS
+        assert_eq!(h.cpu.reg(0), HANDLER_FPSCR, "lazy {lazy}: FPDSCR");
+        assert_eq!(
+            h.word(frame + exc_return::FP_OFFSET + 0x40),
+            THREAD_FPSCR,
+            "lazy {lazy}: the interrupted context's FPSCR is in the frame"
+        );
+        assert_eq!(
+            h.word(frame + exc_return::FP_OFFSET),
+            THREAD_FPSCR,
+            "lazy {lazy}: and its S0"
+        );
+        h.steps(4); // VMOV, ORR, VMSR, BX LR
+        assert_eq!(h.cpu.current_exception(), Exception::THREAD);
+        assert_eq!(h.cpu.fpscr(), THREAD_FPSCR, "lazy {lazy}");
+        assert_eq!(h.cpu.s(0), THREAD_FPSCR, "lazy {lazy}");
+    }
+}
+
+/// A tail-chained handler is a new `ExceptionTaken` without a new frame, and
+/// the reservation the first one did not resolve is still the interrupted
+/// code's: the second handler's first floating-point instruction must push
+/// the interrupted `FPSCR`, not one already replaced by `FPDSCR`.
+#[test]
+fn a_tail_chained_handler_that_uses_the_fpu_preserves_the_interrupted_fpscr() {
+    // Thread: VMSR, VMOV, SVC. SVCall: BX LR, with PendSV pended meanwhile,
+    // so it tail-chains. PendSV: VMRS R0, FPSCR; VMOV S0, R0; BX LR.
+    let mut halves = program(&[VMSR_R0, VMOV_S0_R0]);
+    halves.push(SVC0);
+    halves.push(PARK);
+    let h = Harness::m4f(&halves);
+    h.cpu.with_sys(|s| s.fpdscr = HANDLER_FPSCR);
+    let mut pendsv = program(&[VMRS_R0, VMOV_S0_R0]);
+    pendsv.push(BX_LR);
+    h.handler(&pendsv);
+    // SVCall's vector goes to a lone `BX LR` placed after PendSV's handler.
+    let svc_handler = HANDLER + 0x40;
+    h.ram
+        .write_at(u64::from(svc_handler), &BX_LR.to_le_bytes())
+        .unwrap();
+    h.set_word(11 * 4, svc_handler | 1);
+    h.cpu.set_reg(0, THREAD_FPSCR);
+    h.steps(3); // VMSR, VMOV, SVC
+    assert_eq!(h.cpu.current_exception(), Exception::SVCALL);
+    h.cpu.with_sys(|s| s.set_pending(Exception::PEND_SV, true));
+    h.steps(1); // BX LR: tail-chains
+    assert_eq!(h.cpu.current_exception(), Exception::PEND_SV);
+    assert!(h.cpu.with_sys(|s| s.fpccr & fpccr::LSPACT != 0));
+    h.steps(1); // VMRS
+    assert_eq!(h.cpu.reg(0), HANDLER_FPSCR);
+    h.steps(2); // VMOV, BX LR
+    assert_eq!(h.cpu.current_exception(), Exception::THREAD);
+    assert_eq!(h.cpu.fpscr(), THREAD_FPSCR);
+    assert_eq!(h.cpu.s(0), THREAD_FPSCR);
+}
+
+/// A fault on the deferred push is reported as one: `BFSR.LSPERR` with no
+/// fault address, as the Security Extension's path already reported it,
+/// not the `PRECISERR` and `BFAR` of an ordinary store by the instruction
+/// that triggered the push (DDI 0403E.b B3.2.16).
+#[test]
+fn a_refused_deferred_push_is_lsperr() {
+    let h = thread_with_fp_context(&program(&[VMOV_S0_R0]), true);
+    // BusFault enabled, and above SVCall so it can preempt the handler.
+    h.cpu.with_sys(|s| {
+        s.shcsr |= super::sys::shcsr::BUSFAULTENA;
+        s.priority[usize::from(Exception::SVCALL.0)] = 0x80;
+    });
+    h.steps(1); // the SVC
+    assert!(h.cpu.with_sys(|s| s.fpccr & fpccr::LSPACT != 0));
+    // Point the reservation at nothing: the handler may write `FPCAR`.
+    h.cpu.with_sys(|s| s.fpcar = 0x8000_0000);
+    h.steps(1); // VMOV: the push faults
+    assert_eq!(h.cpu.current_exception(), Exception::BUS_FAULT);
+    let cfsr = h.cpu.with_sys(|s| s.cfsr);
     assert_eq!(
-        h.word(frame + exc_return::FP_OFFSET + 0x40),
-        fpscr::DN | (1 << fpscr::RMODE_SHIFT),
-        "the interrupted context's FPSCR is in the frame"
+        cfsr & 0xff00,
+        fsr::BF_LSPERR,
+        "LSPERR alone, BFAR not valid"
     );
 }
 

@@ -184,6 +184,24 @@ const fn as_stack_fault(trap: Trap, push: bool) -> Trap {
     }
 }
 
+/// A fault raised by `PreserveFPState`'s deferred push, with the status bit
+/// such an access reports: `MLSPERR` for the MPU, `LSPERR` for the bus, and
+/// no fault address either way (DDI 0403E.b B3.2.15, B3.2.16).
+#[cfg(feature = "cpu-arm-v7m-fp")]
+const fn as_lazy_fault(trap: Trap) -> Trap {
+    let status = match trap.exc.0 {
+        4 => fsr::MM_MLSPERR,
+        5 => fsr::BF_LSPERR,
+        _ => return trap,
+    };
+    Trap {
+        exc: trap.exc,
+        status,
+        far: None,
+        to: trap.to,
+    }
+}
+
 /// The architectural state one core owns.
 ///
 /// Separate from [`ArmV7m`](super::ArmV7m) because the interrupt *inputs*
@@ -5062,18 +5080,22 @@ impl<'a> Exec<'a> {
     }
 
     /// `ExceptionTaken`'s floating-point half: the handler starts with no
-    /// floating-point context of its own, and — if `FPCCR.ASPEN` is set —
-    /// with `FPSCR` reloaded from `FPDSCR`, so it does not inherit the
-    /// interrupted code's rounding mode or flush-to-zero setting.
+    /// floating-point context of its own.
+    ///
+    /// Only `CONTROL.FPCA` changes. `FPSCR` is *not* reloaded from `FPDSCR`
+    /// here: that is `ExecuteFPCheck`'s job, when the handler's first
+    /// floating-point instruction creates its context (DDI 0403E.b B1.5.7),
+    /// and it has to come after `PreserveFPState`. Under lazy stacking the
+    /// register file still *is* the interrupted context's until then — the
+    /// reserved frame is empty, and a handler that never touches the FPU
+    /// returns with nothing popped — so overwriting `FPSCR` at entry lost the
+    /// interrupted code's `NZCV`, cumulative flags and modes for good: a
+    /// `VCMP` … interrupt … `VMRS APSR_nzcv` saw `FPDSCR`'s flags (#206).
     fn enter_fp_context(&mut self) {
         if !self.fp_present() {
             return;
         }
         self.state.control &= !control::FPCA;
-        #[cfg(feature = "cpu-arm-v7m-fp")]
-        if self.state.sys.fpccr & fpccr::ASPEN != 0 {
-            self.state.fp.fpscr = self.state.sys.fpdscr;
-        }
     }
 
     /// `PopStack`'s last line: `CONTROL.FPCA` becomes the inverse of
@@ -5749,8 +5771,14 @@ impl Exec<'_> {
             // The rest of `ExecuteFPCheck`: resolve a deferred lazy push,
             // then claim a floating-point context so an exception taken
             // after this instruction carries the registers away with it.
+            //
+            // A new context starts with `FPSCR` from `FPDSCR` — the
+            // handler's own modes, not whatever the interrupted code was
+            // using — and only after the push, so the frame carries the
+            // interrupted `FPSCR` (DDI 0403E.b B1.5.7, `ExecuteFPCheck`).
             self.preserve_fp_state()?;
-            if self.state.sys.fpccr & fpccr::ASPEN != 0 {
+            if self.state.sys.fpccr & fpccr::ASPEN != 0 && self.state.control & control::FPCA == 0 {
+                self.state.fp.fpscr = self.state.sys.fpdscr & fp::fpscr::WRITABLE;
                 self.state.control |= control::FPCA;
             }
         }
@@ -6253,12 +6281,18 @@ impl Exec<'_> {
             // where they are rather than being written below it.
             return Ok(());
         }
+        // A fault on the push reports the lazy-preservation status bits,
+        // `MLSPERR` or `LSPERR`, with no fault address — not the
+        // `DACCVIOL`/`PRECISERR` of the instruction that happened to trigger
+        // it (DDI 0403E.b B3.2.15, B3.2.16).
         for k in 0..16u32 {
             let value = self.state.fp.s(k as u8);
-            self.write_mem(base.wrapping_add(k * 4), 4, value, privileged)?;
+            self.write_mem(base.wrapping_add(k * 4), 4, value, privileged)
+                .map_err(as_lazy_fault)?;
         }
         let fpscr = self.state.fp.fpscr;
-        self.write_mem(base.wrapping_add(0x40), 4, fpscr, privileged)?;
+        self.write_mem(base.wrapping_add(0x40), 4, fpscr, privileged)
+            .map_err(as_lazy_fault)?;
         Ok(())
     }
 }

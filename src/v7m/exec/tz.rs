@@ -1533,12 +1533,12 @@ impl Exec<'_> {
                 // A lazy push reports its own status bits.
                 return Err(match trap.exc {
                     Exception::BUS_FAULT => Trap {
-                        status: 1 << 13,
+                        status: fsr::BF_LSPERR,
                         far: None,
                         ..trap
                     },
                     Exception::MEM_MANAGE => Trap {
-                        status: 1 << 5,
+                        status: fsr::MM_MLSPERR,
                         far: None,
                         to: if owner {
                             Target::Secure

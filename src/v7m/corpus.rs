@@ -1912,6 +1912,44 @@ fill_frame:
     b pass
 "#;
 
+/// The floating-point context across every way an exception can come
+/// between a `VCMP` and the `VMRS` that reads its result (#206).
+///
+/// Thread code loads `S0`–`S15` with a pattern and `FPSCR` with default NaN,
+/// round-toward-plus-infinity and two cumulative flags, runs `VCMP S0, S1`
+/// (less: `N`), and then pends an interrupt with an `NVIC_ISPR` store, so the
+/// exception is taken exactly between the compare and its `VMRS`. Whatever
+/// the handlers did, the `VMRS` must then see `N`, and every `S` register and
+/// all of `FPSCR` must be the thread's. The handlers:
+///
+/// * (a) use no floating point;
+/// * (b) use it — read `FPSCR`, rewrite `S0`–`S15`, `FPSCR` and the flags;
+/// * (c) are preempted by a higher-priority handler that uses it, either
+///   after using it themselves (whose own registers must then survive) or
+///   before (whose first instruction must still get a fresh context);
+/// * (d) tail-chain into one that uses it, from one that does or does not;
+/// * (e) arrive two at once, one taken and the other tail-chained;
+/// * (f) find the deferred push refused — `FPCAR` aimed at nothing — and
+///   take the BusFault with `LSPERR` and no `BFAR`;
+///
+/// and then SysTick, every 97 cycles, lands wherever it lands in a loop of
+/// `VCMP`, integer work, `VMRS` and a branch on the result, half its ticks
+/// rewriting the floating-point registers.
+///
+/// All of it under each `FPCCR` configuration (g): `ASPEN` and `LSPEN` both
+/// set (the reset state), `ASPEN` alone (eager stacking), and `ASPEN` clear
+/// with the thread claiming its context by setting `CONTROL.FPCA` itself,
+/// with `LSPEN` set and clear. With `ASPEN` set, each handler's first
+/// floating-point instruction sees `FPDSCR` (`FZ`, round toward zero); with
+/// it clear, the live `FPSCR` — and a nested handler's registers are not
+/// preserved for it, so those checks are left out.
+///
+/// DDI 0403E.b B1.5.6 (`PushStack`, `UpdateFPCCR`, `ExceptionTaken`,
+/// `PopStack`, `TailChain`), B1.5.7 (`ExecuteFPCheck`, `PreserveFPState`),
+/// B3.2.16 (`BFSR.LSPERR`).
+#[cfg(feature = "cpu-arm-v7m-fp")]
+pub(super) const FP_CONTEXT: &str = include_str!("fpcontext.S");
+
 /// Armv8-M Mainline on a Cortex-M33: load-acquire/store-release, `TT` against
 /// a PMSAv8 region, the v8-M `EXC_RETURN` values, a stack-limit violation
 /// caught and stepped over, and every condition of the wide conditional

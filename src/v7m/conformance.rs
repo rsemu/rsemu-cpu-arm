@@ -375,6 +375,16 @@ impl Test {
         }
     }
 
+    /// The same test on a Cortex-M7 with the double-precision unit — the
+    /// STM32H7's — and its level-1 memory system.
+    #[cfg(feature = "cpu-arm-v7m-fp")]
+    const fn on_m7fd(self) -> Test {
+        Test {
+            part: Config::CORTEX_M7FD,
+            ..self
+        }
+    }
+
     /// The same test on a Cortex-M33, assembled for Armv8-M Mainline.
     #[cfg(feature = "cpu-arm-v8m")]
     const fn on_m33(self) -> Test {
@@ -434,6 +444,10 @@ static CORPUS: &[Test] = &[
     Test::new("fp-memory", super::corpus::FP_MEMORY).on_m4f(),
     #[cfg(feature = "cpu-arm-v7m-fp")]
     Test::new("fp-exceptions", super::corpus::FP_EXCEPTIONS).on_m4f(),
+    #[cfg(feature = "cpu-arm-v7m-fp")]
+    Test::new("fp-context", super::corpus::FP_CONTEXT).on_m4f(),
+    #[cfg(feature = "cpu-arm-v7m-fp")]
+    Test::new("fp-context-m7", super::corpus::FP_CONTEXT).on_m7fd(),
     #[cfg(feature = "cpu-arm-v8m")]
     Test::new("v8m-mainline", super::corpus::V8M_MAINLINE).on_m33(),
     #[cfg(feature = "cpu-arm-v6m")]

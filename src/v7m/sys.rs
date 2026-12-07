@@ -165,6 +165,9 @@ pub mod fsr {
     pub const MM_MUNSTKERR: u32 = 1 << 3;
     /// `MMFSR.MSTKERR` — exception entry's stacking faulted.
     pub const MM_MSTKERR: u32 = 1 << 4;
+    /// `MMFSR.MLSPERR` — the deferred push of a lazily stacked
+    /// floating-point frame (`PreserveFPState`) violated the MPU.
+    pub const MM_MLSPERR: u32 = 1 << 5;
     /// `MMFSR.MMARVALID` — `MMFAR` holds the faulting address.
     pub const MM_MMARVALID: u32 = 1 << 7;
 
@@ -178,6 +181,9 @@ pub mod fsr {
     pub const BF_UNSTKERR: u32 = 1 << 11;
     /// `BFSR.STKERR` — exception entry's stacking was refused.
     pub const BF_STKERR: u32 = 1 << 12;
+    /// `BFSR.LSPERR` — the deferred push of a lazily stacked floating-point
+    /// frame (`PreserveFPState`) was refused.
+    pub const BF_LSPERR: u32 = 1 << 13;
     /// `BFSR.BFARVALID` — `BFAR` holds the faulting address.
     pub const BF_BFARVALID: u32 = 1 << 15;
 
