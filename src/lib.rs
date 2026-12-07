@@ -70,6 +70,13 @@ pub mod aprofile;
 #[cfg_attr(docsrs, doc(cfg(feature = "cpu-arm-v7m")))]
 pub mod v7m;
 
+#[cfg(any(
+    feature = "cpu-arm-a64",
+    feature = "cpu-arm-aprofile",
+    feature = "cpu-arm-v7m"
+))]
+pub mod gdb;
+
 // The profile-independent T32 rules: both cores that execute Thumb-2 use
 // them, and a build with neither does not compile them.
 #[cfg(any(feature = "cpu-arm-aprofile", feature = "cpu-arm-v7m"))]
@@ -88,9 +95,13 @@ pub mod t32;
 pub fn register(c: &mut crate::machine::Catalog) -> crate::core::Result<()> {
     c.family("cpu-arm", |c| {
         #[cfg(feature = "cpu-arm-a64")]
-        c.add_classes(a64::register, a64::bind, [a64::schema()])?;
+        {
+            c.add_classes(a64::register, a64::bind, [a64::schema()])?;
+            c.add_gdb_arch(&gdb::A64);
+        }
         #[cfg(feature = "cpu-arm-aprofile")]
         {
+            c.add_gdb_arch(&gdb::ARM);
             c.add_classes(aprofile::register, aprofile::bind, [aprofile::schema()])?;
             c.add_classes(
                 aprofile::exclusive::register,
@@ -100,7 +111,10 @@ pub fn register(c: &mut crate::machine::Catalog) -> crate::core::Result<()> {
             aprofile::migrations(c.migrations_mut())?;
         }
         #[cfg(feature = "cpu-arm-v7m")]
-        c.add_classes(v7m::register, v7m::bind, [v7m::schema()])?;
+        {
+            c.add_classes(v7m::register, v7m::bind, [v7m::schema()])?;
+            c.add_gdb_arch(&gdb::V7M);
+        }
         Ok(())
     })
 }
