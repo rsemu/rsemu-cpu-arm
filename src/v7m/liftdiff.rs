@@ -75,33 +75,33 @@ use super::isa::{Insn, decode, is_32bit};
 use super::{ArmV7m, Config, Engine};
 
 /// Where the program is: a vector table, then code.
-pub(crate) const CODE_BASE: u32 = 0x0000_0000;
+pub const CODE_BASE: u32 = 0x0000_0000;
 /// How big the code region is.
-pub(crate) const CODE_SIZE: u64 = 0x1_0000;
+pub const CODE_SIZE: u64 = 0x1_0000;
 /// Where data lives, and the stack at its top.
-pub(crate) const DATA_BASE: u32 = 0x2000_0000;
+pub const DATA_BASE: u32 = 0x2000_0000;
 /// How big the data region is.
-pub(crate) const DATA_SIZE: u64 = 0x1_0000;
+pub const DATA_SIZE: u64 = 0x1_0000;
 
 /// One core under one engine, on its own copy of the memory.
-pub(crate) struct Rig {
-    pub(crate) cpu: ArmV7m,
-    pub(crate) code: Arc<RamStore>,
-    pub(crate) data: Arc<RamStore>,
+pub struct Rig {
+    pub cpu: ArmV7m,
+    pub code: Arc<RamStore>,
+    pub data: Arc<RamStore>,
     /// The filter in the core's bus path, for a case with a [`Fence`].
     fenced: Option<Box<dyn Fenced>>,
 }
 
 /// A bus filter put between the core and its memory, armed before the core
 /// leaves reset.
-pub(crate) trait Fence: Send + Sync {
+pub trait Fence: Send + Sync {
     /// Put the filter in front of `mem` and return the space the core sees
     /// (nothing but the filter) and what observes the filter afterwards.
     fn build(&self, mem: Arc<AddressSpace>) -> (Arc<AddressSpace>, Box<dyn Fenced>);
 }
 
 /// What a fenced rig keeps of its filter.
-pub(crate) trait Fenced {
+pub trait Fenced {
     /// The reset pulses the filter has sent.
     fn resets(&self) -> u32;
 
@@ -111,21 +111,21 @@ pub(crate) trait Fenced {
 
 /// A program, and how to run it.
 #[derive(Clone)]
-pub(crate) struct Case {
-    pub(crate) name: String,
-    pub(crate) code: Vec<u8>,
-    pub(crate) data: Vec<u8>,
-    pub(crate) part: Config,
-    pub(crate) idle_skip: bool,
+pub struct Case {
+    pub name: String,
+    pub code: Vec<u8>,
+    pub data: Vec<u8>,
+    pub part: Config,
+    pub idle_skip: bool,
     /// The budgets, in order; the run repeats them until `total` cycles.
-    pub(crate) slices: Vec<u64>,
-    pub(crate) total: u64,
+    pub slices: Vec<u64>,
+    pub total: u64,
     /// A filter in the core's bus path, if any.
-    pub(crate) fence: Option<Arc<dyn Fence>>,
+    pub fence: Option<Arc<dyn Fence>>,
 }
 
 /// Build one core.
-pub(crate) fn rig(case: &Case, engine: Engine) -> Rig {
+pub fn rig(case: &Case, engine: Engine) -> Rig {
     let code = Arc::new(RamStore::new(CODE_SIZE));
     code.write_at(0, &case.code).expect("the program fits");
     let data = Arc::new(RamStore::new(DATA_SIZE));
@@ -161,7 +161,7 @@ pub(crate) fn rig(case: &Case, engine: Engine) -> Rig {
 /// `case` agreed: [`compare`] found no divergence, or the test panics with
 /// the one it found.
 #[track_caller]
-pub(crate) fn agreed(case: &Case) -> Verdict {
+pub fn agreed(case: &Case) -> Verdict {
     match compare(case) {
         Ok(v) => v,
         Err(d) => panic!("{d}"),
@@ -170,7 +170,7 @@ pub(crate) fn agreed(case: &Case) -> Verdict {
 
 /// Every budget from one cycle to `n`, so that some budget ends at
 /// every boundary of a block.
-pub(crate) fn every_budget(case: &Case, n: u64) {
+pub fn every_budget(case: &Case, n: u64) {
     for slice in 1..=n {
         agreed(&Case {
             slices: vec![slice, 3 * slice + 1],
@@ -182,7 +182,7 @@ pub(crate) fn every_budget(case: &Case, n: u64) {
 
 /// `BL` from the instruction at `from` to `to`, as two halfwords
 /// (DDI 0403E.b A7.7.18, encoding T1).
-pub(crate) fn bl(from: u32, to: u32) -> [u16; 2] {
+pub fn bl(from: u32, to: u32) -> [u16; 2] {
     let off = to.wrapping_sub(from + 4);
     let s = (off >> 24) & 1;
     let i1 = (off >> 23) & 1;
@@ -216,35 +216,35 @@ fn observe(rig: &Rig) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
 }
 
 /// The engines compared against the interpreter.
-pub(crate) const SUBJECTS: [Engine; 2] = [Engine::Jit, Engine::JitHost];
+pub const SUBJECTS: [Engine; 2] = [Engine::Jit, Engine::JitHost];
 
 /// What a lockstep run did.
 #[derive(Debug, Default, Clone, Copy)]
-pub(crate) struct Verdict {
+pub struct Verdict {
     /// Budgets compared.
-    pub(crate) slices: u64,
+    pub slices: u64,
     /// Guest instructions the subjects retired inside blocks.
-    pub(crate) lifted: u64,
+    pub lifted: u64,
     /// And left to the interpreter.
-    pub(crate) interpreted: u64,
+    pub interpreted: u64,
     /// Of `lifted`, those whose boundaries were taken a run at a time.
-    pub(crate) batched: u64,
+    pub batched: u64,
     /// Accesses the subjects' generated code served itself.
-    pub(crate) inlined: u64,
+    pub inlined: u64,
     /// Blocks that went back to their own entry with no call.
-    pub(crate) self_linked: u64,
+    pub self_linked: u64,
     /// Blocks the `jit-host` subject executed as host code.
-    pub(crate) compiled: u64,
+    pub compiled: u64,
     /// Reset pulses the oracle's filter sent, for a case with a [`Fence`].
     /// Only the fenced cases read it, and those are the device's.
     #[allow(dead_code)]
-    pub(crate) resets: u32,
+    pub resets: u32,
 }
 
 /// Run `case` on the interpreter and on every engine in [`SUBJECTS`], and
 /// compare after every budget. `stop` is asked after each budget whether the
 /// program is done.
-pub(crate) fn compare_until(case: &Case, stop: impl Fn(&Rig) -> bool) -> Result<Verdict, String> {
+pub fn compare_until(case: &Case, stop: impl Fn(&Rig) -> bool) -> Result<Verdict, String> {
     let oracle = rig(case, Engine::Interp);
     let subjects: Vec<Rig> = SUBJECTS.iter().map(|&e| rig(case, e)).collect();
     let mut verdict = Verdict::default();
@@ -290,7 +290,7 @@ pub(crate) fn compare_until(case: &Case, stop: impl Fn(&Rig) -> bool) -> Result<
 }
 
 /// [`compare_until`] for the whole of `case.total`.
-pub(crate) fn compare(case: &Case) -> Result<Verdict, String> {
+pub fn compare(case: &Case) -> Result<Verdict, String> {
     compare_until(case, |_| false)
 }
 
@@ -338,29 +338,29 @@ fn divergence(
 
 /// A Thumb program being written.
 #[derive(Default)]
-pub(crate) struct Asm {
-    pub(crate) halves: Vec<u16>,
+pub struct Asm {
+    pub halves: Vec<u16>,
 }
 
 impl Asm {
     /// The address of the next halfword, with the program based at `base`.
-    pub(crate) fn here(&self, base: u32) -> u32 {
+    pub fn here(&self, base: u32) -> u32 {
         base + 2 * self.halves.len() as u32
     }
 
-    pub(crate) fn h(&mut self, h: u16) -> &mut Self {
+    pub fn h(&mut self, h: u16) -> &mut Self {
         self.halves.push(h);
         self
     }
 
-    pub(crate) fn w(&mut self, first: u16, second: u16) -> &mut Self {
+    pub fn w(&mut self, first: u16, second: u16) -> &mut Self {
         self.halves.push(first);
         self.halves.push(second);
         self
     }
 
     /// `MOVW rd, #imm16` and, where the top half is not zero, `MOVT`.
-    pub(crate) fn mov32(&mut self, rd: u8, value: u32) -> &mut Self {
+    pub fn mov32(&mut self, rd: u8, value: u32) -> &mut Self {
         let half = |top: bool, imm: u32| -> (u16, u16) {
             let base: u16 = if top { 0xf2c0 } else { 0xf240 };
             let first = base | ((((imm >> 11) & 1) as u16) << 10) | ((imm >> 12) & 0xf) as u16;
@@ -378,21 +378,21 @@ impl Asm {
     }
 
     /// `STR rt, [rn, #imm]`, word-scaled `imm` below 128.
-    pub(crate) fn str_imm(&mut self, rt: u8, rn: u8, imm: u32) -> &mut Self {
+    pub fn str_imm(&mut self, rt: u8, rn: u8, imm: u32) -> &mut Self {
         self.h(0x6000 | (((imm / 4) as u16) << 6) | (u16::from(rn) << 3) | u16::from(rt))
     }
 
     /// `MSR APSR_nzcvq, rn`.
-    pub(crate) fn msr_apsr(&mut self, rn: u8) -> &mut Self {
+    pub fn msr_apsr(&mut self, rn: u8) -> &mut Self {
         self.w(0xf380 | u16::from(rn), 0x8800)
     }
 
     /// `B .`
-    pub(crate) fn spin(&mut self) -> &mut Self {
+    pub fn spin(&mut self) -> &mut Self {
         self.h(0xe7fe)
     }
 
-    pub(crate) fn bytes(&self) -> Vec<u8> {
+    pub fn bytes(&self) -> Vec<u8> {
         self.halves.iter().flat_map(|h| h.to_le_bytes()).collect()
     }
 }
@@ -431,11 +431,11 @@ const ENTRY: u32 = 0x100;
 const TICKS: u32 = DATA_BASE + 0xfff0;
 /// The two data pointers the stream addresses memory through, which nothing
 /// in it overwrites but a write-back.
-pub(crate) const PTR_A: u8 = 6;
-pub(crate) const PTR_B: u8 = 7;
+pub const PTR_A: u8 = 6;
+pub const PTR_B: u8 = 7;
 
 /// The vector table, the handlers, and `entry` as the reset vector.
-pub(crate) fn scaffold() -> Asm {
+pub fn scaffold() -> Asm {
     let mut a = Asm::default();
     // The vector table: the stack at the top of data, reset at ENTRY, every
     // fault to FAULT_HANDLER, SysTick to TICK_HANDLER, and the rest of the
@@ -611,7 +611,7 @@ fn random_insn(rng: &mut Rng) -> (Vec<u16>, Insn) {
 }
 
 /// One random program, seeded.
-pub(crate) fn random_program(seed: u64, part: Config) -> Case {
+pub fn random_program(seed: u64, part: Config) -> Case {
     let mut rng = Rng::new(seed);
     let mut a = scaffold();
 
@@ -757,7 +757,7 @@ pub(crate) fn random_program(seed: u64, part: Config) -> Case {
 /// decides between, the edges of every integer a `VCVT` can produce, and the
 /// edges of half precision.
 #[cfg(feature = "cpu-arm-v7m-fp")]
-pub(crate) const FP_EDGES: [u32; 40] = [
+pub const FP_EDGES: [u32; 40] = [
     0x0000_0000, // +0
     0x8000_0000, // -0
     0x7f80_0000, // +inf
@@ -829,7 +829,7 @@ fn fp_data(rng: &mut Rng) -> Vec<u8> {
 
 impl Asm {
     /// A 32-bit encoding, first halfword in the high half.
-    pub(crate) fn wide(&mut self, encoding: u32) -> &mut Self {
+    pub fn wide(&mut self, encoding: u32) -> &mut Self {
         self.w((encoding >> 16) as u16, encoding as u16)
     }
 }
@@ -837,20 +837,20 @@ impl Asm {
 #[cfg(feature = "cpu-arm-v7m-fp")]
 impl Asm {
     /// `VMOV S<s>, R<r>`.
-    pub(crate) fn vmov_s_r(&mut self, s: u8, r: u8) -> &mut Self {
+    pub fn vmov_s_r(&mut self, s: u8, r: u8) -> &mut Self {
         let vn = u16::from(s >> 1);
         let n = u16::from(s & 1);
         self.w(0xee00 | vn, (u16::from(r) << 12) | 0x0a10 | (n << 7))
     }
 
     /// `VMSR FPSCR, R<r>`.
-    pub(crate) fn vmsr(&mut self, r: u8) -> &mut Self {
+    pub fn vmsr(&mut self, r: u8) -> &mut Self {
         self.w(0xeee1, (u16::from(r) << 12) | 0x0a10)
     }
 
     /// `CPACR.CP10`/`CP11` to full access, or to none: through `r0` and
     /// `r1`.
-    pub(crate) fn cpacr(&mut self, on: bool) -> &mut Self {
+    pub fn cpacr(&mut self, on: bool) -> &mut Self {
         self.mov32(0, 0xe000_ed88)
             .mov32(1, if on { 0xf << 20 } else { 0 })
             .str_imm(1, 0, 0)
@@ -958,7 +958,7 @@ fn fp_scaffold(tick_fp: bool) -> Asm {
 /// the integer instructions, in `IT` blocks, and with `VMRS APSR_nzcv`
 /// feeding conditional branches.
 #[cfg(feature = "cpu-arm-v7m-fp")]
-pub(crate) fn random_fp_program(seed: u64, part: Config) -> Case {
+pub fn random_fp_program(seed: u64, part: Config) -> Case {
     let mut rng = Rng::new(seed ^ 0xf10a_7f10_a7f1_0a7f);
     let tick_fp = rng.chance(40);
     let mut a = fp_scaffold(tick_fp);

@@ -202,8 +202,16 @@ mod engine;
 
 // The lifter against the interpreter, in lockstep (`ROADMAP.md` §0's
 // bit-identical state hash, checked rather than claimed).
-#[cfg(all(test, feature = "std", feature = "cpu-arm-v7m-lift", feature = "jit"))]
-pub(crate) mod liftdiff;
+// Not API: `pub` under `test-support` because the STM32 family runs its
+// firewall through it (`docs/split/design.md` §4).
+#[cfg(all(
+    any(test, feature = "test-support"),
+    feature = "std",
+    feature = "cpu-arm-v7m-lift",
+    feature = "jit"
+))]
+#[doc(hidden)]
+pub mod liftdiff;
 
 #[cfg(feature = "cpu-arm-v8m")]
 #[cfg_attr(docsrs, doc(cfg(feature = "cpu-arm-v8m")))]
