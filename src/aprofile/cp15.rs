@@ -375,7 +375,7 @@ impl Cp15 {
         ap: u32,
         checks: Checks,
         level: Level,
-    ) -> core::result::Result<(), Fault> {
+    ) -> ::core::result::Result<(), Fault> {
         let Checks::Guest(kind, privileged) = checks else {
             // A debugger is not the guest, so neither the domain model nor the
             // access permissions apply to it. It asked where the page is.
@@ -436,7 +436,7 @@ impl Cp15 {
         mva: u32,
         domain: u8,
         checks: Checks,
-    ) -> core::result::Result<Pa, Fault> {
+    ) -> ::core::result::Result<Pa, Fault> {
         // The four `AP` fields sit at bits 11..4, two bits each. Which one
         // applies depends on the page size, because they divide the page into
         // four equal subpages (ARM ARM B4.3.2).
@@ -593,7 +593,7 @@ impl Mmu for Cp15 {
         va: Va,
         kind: AccessKind,
         privileged: bool,
-    ) -> core::result::Result<Pa, Fault> {
+    ) -> ::core::result::Result<Pa, Fault> {
         self.walk(mem, va, Checks::Guest(kind, privileged))
     }
 
@@ -604,7 +604,7 @@ impl Mmu for Cp15 {
     /// accessed bit to write — and it has none. The one side effect an ARM
     /// translation has is latching `FSR` and `FAR`, and that happens in
     /// [`report_abort`](Mmu::report_abort), which the debug path never reaches.
-    fn translate_debug(&self, mem: &dyn PhysMem, va: Va) -> core::result::Result<Pa, Fault> {
+    fn translate_debug(&self, mem: &dyn PhysMem, va: Va) -> ::core::result::Result<Pa, Fault> {
         self.walk(mem, va, Checks::None)
     }
 
@@ -634,7 +634,7 @@ impl Cp15 {
     /// fault reported where the manual calls for a domain fault sends a kernel
     /// down the wrong branch — which is why the checks below are written out one
     /// at a time rather than folded together.
-    fn walk(&self, mem: &dyn PhysMem, va: Va, checks: Checks) -> core::result::Result<Pa, Fault> {
+    fn walk(&self, mem: &dyn PhysMem, va: Va, checks: Checks) -> ::core::result::Result<Pa, Fault> {
         let mva = self.mva(va);
         if self.control() & control::M == 0 {
             // The FCSE brought us here; there is no table to walk.

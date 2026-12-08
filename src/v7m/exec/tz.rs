@@ -60,7 +60,7 @@ use super::super::tz::fpccr_s;
 use super::super::xpsr;
 use super::{Banked, Ex, Exec, State, Target, Trap, as_stack_fault};
 
-pub(in super::super) use super::super::tz::sfsr;
+pub(crate) use super::super::tz::sfsr;
 
 #[cfg(feature = "cpu-arm-v7m-fp")]
 use super::super::fp;
@@ -69,7 +69,7 @@ use super::super::sys::fpccr;
 
 /// `FNC_RETURN`: what `BLXNS` leaves in `LR`, and what a branch to (with
 /// bit zero either way) returns from Non-secure code to the Secure caller.
-pub(in super::super) const FNC_RETURN: u32 = 0xfeff_ffff;
+pub(crate) const FNC_RETURN: u32 = 0xfeff_ffff;
 
 /// The integrity signature at the bottom of a frame that carries the
 /// callee-saved registers. Bit zero is `EXC_RETURN.FType` on a part with a
@@ -95,12 +95,12 @@ const SPSEL: u32 = 1 << 2;
 /// Whether an address is in the Non-secure alias of the System Control
 /// Space, `0xE002E000`-`0xE002EFFF`.
 #[inline]
-pub(in super::super) const fn in_ns_alias(addr: u32) -> bool {
+pub(crate) const fn in_ns_alias(addr: u32) -> bool {
     addr >= 0xe002_e000 && addr < 0xe002_f000
 }
 
 /// A SecureFault with the given `SFSR` bits and, if it has one, `SFAR`.
-pub(in super::super) const fn secure_fault(status: u32, far: Option<u32>) -> Trap {
+pub(crate) const fn secure_fault(status: u32, far: Option<u32>) -> Trap {
     Trap {
         exc: Exception::SECURE_FAULT,
         status,
@@ -115,7 +115,7 @@ pub(in super::super) const fn secure_fault(status: u32, far: Option<u32>) -> Tra
 /// Derived from the SAU and the IDAU and from nothing else, so it is emptied
 /// by a write to the SAU and it is in no snapshot.
 #[derive(Debug, Clone)]
-pub(in super::super) struct SecCache {
+pub(crate) struct SecCache {
     /// Whether `window` has to be worked out again.
     dirty: bool,
     /// Where a data address may be Non-secure as Secure state sees it
@@ -138,7 +138,7 @@ impl SecCache {
     const FETCH: usize = 64;
 
     /// Nothing remembered.
-    pub(in super::super) const fn new() -> SecCache {
+    pub(crate) const fn new() -> SecCache {
         SecCache {
             dirty: true,
             window: (0, 0),
@@ -157,7 +157,7 @@ impl State {
     /// The addresses, as `(first, length)`, at which a data access has to
     /// be attributed: all of them in Non-secure state, and in Secure state
     /// those that may be Non-secure.
-    pub(in super::super) fn sec_window(&mut self) -> (u32, u64) {
+    pub(crate) fn sec_window(&mut self) -> (u32, u64) {
         if !self.sys.tz {
             return (0, 0);
         }
@@ -173,7 +173,7 @@ impl State {
     }
 
     /// `CONTROL.nPRIV` and `SPSEL` of the given security state.
-    pub(in super::super) const fn control_of(&self, secure: bool) -> u32 {
+    pub(crate) const fn control_of(&self, secure: bool) -> u32 {
         if secure != self.ns {
             self.control & (control::NPRIV | control::SPSEL)
         } else {
@@ -203,7 +203,7 @@ impl State {
 
     /// The main (`psp` false) or process stack pointer of the given
     /// security state.
-    pub(in super::super) const fn sp_get(&self, secure: bool, psp: bool) -> u32 {
+    pub(crate) const fn sp_get(&self, secure: bool, psp: bool) -> u32 {
         if secure != self.ns {
             if psp { self.psp() } else { self.msp() }
         } else if psp {
@@ -214,7 +214,7 @@ impl State {
     }
 
     /// Write a stack pointer of the given security state.
-    pub(in super::super) const fn sp_set(&mut self, secure: bool, psp: bool, value: u32) {
+    pub(crate) const fn sp_set(&mut self, secure: bool, psp: bool, value: u32) {
         if secure != self.ns {
             if psp {
                 self.set_psp(value);
@@ -231,7 +231,7 @@ impl State {
     /// Change security state: exchange every banked register with the other
     /// state's copy. The caller owes the interpreter a
     /// [`Exec::resync_security`].
-    pub(in super::super) fn switch_security(&mut self) {
+    pub(crate) fn switch_security(&mut self) {
         let live = Banked {
             msp: self.msp(),
             psp: self.psp(),
@@ -242,7 +242,7 @@ impl State {
             faultmask: self.faultmask,
             basepri: self.basepri,
         };
-        let other = core::mem::replace(&mut self.other, live);
+        let other = ::core::mem::replace(&mut self.other, live);
         self.msplim = other.msplim;
         self.psplim = other.psplim;
         self.control = (self.control & !(control::NPRIV | control::SPSEL)) | other.control;
@@ -912,7 +912,7 @@ impl Exec<'_> {
         self.exc.count(u32::from(exc.0));
         self.state.asleep = false;
         self.spin.interrupt();
-        if core::mem::take(&mut self.svc_entry) {
+        if ::core::mem::take(&mut self.svc_entry) {
             self.idle.call();
         } else {
             self.idle.taint();

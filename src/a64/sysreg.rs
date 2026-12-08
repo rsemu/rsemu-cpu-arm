@@ -29,7 +29,7 @@
 //! exception model, `PSTATE` and the `SPSR_EL1` layout, and C5.2 for the
 //! `MRS`/`MSR` instruction descriptions.
 
-use core::fmt;
+use ::core::fmt;
 
 use super::isa::Nzcv;
 

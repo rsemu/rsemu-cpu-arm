@@ -118,7 +118,7 @@ pub enum CpFault {
 }
 
 /// The result of a coprocessor operation.
-pub type CpResult<T = ()> = core::result::Result<T, CpFault>;
+pub type CpResult<T = ()> = ::core::result::Result<T, CpFault>;
 
 /// What a coprocessor asks the core to do afterwards.
 ///

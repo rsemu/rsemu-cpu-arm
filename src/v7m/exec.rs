@@ -162,7 +162,7 @@ impl Trap {
 }
 
 /// `Ok`, or "this instruction faulted; abandon it".
-pub(super) type Ex<T = ()> = core::result::Result<T, Trap>;
+pub(super) type Ex<T = ()> = ::core::result::Result<T, Trap>;
 
 /// A fault raised by a stacking (`push`) or unstacking access, with the
 /// status bits such an access reports in place of an ordinary access's:
@@ -482,7 +482,7 @@ impl State {
     pub(super) const fn sync_stack(&mut self) {
         let want_psp = !self.in_handler() && self.control & control::SPSEL != 0;
         if want_psp != self.sp_is_psp {
-            core::mem::swap(&mut self.r[13], &mut self.sp_other);
+            ::core::mem::swap(&mut self.r[13], &mut self.sp_other);
             self.sp_is_psp = want_psp;
         }
     }
@@ -1854,7 +1854,7 @@ impl<'a> Exec<'a> {
         // chapter's reset rules) -- so DEMCR and the DWT keep their state.
         // VTOR has already been set to the reset value by the caller, and the
         // SYSRESETREQ flag belongs to the machine that will act on it.
-        let old = core::mem::replace(&mut self.state.sys, State::new(self.cfg).sys);
+        let old = ::core::mem::replace(&mut self.state.sys, State::new(self.cfg).sys);
         // A part with both security states resets into Secure state, with
         // the Non-secure registers at their reset values. The caller wrote
         // the reset vector table into the live `VTOR`, whichever state's
@@ -3226,7 +3226,7 @@ impl<'a> Exec<'a> {
         // stacked to the same place, its handler recorded like the rest
         // (its stores, its loads, its return). Anything else — an
         // interrupt, a fault — came from outside, or will not repeat.
-        if core::mem::take(&mut self.svc_entry) {
+        if ::core::mem::take(&mut self.svc_entry) {
             self.idle.call();
         } else {
             self.idle.taint();
@@ -5426,7 +5426,7 @@ impl<'a> Exec<'a> {
     /// `[first, end)`, and forget it.
     #[inline]
     pub(super) fn take_written(&mut self) -> Option<(u64, u64)> {
-        let (lo, hi) = core::mem::replace(&mut self.wrote, NOTHING_WRITTEN);
+        let (lo, hi) = ::core::mem::replace(&mut self.wrote, NOTHING_WRITTEN);
         (lo < hi).then_some((lo, hi))
     }
 

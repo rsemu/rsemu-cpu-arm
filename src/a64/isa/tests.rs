@@ -53,15 +53,15 @@ fn the_decode_memo_agrees_with_the_table_scan() {
                 let want = scan(word, features).map(|i| &TABLE[i]);
                 let got = decode(word, features);
                 assert_eq!(
-                    got.map(core::ptr::from_ref),
-                    want.map(core::ptr::from_ref),
+                    got.map(::core::ptr::from_ref),
+                    want.map(::core::ptr::from_ref),
                     "{word:#010x} under {features:?}"
                 );
                 // And again, which is a hit unless another test's thread
                 // took the slot in between.
                 assert_eq!(
-                    decode(word, features).map(core::ptr::from_ref),
-                    want.map(core::ptr::from_ref),
+                    decode(word, features).map(::core::ptr::from_ref),
+                    want.map(::core::ptr::from_ref),
                     "{word:#010x} under {features:?}, remembered"
                 );
                 hits += usize::from(want.is_some());

@@ -516,7 +516,7 @@ fn flush_input(dp: bool, v: u64, env: Env, flags: &mut Flags) -> u64 {
 /// under `FZ` a subnormal compares equal to zero and sets `IDC`.
 #[must_use]
 pub fn compare(dp: bool, a: u64, b: u64, signal_all: bool, env: Env) -> (u32, Flags) {
-    use core::cmp::Ordering;
+    use ::core::cmp::Ordering;
     let mut flags = Flags::NONE;
     let a = flush_input(dp, a, env, &mut flags);
     let b = flush_input(dp, b, env, &mut flags);

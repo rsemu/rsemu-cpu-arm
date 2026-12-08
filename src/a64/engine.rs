@@ -1329,7 +1329,7 @@ impl<'h, 'e> Frontend<Host<'h, 'e>> for Lifter<'_> {
         // The first block of a run was admitted by `advance` before this
         // frontend existed, and admitting it twice would translate twice and
         // charge the walk twice.
-        if core::mem::take(&mut self.admitted) {
+        if ::core::mem::take(&mut self.admitted) {
             return Ok(Entry::Ready);
         }
         host.topology = host.exec.topology();

@@ -40,7 +40,7 @@
 //!
 //! No emulator source of any licence was consulted (`ROADMAP.md` §1).
 
-use core::fmt;
+use ::core::fmt;
 
 use super::arch::{Arch, Extensions};
 pub use super::isa_v6::{BarrierKind, BitfieldOp, ExSize, HintOp};

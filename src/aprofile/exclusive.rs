@@ -89,7 +89,7 @@ impl Device for Exclusive {
 
     fn export(&self, which: ExportId) -> Option<Export> {
         (which == ExportId::EXCLUSIVE_MONITOR).then(|| {
-            Export::Opaque(Arc::clone(&self.monitor) as Arc<dyn core::any::Any + Send + Sync>)
+            Export::Opaque(Arc::clone(&self.monitor) as Arc<dyn ::core::any::Any + Send + Sync>)
         })
     }
 

@@ -48,7 +48,7 @@
 //! FPv5 addition, encoded in the unconditional `0b1111 1110` window. No
 //! emulator source of any licence was consulted (`ROADMAP.md` §1).
 
-use core::fmt;
+use ::core::fmt;
 
 use super::fp::S_NAMES;
 use super::isa::{Cond, RegName, bit, field};

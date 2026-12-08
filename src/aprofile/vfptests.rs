@@ -461,7 +461,7 @@ impl Mmu for Cpacr {
         va: Va,
         _kind: AccessKind,
         _privileged: bool,
-    ) -> core::result::Result<Pa, Fault> {
+    ) -> ::core::result::Result<Pa, Fault> {
         Ok(Pa(va.0))
     }
 }

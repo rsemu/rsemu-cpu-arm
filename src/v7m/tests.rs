@@ -11,7 +11,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use ::core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::core::device::Device;
 use crate::core::props::{Props, Value};

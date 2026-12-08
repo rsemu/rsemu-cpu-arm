@@ -60,8 +60,8 @@
 //!
 //! ```
 //! use std::sync::Arc;
-//! use rsemu::core::space::{AddressSpace, RamStore, Region};
-//! use rsemu::cpu::arm::aprofile::{Arm, Config};
+//! use rsemu_core::space::{AddressSpace, RamStore, Region};
+//! use rsemu_cpu_arm::aprofile::{Arm, Config};
 //!
 //! // 64 KiB of RAM with `MOV r0, #0x42` at the reset vector.
 //! let ram = Arc::new(RamStore::new(0x1_0000));
@@ -162,11 +162,11 @@ mod vfptests;
 #[cfg(all(test, feature = "std"))]
 mod conformance;
 
+use ::core::fmt;
 use alloc::boxed::Box;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::fmt;
 
 use crate::core::device::{
     DebugTranslation, Device, DeviceClass, Export, ExportId, Initiator, PropertySpec, RealizeCtx,

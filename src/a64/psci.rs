@@ -209,7 +209,7 @@ impl Cluster {
     ///
     /// # Errors
     ///
-    /// [`crate::Error::Config`] if another kind of host object already holds
+    /// [`crate::core::Error::Config`] if another kind of host object already holds
     /// that name.
     pub fn open(hosts: &HostObjects, name: &str) -> Result<Arc<Cluster>> {
         hosts.open(CLUSTER_KIND, name, Cluster::new)

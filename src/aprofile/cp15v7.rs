@@ -607,7 +607,7 @@ impl Cp15v7 {
         Cp15v7 {
             part: Part::CortexA9,
             midr: id::MIDR,
-            regs: core::array::from_fn(|i| AtomicU32::new(reset[i])),
+            regs: ::core::array::from_fn(|i| AtomicU32::new(reset[i])),
             reset,
             // Bit 31 set: the multiprocessor format. `U` (bit 30) clear: part
             // of a cluster, even a one-core one (DDI 0406C B4.1.106).
@@ -661,7 +661,7 @@ impl Cp15v7 {
         Cp15v7 {
             part: Part::Arm1176,
             midr: id1176::MIDR,
-            regs: core::array::from_fn(|i| AtomicU32::new(reset[i])),
+            regs: ::core::array::from_fn(|i| AtomicU32::new(reset[i])),
             reset,
             mpidr: 0,
             periphbase: 0,
@@ -1614,7 +1614,7 @@ impl Mmu for Cp15v7 {
         va: Va,
         kind: AccessKind,
         privileged: bool,
-    ) -> core::result::Result<Pa, Fault> {
+    ) -> ::core::result::Result<Pa, Fault> {
         self.walk(mem, va, Checks::Guest(kind, privileged))
             .map(|leaf| leaf.pa)
     }
@@ -1625,7 +1625,7 @@ impl Mmu for Cp15v7 {
     /// and the fault registers are latched only by
     /// [`report_abort`](Mmu::report_abort), which the debug path never
     /// reaches.
-    fn translate_debug(&self, mem: &dyn PhysMem, va: Va) -> core::result::Result<Pa, Fault> {
+    fn translate_debug(&self, mem: &dyn PhysMem, va: Va) -> ::core::result::Result<Pa, Fault> {
         self.walk(mem, va, Checks::None).map(|leaf| leaf.pa)
     }
 
@@ -1653,7 +1653,12 @@ impl Cp15v7 {
     /// byte order is a construction property (`cp15.rs` makes the same call
     /// about the ARMv5 `B` bit), and a big-endian A9 guest is a board
     /// nobody has asked for.
-    fn walk(&self, mem: &dyn PhysMem, va: Va, checks: Checks) -> core::result::Result<Leaf, Fault> {
+    fn walk(
+        &self,
+        mem: &dyn PhysMem,
+        va: Va,
+        checks: Checks,
+    ) -> ::core::result::Result<Leaf, Fault> {
         let mut va = va.0;
         let legacy = self.part == Part::Arm1176 && self.sctlr() & sctlr::XP == 0;
         if self.part == Part::Arm1176 && va < 0x0200_0000 {
@@ -1764,7 +1769,7 @@ impl Cp15v7 {
         va: u32,
         descriptor: u32,
         checks: Checks,
-    ) -> core::result::Result<Leaf, Fault> {
+    ) -> ::core::result::Result<Leaf, Fault> {
         match descriptor & 0b11 {
             0b00 | 0b11 => Err(Fault::TRANSLATION_SECTION),
             0b01 => {
@@ -1828,7 +1833,7 @@ impl Cp15v7 {
         ap: u32,
         xn: bool,
         level: Level,
-    ) -> core::result::Result<(), Fault> {
+    ) -> ::core::result::Result<(), Fault> {
         self.check_with(checks, domain, ap, xn, level, true)
     }
 
@@ -1843,7 +1848,7 @@ impl Cp15v7 {
         xn: bool,
         level: Level,
         access_flag: bool,
-    ) -> core::result::Result<(), Fault> {
+    ) -> ::core::result::Result<(), Fault> {
         let Checks::Guest(kind, privileged) = checks else {
             // A debugger asked where the page is, not whether it may touch
             // it.

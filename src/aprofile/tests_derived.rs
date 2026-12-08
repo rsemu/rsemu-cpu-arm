@@ -665,7 +665,7 @@ fn a_memoized_decode_is_the_decoders_own_answer_through_any_number_of_evictions(
 #[test]
 fn the_memo_decodes_once_per_stay_in_a_slot_and_never_confuses_two_keys() {
     use super::exec::Memo;
-    use core::cell::Cell;
+    use ::core::cell::Cell;
 
     let calls = Cell::new(0u32);
     let mut memo = Memo::default();

@@ -38,7 +38,7 @@
 //! as ARMv7 has it, and A8.8's pages for `CBZ`, `IT`, `REV`, `SXTB` and the
 //! rest.
 
-use core::fmt;
+use ::core::fmt;
 
 use super::arch::{Arch, Extensions};
 use super::isa::{Cond, Decoded, ExtendSize, HintOp, Insn, RegName, RevOp, ShiftType, bit, field};

@@ -1648,7 +1648,7 @@ impl Mmu for TestMmu {
         va: Va,
         kind: AccessKind,
         _privileged: bool,
-    ) -> core::result::Result<Pa, Fault> {
+    ) -> ::core::result::Result<Pa, Fault> {
         if va.0 & 0xffff_f000 == 0x5000 && !kind.is_fetch() {
             return Err(Fault::TRANSLATION_PAGE);
         }
@@ -1681,7 +1681,7 @@ struct CountingCp {
 }
 
 impl Coprocessor for CountingCp {
-    fn mcr(&self, op: CpOp, _value: u32) -> core::result::Result<CpEffect, CpFault> {
+    fn mcr(&self, op: CpOp, _value: u32) -> ::core::result::Result<CpEffect, CpFault> {
         if op.crn == 9 {
             return Err(CpFault::Undefined);
         }
@@ -2024,7 +2024,7 @@ impl Mmu for PrivilegeSpy {
         va: Va,
         kind: AccessKind,
         privileged: bool,
-    ) -> core::result::Result<Pa, Fault> {
+    ) -> ::core::result::Result<Pa, Fault> {
         self.seen.lock().push((va.0, kind, privileged));
         Ok(Pa(va.0))
     }
@@ -2076,7 +2076,7 @@ impl Mmu for AbortRecorder {
         va: Va,
         _kind: AccessKind,
         _privileged: bool,
-    ) -> core::result::Result<Pa, Fault> {
+    ) -> ::core::result::Result<Pa, Fault> {
         Ok(Pa(va.0))
     }
 
@@ -2103,11 +2103,11 @@ fn an_external_abort_is_reported_to_the_mmu_that_did_not_cause_it() {
 struct WordCp(u32);
 
 impl Coprocessor for WordCp {
-    fn mrc(&self, _op: CpOp) -> core::result::Result<u32, CpFault> {
+    fn mrc(&self, _op: CpOp) -> ::core::result::Result<u32, CpFault> {
         Ok(self.0)
     }
 
-    fn transfer_len(&self, _op: super::cp::CpTransfer) -> core::result::Result<u8, CpFault> {
+    fn transfer_len(&self, _op: super::cp::CpTransfer) -> ::core::result::Result<u8, CpFault> {
         Ok(2)
     }
 
@@ -2115,7 +2115,7 @@ impl Coprocessor for WordCp {
         &self,
         _op: super::cp::CpTransfer,
         index: u8,
-    ) -> core::result::Result<u32, CpFault> {
+    ) -> ::core::result::Result<u32, CpFault> {
         Ok(self.0 + u32::from(index))
     }
 
@@ -2124,7 +2124,7 @@ impl Coprocessor for WordCp {
         _op: super::cp::CpTransfer,
         _index: u8,
         _value: u32,
-    ) -> core::result::Result<(), CpFault> {
+    ) -> ::core::result::Result<(), CpFault> {
         Ok(())
     }
 }

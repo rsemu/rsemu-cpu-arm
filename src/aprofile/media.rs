@@ -18,7 +18,7 @@
 //! `REV16`, `REVSH`, `RBIT`, `USAD8` and the dual multiplies. No emulator
 //! source of any licence was consulted (`ROADMAP.md` §1).
 
-use core::fmt;
+use ::core::fmt;
 
 /// How a parallel add/subtract treats its lanes (DDI 0406C A5.4.1, A5.4.2).
 ///

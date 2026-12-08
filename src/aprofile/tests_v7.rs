@@ -584,7 +584,7 @@ fn unprivileged_halfword_loads_use_user_permissions() {
             va: Va,
             _kind: AccessKind,
             privileged: bool,
-        ) -> core::result::Result<Pa, Fault> {
+        ) -> ::core::result::Result<Pa, Fault> {
             if !privileged && va.0 >= 0x8000 && va.0 < 0x9000 {
                 Err(Fault::PERMISSION_PAGE)
             } else {
@@ -925,7 +925,7 @@ fn exception_entry_on_v7_sets_a_and_follows_te_and_ee() {
             va: Va,
             _: AccessKind,
             _: bool,
-        ) -> core::result::Result<Pa, Fault> {
+        ) -> ::core::result::Result<Pa, Fault> {
             Ok(Pa(va.0))
         }
     }

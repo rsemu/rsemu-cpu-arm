@@ -42,7 +42,7 @@
 //! succeed or fail at the implementation's choice (A3.4.3); succeeding is the
 //! choice a granule-tagged monitor makes.
 
-use core::fmt;
+use ::core::fmt;
 
 use crate::core::space::RequesterId;
 

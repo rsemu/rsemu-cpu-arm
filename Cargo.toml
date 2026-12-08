@@ -1,0 +1,357 @@
+[package]
+name          = "rsemu-cpu-arm"
+version       = "0.1.0"
+edition       = "2024"
+# The floor rsemu holds to (its Cargo.toml says why); CI builds on it.
+rust-version  = "1.91"
+authors       = ["Karpeles Lab Inc."]
+license       = "MIT"
+description   = "ARM (A64, A-profile AArch32, v6-M/v7-M/v8-M) CPU core for the rsemu emulator"
+repository    = "https://github.com/rsemu/rsemu-cpu-arm"
+homepage      = "https://github.com/rsemu/rsemu"
+readme        = "README.md"
+keywords      = ["emulator", "emulation", "no_std"]
+categories    = ["emulators", "no-std"]
+# What ships is what a dependent compiles: `src/` and the files it
+# `include_str!`s. Tests, docs, scripts and CI stay in the repository, and so
+# do the in-tree unit-test files, which only `cfg(test)` declares.
+exclude = [
+    "/.github",
+    "/docs",
+    "/scripts",
+    "/tests",
+    "/fuzz",
+    "/benches",
+    "/CLAUDE.md",
+    "/release-plz.toml",
+    "/CHANGELOG.md",
+    "/src/**/tests.rs",
+    "/src/**/tests/",
+    "/src/**/tests_*.rs",
+    "/src/**/*tests.rs",
+    "/src/**/conformance.rs",
+    "/machines/tests",
+    "/src/v7m/corpus.rs",
+    "/src/v7m/differential.rs",
+    "/src/v7m/liftdiff.rs",
+]
+
+[dependencies]
+rsemu-float = { version = "0.1", default-features = false, optional = true }
+rsemu-core = { version = "0.1", default-features = false }
+rsemu-ir = { version = "0.1", default-features = false, optional = true }
+rsemu-jit = { version = "0.1", default-features = false, optional = true }
+
+[dev-dependencies]
+rsemu-core = { version = "0.1", features = ["test-support"] }
+
+[features]
+# `std` is a default feature, as in rsemu: `--no-default-features` is the
+# `no_std` build. A dependent names exactly the components it wants; every
+# component feature has the same name as in rsemu, and a name that belongs to
+# another rsemu crate is forwarded to it (docs/split/design.md §3).
+default = ["std"]
+
+# The AArch64 core (src/cpu/arm/a64): an A64 **integer** interpreter -- the 31
+# general registers with the SP/XZR encoding distinction, PC-relative
+# addressing, the bitfield and move-wide families, every branch form, the
+# conditional selects and compares, loads and stores in all six addressing
+# modes including the pair forms, the load/store exclusives with LDAR/STLR and
+# the LDXP/STXP pair form -- which is the only 128-bit atomic an Armv8.0 part
+# has, because CASP is FEAT_LSE -- and the multiply, divide, shift and
+# bit-manipulation instructions. Plus EL0/EL1 with PSTATE, the sixteen-slot
+# VBAR_EL1 vector table, SVC/BRK/ERET, the system-register file MRS/MSR
+# reaches, and the VMSAv8-64 stage-1 MMU (4 KiB granule, TTBR0/TTBR1, one to
+# four levels, the access flag, hierarchical permissions) behind a software
+# TLB, joining the shared `debug_translate` seam. A disassembler is generated
+# from the same instruction description.
+#
+# `FEAT_LSE`, `FEAT_CRC32` and `FEAT_FP` are **instance** properties, not build
+# flags: `cpu = "cortex-a53"` gets CRC32 and floating point and no atomics,
+# `cpu = "neoverse-n1"` gets all three, `cpu = "armv8.0"` gets none, and an
+# absent feature does not decode (ROADMAP.md 6.1.1). A third module beside
+# `aprofile` and `v7m` rather than a variant of either, because AArch64 shares
+# neither the register file, the encoding, the status word, the system-register
+# space, the exception model nor the MMU -- which is the third boundary 6.1.1
+# anticipated.
+#
+# **Scalar floating point** is the thirty-two SIMD&FP registers, `FPCR`/`FPSR`,
+# the `CPACR_EL1` access trap, and every scalar `F*` instruction -- computed in
+# software IEEE-754 through `float`, so a guest FPU is bit-reproducible across
+# hosts and in a browser (ROADMAP.md 9.1). That is why this feature depends on
+# `float`.
+#
+# **Advanced SIMD** is the vector half of the same register file: the lanewise
+# integer and floating-point operations, the lane moves, the permutes, the
+# shifts, the reductions and the `LD1`-`LD4` structure accesses -- the slice
+# that lets ordinary compiled floating-point code run, starting with the
+# `MOVI Dd, #0` LLVM uses to materialise a zero. Its arithmetic is the scalar
+# arithmetic applied per lane, so it too goes through `float`.
+#
+# **The generic timer** is the counter and both EL1 timers: CNTFRQ_EL0,
+# CNTPCT_EL0 and CNTVCT_EL0, the CNTP_* and CNTV_* comparators with their
+# TVAL/CVAL and ENABLE/IMASK/ISTATUS behaviour, CNTKCTL_EL1 gating what EL0 may
+# reach (an EL0 access it refuses traps to EL1 with EC 0x18 and the register's
+# encoding in the syndrome, which is what a kernel virtualising the counter
+# needs), the interrupt into the core's own IRQ, and the WFI wake-up an idle
+# kernel's tick depends on. The count is the core's own tick counter divided by
+# a board-supplied integer -- exact, deterministic, and with no host clock in
+# the path (ROADMAP.md 4.2); the board declares the divisor and the frequency
+# together and `machines/a64-mini.machine` derives one from the other.
+#
+# Absent, and reported absent through the ID registers rather than silently
+# missing: the saturating and rounding SIMD arithmetic (and therefore
+# `FPSR.QC`), the reciprocal-estimate family, polynomial multiply, FEAT_FP16
+# arithmetic, EL2/EL3 (so no CNTVOFF_EL2 and no CNTHP_*), AArch32, and the
+# generic timer's event stream. Adds no dependencies and is `no_std + alloc`.
+cpu-arm-a64 = ["rsemu-float", "rsemu-float/float"]
+
+# The AArch64 IR frontend (src/cpu/arm/a64/lift.rs): lifting guest instructions
+# into `ir::Block`s — the **third** frontend for the translation IR, after
+# RISC-V and x86, and the one that exercises what neither of those could. A64
+# is a flag machine whose condition codes are read by five different branch
+# forms and written by nearly every arithmetic instruction, so the flags are
+# four one-bit slots computed as ordinary temporaries (ir's decision 1), and an
+# ARM condition is boolean algebra over them rather than a table.
+#
+# The subset is the A64 integer core, done exactly: PC-relative addressing, the
+# immediate and shifted- and extended-register arithmetic, the logical
+# families, the bitfield moves, EXTR, ADC/SBC, CCMP/CCMN, the conditional
+# selects, divide, the register shifts, REV/CLZ/CLS, the multiply-accumulates
+# and high multiplies, every single-register and pair load and store in every
+# addressing mode, the literal loads, and every branch. It reads the same
+# declarative rows in `isa.rs` that decode, execute and the disassembler read,
+# so there is still one description of the instruction set and not a second.
+#
+# Deliberately **not** here: everything that touches the SIMD and
+# floating-point register file (ROADMAP.md §9.1 makes guest FP a call into
+# software IEEE-754, and a second float implementation is worse than none), the
+# exclusives and LSE atomics (the IR's atomics have no 16-byte type, so LDXP
+# has none), the unprivileged LDTR/STTR forms (a permission check a MemOp
+# cannot carry), and every system instruction. Each ends the block and hands
+# the PC back to the interpreter, which stays the oracle (CLAUDE.md, "CPU
+# cores"). Needs `cpu-arm-a64` for the core and `ir` for the block types; `jit`
+# on top of it builds the execution engine `engine = "jit"` reaches. Adds no
+# dependencies and is `no_std + alloc`.
+cpu-arm-a64-lift = ["cpu-arm-a64", "rsemu-ir", "rsemu-ir/ir", "rsemu-float", "rsemu-float/float"]
+
+# The A-profile ARM core (src/cpu/arm/aprofile): today an ARM926EJ-S-class
+# ARMv5TE interpreter with the full ARM and Thumb instruction sets,
+# interworking, the DSP (E) extensions, all seven modes with their banked
+# registers and the complete exception model, plus a disassembler generated
+# from the same decoders. It also carries an ARM926EJ-S **CP15 and the VMSAv5
+# MMU** -- sections, coarse and fine page tables, the sixteen domains, the AP
+# bits against c1's S and R, the fault status and address registers, and the c7
+# and c8 maintenance operations -- selected by the `cp15` construction property
+# and sitting behind a software TLB. Off by default, which is the bare
+# macrocell and is bit-for-bit what this core was before. `cpu = cortex-a9`
+# brings the Cortex-A9's **ARMv7 CP15 and the VMSAv7 short-descriptor MMU**
+# instead: TTBR0/TTBR1 split by TTBCR.N, sections, supersections, large and
+# small pages, APX and the access flag, execute-never, the ARMv7 fault status
+# and address registers (IFAR included), VBAR, CPACR, the thread-ID registers,
+# the ATS1C** VA-to-PA operations, MPIDR and CBAR from construction
+# properties, and inner-shareable TLB maintenance broadcast to joined cores.
+# Caches, the write buffer and the TCMs are not modelled and remain the SoC's,
+# behind the `cp::Coprocessor` and `cp::Mmu` traits.
+#
+# Configured as a Cortex-A9 (`cpu = "cortex-a9"`) it executes the ARMv7-A **A32
+# (ARM-state) instruction set**: the ARMv6 media instructions with the GE flags,
+# CPS/SRS/RFE/SETEND with big-endian data, LDREX/STREX (all sizes) and CLREX on
+# a local exclusive monitor, WFI/WFE/SEV, MOVW/MOVT and the v6T2 bitfield
+# instructions, the ARMv7 barriers and hints, interworking ALU writes to the
+# PC, true unaligned access, and ARMv6's PSR and exception-entry rules -- and
+# **Thumb-2**: the whole 32-bit T32 encoding space (data processing, the
+# modified immediate, MOVW/MOVT, bitfields and saturation, every load/store
+# addressing form including literals and the T variants, LDRD/STRD, the
+# exclusives, TBB/TBH, LDM/STM/PUSH/POP, SRS/RFE, B/BL/BLX with interworking,
+# MRS/MSR/CPS, the hints and barriers, SUBS PC, LR, the multiplies and the
+# media instructions, and the coprocessor space into CP15 and VFP), IT blocks
+# with ITSTATE in the CPSR, CBZ/CBNZ, and the ARMv6 16-bit additions. T32
+# decodes to the same instruction values A32 does, so the two share one
+# executor. Decode is gated per part, so an ARM926EJ-S is unchanged. NEON is
+# not part of this yet.
+#
+# Named for the profile, not the version, because ARMv6 and ARMv7-A share this
+# core's whole shape -- A32 plus Thumb, banked modes, CP15, the exception model
+# -- and select their differences with a construction property rather than a
+# module of their own (ROADMAP.md §6.1.1). The M profile shares none of it and
+# is a separate core.
+#
+# Adds no dependencies and is `no_std + alloc`.
+cpu-arm-aprofile = []
+
+# VFPv2/VFPv3 floating point for `cpu-arm-aprofile` (src/cpu/arm/aprofile/
+# vfp.rs, vfpisa.rs and exec/vfp.rs): the D0-D31 register file with S0-S31
+# aliasing its lower half, FPSCR, FPEXC, FPSID and MVFR0/1, and every A32
+# coprocessor-10/11 encoding a VFPv3 part executes -- VADD VSUB VMUL VNMUL VDIV
+# VMLA VMLS VNMLA VNMLS (chained, not fused) VABS VNEG VSQRT VMOV (immediate,
+# register, core, core pair, scalar) VCMP(E) VCVT (single/double, integer with
+# and without FPSCR rounding, fixed-point, half-precision VCVTB/VCVTT) VLDR
+# VSTR VLDM VSTM VPUSH VPOP FLDMX/FSTMX VMRS VMSR -- gated by CPACR and
+# FPEXC.EN the way DDI 0406C's CheckVFPEnabled says, with an Undefined Instruction
+# exception where the part would take one. This is what `cpu = "cortex-a9"`
+# (VFPv3-D32) needs: an instance whose part has VFP fails to construct without
+# this feature, naming it, rather than quietly becoming a part without an FPU
+# (ROADMAP.md §6.1.1). The arithmetic is the crate's software IEEE-754
+# (`float`), so a guest FPU is bit-reproducible across hosts (ROADMAP.md §9.1).
+# Advanced SIMD (NEON) is not implemented; MVFR1 says so and its encodings stay
+# UNDEFINED. `no_std + alloc`, no `unsafe`, no dependencies.
+cpu-arm-aprofile-vfp = ["cpu-arm-aprofile", "rsemu-float", "rsemu-float/float"]
+
+# ARMv6-M for `cpu-arm-v7m` -- the Cortex-M0, Cortex-M0+ and SecurCore SC000
+# (src/cpu/arm/v7m/v6m.rs plus feature-gated arms in the shared decoder and
+# interpreter), selected per instance by `part = "cortex-m0"`,
+# `"cortex-m0plus"` (or `"cortex-m0+"`) or `"sc000"`. What it changes against
+# ARMv7-M: decode gated to the v6-M set -- the 16-bit Thumb instructions bar
+# CBZ/CBNZ and IT, plus 32-bit BL, MSR, MRS, DMB, DSB and ISB, with every other
+# encoding UNDEFINED -- and the v6-M system model: HardFault for every fault
+# and no fault status registers, two priority bits and no priority grouping,
+# 32 external interrupts, the v6-M SCB subset (CCR read-only with
+# UNALIGN_TRP and STKALIGN fixed at one, so every unaligned access faults),
+# optional VTOR, optional unprivileged execution, the PMSAv6 MPU on the parts
+# that have one, PRIMASK as the only mask register, and no bit-band. A v7-M
+# part behaves identically with or without it. Written from the ARMv6-M ARM
+# (DDI 0419E) and the Cortex-M0/M0+ TRMs. `no_std + alloc`, no `unsafe`, no
+# dependencies.
+cpu-arm-v6m = ["cpu-arm-v7m"]
+
+# The ARMv7E-M core (src/cpu/arm/v7m): a Cortex-M4/M7-class interpreter —
+# the whole T32 instruction set in both encoding widths, `IT` blocks, the DSP
+# (E) extension (SIMD add/sub, saturating arithmetic, the half-word and dual
+# multiplies), Handler/Thread modes with MSP and PSP, automatic register
+# stacking with EXC_RETURN and tail-chaining, the HardFault/MemManage/BusFault/
+# UsageFault taxonomy with its status registers, and the memory-mapped NVIC,
+# SysTick, SCB and MPU at 0xE000E000, with the Cortex-M3/M4/M7 and SecurCore
+# SC300 presets (`part = "cortex-m3"`, `"sc300"`, ...). No A32 decoder: this
+# architecture has no ARM state, so a Cortex-M build links none. The FPv4-SP/FPv5 floating-point
+# unit is *not* implemented; CPACR reads zero so a coprocessor access raises a
+# NOCP UsageFault, as it would on a part without the option. Independent of
+# `cpu-arm-aprofile` — the two share the `arm` family module and nothing else.
+# Adds no dependencies and is `no_std + alloc`.
+cpu-arm-v7m = []
+
+# The FPv4-SP / FPv5-SP floating-point extension for `cpu-arm-v7m`
+# (src/cpu/arm/v7m/fp.rs and fpisa.rs): `S0`-`S31`, `FPSCR`, the whole
+# single-precision instruction set a Cortex-M4F executes -- VABS VADD VCMP(E)
+# VCVT (integer, fixed-point and half) VDIV VFMA/VFMS/VFNMA/VFNMS VLDM VLDR
+# VMLA/VMLS VMOV (immediate, register, core and core-pair) VMRS VMSR VMUL
+# VNEG VNMLA/VNMLS/VNMUL VPOP VPUSH VSQRT VSTM VSTR VSUB -- plus the FPv5
+# additions a single-precision Cortex-M7 has (VSEL, VMAXNM/VMINNM,
+# VCVTA/N/P/M, VRINT*), and the M-profile exception model that goes with them:
+# `CPACR` gating with a NOCP UsageFault when the coprocessor is off,
+# `CONTROL.FPCA`, the 26-word extended frame, `EXC_RETURN[4]`, and **lazy state
+# preservation** with `FPCCR.LSPEN`/`LSPACT` and `FPCAR`, which is what
+# firmware's interrupt latency actually depends on. The arithmetic is the
+# crate's software IEEE-754 (`float`), not host `f32`, so a guest FPU is
+# bit-reproducible across hosts (ROADMAP.md §9.1). Single precision on
+# `part = "cortex-m4f"` (FPv4-SP-D16) and `"cortex-m7f"` (FPv5-SP-D16), where
+# a `VADD.F64` is UNDEFINED as on those parts; double precision too on
+# `"cortex-m7fd"` (FPv5-DP-D16, the STM32H7's unit). Selected per instance,
+# so one build still runs an M3.
+# `no_std + alloc`, no `unsafe`, no dependencies.
+cpu-arm-v7m-fp = ["cpu-arm-v7m", "rsemu-float", "rsemu-float/float"]
+
+# The ARMv7-M IR frontend (src/cpu/arm/v7m/lift.rs, engine.rs): lifting Thumb
+# and Thumb-2 into `ir::Block`s -- the **fifth** frontend for the translation
+# IR, and the first for a core whose step owes the rest of the machine as much
+# as its instruction does: SysTick and `DWT_CYCCNT` advance after every one,
+# an access that reaches a device may move the scheduler's stop or stall the
+# core, and an idle-loop tracker watches every step. A documented subset of
+# the integer instruction set a Cortex-M4 firmware spends its time in, done
+# exactly: the data-processing, shift and move families with the flag rules
+# (and `IT`'s suppression of them), MUL/MLA/MLS and the long multiplies,
+# UDIV/SDIV where the host backend lowers a divide, CLZ/RBIT/REV*, the
+# bitfield and plain extend instructions, every load and store addressing
+# mode with LDRD/STRD, LDM/STM/PUSH/POP, B/BL/CBZ/CBNZ/TBB/TBH, BX/BLX and
+# every PC-writing load, and `IT` blocks. It reads the decoder the interpreter
+# and the disassembler read, so there is one description of the instruction
+# set and not a second.
+#
+# Every access a block makes, every fault it takes and every interworking
+# branch it ends on is the interpreter's own code, called where the
+# interpreter calls it -- so `CCR`, the MPU, bit-banding, the private
+# peripheral bus, device stalls and the idle tracker's hooks are exact by
+# construction rather than by a second implementation. Deliberately **not**
+# here, each ending the block in front of the instruction and handing it to
+# the interpreter, which stays the oracle (CLAUDE.md, "CPU cores"): MSR/MRS,
+# CPS, WFI/WFE/SEV, SVC, BKPT, UDF, the barriers, the exclusives, LDRT/STRT,
+# the coprocessor and floating-point instructions, and the DSP extension; and
+# the cores it will not run blocks for at all -- ARMv6-M, Armv8-M and a
+# Cortex-M7 whose data cache holds lines.
+#
+# `engine = "jit"` and `engine = "jit-host"` on `cpu.arm.v7m` select it and
+# both want `jit` beside this feature, which builds the engine; the
+# interpreter is the default. Needs `cpu-arm-v7m` for the core and `ir` for
+# the block types. Adds no dependencies and is `no_std + alloc`.
+cpu-arm-v7m-lift = ["cpu-arm-v7m", "rsemu-ir", "rsemu-ir/ir"]
+
+# Armv8-M Mainline for `cpu-arm-v7m` -- the Cortex-M33 (src/cpu/arm/v7m/v8m.rs
+# plus feature-gated arms in the shared decoder and interpreter), selected per
+# instance by `part = "cortex-m33"` / `"cortex-m33f"` (the latter, FPv5-SP-D16,
+# also needs `cpu-arm-v7m-fp`). What it adds over ARMv7E-M: the MSPLIM/PSPLIM
+# stack-limit registers with the STKOF UsageFault, the v8-M EXC_RETURN format
+# (0xFFFFFFBC and friends), the load-acquire/store-release family (LDA*, STL*,
+# LDAEX*, STLEX*), TT/TTT, SG as a NOP, the PMSAv8 MPU (RBAR/RLAR base-limit
+# regions, the A1-A3 aliases, MAIR0/1, overlap faults) and the v8-M SCB bits.
+# Modelled *without* the Security Extension -- what an STM32U5 with TZEN=0
+# runs -- so there is no Secure state, no SAU and no _NS banking; TTA/TTAT,
+# BXNS and BLXNS are UNDEFINED. A part may instead be configured
+# `security = "secure-only"` (Config::with_security): the extension present
+# and the PE kept in Secure state, as firmware that never enters the
+# Non-secure world sees it, which changes EXC_RETURN to S/ES set. A v7-M-only
+# build links none of it, and v7-M
+# parts behave identically with or without it. `no_std + alloc`, no `unsafe`,
+# no dependencies. The Cortex-M35P (`part = "cortex-m35p"` / `"cortex-m35pf"`)
+# is the same architecture and options with its own CPUID; its instruction
+# cache and anti-tampering are not modelled.
+cpu-arm-v8m = ["cpu-arm-v7m"]
+
+# `jit`'s `jit`, forwarded: the code here names it.
+jit = ["rsemu-jit", "rsemu-jit/jit", "rsemu-ir", "rsemu-ir/ir"]
+
+# `jit`'s `jit-arm64`, forwarded: the code here names it.
+jit-arm64 = ["rsemu-jit", "rsemu-jit/jit-arm64", "jit", "std", "rsemu-ir", "rsemu-ir/ir"]
+
+# `jit`'s `jit-x86`, forwarded: the code here names it.
+jit-x86 = ["rsemu-jit", "rsemu-jit/jit-x86", "jit", "std", "rsemu-ir", "rsemu-ir/ir"]
+
+# Pulls in `std`. Without it the crate is `no_std + alloc`, which CI builds on
+# every commit — the emulation core must never depend on `std` (ROADMAP.md §0).
+std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std"]
+
+# `core`'s `test-support`, forwarded: the code here names it.
+test-support = ["rsemu-core/test-support"]
+
+# `core`'s `trace`, forwarded: the code here names it.
+trace = ["rsemu-core/trace"]
+
+# The optional dependency on `rsemu-float`, turned on by the features that need it.
+rsemu-float = ["dep:rsemu-float"]
+
+# The optional dependency on `rsemu-ir`, turned on by the features that need it.
+rsemu-ir = ["dep:rsemu-ir"]
+
+# The optional dependency on `rsemu-jit`, turned on by the features that need it.
+rsemu-jit = ["dep:rsemu-jit"]
+
+[lints.rust]
+# Scoped `#[allow(unsafe_code)]` only in the subsystems rsemu's CLAUDE.md lists.
+unsafe_code       = "deny"
+missing_docs      = "warn"
+unreachable_pub   = "warn"
+
+[lints.clippy]
+# Guest arithmetic wraps by definition, so the intent is spelled out at every
+# site rather than inherited from the build profile.
+arithmetic_side_effects = "allow"
+
+# See rsemu's Cargo.toml: full DWARF makes the test binaries enormous.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]

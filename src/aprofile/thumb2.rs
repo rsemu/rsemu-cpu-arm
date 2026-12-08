@@ -56,7 +56,7 @@
 //! back — running a tool, not reading its source. No emulator source of any
 //! licence was consulted (`ROADMAP.md` §1).
 
-use core::fmt;
+use ::core::fmt;
 
 use super::arch::{Arch, Extensions};
 use super::isa::{

@@ -33,7 +33,7 @@
 //! GNU `as` and comparing words (running a tool, not reading its source). No
 //! emulator source of any licence was consulted (`ROADMAP.md` §1).
 
-use core::fmt;
+use ::core::fmt;
 
 use super::arch::Extensions;
 use super::isa::{Addressing, Decoded, Index, Insn, RegName, bit, field, mode2_offset};

@@ -1840,7 +1840,7 @@ fn same_plan(a: Option<MemPlan>, b: Option<MemPlan>) -> bool {
     match (a, b) {
         (None, None) => true,
         (Some(a), Some(b)) => {
-            core::ptr::eq(a.set.base, b.set.base) && a.set.mask == b.set.mask && a.tag == b.tag
+            ::core::ptr::eq(a.set.base, b.set.base) && a.set.mask == b.set.mask && a.tag == b.tag
         }
         _ => false,
     }
@@ -1923,7 +1923,7 @@ fn both_plans_at_once_are_the_two_plans_asked_one_at_a_time() {
                     );
                     if let (Some(l), Some(s)) = (loads, stores) {
                         assert!(
-                            !core::ptr::eq(l.set.base, s.set.base),
+                            !::core::ptr::eq(l.set.base, s.set.base),
                             "{what}: one set was published as both"
                         );
                     }
@@ -1960,7 +1960,7 @@ fn a_slot_write_is_a_store_into_the_published_array_and_nothing_else() {
     assert_eq!(plan.len, lift::SLOT_COUNT as usize, "every slot is a cell");
     let read = host.slot_plan().expect("and reads in place").base;
     assert!(
-        core::ptr::eq(read, plan.base.cast_const()),
+        ::core::ptr::eq(read, plan.base.cast_const()),
         "the two plans name two arrays, and the backend runs no storing block"
     );
     let (used, cycles, allowance) = (host.exec.used, host.exec.st.cycles, host.allowance);

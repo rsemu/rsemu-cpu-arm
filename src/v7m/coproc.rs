@@ -77,8 +77,8 @@
 //! Manual*, ARM DDI 0403E.b, A7.7 for the same encodings. No emulator source
 //! of any licence was consulted (`ROADMAP.md` §1).
 
+use ::core::fmt;
 use alloc::sync::Arc;
-use core::fmt;
 
 use crate::core::device::ExportId;
 use crate::core::space::RequesterId;

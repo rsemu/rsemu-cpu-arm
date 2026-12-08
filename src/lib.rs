@@ -58,6 +58,41 @@
 //!
 //! ROADMAP.md §6.1 and §6.1.1 carry the long form.
 
+#![cfg_attr(not(feature = "std"), no_std)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
+
+extern crate alloc;
+
+// Path-preserving imports (rsemu docs/split/design.md §1.1). The code here
+// moved out of the rsemu monolith and still names `crate::core::…`,
+// `crate::dev::…` and so on; these resolve those paths to the crates that
+// hold them now. Transitional: the paths can be rewritten to the direct form
+// at leisure.
+#[allow(unused_imports)]
+use rsemu_core as core;
+#[allow(unused_imports)]
+use rsemu_core::host;
+#[allow(unused_imports)]
+use rsemu_core::machine;
+#[cfg(feature = "rsemu-float")]
+#[allow(unused_imports)]
+use rsemu_float as float;
+#[cfg(feature = "rsemu-ir")]
+#[allow(unused_imports)]
+use rsemu_ir as ir;
+#[cfg(feature = "rsemu-jit")]
+#[allow(unused_imports)]
+use rsemu_jit as jit;
+#[allow(unused_imports)]
+pub(crate) mod cpu {
+    pub(crate) use crate as arm;
+}
+#[allow(unused_imports)]
+pub(crate) mod dev {
+    pub(crate) use rsemu_core::dev::*;
+    pub(crate) use rsemu_core::dt::fdt;
+}
+
 #[cfg(feature = "cpu-arm-a64")]
 #[cfg_attr(docsrs, doc(cfg(feature = "cpu-arm-a64")))]
 pub mod a64;

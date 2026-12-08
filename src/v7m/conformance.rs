@@ -955,8 +955,8 @@ fn classify_v6m(first: u16, second: u16) -> Option<V6mDisagreement> {
 #[cfg(feature = "cpu-arm-v6m")]
 #[test]
 fn v6m_encoding_set_matches_llvm() {
+    use ::core::fmt::Write as _;
     use alloc::collections::BTreeMap;
-    use core::fmt::Write as _;
 
     use super::isa::{Insn, decode_for};
 

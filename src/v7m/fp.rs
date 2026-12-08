@@ -525,7 +525,7 @@ pub fn compare64(a: u64, b: u64, signal_all: bool, env: Env) -> (u32, Flags) {
 
 /// `FPCompare` at either precision.
 fn compare_g<F: Format>(a: u64, b: u64, signal_all: bool, env: Env) -> (u32, Flags) {
-    use core::cmp::Ordering;
+    use ::core::cmp::Ordering;
     let mut flags = Flags::NONE;
     // `FPCompare` unpacks its operands *through* `FPSCR`, so flush-to-zero
     // applies here as it does to arithmetic: with `FZ` set, a subnormal

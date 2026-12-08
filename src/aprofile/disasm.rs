@@ -18,15 +18,15 @@
 //! [`Listed::branch_target`].
 //!
 //! ```
-//! use rsemu::cpu::arm::aprofile::disasm::disassemble_arm;
+//! use rsemu_cpu_arm::aprofile::disasm::disassemble_arm;
 //!
 //! // e3a0_0042: MOV r0, #0x42
 //! let d = disassemble_arm(0x8000, 0xe3a0_0042);
 //! assert_eq!(format!("{d}"), "00008000: e3a00042  MOV r0, #66");
 //! ```
 
+use ::core::fmt;
 use alloc::vec::Vec;
-use core::fmt;
 
 use super::arch::Arch;
 use super::isa::{Cond, Decoded, Insn};

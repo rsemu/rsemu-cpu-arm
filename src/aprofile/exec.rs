@@ -88,9 +88,9 @@
 //! instruction-cycle-timing summaries in ARM's ARM7TDMI and ARM9
 //! datasheets. No emulator source of any licence was consulted.
 
+use ::core::cell::Cell;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::cell::Cell;
 
 use crate::core::space::{AccessCache, AccessPurpose, AddressSpace, MemAttrs};
 use crate::core::sync::{AtomicU64, Ordering};
@@ -214,7 +214,7 @@ struct Abort {
 }
 
 /// `Ok` or "an access aborted; abandon this instruction".
-type Ex<T = ()> = core::result::Result<T, Abort>;
+type Ex<T = ()> = ::core::result::Result<T, Abort>;
 
 /// The architectural state one core owns.
 ///
@@ -715,7 +715,7 @@ impl<'a> Exec<'a> {
             if stamp.load(Ordering::Acquire) != seen {
                 return;
             }
-            core::hint::spin_loop();
+            ::core::hint::spin_loop();
         }
         panic!(
             "the regime changed and its stamp did not move: {:?} -> {live:?}",

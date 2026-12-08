@@ -553,7 +553,7 @@ fn default_nan(prec: Prec, env: Env) -> u64 {
 /// `FCMP` raises only for a signaling one.
 #[must_use]
 pub fn compare(prec: Prec, a: u64, b: u64, signal_all: bool, env: Env) -> (Nzcv, Flags) {
-    use core::cmp::Ordering;
+    use ::core::cmp::Ordering;
     // `FPCompare` unpacks both operands *through* `FPCR`, so flush-to-zero
     // applies here as it does to arithmetic: with `FPCR.FZ` set, a subnormal
     // compares equal to a zero of the same sign and sets `FPSR.IDC`. A

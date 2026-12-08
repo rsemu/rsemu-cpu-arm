@@ -1948,7 +1948,8 @@ fill_frame:
 /// `PopStack`, `TailChain`), B1.5.7 (`ExecuteFPCheck`, `PreserveFPState`),
 /// B3.2.16 (`BFSR.LSPERR`).
 #[cfg(feature = "cpu-arm-v7m-fp")]
-pub(super) const FP_CONTEXT: &str = include_str!("fpcontext.S");
+pub(super) const FP_CONTEXT: &str =
+    include_str!("../../tests/fixtures/src/cpu/arm/v7m/fpcontext.S");
 
 /// Armv8-M Mainline on a Cortex-M33: load-acquire/store-release, `TT` against
 /// a PMSAv8 region, the v8-M `EXC_RETURN` values, a stack-limit violation

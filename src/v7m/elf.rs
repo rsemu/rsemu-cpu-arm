@@ -27,9 +27,9 @@
 //! version 1.2, and the ARM-specific section types from *ELF for the Arm
 //! Architecture* (ARM IHI 0044). Both are freely published.
 
+use ::core::fmt;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use core::fmt;
 
 /// Why a file could not be loaded.
 #[derive(Debug, Clone, PartialEq, Eq)]

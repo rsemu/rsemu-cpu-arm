@@ -69,8 +69,8 @@
 //!
 //! ```
 //! use std::sync::Arc;
-//! use rsemu::core::space::{AddressSpace, RamStore, Region};
-//! use rsemu::cpu::arm::v7m::{ArmV7m, Config};
+//! use rsemu_core::space::{AddressSpace, RamStore, Region};
+//! use rsemu_cpu_arm::v7m::{ArmV7m, Config};
 //!
 //! // 64 KiB of RAM: a vector table, then `MOVS r0, #0x42` at the entry.
 //! let ram = Arc::new(RamStore::new(0x1_0000));
@@ -260,11 +260,11 @@ mod corpus;
 #[cfg(all(test, feature = "std"))]
 mod elf;
 
+use ::core::fmt;
 use alloc::boxed::Box;
 use alloc::string::ToString;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::fmt;
 
 use crate::core::device::{
     Device, DeviceClass, Initiator, PropertySpec, RealizeCtx, ResetKind, SinkPin,
@@ -3463,7 +3463,7 @@ impl ArmV7m {
     /// owner (a timer it advances between steps): forget an idle-loop
     /// candidate or confirmation that loaded from them, and keep any other
     /// ([`idle::Tracker::invalidate`]).
-    pub fn idle_invalidate(&self, changed: &[core::ops::Range<u64>]) {
+    pub fn idle_invalidate(&self, changed: &[::core::ops::Range<u64>]) {
         self.session
             .lock()
             .idle

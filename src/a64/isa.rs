@@ -53,8 +53,8 @@
 //! and `ConditionHolds` pseudocode in the shared-pseudocode chapter. No
 //! emulator source of any licence was consulted (`ROADMAP.md` §1).
 
-use core::fmt;
-use core::sync::atomic::{AtomicU64, Ordering};
+use ::core::fmt;
+use ::core::sync::atomic::{AtomicU64, Ordering};
 
 /// Extract bits `hi..=lo` of `word`.
 ///

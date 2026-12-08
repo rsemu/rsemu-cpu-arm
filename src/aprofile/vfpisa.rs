@@ -37,7 +37,7 @@
 //! against `arm-none-eabi-as -mfpu=vfpv3` and its `objdump`, run as black
 //! boxes. No emulator source of any licence was consulted (`ROADMAP.md` §1).
 
-use core::fmt;
+use ::core::fmt;
 
 use super::isa::{Cond, RegName, bit, field};
 

@@ -393,7 +393,7 @@ impl Fast {
     #[inline]
     fn empty(&mut self) {
         self.forget_refused();
-        if core::mem::take(&mut self.filled) {
+        if ::core::mem::take(&mut self.filled) {
             self.tlb.flush();
         }
     }
@@ -919,7 +919,7 @@ impl<'h, 'e> Frontend<Host<'h, 'e>> for Lifter<'_> {
     #[inline]
     fn enter(&mut self, pc: u64, host: &mut Host<'h, 'e>) -> Result<Entry> {
         let pc = pc as u32;
-        if core::mem::take(&mut self.first) {
+        if ::core::mem::take(&mut self.first) {
             host.enter_block(pc);
             return Ok(Entry::Ready);
         }
@@ -1207,7 +1207,7 @@ impl<'h, 'e> Host<'h, 'e> {
         self.open = Some(pc);
         self.nloaded = 0;
         self.fast_loaded = 0;
-        if !core::mem::take(&mut self.primed) {
+        if !::core::mem::take(&mut self.primed) {
             // Spelled out so that the snapshot is copied only when there is
             // one to take: as `bool::then` the compiler moved the whole
             // `Option<Pends>` through the stack at every boundary.
@@ -1439,7 +1439,7 @@ impl<'h, 'e> Host<'h, 'e> {
         let used = self.exec.used();
         self.exec.begin_insn(pc);
         self.exec.set_used(used);
-        if !core::mem::take(&mut self.primed) {
+        if !::core::mem::take(&mut self.primed) {
             let sys = &self.exec.state().sys;
             if sevonpend_armed(sys) {
                 self.pends = Some(pend_bits(sys));

@@ -29,8 +29,8 @@
 //! processor supplement). Field offsets are transcribed from `Elf64_Ehdr` and
 //! `Elf64_Phdr`.
 
+use ::core::fmt;
 use alloc::vec::Vec;
-use core::fmt;
 
 /// The `e_machine` value the AArch64 supplement assigns.
 pub(super) const EM_AARCH64: u16 = 183;

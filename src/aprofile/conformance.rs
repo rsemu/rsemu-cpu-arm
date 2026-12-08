@@ -303,7 +303,7 @@ impl<'a> Parser<'a> {
                 if start == self.at {
                     return Err(format!("not a value at offset {start}"));
                 }
-                let text = core::str::from_utf8(&self.bytes[start..self.at])
+                let text = ::core::str::from_utf8(&self.bytes[start..self.at])
                     .map_err(|_| "non-ascii number".to_string())?;
                 // The corpus is generated from 32-bit unsigned words, which fit
                 // an i64 without loss; anything larger is a schema surprise.
@@ -733,7 +733,7 @@ fn run_vector(vector: &Json, index: usize) -> Result<Option<Failure>, String> {
         }
     }
 
-    let writes = core::mem::take(&mut bus.0.lock().writes);
+    let writes = ::core::mem::take(&mut bus.0.lock().writes);
     for want in &expected_writes {
         if !writes
             .iter()

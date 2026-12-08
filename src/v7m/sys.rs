@@ -47,7 +47,7 @@
 //! the Cortex-M3/M4 TRMs' "Bit-banding". No emulator source of any licence
 //! was consulted (`ROADMAP.md` §1).
 
-use core::fmt;
+use ::core::fmt;
 
 // ---------------------------------------------------------------------------
 // Exception numbers

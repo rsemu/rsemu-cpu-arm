@@ -2754,7 +2754,7 @@ impl WireSink for ResetPin {
 /// what the interpreter implements.
 #[must_use]
 pub fn describe_isa() -> String {
-    use core::fmt::Write as _;
+    use ::core::fmt::Write as _;
     let mut out = String::new();
     for insn in isa::TABLE {
         let _ = writeln!(

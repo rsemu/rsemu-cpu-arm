@@ -39,7 +39,7 @@
 //! against a real assembler run as a black box. No emulator source of any
 //! licence was consulted (`ROADMAP.md` §1).
 
-use core::fmt;
+use ::core::fmt;
 
 // ---------------------------------------------------------------------------
 // Bit helpers

@@ -18,11 +18,11 @@
 //! readability cost paid deliberately, and it is the one place this output
 //! differs from `objdump`.
 
+use ::core::fmt;
+use ::core::fmt::Write as _;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use core::fmt;
-use core::fmt::Write as _;
 
 use super::isa::{self, Fmt, Suffix};
 use super::{fp, simd, sysreg};

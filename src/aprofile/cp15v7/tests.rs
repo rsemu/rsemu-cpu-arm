@@ -112,7 +112,7 @@ fn t(
     va: u32,
     kind: AccessKind,
     privileged: bool,
-) -> core::result::Result<u32, Fault> {
+) -> ::core::result::Result<u32, Fault> {
     cp.translate(ram, Va(va), kind, privileged).map(|pa| pa.0)
 }
 

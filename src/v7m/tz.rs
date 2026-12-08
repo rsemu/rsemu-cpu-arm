@@ -183,7 +183,7 @@ impl Sys {
     /// [`Sys::ns`]: the other security state's view of the System Control
     /// Space becomes the live one.
     pub fn swap_bank(&mut self) {
-        use core::mem::swap;
+        use ::core::mem::swap;
         let b = &mut self.bank;
         swap(&mut self.vtor, &mut b.vtor);
         swap(&mut self.prigroup, &mut b.prigroup);
@@ -600,7 +600,7 @@ impl Sys {
 
     /// Exchange the three SysTick registers with the bank's.
     fn swap_systick(&mut self) {
-        use core::mem::swap;
+        use ::core::mem::swap;
         swap(&mut self.syst_csr, &mut self.bank.syst_csr);
         swap(&mut self.syst_rvr, &mut self.bank.syst_rvr);
         swap(&mut self.syst_cvr, &mut self.bank.syst_cvr);
