@@ -10,6 +10,15 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.1.1](https://github.com/rsemu/rsemu-cpu-arm/compare/v0.1.0...v0.1.1) - 2026-12-09
+
+### Fixed
+
+- ship v7m::liftdiff, which the test-support feature exposes
+
+### Other
+
+- skip cargo-semver-checks until 0.1.1 is the baseline
 ## [0.1.0](https://github.com/rsemu/rsemu-cpu-arm/releases/tag/v0.1.0) - 2026-12-09
 
 ### Added
