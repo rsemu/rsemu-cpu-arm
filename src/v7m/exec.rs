@@ -981,6 +981,10 @@ pub(super) struct Exec<'a> {
     /// `[first, end)`.
     #[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
     wrote: (u64, u64),
+    /// An `ISB` has been executed since the engine last asked
+    /// ([`Exec::take_barrier`]).
+    #[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
+    barrier: bool,
 }
 
 /// Everything an enabled MPU's answer is computed from beside the address,
@@ -1364,6 +1368,8 @@ impl<'a> Exec<'a> {
             watch: false,
             #[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
             wrote: NOTHING_WRITTEN,
+            #[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
+            barrier: false,
         }
     }
 
@@ -4420,7 +4426,12 @@ impl<'a> Exec<'a> {
                 // One access at a time, in program order: there is nothing
                 // for a barrier to order. `ISB` still has to be honoured in
                 // the sense that any decoded-instruction cache would be
-                // flushed — this core has none.
+                // flushed — this core has none. The translated engine has
+                // one, and is told (`engine::Sources`).
+                #[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
+                if matches!(op, super::isa::BarrierOp::Isb) {
+                    self.barrier = true;
+                }
                 let _ = op;
                 Ok(())
             }
@@ -5428,6 +5439,15 @@ impl<'a> Exec<'a> {
     pub(super) fn take_written(&mut self) -> Option<(u64, u64)> {
         let (lo, hi) = ::core::mem::replace(&mut self.wrote, NOTHING_WRITTEN);
         (lo < hi).then_some((lo, hi))
+    }
+
+    /// Whether an `ISB` has been executed since the last call, and forget
+    /// it: the point after which code any master wrote is what executes
+    /// (DDI 0403E.b A3.7.3), which the translated engine checks its blocks
+    /// against.
+    #[inline]
+    pub(super) fn take_barrier(&mut self) -> bool {
+        ::core::mem::take(&mut self.barrier)
     }
 
     /// Whether the next floating-point instruction's `ExecuteFPCheck` would

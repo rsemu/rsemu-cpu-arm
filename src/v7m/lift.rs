@@ -242,9 +242,10 @@ pub const fn is_exit(mark: &InsnStart) -> bool {
     mark.next_pc == mark.pc
 }
 
-/// What [`Lifted::declined`] says of an `ISB`, which the engine follows by
-/// emptying its cache: the architecture's point at which code another master
-/// wrote becomes what executes (DDI 0403E.b A3.7.3).
+/// What [`Lifted::declined`] says of an `ISB`, which the interpreter
+/// executes and the engine follows by checking its blocks against the bytes
+/// they were lifted from: the architecture's point at which code another
+/// master wrote becomes what executes (DDI 0403E.b A3.7.3).
 pub const ISB: &str = "ISB";
 
 /// The page a block never leaves — four kilobytes, which is what the fetch

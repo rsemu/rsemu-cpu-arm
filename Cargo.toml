@@ -3,7 +3,7 @@ name          = "rsemu-cpu-arm"
 version       = "0.1.0"
 edition       = "2024"
 # The floor rsemu holds to (its Cargo.toml says why); CI builds on it.
-rust-version  = "1.91"
+rust-version  = "1.95"
 authors       = ["Karpeles Lab Inc."]
 license       = "MIT"
 description   = "ARM (A64, A-profile AArch32, v6-M/v7-M/v8-M) CPU core for the rsemu emulator"
