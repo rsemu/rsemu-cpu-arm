@@ -1796,6 +1796,23 @@ impl Arm {
     ///
     /// A halted core, or one with no address space, consumes only the debt it
     /// owed plus whatever it managed.
+    ///
+    /// # It can end short of `ticks`, at an event a device took on
+    ///
+    /// A round's end is fixed before the core runs, from the events the
+    /// board's lazily-advanced devices have then. A write that arms a timer
+    /// -- a BCM2835 system-timer compare, an MPCore private timer's load --
+    /// gives a device an event the round was not bounded by, and a device is
+    /// delivered its own events where it is caught up: at an access to it,
+    /// or at the round's close. So a core that armed one and then ran out of
+    /// RAM took the interrupt wherever the round happened to end. After every
+    /// instruction this loop asks the scheduler whether that instruction's
+    /// accesses moved the end of the budget in
+    /// (`core::sched::TickCursor::settle`); the answer lowers the allowance,
+    /// the core stops at the first instruction boundary at or past the event
+    /// (or skips a halt only that far), reports the lowered allowance as
+    /// consumed and carries the overrun as debt, and the scheduler ends the
+    /// round there. `tests/arm_midround_timer.rs` is the reproduction.
     pub fn run_budget(&self, ticks: u64) -> u64 {
         let cfg = self.config();
         // One acquisition for the whole budget; see `runner`.
@@ -1807,10 +1824,14 @@ impl Arm {
             session.state.debt = owed - ticks;
             return ticks;
         }
-        let allowance = ticks - owed;
+        let mut allowance = ticks - owed;
         // Where this core stands in its own domain: where the forest says the
         // call began, plus the cycles already run that this budget still owes.
         let cursor = self.cursor.lock().clone();
+        // What every instruction of this call asks whether it moved the end
+        // of the budget in: taken once per call, because it answers for this
+        // round alone (`TickCursor::stops`).
+        let stops = cursor.as_ref().and_then(TickCursor::stops);
         let live = cursor.map(|c| {
             let offset = c
                 .anchor()
@@ -1821,13 +1842,28 @@ impl Arm {
         let mut runner = self.runner(&mut session, &cfg);
         let mut used = 0u64;
         while used < allowance {
+            // The position this instruction's accesses are made at, which is
+            // also what a stop is counted from below.
+            let mut here = 0;
             if let Some((cursor, offset)) = &live {
-                cursor.set(offset.wrapping_add(runner.parts().0.cycles));
+                here = offset.wrapping_add(runner.parts().0.cycles);
+                cursor.set(here);
             }
             let n = self.step_runner(&mut runner);
             if n == 0 {
                 // No address space. Stop — retrying would spin.
                 break;
+            }
+            // A write that armed a timer: the device's new event is where
+            // this budget now ends, and from here on it is an end like any
+            // other. `at` is in the cursor's ticks and never below `here`,
+            // which stands `used` ticks into this call's allowance. Two loads
+            // when the instruction touched no lazily-advanced device.
+            if let Some(stops) = &stops
+                && stops.touched()
+                && let Some(at) = stops.settle_touched(here)
+            {
+                allowance = allowance.min(used.saturating_add(at.saturating_sub(here)));
             }
             used += n;
             if self.idle.load(Ordering::Relaxed) && used < allowance {
@@ -1844,7 +1880,9 @@ impl Arm {
         }
         if used >= allowance {
             session.state.debt = used - allowance;
-            ticks
+            // `ticks`, unless an access moved the end of the budget in: then
+            // the lowered allowance, which the scheduler ends the round on.
+            owed + allowance
         } else {
             session.state.debt = 0;
             owed + used
@@ -2401,6 +2439,10 @@ impl Device for Arm {
     }
 
     fn attach_cursor(&self, cursor: TickCursor) {
+        // Every budget ends at an event a device takes on while this core
+        // runs, so the scheduler builds it the means to ask
+        // ([`Arm::run_budget`]).
+        cursor.stop_at_new_events();
         *self.cursor.lock() = Some(cursor);
     }
 }

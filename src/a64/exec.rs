@@ -29,6 +29,7 @@
 use alloc::sync::Arc;
 
 use crate::core::exec::{Access as ExitAccess, Exit, ExitMask, ExitReason};
+use crate::core::sched::{Stops, TickCursor};
 use crate::core::space::{AccessPurpose, AddressSpace, BusLockGuard, MemAttrs, MonitorSlot};
 use crate::core::sync;
 use crate::core::value::Width;
@@ -312,6 +313,33 @@ pub(super) struct Exec<'a> {
     /// `usermode` can reach — in which case the reservation is core-local
     /// exactly as it was before the monitor existed.
     monitor: Option<&'a MonitorSlot>,
+    /// Where this core stands in its clock domain while a scheduled budget
+    /// runs, and what can end that budget early ([`Exec::with_position`]).
+    /// `None` outside `Cpu::run_budget`.
+    pos: Option<Position<'a>>,
+    /// The ticks this borrow may charge before its budget ends, counted the
+    /// way [`Exec::used`] is: what it was given, or less once an access has
+    /// moved the end of the budget in ([`Exec::settle`]).
+    room: u64,
+}
+
+/// A scheduled budget's wiring, lent to an [`Exec`] for the borrow.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Position<'a> {
+    /// What this core publishes its position into, so that a lazily-advanced
+    /// device it reaches reads the tick of the access rather than the tick
+    /// the round began on (`core::sched::TickCursor::set`).
+    pub(super) cursor: &'a TickCursor,
+    /// The position, in the cursor's ticks, at which this borrow's
+    /// [`Exec::used`] was zero.
+    ///
+    /// Counted off `used` rather than off `State::cycles`, because a reset
+    /// taken between two steps of one budget puts the cycle counter back to
+    /// zero and the domain does not go back with it.
+    pub(super) start: u64,
+    /// What an access asks whether it moved the end of the budget in
+    /// (`core::sched::TickCursor::stops`), when the scheduler answers.
+    pub(super) stops: Option<&'a Stops>,
 }
 
 impl<'a> Exec<'a> {
@@ -343,6 +371,75 @@ impl<'a> Exec<'a> {
             wrote: [0; 4],
             wrote_n: 0,
             monitor,
+            pos: None,
+            room: u64::MAX,
+        }
+    }
+
+    /// Lend this borrow a scheduled budget's wiring, with `room` ticks of
+    /// that budget left.
+    ///
+    /// Every data access then publishes the core's position just before it
+    /// is made, and asks just after whether it moved the end of the budget
+    /// in ([`Exec::settle`]). Both happen at the same accesses whichever
+    /// engine runs, because a translated block reaches the bus through
+    /// [`Exec::load`] and [`Exec::store`] and an inlined access reports
+    /// itself through [`Exec::note_fast_load`] and [`Exec::note_fast_store`].
+    pub(super) fn with_position(mut self, pos: Option<Position<'a>>, room: u64) -> Exec<'a> {
+        self.pos = pos;
+        self.room = room;
+        self
+    }
+
+    /// The allowance as it now stands: what [`Exec::with_position`] gave, or
+    /// less if an access has moved the end of the budget in.
+    #[inline]
+    pub(super) fn room(&self) -> u64 {
+        self.room
+    }
+
+    /// Tell the cursor where this core has got to, immediately before a data
+    /// access: a lazily-advanced device catches itself up to the position
+    /// it reads there, and a timer it arms counts from it.
+    ///
+    /// Not before a fetch or a translation-table read. A translated block
+    /// fetches nothing, so publishing there would put the two engines'
+    /// device catch-ups at different points; and neither reaches a device on
+    /// any board this core runs on.
+    #[inline]
+    fn publish(&self) {
+        if let Some(pos) = &self.pos {
+            pos.cursor.set(pos.start.wrapping_add(self.used));
+        }
+    }
+
+    /// Ask the scheduler whether the access just made moved where this
+    /// budget has to end (`core::sched::TickCursor::settle`): a write that
+    /// arms a timer gives the device an event the round was not bounded by.
+    /// Two loads and a branch when the access reached plain memory.
+    #[inline]
+    fn settle(&mut self) {
+        if let Some(Position {
+            start,
+            stops: Some(stops),
+            ..
+        }) = self.pos
+            && stops.touched()
+        {
+            self.settle_touched(stops, start);
+        }
+    }
+
+    /// The rare half of [`Exec::settle`]: the access reached a
+    /// lazily-advanced device. The answer is in the cursor's ticks and never
+    /// below the position published for the access, so it is at least
+    /// `used` ticks past `start`.
+    #[cold]
+    #[inline(never)]
+    fn settle_touched(&mut self, stops: &Stops, start: u64) {
+        let here = start.wrapping_add(self.used);
+        if let Some(at) = stops.settle_touched(here) {
+            self.room = self.room.min(at.saturating_sub(start));
         }
     }
 
@@ -1031,6 +1128,18 @@ impl<'a> Exec<'a> {
         Some(shadow.plans(ctx))
     }
 
+    /// What an inlined load owes once the backend has made it:
+    /// [`Exec::read_at`] with the translation known cached and the access
+    /// itself already done — one bus access is one cycle, the walk was
+    /// charged when the entry was filled, and the position is published
+    /// where the interpreter publishes it. Plain RAM, so nothing to settle.
+    #[cfg(all(feature = "cpu-arm-a64-lift", feature = "jit"))]
+    #[inline]
+    pub(super) fn note_fast_load(&mut self) {
+        self.charge();
+        self.publish();
+    }
+
     /// Pay what a store the backend served itself still owes.
     ///
     /// `jit::x86` moved `bytes` bytes into guest RAM through the host address
@@ -1060,6 +1169,10 @@ impl<'a> Exec<'a> {
     pub(super) fn note_fast_store(&mut self, va: u64, bytes: u64) {
         self.break_reservation(va);
         self.charge();
+        // The position [`Exec::write_once`] publishes for the same store, so
+        // that a device's catch-up the publication crosses into lands at the
+        // same access under both engines. Plain RAM, so nothing to settle.
+        self.publish();
         let phys = self
             .tlb
             .shadow_mut()
@@ -1141,7 +1254,12 @@ impl<'a> Exec<'a> {
                 let attrs = self.base_attrs().with_purpose(AccessPurpose::FETCH);
                 self.tlb.fetch_phys(self.space, pa, width, attrs)
             }
-            _ => self.tlb.read_phys(self.space, pa, width, self.base_attrs()),
+            _ => {
+                self.publish();
+                let read = self.tlb.read_phys(self.space, pa, width, self.base_attrs());
+                self.settle();
+                read
+            }
         };
         match read {
             Ok(v) => Ok(v),
@@ -1167,10 +1285,12 @@ impl<'a> Exec<'a> {
         // stale. Recorded whatever the bus said, for the same reason a split
         // store that faults halfway still wrote its first half.
         self.note_write(pa);
-        match self
+        self.publish();
+        let wrote = self
             .tlb
-            .write_phys(self.space, pa, width, value, self.base_attrs())
-        {
+            .write_phys(self.space, pa, width, value, self.base_attrs());
+        self.settle();
+        match wrote {
             Ok(()) => Ok(()),
             Err(_) => {
                 self.st.faults = self.st.faults.wrapping_add(1);
@@ -1213,6 +1333,7 @@ impl<'a> Exec<'a> {
             .map_err(|f| self.data_abort(va, f, Access::Store))?;
         self.charge();
         self.note_write(pa);
+        self.publish();
         let space = self.space;
         let exchanged = space
             .try_view()
@@ -1224,6 +1345,7 @@ impl<'a> Exec<'a> {
                 .write_phys(self.space, pa, width, value, self.base_attrs())
                 .map(|()| true),
         };
+        self.settle();
         match done {
             Ok(stored) => Ok(stored),
             Err(_) => {

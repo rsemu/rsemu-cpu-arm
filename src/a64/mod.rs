@@ -317,7 +317,7 @@ use crate::core::error::{Error, Result};
 use crate::core::exec::{Exit, ExitMask, ExitingCore, Run};
 use crate::core::props::{Props, ValueKind};
 use crate::core::registry::Registry;
-use crate::core::sched::{Budget, Consumed, ExitFlag, TickCursor};
+use crate::core::sched::{Budget, Consumed, ExitFlag, Stops, TickCursor};
 use crate::core::space::{AddressSpace, MemAttrs, MonitorSlot, RequesterId};
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{self, AtomicBool, AtomicU32, AtomicU64, LockRank, Ordering};
@@ -1166,6 +1166,26 @@ pub struct Cpu {
     pins: sync::Mutex<Pins>,
     /// *Unwind at your next instruction boundary* (`ROADMAP.md` §4.7).
     exit: sync::Mutex<Option<ExitFlag>>,
+    /// The cursor the machine layer hands every runnable device: where this
+    /// core publishes its position before each data access, so a
+    /// lazily-advanced device it reaches mid-budget reads the tick of the
+    /// access rather than the tick the budget began on, and what it asks
+    /// whether an access moved the end of the budget in
+    /// ([`Cpu::run_budget`]). Wiring, not guest state.
+    cursor: sync::Mutex<Option<TickCursor>>,
+}
+
+/// One scheduled budget's wiring, taken at the top of [`Cpu::run_budget`]
+/// and lent to every `Exec` of the call as an `exec::Position`.
+#[derive(Debug)]
+struct Live {
+    /// Where the core publishes its position.
+    cursor: TickCursor,
+    /// The position, in the cursor's ticks, at which the call's allowance
+    /// begins: the anchor the scheduler set plus the debt this budget pays.
+    base: u64,
+    /// What an access asks whether it moved the end of the budget in.
+    stops: Option<Stops>,
 }
 
 /// The sinks this core has published, one per input pin, and the nets its
@@ -1238,6 +1258,7 @@ impl Cpu {
             requester: AtomicU32::new(cfg.requester.0),
             pins: sync::Mutex::new(Pins::default()),
             exit: sync::Mutex::new(None),
+            cursor: sync::Mutex::new(None),
             cfg,
         }
     }
@@ -1772,7 +1793,23 @@ impl Cpu {
     /// no power request has nothing to say. The first step of a call always
     /// drives, because what the wires carry from before the call is not this
     /// function's to assume.
-    fn advance(&self, remaining: u64, flag: Option<&ExitFlag>) -> (u64, Option<Exit>) {
+    ///
+    /// # And where a device moved the end in
+    ///
+    /// `live` is the scheduled budget's wiring and the position this call
+    /// starts at, `None` outside [`Cpu::run_budget`]. The third number
+    /// returned is what is left of `remaining` once the call's accesses have
+    /// had their say: `remaining` itself unless one reached a lazily-advanced
+    /// device that now has an event inside the budget, in which case it is
+    /// where that event falls, counted from the start of this call
+    /// (`Exec::settle`). This loop stops there, and the caller lowers its
+    /// allowance to it.
+    fn advance(
+        &self,
+        mut remaining: u64,
+        flag: Option<&ExitFlag>,
+        live: Option<(&Live, u64)>,
+    ) -> (u64, Option<Exit>, u64) {
         let mut cfg = self.effective_config();
         let mut used = 0u64;
         // The timer levels the wires carry, once this call has driven them.
@@ -1803,7 +1840,17 @@ impl Cpu {
                     break (None, true);
                 }
                 let exits = self.exit_mask();
-                let (n, exit) = self.unit(&mut session, &cfg, exits, remaining - used);
+                let pos = live.map(|(live, start)| exec::Position {
+                    cursor: &live.cursor,
+                    start: start.wrapping_add(used),
+                    stops: live.stops.as_ref(),
+                });
+                let (n, exit, room) = self.unit(&mut session, &cfg, exits, pos, remaining - used);
+                // A write that armed a timer: the device's new event is where
+                // this budget now ends, and from here on it is an end like
+                // any other — the first instruction boundary at or past it
+                // stops the loop, under every engine.
+                remaining = remaining.min(used.saturating_add(room));
                 used += n;
                 if exit.is_some()
                     || n == 0
@@ -1828,7 +1875,7 @@ impl Cpu {
             drop(session);
             driven = Some(self.drive_outputs());
             if done {
-                return (used, exit);
+                return (used, exit, remaining);
             }
         }
     }
@@ -1844,8 +1891,9 @@ impl Cpu {
         session: &mut Session,
         cfg: &Config,
         exits: ExitMask,
+        pos: Option<exec::Position<'_>>,
         remaining: u64,
-    ) -> (u64, Option<Exit>) {
+    ) -> (u64, Option<Exit>, u64) {
         if self.lines.take_reset_request() {
             session.state = State::new(cfg);
             session.tlb.flush();
@@ -1881,7 +1929,7 @@ impl Cpu {
             // this call, so the `Arc` cannot go away under it, and a clone is
             // two locked operations per chain.
             let Some(space) = space.as_ref() else {
-                return (0, None);
+                return (0, None, remaining);
             };
             let jit = jit.as_mut().expect("just installed");
             return engine::advance(
@@ -1893,6 +1941,7 @@ impl Cpu {
                 &self.lines,
                 exits,
                 monitor.as_ref(),
+                pos,
                 remaining,
             );
         }
@@ -1906,9 +1955,10 @@ impl Cpu {
         } = session;
         // Borrowed, not cloned, for the same reason.
         let Some(space) = space.as_deref() else {
-            return (0, None);
+            return (0, None, remaining);
         };
-        let mut exec = Exec::new(state, tlb, space, cfg, &self.lines, exits, monitor.as_ref());
+        let mut exec = Exec::new(state, tlb, space, cfg, &self.lines, exits, monitor.as_ref())
+            .with_position(pos, remaining);
         let used = exec.step();
         // What one interpreted instruction wrote, handed to the block cache —
         // see `Cpu::step_to_exit`, which this is the body of.
@@ -1916,14 +1966,14 @@ impl Cpu {
         if let Some(jit) = _jit.as_mut() {
             jit.note_writes(&mut exec);
         }
-        (used, exec.take_exit())
+        (used, exec.take_exit(), exec.room())
     }
 
     /// Execute until at least `budget` accesses have been charged.
     pub fn run(&self, budget: u64) -> u64 {
         let mut used = 0;
         while used < budget {
-            let n = self.advance(budget - used, None).0;
+            let n = self.advance(budget - used, None, None).0;
             if n == 0 {
                 break;
             }
@@ -1940,6 +1990,22 @@ impl Cpu {
     /// the next budget — which keeps the core's access count and the domain's
     /// tick count in step over any number of quanta while never letting a
     /// single one overrun.
+    ///
+    /// # It can end short of `ticks`, at an event a device took on
+    ///
+    /// A round's end is fixed before the core runs, from the events the
+    /// board's lazily-advanced devices have then. A write that arms a timer
+    /// gives a device an event the round was not bounded by, and a device is
+    /// delivered its own events where it is caught up: at an access to it, or
+    /// at the round's close. So a core that armed one and then ran out of RAM
+    /// took the interrupt wherever the round happened to end. Every data
+    /// access now publishes the core's position and then asks the scheduler
+    /// whether it moved the end of the budget in (`Exec::settle`,
+    /// `core::sched::TickCursor::settle`); the answer lowers this loop's
+    /// allowance, the core stops at the first instruction boundary at or past
+    /// the event under every engine, reports the lowered allowance as
+    /// consumed and carries the overrun as debt, and the scheduler ends the
+    /// round there. `tests/arm_midround_timer.rs` is the reproduction.
     pub fn run_budget(&self, ticks: u64) -> u64 {
         let owed = self.session.lock().state.debt;
         if owed >= ticks {
@@ -1947,13 +2013,31 @@ impl Cpu {
             return ticks;
         }
         let exit = self.exit.lock().clone();
-        let allowance = ticks - owed;
+        // Where this core stands in its own domain: where the forest says the
+        // call began, plus the ticks already run that this budget still owes.
+        // And what every access of this call asks whether it moved the end of
+        // the budget in: taken once per call, because it answers for this
+        // round alone (`TickCursor::stops`).
+        // Cloned out in a statement of its own: the guard of a temporary
+        // lives to the end of its statement, and `TickCursor::stops` takes a
+        // leaf lock of the cursor's own.
+        let cursor = self.cursor.lock().clone();
+        let live = cursor.map(|cursor| Live {
+            base: cursor.anchor().wrapping_add(owed),
+            stops: cursor.stops(),
+            cursor,
+        });
+        let mut allowance = ticks - owed;
         let mut used = 0u64;
         while used < allowance {
-            let n = self.advance(allowance - used, exit.as_ref()).0;
+            let at = live
+                .as_ref()
+                .map(|live| (live, live.base.wrapping_add(used)));
+            let (n, _, room) = self.advance(allowance - used, exit.as_ref(), at);
             if n == 0 {
                 break;
             }
+            allowance = allowance.min(used.saturating_add(room));
             used += n;
             // `ROADMAP.md` §4.7's block-boundary check.
             if exit.as_ref().is_some_and(ExitFlag::raised) {
@@ -1962,7 +2046,9 @@ impl Cpu {
         }
         if used >= allowance {
             self.session.lock().state.debt = used - allowance;
-            ticks
+            // `ticks`, unless an access moved the end of the budget in: then
+            // the lowered allowance, which the scheduler ends the round on.
+            owed + allowance
         } else {
             self.session.lock().state.debt = 0;
             owed + used
@@ -1970,9 +2056,15 @@ impl Cpu {
     }
 
     /// Take the safe point's exit flag out of the cursor the machine layer
-    /// hands every runnable device.
+    /// hands every runnable device, and keep the cursor to publish this
+    /// core's position into.
     pub fn attach_cursor(&self, cursor: &TickCursor) {
+        // Every budget ends at an event a device takes on while this core
+        // runs, so the scheduler builds it the means to ask
+        // ([`Cpu::run_budget`]).
+        cursor.stop_at_new_events();
         *self.exit.lock() = Some(cursor.exit_flag());
+        *self.cursor.lock() = Some(cursor.clone());
     }
 
     /// Accesses owed to the next budget — see [`run_budget`](Cpu::run_budget).
@@ -1991,7 +2083,7 @@ impl Cpu {
         let allowance = ticks - owed;
         let mut used = 0u64;
         while used < allowance {
-            let (n, exit) = self.advance(allowance - used, None);
+            let (n, exit, _) = self.advance(allowance - used, None, None);
             if n == 0 {
                 break;
             }

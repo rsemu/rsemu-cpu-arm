@@ -288,7 +288,7 @@ use crate::jit::{
     StoreLog, Translation,
 };
 
-use super::exec::{Exec, State, Trap};
+use super::exec::{Exec, Position, State, Trap};
 use super::isa::Nzcv;
 use super::lift::{self, Mode, Origin, PC, SP, Shape, Smc, World};
 use super::mmu::{Access, Tlb};
@@ -982,6 +982,14 @@ fn again(at: &Admitted, subset: &Subset, exec: &Exec<'_>, pc: u64) -> Again {
 /// chain rather than only the first — `jit::dispatch` asks at each block
 /// boundary too.
 ///
+/// `pos` is the scheduled budget's wiring (`Exec::with_position`), and the
+/// third number returned is the allowance as this call left it: `remaining`
+/// unless an access reached a lazily-advanced device that now has an event
+/// inside the budget. The interpreter asks after the same accesses and lowers
+/// the same allowance, and [`IrHost::spent`] reads the lowered one
+/// ([`Host::settled`]), so a block leaves at the boundary an interpreted core
+/// would have stopped at.
+///
 /// # Panics
 ///
 /// If a lifted block reaches an op the IR backend does not implement. That is
@@ -999,8 +1007,9 @@ pub(super) fn advance(
     lines: &Lines,
     exits: ExitMask,
     monitor: Option<&MonitorSlot>,
+    pos: Option<Position<'_>>,
     remaining: u64,
-) -> (u64, Option<Exit>) {
+) -> (u64, Option<Exit>, u64) {
     let Jit {
         disp,
         subset,
@@ -1008,7 +1017,8 @@ pub(super) fn advance(
         interpreted,
         smc,
     } = jit;
-    let mut exec = Exec::new(state, tlb, space, cfg, lines, exits, monitor);
+    let mut exec =
+        Exec::new(state, tlb, space, cfg, lines, exits, monitor).with_position(pos, remaining);
     let pc = exec.st.pc;
 
     // The entry work for the *first* block, done here rather than through
@@ -1176,7 +1186,7 @@ pub(super) fn advance(
             exec.publish_timer_levels();
             let used = exec.used;
             drain(smc, disp, subset, &mut exec);
-            (used.max(1), None)
+            (used.max(1), None, exec.room())
         }
     }
 }
@@ -1188,12 +1198,12 @@ fn interpret(
     disp: &mut Dispatcher,
     subset: &mut Subset,
     mut exec: Exec<'_>,
-) -> (u64, Option<Exit>) {
+) -> (u64, Option<Exit>, u64) {
     *interpreted = interpreted.wrapping_add(1);
     let used = exec.step();
     let exit = exec.take_exit();
     drain(smc, disp, subset, &mut exec);
-    (used, exit)
+    (used, exit, exec.room())
 }
 
 /// Take a trap the block or an entry fetch raised, exactly as `Exec::step`
@@ -1227,7 +1237,7 @@ fn deliver(
     at: u64,
     next: u64,
     before: u64,
-) -> (u64, Option<Exit>) {
+) -> (u64, Option<Exit>, u64) {
     let out = exec.take_trap(trap, at, next);
     // The generic timer's comparator can be reached by the accesses the block
     // charged, and the wire out has to follow within the same call or an idle
@@ -1235,7 +1245,7 @@ fn deliver(
     exec.publish_timer_levels();
     let used = exec.used;
     drain(smc, disp, subset, &mut exec);
-    (used.max(before + 1), out)
+    (used.max(before + 1), out, exec.room())
 }
 
 /// Hand what an interpreted instruction wrote to the block cache.
@@ -1562,6 +1572,22 @@ impl<'a, 'e> Host<'a, 'e> {
         self.allowance = 0;
     }
 
+    /// Lower this run's `allowance` to where an access moved the end of the
+    /// budget in, if one did (`Exec::settle`).
+    ///
+    /// The interpreter's own question, asked inside `Exec::load` and
+    /// `Exec::store` — which is where a device access goes, since an inlined
+    /// one reaches plain RAM and touches no device — and carried to
+    /// [`IrHost::spent`] the way [`Host::hand_back`] carries an interrupt: by
+    /// the one number that function already compares. `Exec::room` and
+    /// `allowance` count the same ticks from the same start, because both
+    /// were given `remaining` when [`advance`] began and both are compared
+    /// against `Exec::used`.
+    #[inline]
+    fn settled(&mut self) {
+        self.allowance = self.allowance.min(self.exec.room());
+    }
+
     fn new(exec: &'a mut Exec<'e>, pc: u64, allowance: u64, code_page: u64) -> Host<'a, 'e> {
         let mut slots = [0u64; lift::SLOT_COUNT as usize];
         slots[..31].copy_from_slice(&exec.st.x);
@@ -1653,6 +1679,7 @@ impl IrHost for Host<'_, '_> {
         if self.exec.reset_requested() {
             self.hand_back();
         }
+        self.settled();
         match done {
             Ok(v) => Ok(v),
             Err(trap) => Err(self.fault(trap)),
@@ -1701,6 +1728,7 @@ impl IrHost for Host<'_, '_> {
         {
             self.hand_back();
         }
+        self.settled();
         match done {
             Ok(()) => Ok(()),
             Err(trap) => Err(self.fault(trap)),
@@ -1833,7 +1861,7 @@ impl FastMem for Host<'_, '_> {
         // `Exec::read_once`, with the translation known cached and the access
         // itself already done: one bus access is one cycle, and the walk was
         // charged when the entry was filled.
-        self.exec.charge();
+        self.exec.note_fast_load();
     }
 
     fn store_plan(&mut self) -> Option<MemPlan> {
