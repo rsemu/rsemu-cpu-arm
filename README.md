@@ -1,5 +1,10 @@
 # rsemu-cpu-arm
 
+[![CI](https://github.com/rsemu/rsemu-cpu-arm/actions/workflows/ci.yml/badge.svg)](https://github.com/rsemu/rsemu-cpu-arm/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/crates/v/rsemu-cpu-arm.svg)](https://crates.io/crates/rsemu-cpu-arm)
+[![docs.rs](https://img.shields.io/docsrs/rsemu-cpu-arm)](https://docs.rs/rsemu-cpu-arm)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 ARM (A64, A-profile AArch32, v6-M/v7-M/v8-M) CPU core for the rsemu emulator.
 
 Part of [rsemu](https://github.com/rsemu/rsemu), a multiplatform emulator in
