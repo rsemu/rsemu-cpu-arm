@@ -33,7 +33,6 @@ exclude = [
     "/machines/tests",
     "/src/v7m/corpus.rs",
     "/src/v7m/differential.rs",
-    "/src/v7m/liftdiff.rs",
 ]
 
 [dependencies]
