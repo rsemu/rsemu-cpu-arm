@@ -9,6 +9,11 @@
 
 [workspace]
 release_always = false
+# Off until 0.1.1 is out: cargo-semver-checks documents the published 0.1.0
+# with every feature on, and that package is missing src/v7m/liftdiff.rs,
+# which test-support declares, so the baseline cannot build. Turn this back
+# on (delete the line) once 0.1.1 is the baseline.
+semver_check = false
 
 [changelog]
 # The first release would otherwise list every commit of rsemu's history that
