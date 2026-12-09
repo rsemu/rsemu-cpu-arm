@@ -10,6 +10,11 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.1.2](https://github.com/rsemu/rsemu-cpu-arm/compare/v0.1.1...v0.1.2) - 2026-12-09
+
+### Other
+
+- run cargo-semver-checks again, against 0.1.1
 ## [0.1.1](https://github.com/rsemu/rsemu-cpu-arm/compare/v0.1.0...v0.1.1) - 2026-12-09
 
 ### Fixed
