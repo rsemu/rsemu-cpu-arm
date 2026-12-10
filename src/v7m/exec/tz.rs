@@ -102,6 +102,7 @@ pub(crate) const fn in_ns_alias(addr: u32) -> bool {
 /// A SecureFault with the given `SFSR` bits and, if it has one, `SFAR`.
 pub(crate) const fn secure_fault(status: u32, far: Option<u32>) -> Trap {
     Trap {
+        write: false,
         exc: Exception::SECURE_FAULT,
         status,
         far,
@@ -462,6 +463,7 @@ impl Exec<'_> {
             });
             if !permitted {
                 return Err(Trap {
+                    write: false,
                     exc: Exception::MEM_MANAGE,
                     status: fsr::MM_IACCVIOL,
                     far: None,
@@ -1571,6 +1573,7 @@ impl Exec<'_> {
         let privileged = self.state.privileged();
         let ts = self.state.sys.fpccr & fpccr_s::TS != 0;
         let unaligned = Trap {
+            write: false,
             exc: Exception::USAGE_FAULT,
             status: fsr::UF_UNALIGNED,
             far: None,

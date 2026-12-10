@@ -95,6 +95,15 @@
 //! [`ArmV7m::with_sys`] to reach the NVIC and SCB from a debugger, and
 //! [`ArmV7m::disassemble`] for a listing.
 //!
+//! # Running a user program without a kernel
+//!
+//! [`ArmV7m`] is an [`ExitingCore`] (`core::exec`, `ROADMAP.md` §2's
+//! level 3): with [`ExitMask::USER`] armed an `SVC` or a fault leaves
+//! [`ArmV7m::run_to_exit_ticks`] as an [`Exit`] instead of entering a
+//! handler in the guest, and [`ArmV7m::enter_user`] puts the core where a
+//! user process starts — Thread mode, unprivileged, on the process stack.
+//! Loading the program, and what its syscalls mean, are the consumer's.
+//!
 //! # The device path
 //!
 //! [`ArmV7m`] is also a full [`Device`]: it has a [`CLASS`], it builds from
@@ -150,7 +159,8 @@
 //!   `DWT_CYCCNT`, because a vendor HAL's microsecond delay spins on the
 //!   cycle counter and a counter pinned at zero is a silent hang rather than
 //!   a missing feature. `BKPT` is a HardFault with `HFSR.DEBUGEVT`, which is
-//!   what a part with no debugger attached does.
+//!   what a part with no debugger attached does — unless the host is the
+//!   debugger, and has armed [`ExitReason::BREAKPOINT`](crate::core::exec::ExitReason::BREAKPOINT).
 //! - **Imprecise bus faults.** There is no write buffer, so every data abort
 //!   is precise and `BFSR.IMPRECISERR` is never set.
 //! - **The Cortex-M7's instruction cache holds nothing**, in either cache
@@ -237,6 +247,9 @@ mod cachetests;
 #[cfg(test)]
 mod mputests;
 
+#[cfg(test)]
+mod exittests;
+
 #[cfg(all(test, feature = "cpu-arm-v8m"))]
 mod v8mtests;
 
@@ -270,6 +283,7 @@ use crate::core::device::{
     Device, DeviceClass, Initiator, PropertySpec, RealizeCtx, ResetKind, SinkPin,
 };
 use crate::core::error::{Error, Result};
+use crate::core::exec::{Exit, ExitMask, ExitingCore, Run};
 use crate::core::idle;
 use crate::core::props::{Props, ValueKind};
 use crate::core::registry::Registry;
@@ -2050,6 +2064,11 @@ struct Session {
     /// mean (CLAUDE.md, "Devices").
     #[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
     jit: Option<alloc::boxed::Box<engine::Runtime>>,
+    /// The exit the last stretch ended on, until
+    /// [`ArmV7m::run_to_exit_ticks`] or [`ArmV7m::step_to_exit`] collects it.
+    /// Not architectural: an exit is a message to the host, and the state it
+    /// left behind is already in [`State`].
+    exit: Option<Exit>,
 }
 
 impl fmt::Debug for Session {
@@ -2091,6 +2110,10 @@ pub struct ArmV7m {
     /// not snapshotted: a snapshot taken under one engine restores under the
     /// other (`ROADMAP.md` §0).
     engine: Engine,
+    /// The [`ExitMask`], as its bits: which traps leave the core
+    /// ([`ExitingCore`]). Configuration, like `engine` — no reset clears it
+    /// and no snapshot carries it (`core::exec`).
+    exits: AtomicU32,
 }
 
 impl ArmV7m {
@@ -2173,11 +2196,13 @@ impl ArmV7m {
                     coprocessors: [const { None }; coproc::COPROCESSORS],
                     #[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
                     jit: None,
+                    exit: None,
                 },
             ),
             cp_links: [const { None }; coproc::COPROCESSORS],
             interleave: 0,
             engine: Engine::Interp,
+            exits: AtomicU32::new(ExitMask::NONE.bits()),
         }
     }
 
@@ -3204,6 +3229,7 @@ impl ArmV7m {
             coprocessors,
             #[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
             jit,
+            exit,
         } = session;
         let Some(shared) = space.as_ref() else {
             return Paused::STOP;
@@ -3227,7 +3253,8 @@ impl ArmV7m {
             .with_requester(*requester)
             .with_coprocessors(coprocessors)
             .with_live(live)
-            .with_stops(stops.as_ref(), *allowance, *used);
+            .with_stops(stops.as_ref(), *allowance, *used)
+            .with_exits(ExitMask::from_bits(self.exits.load(Ordering::Relaxed)));
         // The inputs as last sampled, and the write count they were sampled
         // at ([`Lines::version`]). Sampled again whenever the count has
         // moved, in the order a step always has: `hold` first, and nothing
@@ -3317,6 +3344,17 @@ impl ArmV7m {
             }
         };
         *allowance = exec.room();
+        if let Some(taken) = exec.take_exit() {
+            // The exit lowered the allowance to nothing to end the stretch
+            // (`Exec::raise_exit`); what was really consumed is what was
+            // charged, and the caller stops here.
+            *allowance = *used;
+            *exit = Some(taken);
+            return Paused {
+                stop: true,
+                ..paused
+            };
+        }
         paused
     }
 
@@ -3700,6 +3738,111 @@ impl ArmV7m {
             session.state.debt = 0;
             owed + used
         }
+    }
+
+    /// Run until `ticks` cycles have been consumed or a trap the
+    /// [`ExitMask`] names leaves the core — [`ExitingCore::run_to_exit`]
+    /// with the budget as a number.
+    ///
+    /// Accounted as [`run_budget`](ArmV7m::run_budget) is: never more than
+    /// `ticks` reported, and the overshoot of the last instruction carried
+    /// as debt into the next call. An exit reports what was consumed up to
+    /// and including the instruction that raised it.
+    pub fn run_to_exit_ticks(&self, ticks: u64) -> Run {
+        let owed = {
+            let mut session = self.session.lock();
+            session.exit = None;
+            session.spin.refresh();
+            session.idle.restart();
+            session.state.debt
+        };
+        if owed >= ticks {
+            self.session.lock().state.debt = owed - ticks;
+            return Run::completed(Consumed::new(ticks));
+        }
+        let (used, allowance) = self.run_steps(ticks - owed);
+        let mut session = self.session.lock();
+        if let Some(exit) = session.exit.take() {
+            let total = owed + used;
+            session.state.debt = total.saturating_sub(ticks);
+            return Run::exited(Consumed::new(total.min(ticks)), exit);
+        }
+        if used >= allowance {
+            session.state.debt = used - allowance;
+            Run::completed(Consumed::new(owed + allowance))
+        } else {
+            session.state.debt = 0;
+            Run::completed(Consumed::new(owed + used))
+        }
+    }
+
+    /// [`step`](ArmV7m::step), and the [`Exit`] it raised if the
+    /// [`ExitMask`] named what it did.
+    pub fn step_to_exit(&self) -> (u64, Option<Exit>) {
+        self.session.lock().exit = None;
+        let used = self.step();
+        (used, self.session.lock().exit.take())
+    }
+
+    /// Put the core where an operating system leaves a user process it
+    /// starts: at `entry`, in Thread mode, unprivileged, on the process
+    /// stack at `sp`, with the floating-point unit open to it.
+    ///
+    /// For a level-3 consumer (`core::exec`) — there is no kernel in the
+    /// guest to do it, and no vector table for the reset sequence to read,
+    /// so this also stands in for that sequence: a core that has never run
+    /// starts here rather than at its reset vector. What it sets:
+    ///
+    /// * `xPSR` to `EPSR.T` alone: `IPSR` zero, which is Thread mode, and
+    ///   no `IT` block or flags (DDI 0403E.b B1.4.2). `entry`'s bit 0 — the
+    ///   Thumb bit of an interworking address — is dropped, since Thumb is
+    ///   the only state there is;
+    /// * `CONTROL.nPRIV` and `CONTROL.SPSEL`, with `FPCA` clear: Thread mode
+    ///   unprivileged and on `SP_process` (B1.4.4). `PSP` is `sp` with
+    ///   bits `[1:0]` cleared, which the architecture holds at zero
+    ///   (B1.4.1); `MSP` is left as it was, for a handler the guest will
+    ///   never take;
+    /// * `PRIMASK`, `FAULTMASK` and `BASEPRI` clear;
+    /// * on a part with a floating-point unit, `CPACR.CP10` and `CP11` to
+    ///   full access, `0b11` (B3.2.20), which is what lets unprivileged code
+    ///   execute a floating-point instruction at all. A part without one
+    ///   keeps `CPACR` reading zero, and its first floating-point
+    ///   instruction is a `NOCP` fault.
+    ///
+    /// Nothing else — the NVIC, the MPU, the stack limits — is touched,
+    /// which is a fresh core's reset state. Arm [`ExitMask::USER`] with
+    /// [`ExitingCore::set_exit_mask`] and the guest's `SVC`s and faults
+    /// come out of [`run_to_exit_ticks`](ArmV7m::run_to_exit_ticks).
+    ///
+    /// # The Linux EABI, for a consumer servicing it
+    ///
+    /// `SVC #0`, the number in `r7`, arguments in `r0`–`r6`, the result in
+    /// `r0` ([`reg`](ArmV7m::reg) / [`set_reg`](ArmV7m::set_reg)).
+    ///
+    /// # Thread-local storage has no register here
+    ///
+    /// ARMv7-M has no software thread ID register: the core registers are
+    /// `R0`–`R15`, `xPSR` and the special-purpose masks and `CONTROL`
+    /// (DDI 0403E.b B1.4), and the A and R profiles' `TPIDRURO` lives in
+    /// `CP15`, which the M profile does not have. A thread pointer on this
+    /// core is therefore operating-system state, not processor state, and
+    /// this core keeps none: the consumer holds the value per thread and
+    /// answers the guest's own requests for it — on Linux the ARM-private
+    /// `set_tls` and `get_tls` calls — from its syscall handler.
+    pub fn enter_user(&self, entry: u32, sp: u32) {
+        let s = &mut self.session.lock().state;
+        s.reset_pending = false;
+        s.locked_up = false;
+        s.asleep = false;
+        s.xpsr = xpsr::T;
+        s.primask = false;
+        s.faultmask = false;
+        s.basepri = 0;
+        s.control = sys::control::NPRIV | sys::control::SPSEL;
+        s.sync_stack();
+        s.set_psp(sp & !3);
+        s.r[15] = entry & !1;
+        s.sys.cpacr = (s.sys.cpacr | 0x00f0_0000) & s.sys.cpacr_mask();
     }
 
     /// Disassemble `count` instructions starting at `addr`, reading guest
@@ -4637,6 +4780,58 @@ fn load_sys(sys: &mut Sys, r: &mut ChunkReader<'_>) -> Result<()> {
         sys.mpu_mair[1] = r.read_u32()?;
     }
     Ok(())
+}
+
+/// The level-3 seam (`ROADMAP.md` §2.1): a core that stops *at* an `SVC`,
+/// a `BKPT` or a fault and hands control out rather than taking the
+/// exception in the guest.
+///
+/// What leaves, and where the core is left:
+///
+/// | Trap | Reason | `pc` afterwards | [`Exit::detail`] |
+/// | --- | --- | --- | --- |
+/// | `SVC` | [`SYSCALL`](crate::core::exec::ExitReason::SYSCALL) | past it | the comment field, `imm8` |
+/// | `BKPT` | [`BREAKPOINT`](crate::core::exec::ExitReason::BREAKPOINT) | on it | the comment field, `imm8` |
+/// | a MemManage, BusFault, UsageFault or HardFault an instruction raised | [`FAULT`](crate::core::exec::ExitReason::FAULT) | on it | exception number `<< 32` \| the `CFSR` bits |
+///
+/// A fault exits before escalation and writes no fault status register;
+/// [`Exit::address`] is the `MMFAR`/`BFAR` value where the fault has one,
+/// with the access that made it. With the mask clear nothing here is
+/// consulted and every trap is taken as before — `BKPT` included, which is
+/// then the HardFault with `DEBUGEVT` a semihosting handler expects.
+/// [`ArmV7m::enter_user`] sets up the state a user process starts in.
+impl ExitingCore for ArmV7m {
+    fn exit_mask(&self) -> ExitMask {
+        ExitMask::from_bits(self.exits.load(Ordering::Relaxed))
+    }
+
+    fn set_exit_mask(&self, mask: ExitMask) {
+        self.exits.store(mask.bits(), Ordering::Relaxed);
+    }
+
+    fn run_to_exit(&self, budget: Budget) -> Run {
+        self.run_to_exit_ticks(budget.ticks)
+    }
+
+    fn pc(&self) -> u64 {
+        u64::from(ArmV7m::pc(self))
+    }
+
+    /// Bit 0 — an interworking address's Thumb bit — is dropped: Thumb is
+    /// the only state, and the PC never holds it.
+    fn set_pc(&self, pc: u64) {
+        ArmV7m::set_pc(self, pc as u32 & !1);
+    }
+
+    /// The stack pointer currently selected: `PSP` in Thread mode with
+    /// `CONTROL.SPSEL` set, `MSP` otherwise.
+    fn sp(&self) -> u64 {
+        u64::from(self.reg(13))
+    }
+
+    fn set_sp(&self, sp: u64) {
+        self.set_reg(13, sp as u32);
+    }
 }
 
 impl Initiator for ArmV7m {

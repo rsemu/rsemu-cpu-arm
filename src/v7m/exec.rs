@@ -46,6 +46,7 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use crate::core::exec::{Access as ExitAccess, Exit, ExitMask, ExitReason};
 use crate::core::idle;
 use crate::core::sched::{Stops, TickCursor};
 use crate::core::space::{
@@ -105,6 +106,11 @@ pub(super) struct Trap {
     pub far: Option<u32>,
     /// The security state the fault is taken to, on a part with two.
     pub to: Target,
+    /// The access that faulted was a data write. Read only beside `far`,
+    /// and only to tell a level-3 consumer which way the access went: the
+    /// architecture records no such bit (DDI 0403E B3.2.15 has no `WnR`),
+    /// so nothing guest-visible depends on it.
+    pub write: bool,
 }
 
 /// Which security state a fault is taken to (DDI 0553, `CreateException`'s
@@ -125,6 +131,7 @@ pub(super) enum Target {
 impl Trap {
     /// An undefined instruction.
     const UNDEFINED: Trap = Trap {
+        write: false,
         exc: Exception::USAGE_FAULT,
         status: fsr::UF_UNDEFINSTR,
         far: None,
@@ -132,6 +139,7 @@ impl Trap {
     };
     /// An attempt to execute in a state this architecture does not have.
     const INVSTATE: Trap = Trap {
+        write: false,
         exc: Exception::USAGE_FAULT,
         status: fsr::UF_INVSTATE,
         far: None,
@@ -139,6 +147,7 @@ impl Trap {
     };
     /// An illegal exception return.
     const INVPC: Trap = Trap {
+        write: false,
         exc: Exception::USAGE_FAULT,
         status: fsr::UF_INVPC,
         far: None,
@@ -146,6 +155,7 @@ impl Trap {
     };
     /// A coprocessor instruction with no coprocessor behind it.
     const NOCP: Trap = Trap {
+        write: false,
         exc: Exception::USAGE_FAULT,
         status: fsr::UF_NOCP,
         far: None,
@@ -154,6 +164,7 @@ impl Trap {
     /// An Armv8-M stack-limit violation by an instruction.
     #[cfg(feature = "cpu-arm-v8m")]
     const STKOF: Trap = Trap {
+        write: false,
         exc: Exception::USAGE_FAULT,
         status: fsr::UF_STKOF,
         far: None,
@@ -177,6 +188,7 @@ const fn as_stack_fault(trap: Trap, push: bool) -> Trap {
         _ => return trap,
     };
     Trap {
+        write: false,
         exc: trap.exc,
         status,
         far: None,
@@ -195,6 +207,7 @@ const fn as_lazy_fault(trap: Trap) -> Trap {
         _ => return trap,
     };
     Trap {
+        write: false,
         exc: trap.exc,
         status,
         far: None,
@@ -985,6 +998,15 @@ pub(super) struct Exec<'a> {
     /// ([`Exec::take_barrier`]).
     #[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
     barrier: bool,
+    /// Which traps leave the core instead of being taken
+    /// (`core::exec`, [`Exec::with_exits`]). Read only on the paths that
+    /// would otherwise enter an exception — `SVC`, `BKPT` and
+    /// [`Exec::take_trap`] — so an empty mask costs the instruction loop
+    /// nothing.
+    exits: ExitMask,
+    /// The exit a step raised, for the stretch's caller to collect
+    /// ([`Exec::take_exit`]).
+    exit: Option<Exit>,
 }
 
 /// Everything an enabled MPU's answer is computed from beside the address,
@@ -1370,6 +1392,88 @@ impl<'a> Exec<'a> {
             wrote: NOTHING_WRITTEN,
             #[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
             barrier: false,
+            exits: ExitMask::NONE,
+            exit: None,
+        }
+    }
+
+    /// Hand the traps `exits` names out of the core rather than take them
+    /// (`core::exec`'s level-3 seam).
+    pub(super) fn with_exits(mut self, exits: ExitMask) -> Exec<'a> {
+        self.exits = exits;
+        self
+    }
+
+    /// The exit a step raised since the last call, if one did.
+    pub(super) fn take_exit(&mut self) -> Option<Exit> {
+        self.exit.take()
+    }
+
+    /// Leave the core with `exit`: record it and end the stretch.
+    ///
+    /// Ending the stretch is lowering its allowance to nothing — the test
+    /// the stretch loop and the translated engine already make at every
+    /// boundary ([`Exec::room`]) — so that an exit costs the loop no test of
+    /// its own. The caller puts the allowance back where the cycles
+    /// actually charged say (`ArmV7m::run_stretch`).
+    #[cold]
+    fn raise_exit(&mut self, exit: Exit) {
+        self.exit = Some(exit);
+        self.room = 0;
+    }
+
+    /// The length of the instruction at `pc`, read without side effects:
+    /// two or four, or zero if it cannot be read. Only an exit asks, so the
+    /// extra read is on no path an instruction takes.
+    fn insn_len(&self, pc: u32) -> u8 {
+        let attrs = self.fetch_attrs.with_debug(true);
+        // Instructions are little-endian whatever the data endianness
+        // (DDI 0403 A3.3), as `fetch_bus` reads them.
+        match self.space.read(u64::from(pc), Width::U16, attrs) {
+            Ok(half) if is_32bit(half as u16) => 4,
+            Ok(_) => 2,
+            Err(_) => 0,
+        }
+    }
+
+    /// The [`FAULT`](ExitReason::FAULT) exit `trap` leaves as, when the mask
+    /// names faults and it would otherwise be taken with `return_address`
+    /// stacked.
+    ///
+    /// Every trap that reaches [`Exec::take_trap`] is a fault an instruction
+    /// raised — fetching, decoding or executing it — and the program counter
+    /// is already back on that instruction, which is where a
+    /// [`FAULT`](ExitReason::FAULT) exit resumes. It is caught *before*
+    /// escalation, so a fault this core would have turned into a HardFault
+    /// (its handler disabled, or not able to preempt) still exits as what
+    /// it was, and nothing is written to `CFSR`, `MMFAR`, `BFAR` or `HFSR`:
+    /// the guest never sees an exception it was not given.
+    ///
+    /// [`Exit::detail`] is the exception number in bits `[47:32]` and the
+    /// `CFSR` bits the fault would have set in `[31:0]` (DDI 0403E B3.2.15),
+    /// so `UNDEFINSTR`, `INVSTATE`, `NOCP`, `IACCVIOL` and the rest are
+    /// told apart there. [`Exit::address`] is set only where the fault
+    /// reports one — `MMARVALID` or `BFARVALID` — with the access that made
+    /// it.
+    #[cold]
+    fn fault_exit(&self, trap: &Trap, return_address: u32) -> Exit {
+        let detail = (u64::from(trap.exc.0) << 32) | u64::from(trap.status);
+        let exit = Exit::new(
+            ExitReason::FAULT,
+            u64::from(return_address),
+            self.insn_len(return_address),
+        )
+        .with_detail(detail);
+        match trap.far {
+            Some(far) if trap.exc == Exception::MEM_MANAGE || trap.exc == Exception::BUS_FAULT => {
+                let access = if trap.write {
+                    ExitAccess::Write
+                } else {
+                    ExitAccess::Read
+                };
+                exit.with_access(u64::from(far), access)
+            }
+            _ => exit,
         }
     }
 
@@ -2067,12 +2171,14 @@ impl<'a> Exec<'a> {
         self.state.last_fault = addr;
         match access {
             Access::Fetch => Trap {
+                write: false,
                 exc: Exception::BUS_FAULT,
                 status: fsr::BF_IBUSERR,
                 far: None,
                 to: Target::Auto,
             },
             _ => Trap {
+                write: access == Access::Write,
                 exc: Exception::BUS_FAULT,
                 status: fsr::BF_PRECISERR | fsr::BF_BFARVALID,
                 far: Some(addr),
@@ -2084,6 +2190,7 @@ impl<'a> Exec<'a> {
     /// The MemManage fault an MPU refusal raises.
     fn mpu_fault(&self, addr: u32, access: Access) -> Trap {
         Trap {
+            write: access == Access::Write,
             exc: Exception::MEM_MANAGE,
             status: if access == Access::Fetch {
                 fsr::MM_IACCVIOL
@@ -2168,6 +2275,7 @@ impl<'a> Exec<'a> {
             && (always || self.state.sys.ccr & ccr::UNALIGN_TRP != 0)
         {
             return Err(Trap {
+                write: false,
                 exc: Exception::USAGE_FAULT,
                 status: fsr::UF_UNALIGNED,
                 far: None,
@@ -3162,6 +3270,13 @@ impl<'a> Exec<'a> {
     /// Record a fault's status bits and take it, escalating where the
     /// architecture says to (DDI 0403 B1.5.4).
     fn take_trap(&mut self, trap: Trap, return_address: u32) {
+        if self.exits.contains(ExitReason::FAULT) {
+            let exit = self.fault_exit(&trap, return_address);
+            self.state.r[15] = return_address;
+            self.branched = true;
+            self.raise_exit(exit);
+            return;
+        }
         #[cfg(feature = "cpu-arm-v8m")]
         if self.state.sys.tz {
             return self.tz_take_trap(trap, return_address);
@@ -4247,6 +4362,7 @@ impl<'a> Exec<'a> {
                 if b == 0 {
                     if self.state.sys.ccr & ccr::DIV_0_TRP != 0 {
                         return Err(Trap {
+                            write: false,
                             exc: Exception::USAGE_FAULT,
                             status: fsr::UF_DIVBYZERO,
                             far: None,
@@ -4463,6 +4579,23 @@ impl<'a> Exec<'a> {
             }
             Insn::Bkpt { imm } => {
                 self.state.last_bkpt = imm;
+                if self.exits.contains(ExitReason::BREAKPOINT) {
+                    // Out of the core, left on the `BKPT`, and with nothing
+                    // of the HardFault below — not `DEBUGEVT`, not the
+                    // frame — because the debugger it goes to is the host
+                    // (`core::exec`). The `IT` block does not advance: the
+                    // instruction has not completed, and resuming here
+                    // executes it again.
+                    let at = self.insn_addr;
+                    self.state.r[15] = at;
+                    self.branched = true;
+                    self.it_settled = true;
+                    self.raise_exit(
+                        Exit::new(ExitReason::BREAKPOINT, u64::from(at), 2)
+                            .with_detail(u64::from(imm)),
+                    );
+                    return Ok(());
+                }
                 // With no debug monitor and no halting debug, `BKPT` is a
                 // HardFault with `DEBUGEVT` (DDI 0403 C1.4.1). That fault is
                 // synchronous, so it stacks the address of the `BKPT`
@@ -4482,6 +4615,7 @@ impl<'a> Exec<'a> {
                 #[cfg(feature = "cpu-arm-v8m")]
                 if self.state.sys.tz {
                     let trap = Trap {
+                        write: false,
                         exc: Exception::HARD_FAULT,
                         status: 0,
                         far: None,
@@ -4498,6 +4632,22 @@ impl<'a> Exec<'a> {
             }
             Insn::Svc { imm } => {
                 self.state.last_svc = imm;
+                if self.exits.contains(ExitReason::SYSCALL) {
+                    // Out of the core instead of into `SVCall`. It has
+                    // completed as an `SVC` does: the program counter is
+                    // past it (DDI 0403E.b A7.7.175, `SVC` is the T1
+                    // encoding only, sixteen bits) and `ITSTATE` advances as
+                    // the end of the step advances it, which is the state
+                    // the `SVCall` frame would have returned to. The comment
+                    // field is the detail; the Linux EABI ignores it and
+                    // passes the number in `r7`.
+                    let at = self.insn_addr;
+                    self.raise_exit(
+                        Exit::new(ExitReason::SYSCALL, u64::from(at), 2)
+                            .with_detail(u64::from(imm)),
+                    );
+                    return Ok(());
+                }
                 let ret = self.insn_addr.wrapping_add(2);
                 // The frame returns to the next instruction, so it carries
                 // the next instruction's `ITSTATE` (DDI 0403E.b B1.5.6,
@@ -4513,6 +4663,7 @@ impl<'a> Exec<'a> {
                     // the rule every fault is (`tz_take_trap`).
                     self.svc_entry = true;
                     let trap = Trap {
+                        write: false,
                         exc: Exception::SVCALL,
                         status: 0,
                         far: None,
