@@ -62,6 +62,17 @@ use super::super::vfp::{self, fpexc, fpscr, sysreg};
 use super::super::vfpisa::{self, DataOp, UnaryOp, VfpInsn};
 use super::{Abort, Ex, Exec};
 
+/// What the access checks say about one VFP instruction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Permit {
+    /// It runs.
+    Yes,
+    /// The unit is switched off for it: `CPACR` or `FPEXC.EN`.
+    Disabled,
+    /// Undefined for any other reason.
+    Undefined,
+}
+
 impl Exec<'_> {
     /// Execute one word from the VFP part of the coprocessor space, whose
     /// condition has already passed.
@@ -77,15 +88,26 @@ impl Exec<'_> {
             self.undefined_instruction();
             return Ok(());
         };
-        if !self.vfp_permitted(word, insn, unit) {
-            self.undefined_instruction();
-            return Ok(());
+        match self.vfp_permitted(word, insn, unit) {
+            Permit::Yes => self.run_vfp(insn),
+            Permit::Disabled => {
+                self.fp_access_denied();
+                Ok(())
+            }
+            Permit::Undefined => {
+                self.undefined_instruction();
+                Ok(())
+            }
         }
-        self.run_vfp(insn)
     }
 
     /// Steps 1–5 of the module docs.
-    fn vfp_permitted(&self, word: u32, insn: VfpInsn, unit: super::super::arch::Vfp) -> bool {
+    ///
+    /// Steps 1 and 3 — the unit switched off, by `CPACR` or `FPEXC.EN` —
+    /// answer [`Permit::Disabled`], which an exit reports apart from the
+    /// rest: it is the trap a lazy floating-point switch is built on, while
+    /// a privileged register or a missing instruction is the guest's error.
+    fn vfp_permitted(&self, word: u32, insn: VfpInsn, unit: super::super::arch::Vfp) -> Permit {
         let cp = if word & (1 << 8) != 0 { 11 } else { 10 };
         let privileged = self.privileged();
         let granted = match (self.regime.cp_access >> (cp * 2)) & 3 {
@@ -94,28 +116,31 @@ impl Exec<'_> {
             _ => false,
         };
         if !granted {
-            return false;
+            return Permit::Disabled;
         }
         let v = &self.state.vfp;
         match insn {
             VfpInsn::Sys { reg, .. } if reg != sysreg::FPSCR => {
                 if !privileged {
-                    return false;
+                    return Permit::Undefined;
                 }
             }
             _ => {
                 if !v.enabled() {
-                    return false;
+                    return Permit::Disabled;
                 }
             }
         }
         if unit.version < 3 && insn.needs_v3() {
-            return false;
+            return Permit::Undefined;
         }
         if !unit.d32 && insn.max_double().is_some_and(|d| d >= 16) {
-            return false;
+            return Permit::Undefined;
         }
-        !(insn.is_data_processing() && v.fpscr & (fpscr::LEN | fpscr::STRIDE) != 0)
+        if insn.is_data_processing() && v.fpscr & (fpscr::LEN | fpscr::STRIDE) != 0 {
+            return Permit::Undefined;
+        }
+        Permit::Yes
     }
 
     #[allow(clippy::too_many_lines)] // One arm per form; splitting hides the table.

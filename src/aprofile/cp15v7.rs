@@ -803,6 +803,38 @@ impl Cp15v7 {
         self.get(reg::CPACR)
     }
 
+    /// Write `CPACR` from the host, through the same write mask an `MCR`
+    /// uses: a field for a coprocessor the part does not have stays zero,
+    /// and a disable for an option it lacks stays one (DDI 0406C B4.1.40).
+    pub fn set_cpacr(&self, value: u32) {
+        self.set(reg::CPACR, (value & self.cpacr_writable) | self.cpacr_one);
+    }
+
+    /// `TPIDRURO`, the User Read-Only Thread ID register (DDI 0406C
+    /// B4.1.151): readable at PL0, writable only at PL1.
+    #[must_use]
+    pub fn tpidruro(&self) -> u32 {
+        self.get(reg::TPIDRURO)
+    }
+
+    /// Write `TPIDRURO` from the host — what a kernel's `set_tls` does on a
+    /// user process's behalf, since the process cannot.
+    pub fn set_tpidruro(&self, value: u32) {
+        self.set(reg::TPIDRURO, value);
+    }
+
+    /// `TPIDRURW`, the User Read/Write Thread ID register, `TPIDRURO`'s
+    /// read-write sibling (DDI 0406C B4.1).
+    #[must_use]
+    pub fn tpidrurw(&self) -> u32 {
+        self.get(reg::TPIDRURW)
+    }
+
+    /// Write `TPIDRURW` from the host.
+    pub fn set_tpidrurw(&self, value: u32) {
+        self.set(reg::TPIDRURW, value);
+    }
+
     /// `CONTEXTIDR`.
     #[must_use]
     pub fn contextidr(&self) -> u32 {

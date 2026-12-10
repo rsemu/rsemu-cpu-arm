@@ -92,6 +92,7 @@ use ::core::cell::Cell;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use crate::core::exec::{Access as ExitAccess, Exit, ExitMask, ExitReason};
 use crate::core::space::{AccessCache, AccessPurpose, AddressSpace, MemAttrs};
 use crate::core::sync::{AtomicU64, Ordering};
 use crate::core::value::{Endian, Width};
@@ -106,7 +107,7 @@ use super::isa::{
 };
 use super::monitor::{GlobalMonitor, LocalMonitor};
 use super::thumb::{AluOp, HiOp, ImmOp, MemRegOp, MemSize, SmallOperand, Thumb};
-use super::{Config, Mode, Regs, psr};
+use super::{Config, Mode, Regs, fault_detail, psr};
 use crate::cpu::arm::t32::ItState;
 
 /// The VFP executor: a child module, so it can reach this one's load/store
@@ -531,6 +532,16 @@ pub(super) struct Exec<'a> {
     used: u64,
     /// The core's `exc` trace counters: wiring lent from `Lines`, not state.
     exceptions: &'a crate::core::trace::Exceptions,
+    /// Which traps leave the core instead of vectoring into the guest
+    /// (`core::exec`). Configuration, read once per budget.
+    exits: ExitMask,
+    /// Set instead of taking an exception, when the trap is named in
+    /// `exits`; taken by the caller after the step.
+    exit: Option<Exit>,
+    /// The encoded length of the instruction being executed, once it is
+    /// known: zero until the fetch succeeds, then 4 in ARM state and 2 or 4
+    /// in Thumb. What an [`Exit`] reports as its `len`.
+    insn_len: u8,
 }
 
 impl<'a> Exec<'a> {
@@ -551,6 +562,7 @@ impl<'a> Exec<'a> {
         cfg: &'a Config,
         global: Option<&'a dyn GlobalMonitor>,
         exceptions: &'a crate::core::trace::Exceptions,
+        exits: ExitMask,
     ) -> Exec<'a> {
         let attrs = MemAttrs::DEFAULT.with_requester(cfg.requester);
         Exec {
@@ -572,7 +584,15 @@ impl<'a> Exec<'a> {
             it_done: false,
             used: 0,
             exceptions,
+            exits,
+            exit: None,
+            insn_len: 0,
         }
+    }
+
+    /// Take the exit the last step produced, if it produced one.
+    pub(super) fn take_exit(&mut self) -> Option<Exit> {
+        self.exit.take()
     }
 
     /// Run one reset sequence, one exception entry, or one instruction.
@@ -594,6 +614,7 @@ impl<'a> Exec<'a> {
         self.branched = false;
         self.it_done = false;
         self.used = 0;
+        self.insn_len = 0;
 
         if self.state.reset_pending {
             self.state.reset_pending = false;
@@ -992,8 +1013,9 @@ impl<'a> Exec<'a> {
     fn take_exception(&mut self, kind: Exception, return_address: u32) {
         // Every exception the guest takes enters here — the interrupts at the
         // top of `step`, `take_abort`'s two, `SVC`, `BKPT` and `UNDEFINED` —
-        // and this core has no exit mask to hand one to the host instead, so
-        // this is one count per exception taken (`core::trace::Exceptions`).
+        // and one the exit mask handed to the host instead never gets this
+        // far, so this is one count per exception taken
+        // (`core::trace::Exceptions`).
         // The code is the vector offset over four; reset is the core coming
         // up rather than an exception the guest took, and is left out.
         if kind != Exception::Reset {
@@ -1042,7 +1064,32 @@ impl<'a> Exec<'a> {
     }
 
     /// Take the exception an [`Abort`] calls for, and tell CP15 about it.
+    ///
+    /// Or, when the mask names [`ExitReason::FAULT`], leave the core with
+    /// the faulting address instead. CP15's `FSR`/`FAR` are left as they
+    /// were then: the guest takes no exception, so it has no handler that
+    /// could read them, and the same values travel in the exit's `detail`.
     fn take_abort(&mut self, abort: Abort) {
+        if self.exits.contains(ExitReason::FAULT) {
+            // The status register value CP15 would have latched (DDI 0406C
+            // B4.1.52 `DFSR`, with `WnR` in bit 11; B4.1.96 `IFSR`, which has
+            // no domain field).
+            let fsr = abort.fault.to_fsr_v7();
+            let (vector, fsr, access) = match abort.kind {
+                AccessKind::Fetch => (
+                    fault_detail::PREFETCH_ABORT,
+                    fsr & !0xf0,
+                    ExitAccess::Execute,
+                ),
+                AccessKind::Read => (fault_detail::DATA_ABORT, fsr, ExitAccess::Read),
+                AccessKind::Write => (fault_detail::DATA_ABORT, fsr | (1 << 11), ExitAccess::Write),
+            };
+            let exit = Exit::new(ExitReason::FAULT, u64::from(self.insn_addr), self.insn_len)
+                .with_detail(vector | (u64::from(fsr) << fault_detail::FSR_SHIFT))
+                .with_access(u64::from(abort.va), access);
+            self.exit_at_instruction(exit);
+            return;
+        }
         self.mmu.report_abort(Va(abort.va), abort.fault, abort.kind);
         if abort.kind.is_fetch() {
             let lr = self.insn_addr.wrapping_add(4);
@@ -1051,6 +1098,60 @@ impl<'a> Exec<'a> {
             let lr = self.insn_addr.wrapping_add(8);
             self.take_exception(Exception::DataAbort, lr);
         }
+    }
+
+    /// Leave the core *at* the current instruction, as a fault or a
+    /// breakpoint does (`core::exec`, "Where the program counter is left"):
+    /// `R15` back on the instruction, the `IT` state as it ran, nothing
+    /// banked, nothing vectored. The caller has checked the mask.
+    fn exit_at_instruction(&mut self, exit: Exit) {
+        self.state.regs.r[15] = self.insn_addr;
+        self.branched = true;
+        self.it_done = true;
+        self.exit = Some(exit);
+    }
+
+    /// `BKPT`, in either instruction set: the Prefetch Abort it takes with
+    /// no debug hardware attached (ARM ARM A4.1.10; DDI 0406C A8.8.24), or a
+    /// [`ExitReason::BREAKPOINT`] exit when the mask asks for one.
+    fn breakpoint(&mut self, imm: u16) {
+        self.state.last_bkpt = imm;
+        if self.exits.contains(ExitReason::BREAKPOINT) {
+            let exit = Exit::new(
+                ExitReason::BREAKPOINT,
+                u64::from(self.insn_addr),
+                self.insn_len,
+            )
+            .with_detail(u64::from(imm));
+            self.exit_at_instruction(exit);
+            return;
+        }
+        let lr = self.insn_addr.wrapping_add(4);
+        self.take_exception(Exception::PrefetchAbort, lr);
+    }
+
+    /// Whether an `SVC` leaves the core, and if so record it.
+    ///
+    /// A syscall exit leaves `R15` *past* the instruction (`core::exec`), and
+    /// that is what simply finishing the instruction does: nothing branches,
+    /// so the step's own fall-through advance moves the PC on by the
+    /// instruction's length — four in ARM state, two in Thumb (DDI 0406C
+    /// A8.8.228 has only the 16-bit T1 encoding). The immediate rides in the
+    /// exit's `detail`; Linux's EABI ignores it and passes the call number in
+    /// `R7`, which is the consumer's to read.
+    fn svc_exits(&mut self, imm: u32) -> bool {
+        if !self.exits.contains(ExitReason::SYSCALL) {
+            return false;
+        }
+        self.exit = Some(
+            Exit::new(
+                ExitReason::SYSCALL,
+                u64::from(self.insn_addr),
+                self.insn_len,
+            )
+            .with_detail(u64::from(imm)),
+        );
+        true
     }
 
     // -----------------------------------------------------------------
@@ -1661,6 +1762,7 @@ impl<'a> Exec<'a> {
                 return;
             }
         };
+        self.insn_len = 4;
         let arch = &self.cfg.arch;
         let decoded = self
             .derived
@@ -1930,11 +2032,7 @@ impl<'a> Exec<'a> {
                 Ok(())
             }
             Insn::Bkpt { imm } => {
-                self.state.last_bkpt = imm;
-                // With no debug hardware attached, BKPT is a Prefetch Abort
-                // (ARM ARM A4.1.10).
-                let lr = self.insn_addr.wrapping_add(4);
-                self.take_exception(Exception::PrefetchAbort, lr);
+                self.breakpoint(imm);
                 Ok(())
             }
             Insn::Branch { link, offset } => {
@@ -2120,6 +2218,9 @@ impl<'a> Exec<'a> {
             }
             Insn::Swi { imm } => {
                 self.state.last_swi = imm;
+                if self.svc_exits(imm) {
+                    return Ok(());
+                }
                 let lr = self.insn_addr.wrapping_add(4);
                 self.take_exception(Exception::Swi, lr);
                 Ok(())
@@ -2732,6 +2833,29 @@ impl<'a> Exec<'a> {
     }
 
     fn undefined_instruction(&mut self) {
+        self.undefined_with(fault_detail::UNDEFINED);
+    }
+
+    /// The Undefined Instruction exception a floating-point instruction
+    /// takes because the unit is switched off — `CPACR` denies `cp10`/`cp11`
+    /// or `FPEXC.EN` is clear (DDI 0406C, "Enabling Advanced SIMD and
+    /// floating-point support"). To the guest it is the same exception; an
+    /// exit tells the two apart, because "this thread touched the FPU" is
+    /// the event a lazy floating-point context switch is built on.
+    #[cfg_attr(not(feature = "cpu-arm-aprofile-vfp"), allow(dead_code))]
+    fn fp_access_denied(&mut self) {
+        self.undefined_with(fault_detail::UNDEFINED | fault_detail::FP_ACCESS);
+    }
+
+    /// Take an Undefined Instruction exception, or leave the core with a
+    /// [`ExitReason::FAULT`] carrying `detail` and no address.
+    fn undefined_with(&mut self, detail: u64) {
+        if self.exits.contains(ExitReason::FAULT) {
+            let exit = Exit::new(ExitReason::FAULT, u64::from(self.insn_addr), self.insn_len)
+                .with_detail(detail);
+            self.exit_at_instruction(exit);
+            return;
+        }
         let lr = self
             .insn_addr
             .wrapping_add(if self.flag(psr::T) { 2 } else { 4 });
@@ -2877,6 +3001,7 @@ impl<'a> Exec<'a> {
                 return;
             }
         };
+        self.insn_len = 2;
         let arch = self.cfg.arch;
         // Empty on a part without Thumb-2, so everything below is the ARMv5T
         // path there.
@@ -2885,6 +3010,7 @@ impl<'a> Exec<'a> {
             // The second halfword is fetched as part of the same
             // instruction: a fault on it is a Prefetch Abort on this one,
             // with the faulting address in `IFAR` (DDI 0406C B3.12.3).
+            self.insn_len = 4;
             let second = match self.fetch(pc.wrapping_add(2), Width::U16) {
                 Ok(w) => w as u16,
                 Err(abort) => {
@@ -3121,14 +3247,17 @@ impl<'a> Exec<'a> {
                     let it = self.itstate().advance();
                     self.set_itstate(it);
                 }
+                if self.svc_exits(u32::from(imm)) {
+                    // Advanced above already; the step must not do it twice.
+                    self.it_done = true;
+                    return Ok(());
+                }
                 let lr = self.insn_addr.wrapping_add(2);
                 self.take_exception(Exception::Swi, lr);
                 Ok(())
             }
             Thumb::Bkpt { imm } => {
-                self.state.last_bkpt = u16::from(imm);
-                let lr = self.insn_addr.wrapping_add(4);
-                self.take_exception(Exception::PrefetchAbort, lr);
+                self.breakpoint(u16::from(imm));
                 Ok(())
             }
             Thumb::Branch { offset } => {

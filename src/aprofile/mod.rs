@@ -96,6 +96,24 @@
 //! through [`Device::save`] and [`Device::load`]. A machine that describes its
 //! CPU in a `.machine` file gets the same core.
 //!
+//! ## The level-3 path
+//!
+//! [`Arm`] is an [`ExitingCore`] too, so a user program can run on it with
+//! no guest kernel ([`crate::core::exec`], and `crate::usermode` with the
+//! `usermode` feature). [`Arm::enter_user_mode`] leaves the core where a
+//! Linux kernel leaves a new process — User mode, the reset discarded, the
+//! VFP unit on — and [`Arm::set_tpidruro`] is the host's `set_tls`. With
+//! [`ExitMask::USER`] armed, `SVC` (A32 or Thumb) leaves the core past
+//! itself with its immediate in the exit's `detail`; the aborts and the
+//! Undefined Instruction exception leave it *at* the instruction, as a
+//! [`FAULT`](crate::core::exec::ExitReason::FAULT) whose detail
+//! [`fault_detail`] describes; and `BKPT` leaves it as a
+//! [`BREAKPOINT`](crate::core::exec::ExitReason::BREAKPOINT) when the mask
+//! names one. With the mask empty — the default — every one of them vectors
+//! into the guest exactly as it does on a machine. The Linux EABI's call
+//! number (`R7`), arguments (`R0`–`R6`) and result (`R0`) are the
+//! consumer's to read and write through [`Arm::reg`] and [`Arm::set_reg`].
+//!
 //! # Modules
 //!
 //! | Module | Holds |
@@ -151,6 +169,8 @@ mod tests;
 #[cfg(test)]
 mod tests_derived;
 #[cfg(test)]
+mod tests_exit;
+#[cfg(test)]
 mod tests_t32;
 #[cfg(test)]
 mod tests_v7;
@@ -173,6 +193,7 @@ use crate::core::device::{
     ResetKind, SinkPin,
 };
 use crate::core::error::{Error, Result};
+use crate::core::exec::{ExitMask, ExitingCore, Run};
 use crate::core::props::{Props, ValueKind};
 use crate::core::registry::Registry;
 use crate::core::sched::{Budget, Consumed, TickCursor};
@@ -225,6 +246,47 @@ pub mod psr {
     pub const T: u32 = 1 << 5;
     /// The five-bit mode field.
     pub const MODE: u32 = 0x1f;
+}
+
+/// What [`Exit::detail`](crate::core::exec::Exit::detail) carries for a
+/// [`FAULT`](crate::core::exec::ExitReason::FAULT) exit from this core.
+///
+/// The architecture-independent half — the address and whether it was a
+/// read, a write or a fetch — is in the exit's `address` and `access`; this
+/// is the AArch32 half, for a consumer that knows it is running one. A
+/// [`SYSCALL`](crate::core::exec::ExitReason::SYSCALL) exit's detail is the
+/// `SVC` immediate and a
+/// [`BREAKPOINT`](crate::core::exec::ExitReason::BREAKPOINT) exit's the
+/// `BKPT` one; neither uses these.
+///
+/// | Bits | Holds |
+/// | --- | --- |
+/// | 7..0 | [`VECTOR`](fault_detail::VECTOR): the vector offset of the exception the guest would have taken — [`UNDEFINED`](fault_detail::UNDEFINED), [`PREFETCH_ABORT`](fault_detail::PREFETCH_ABORT) or [`DATA_ABORT`](fault_detail::DATA_ABORT) (DDI 0406C B1.8.1) |
+/// | 8 | [`FP_ACCESS`](fault_detail::FP_ACCESS): the Undefined Instruction was a floating-point instruction with the unit switched off |
+/// | 63..32 | for an abort, the fault status register CP15 would have latched: `DFSR` with `WnR` in bit 11 (B4.1.52), or `IFSR` (B4.1.96), in the ARMv7 short-descriptor format — [`fsr`](fault_detail::fsr) extracts it |
+pub mod fault_detail {
+    /// The field holding the vector offset.
+    pub const VECTOR: u64 = 0xff;
+    /// An Undefined Instruction exception (vector offset `0x04`).
+    pub const UNDEFINED: u64 = 0x04;
+    /// A Prefetch Abort (vector offset `0x0c`): an instruction fetch failed.
+    pub const PREFETCH_ABORT: u64 = 0x0c;
+    /// A Data Abort (vector offset `0x10`): a load or a store failed.
+    pub const DATA_ABORT: u64 = 0x10;
+    /// Set beside [`UNDEFINED`] when the instruction was a VFP one and
+    /// `CPACR` denied `cp10`/`cp11` or `FPEXC.EN` was clear (DDI 0406C,
+    /// "Enabling Advanced SIMD and floating-point support"). The same
+    /// rationale as AArch64's `FP_ACCESS` exit: "this thread touched the
+    /// FPU" is the event a lazy context switch is built on.
+    pub const FP_ACCESS: u64 = 1 << 8;
+    /// Where the fault status register value starts.
+    pub const FSR_SHIFT: u32 = 32;
+
+    /// The fault status register value an abort's `detail` carries.
+    #[must_use]
+    pub const fn fsr(detail: u64) -> u32 {
+        (detail >> FSR_SHIFT) as u32
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1055,6 +1117,10 @@ pub struct Arm {
     /// the tick the budget began on (`core::sched::TickCursor`). Wiring, not
     /// guest state.
     cursor: sync::Mutex<Option<TickCursor>>,
+    /// The [`ExitMask`]'s bits: which traps leave the core rather than
+    /// vectoring into the guest. Configuration, not guest state — a reset
+    /// keeps it and a snapshot does not carry it (`core::exec`).
+    exits: AtomicU32,
 }
 
 /// A locked session, ready to step.
@@ -1076,6 +1142,15 @@ enum Runner<'a> {
 }
 
 impl Runner<'_> {
+    /// The exit the last step produced, if it produced one.
+    #[inline]
+    fn take_exit(&mut self) -> Option<crate::core::exec::Exit> {
+        match self {
+            Runner::Attached(exec) => exec.take_exit(),
+            Runner::Detached { .. } => None,
+        }
+    }
+
     /// The state and the TLB, whichever shape holds them.
     #[inline]
     fn parts(&mut self) -> (&mut State, &mut Tlb) {
@@ -1190,6 +1265,7 @@ impl Arm {
             monitor_link: None,
             pins: sync::Mutex::new(Pins::default()),
             cursor: sync::Mutex::new(None),
+            exits: AtomicU32::new(ExitMask::NONE.bits()),
         }
     }
 
@@ -1702,6 +1778,7 @@ impl Arm {
                 cfg,
                 global_monitor.as_deref(),
                 &self.lines.exceptions,
+                ExitMask::from_bits(self.exits.load(Ordering::Relaxed)),
             )),
             None => Runner::Detached { state, tlb },
         }
@@ -1839,6 +1916,10 @@ impl Arm {
                 .wrapping_sub(session.state.cycles);
             (c, offset)
         });
+        // Armed only at level 3, which drives the core through
+        // `run_to_exit`; a machine budget that meets an exit anyway stops
+        // there rather than running on past a trap nobody vectored.
+        let exits_armed = self.exits.load(Ordering::Relaxed) != 0;
         let mut runner = self.runner(&mut session, &cfg);
         let mut used = 0u64;
         while used < allowance {
@@ -1866,6 +1947,9 @@ impl Arm {
                 allowance = allowance.min(used.saturating_add(at.saturating_sub(here)));
             }
             used += n;
+            if exits_armed && runner.take_exit().is_some() {
+                break;
+            }
             if self.idle.load(Ordering::Relaxed) && used < allowance {
                 // Halted (WFI, WFE, or held in reset) with nothing to wake it.
                 // Stepping on would charge one cycle per call until the budget
@@ -1887,6 +1971,120 @@ impl Arm {
             session.state.debt = 0;
             owed + used
         }
+    }
+
+    /// Run for at most `ticks` cycles, or until a trap named in the
+    /// [exit mask](ExitingCore::set_exit_mask) leaves the core.
+    ///
+    /// [`ExitingCore::run_to_exit`] in this core's own units. The same
+    /// accounting as [`run_budget`](Arm::run_budget): an instruction that
+    /// runs past the end is paid for by the next call, so the cycles
+    /// reported never exceed `ticks`.
+    pub fn run_to_exit_ticks(&self, ticks: u64) -> Run {
+        let cfg = self.config();
+        let mut session = self.session.lock();
+        let owed = session.state.debt;
+        if owed >= ticks {
+            session.state.debt = owed - ticks;
+            return Run::completed(Consumed::new(ticks));
+        }
+        let allowance = ticks - owed;
+        let mut runner = self.runner(&mut session, &cfg);
+        let mut used = 0u64;
+        let mut exit = None;
+        while used < allowance {
+            let n = self.step_runner(&mut runner);
+            if n == 0 {
+                // No address space. Stop — retrying would spin.
+                break;
+            }
+            used += n;
+            exit = runner.take_exit();
+            if exit.is_some() {
+                break;
+            }
+            if self.idle.load(Ordering::Relaxed) && used < allowance {
+                // Halted with nothing to wake it: the rest of the budget
+                // passes at once, as in `run_budget`.
+                runner.parts().0.cycles += allowance - used;
+                used = allowance;
+            }
+        }
+        let total = owed + used;
+        session.state.debt = total.saturating_sub(ticks);
+        let consumed = Consumed::new(total.min(ticks));
+        match exit {
+            Some(exit) => Run::exited(consumed, exit),
+            None => Run::completed(consumed),
+        }
+    }
+
+    /// Put the core in the state a Linux kernel leaves a user process in,
+    /// for level-3 execution (`crate::usermode`).
+    ///
+    /// What a kernel's exec has done by the time the first user instruction
+    /// runs, and nothing more:
+    ///
+    /// - the **reset sequence is discarded** — a freshly built core owes
+    ///   one, and it would vector to `0x00000000` in Supervisor mode;
+    /// - the `CPSR` is **User mode** (`0b10000`, DDI 0406C B1.3) with the
+    ///   flags, `GE`, the `IT` state and the `A`/`I`/`F` masks clear. The `T`
+    ///   bit and `E` are kept, so a Thumb entry point is
+    ///   `set_cpsr(cpsr() | psr::T)` before or after this;
+    /// - on a part with VFP, **the unit is on**: `CPACR` grants full access
+    ///   to `cp10` and `cp11` (B4.1.40) — and clears `ASEDIS` where the part
+    ///   has Advanced SIMD — and `FPEXC.EN` is set (the `FPEXC` description in DDI 0406C). A part without
+    ///   a `CPACR` grants everything already.
+    ///
+    /// Everything else — `R0`–`R15`, the user `SP`, the TLS register — is the
+    /// caller's, set after this call: switching to User mode moves the
+    /// banked `SP` and `LR`, so a stack pointer written before it is written
+    /// to the Supervisor bank. The thread-local-storage register Linux's
+    /// `set_tls` writes is [`set_tpidruro`](Arm::set_tpidruro).
+    pub fn enter_user_mode(&self) {
+        if let Some(cp15) = self.cp15v7() {
+            // All of cp10 and cp11, and the two disables cleared: the
+            // register's own write mask keeps a disable for an option the
+            // part lacks reading as one.
+            cp15.set_cpacr(0x00f0_0000);
+        }
+        let mut session = self.session.lock();
+        let state = &mut session.state;
+        state.reset_pending = false;
+        state.halted = false;
+        state.waiting_for_event = false;
+        #[cfg(feature = "cpu-arm-aprofile-vfp")]
+        if self.cfg.arch.ext.vfp.is_some() {
+            state.vfp.reset_control();
+            state.vfp.fpexc |= vfp::fpexc::EN;
+        }
+        let keep = state.regs.cpsr & (psr::T | psr::E);
+        state.regs.write_cpsr(u32::from(Mode::USER.0) | keep);
+    }
+
+    /// `TPIDRURO`, the User Read-Only Thread ID register (DDI 0406C B4.1.151),
+    /// or `None` on a part without one.
+    ///
+    /// Only an ARMv6K-or-later CP15 has it ([`Config::CORTEX_A9`],
+    /// [`Config::ARM1176JZFS`]).
+    #[must_use]
+    pub fn tpidruro(&self) -> Option<u32> {
+        self.cp15v7().map(|cp| cp.tpidruro())
+    }
+
+    /// Write `TPIDRURO` from the host: what Linux's `set_tls` call does for
+    /// a user process, which can read the register (`MRC p15, 0, Rt, c13,
+    /// c0, 3`) and cannot write it.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unimplemented`] on a part without the register.
+    pub fn set_tpidruro(&self, value: u32) -> Result<()> {
+        let cp = self.cp15v7().ok_or(Error::Unimplemented(
+            "TPIDRURO needs an ARMv6K-or-later CP15 (cortex-a9, arm1176jzf-s)",
+        ))?;
+        cp.set_tpidruro(value);
+        Ok(())
     }
 
     /// Cycles owed to the next budget — see [`run_budget`](Arm::run_budget).
@@ -2444,6 +2642,47 @@ impl Device for Arm {
         // ([`Arm::run_budget`]).
         cursor.stop_at_new_events();
         *self.cursor.lock() = Some(cursor);
+    }
+}
+
+/// The level-3 seam (`ROADMAP.md` §2.1): a core that can stop *at* an `SVC`
+/// and hand control out rather than vectoring to a guest handler.
+///
+/// Arming [`ExitMask::USER`] after [`Arm::enter_user_mode`] is what turns
+/// this from a machine's CPU into a user-mode one. Addresses cross the trait
+/// as `u64` and are truncated to the core's 32 bits on the way in.
+///
+/// [`set_pc`](ExitingCore::set_pc) writes `R15` and does not interwork: the
+/// instruction set is the `CPSR`'s `T` bit, which
+/// [`Arm::set_cpsr`] changes. [`sp`](ExitingCore::sp) is `R13` of the
+/// current mode — the user stack pointer, once in User mode.
+impl ExitingCore for Arm {
+    fn exit_mask(&self) -> ExitMask {
+        ExitMask::from_bits(self.exits.load(Ordering::Relaxed))
+    }
+
+    fn set_exit_mask(&self, mask: ExitMask) {
+        self.exits.store(mask.bits(), Ordering::Relaxed);
+    }
+
+    fn run_to_exit(&self, budget: Budget) -> Run {
+        self.run_to_exit_ticks(budget.ticks)
+    }
+
+    fn pc(&self) -> u64 {
+        u64::from(Arm::pc(self))
+    }
+
+    fn set_pc(&self, pc: u64) {
+        Arm::set_pc(self, pc as u32);
+    }
+
+    fn sp(&self) -> u64 {
+        u64::from(self.reg(13))
+    }
+
+    fn set_sp(&self, sp: u64) {
+        self.set_reg(13, sp as u32);
     }
 }
 
