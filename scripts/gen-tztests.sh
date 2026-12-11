@@ -1,5 +1,5 @@
 #!/bin/sh
-# Assemble src/cpu/arm/v7m/tztests.s and write src/cpu/arm/v7m/tztests_image.rs:
+# Assemble src/v7m/tztests.s and write src/v7m/tztests_image.rs:
 # the image as runs of bytes, and its labels as constants.
 #
 # usage: scripts/gen-tztests.sh <dir holding arm-none-eabi-* binaries>
@@ -7,8 +7,8 @@
 # The assembler is used as a black box; nothing of it ends up in the tree.
 set -eu
 bin="$1"
-src=src/cpu/arm/v7m/tztests.s
-out=src/cpu/arm/v7m/tztests_image.rs
+src=src/v7m/tztests.s
+out=src/v7m/tztests_image.rs
 tmp=$(mktemp -d)
 "$bin/arm-none-eabi-as" -mcpu=cortex-m33 -mfpu=fpv5-sp-d16 -o "$tmp/t.o" "$src"
 "$bin/arm-none-eabi-objcopy" -O binary -j .text "$tmp/t.o" "$tmp/t.bin"
