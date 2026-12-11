@@ -10,6 +10,22 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.2.0](https://github.com/rsemu/rsemu-cpu-arm/compare/v0.1.1...v0.2.0) - 2026-12-11
+
+### Added
+
+- *(cpu-arm-v7m)* hand SVC, BKPT and faults out through ExitingCore
+- *(cpu-arm)* level-3 syscall exits for the 32-bit A-profile core
+
+### Fixed
+
+- *(cpu-arm)* end an A-profile or AArch64 core's budget at an event a device takes on mid-round
+
+### Other
+
+- start the 0.2 series with rsemu-core 0.2
+- ask for every rsemu crate at 0.2
+- run cargo-semver-checks again, against 0.1.1
 ## [0.1.1](https://github.com/rsemu/rsemu-cpu-arm/compare/v0.1.0...v0.1.1) - 2026-12-09
 
 ### Fixed
