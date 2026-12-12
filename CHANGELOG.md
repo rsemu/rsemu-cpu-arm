@@ -10,6 +10,20 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.3.0](https://github.com/rsemu/rsemu-cpu-arm/compare/v0.2.2...v0.3.0) - 2026-12-12
+
+### Added
+
+- *(cpu-arm)* SP alignment checking and top-byte ignore in translation
+- *(cpu-arm)* the long and saturating multiplies by element
+- *(cpu-arm)* pointer authentication in the A64 core
+
+### Other
+
+- *(cpu-arm)* say pointer authentication is implemented and why it is not lifted
+- *(cpu-arm)* pointer authentication on the core, the engines and the differential harness
+- run a64_lse_atomicity on wasm32-wasip1-threads
+- point links that left with the split at their homes
 ## [0.2.2](https://github.com/rsemu/rsemu-cpu-arm/compare/v0.2.1...v0.2.2) - 2026-12-12
 
 ### Other
