@@ -66,9 +66,10 @@ default = ["std"]
 # TLB, joining the shared `debug_translate` seam. A disassembler is generated
 # from the same instruction description.
 #
-# `FEAT_LSE`, `FEAT_CRC32` and `FEAT_FP` are **instance** properties, not build
-# flags: `cpu = "cortex-a53"` gets CRC32 and floating point and no atomics,
-# `cpu = "neoverse-n1"` gets all three, `cpu = "armv8.0"` gets none, and an
+# `FEAT_LSE`, `FEAT_CRC32`, `FEAT_FP` and `FEAT_PAuth` are **instance**
+# properties, not build flags: `cpu = "cortex-a53"` gets CRC32 and floating
+# point and no atomics, `cpu = "neoverse-n1"` gets all three, `cpu = "max"`
+# adds pointer authentication, `cpu = "armv8.0"` gets none, and an
 # absent feature does not decode (ROADMAP.md 6.1.1). A third module beside
 # `aprofile` and `v7m` rather than a variant of either, because AArch64 shares
 # neither the register file, the encoding, the status word, the system-register
@@ -98,6 +99,13 @@ default = ["std"]
 # a board-supplied integer -- exact, deterministic, and with no host clock in
 # the path (ROADMAP.md 4.2); the board declares the divisor and the frequency
 # together and `machines/a64-mini.machine` derives one from the other.
+#
+# **Pointer authentication** (FEAT_PAuth with FEAT_PAuth2, FEAT_FPAC and
+# FEAT_FPACCOMBINE, QARMA5) on `cpu = "max"`: the PAC*/AUT*/XPAC* forms,
+# PACGA, BRAA/BLRAA/RETAA/ERETAA and LDRAA, the five keys as EL1 registers and
+# snapshot state, the SCTLR_EL1 enables, and the PAC Fail exception -- so
+# arm64e code runs, and a user-mode embedder sets the keys through
+# `Cpu::set_pauth_keys`.
 #
 # Absent, and reported absent through the ID registers rather than silently
 # missing: the saturating and rounding SIMD arithmetic (and therefore

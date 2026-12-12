@@ -32,6 +32,7 @@
 use ::core::fmt;
 
 use super::isa::Nzcv;
+use super::pac::PauthKeys;
 
 /// An exception level.
 ///
@@ -121,6 +122,14 @@ pub mod ec {
     pub const DABT_SAME: u64 = 0x25;
     /// Misaligned SP.
     pub const SP_ALIGN: u64 = 0x26;
+    /// A failed pointer authentication (`FEAT_FPAC`): "Exception from a PAC
+    /// Fail" in the `ESR_ELx.EC` table, with `ISS[1]` set for a data key and
+    /// `ISS[0]` for key B.
+    ///
+    /// Not `0x09`, which is the *trap* of a pointer-authentication
+    /// instruction to EL2 or EL3 (`TrapPACUse`) — a class this core, having
+    /// neither level, never raises.
+    pub const PAC_FAIL: u64 = 0x1c;
     /// `BRK` executed in AArch64 state.
     pub const BRK64: u64 = 0x3c;
 }
@@ -374,6 +383,22 @@ sysregs! {
     3 3  4 4 0 Fpcr         "fpcr"        El0Rw "the floating-point control register: rounding, flushing and the default NaN";
     3 3  4 4 1 Fpsr         "fpsr"        El0Rw "the floating-point status register: the cumulative exception flags";
 
+    // -- pointer-authentication keys (FEAT_PAuth) ---------------------------
+    //
+    // Five 128-bit keys as ten EL1 registers, `Lo` holding bits 63:0 and `Hi`
+    // bits 127:64. UNDEFINED at EL0 by the access column, and on a part
+    // without `FEAT_PAuth` by `Exec`, because the table is feature-blind.
+    3 0  2 1 0 ApiaKeyLo    "apiakeylo_el1" El1Rw "pointer authentication key A for instruction addresses, bits 63:0";
+    3 0  2 1 1 ApiaKeyHi    "apiakeyhi_el1" El1Rw "pointer authentication key A for instruction addresses, bits 127:64";
+    3 0  2 1 2 ApibKeyLo    "apibkeylo_el1" El1Rw "pointer authentication key B for instruction addresses, bits 63:0";
+    3 0  2 1 3 ApibKeyHi    "apibkeyhi_el1" El1Rw "pointer authentication key B for instruction addresses, bits 127:64";
+    3 0  2 2 0 ApdaKeyLo    "apdakeylo_el1" El1Rw "pointer authentication key A for data addresses, bits 63:0";
+    3 0  2 2 1 ApdaKeyHi    "apdakeyhi_el1" El1Rw "pointer authentication key A for data addresses, bits 127:64";
+    3 0  2 2 2 ApdbKeyLo    "apdbkeylo_el1" El1Rw "pointer authentication key B for data addresses, bits 63:0";
+    3 0  2 2 3 ApdbKeyHi    "apdbkeyhi_el1" El1Rw "pointer authentication key B for data addresses, bits 127:64";
+    3 0  2 3 0 ApgaKeyLo    "apgakeylo_el1" El1Rw "the generic authentication key, bits 63:0";
+    3 0  2 3 1 ApgaKeyHi    "apgakeyhi_el1" El1Rw "the generic authentication key, bits 127:64";
+
     // -- translation ---------------------------------------------------------
     3 0  2 0 0 Ttbr0        "ttbr0_el1"   El1Rw "the base of the low half's translation table";
     3 0  2 0 1 Ttbr1        "ttbr1_el1"   El1Rw "the base of the high half's translation table";
@@ -427,6 +452,27 @@ sysregs! {
 
     // -- debug ---------------------------------------------------------------
     2 0  0 2 2 Mdscr        "mdscr_el1"   El1Rw "the debug system control register";
+}
+
+impl SysReg {
+    /// Whether this is one of the ten pointer-authentication key registers,
+    /// which exist only on a part with `FEAT_PAuth`.
+    #[must_use]
+    pub const fn is_pauth_key(self) -> bool {
+        matches!(
+            self,
+            SysReg::ApiaKeyLo
+                | SysReg::ApiaKeyHi
+                | SysReg::ApibKeyLo
+                | SysReg::ApibKeyHi
+                | SysReg::ApdaKeyLo
+                | SysReg::ApdaKeyHi
+                | SysReg::ApdbKeyLo
+                | SysReg::ApdbKeyHi
+                | SysReg::ApgaKeyLo
+                | SysReg::ApgaKeyHi
+        )
+    }
 }
 
 /// Whether `enc` is in the AArch64 **identification** space.
@@ -551,6 +597,8 @@ pub struct SysRegs {
     pub cntv_ctl: u64,
     /// `CNTV_CVAL_EL0`.
     pub cntv_cval: u64,
+    /// The five pointer-authentication keys, `AP{IA,IB,DA,DB,GA}Key_EL1`.
+    pub keys: PauthKeys,
     /// Bumped by anything that invalidates a cached translation, so the TLB
     /// beside this can drop its entries without being reached into.
     ///
@@ -590,6 +638,20 @@ pub mod sctlr {
     pub const EE: u64 = 1 << 25;
     /// EL0 endianness. Big-endian is not implemented.
     pub const E0E: u64 = 1 << 24;
+    /// `EnIA` (`FEAT_PAuth`): pointer authentication of instruction addresses
+    /// with key A is enabled in the EL1&0 regime. Clear, the `PACIA*` and
+    /// `AUTIA*` forms leave their operand alone — and the `HINT`-space ones
+    /// are `NOP`s, which is what makes `PACIASP` safe in code that runs
+    /// either way.
+    pub const EN_IA: u64 = 1 << 31;
+    /// `EnIB`: the same for instruction key B.
+    pub const EN_IB: u64 = 1 << 30;
+    /// `EnDA`: the same for data key A.
+    pub const EN_DA: u64 = 1 << 27;
+    /// `EnDB`: the same for data key B.
+    pub const EN_DB: u64 = 1 << 13;
+    /// All four pointer-authentication enables.
+    pub const EN_ALL: u64 = EN_IA | EN_IB | EN_DA | EN_DB;
 }
 
 /// The `CNTP_CTL_EL0` and `CNTV_CTL_EL0` bits.
@@ -779,6 +841,9 @@ impl SysRegs {
             cntp_cval: 0,
             cntv_ctl: 0,
             cntv_cval: 0,
+            // DDI 0487: the keys reset to architecturally UNKNOWN values.
+            // Zero, for the same reason `FPCR` is.
+            keys: PauthKeys::ZERO,
             translation_gen: 0,
         }
     }

@@ -297,6 +297,20 @@ pub enum Feat {
     /// flags move together on every named part, and
     /// `every_part_agrees_about_fp_and_advsimd` is what stops them drifting.
     AdvSimd,
+    /// `FEAT_PAuth` — pointer authentication: the `PAC*`, `AUT*` and `XPAC*`
+    /// instructions, `PACGA`, and the combined branches and loads that
+    /// authenticate as they go (`BRAA`, `RETAA`, `LDRAA`).
+    ///
+    /// A part with it implements `FEAT_PAuth2`, `FEAT_FPAC` and
+    /// `FEAT_FPACCOMBINE` as well, with the QARMA5 algorithm
+    /// (`ID_AA64ISAR1_EL1.APA == 0b0101`): see [`super::pac`] for why those
+    /// travel together here.
+    ///
+    /// The `HINT`-space forms (`PACIASP`, `AUTIBSP`, `XPACLRI`, ...) are rows
+    /// needing this too, and a part *without* it still executes them: they
+    /// fall through to the catch-all [`Op::Hint`] row and retire as `NOP`,
+    /// which is DDI 0487's `EndOfDecode(Decode_NOP)` for those encodings.
+    PAuth,
 }
 
 impl Feat {
@@ -309,6 +323,7 @@ impl Feat {
             Feat::Crc32 => "crc32",
             Feat::Fp => "fp",
             Feat::AdvSimd => "advsimd",
+            Feat::PAuth => "pauth",
         }
     }
 
@@ -348,6 +363,9 @@ pub struct Features {
     /// because `Features` is a plain description — the *parts* keep them
     /// together and a test says so.
     pub advsimd: bool,
+    /// `FEAT_PAuth`, with `FEAT_PAuth2`, `FEAT_FPAC` and `FEAT_FPACCOMBINE`
+    /// (see [`Feat::PAuth`]).
+    pub pauth: bool,
 }
 
 impl Features {
@@ -357,6 +375,7 @@ impl Features {
         crc32: false,
         fp: false,
         advsimd: false,
+        pauth: false,
     };
 
     /// Everything this core implements.
@@ -365,15 +384,17 @@ impl Features {
         crc32: true,
         fp: true,
         advsimd: true,
+        pauth: true,
     };
 
-    /// The four flags as four bits, for [`decode`]'s memo to key on.
+    /// The five flags as five bits, for [`decode`]'s memo to key on.
     #[inline]
     const fn bits(self) -> u64 {
         (self.lse as u64)
             | ((self.crc32 as u64) << 1)
             | ((self.fp as u64) << 2)
             | ((self.advsimd as u64) << 3)
+            | ((self.pauth as u64) << 4)
     }
 
     /// Whether an encoding requiring `feat` may decode here.
@@ -386,6 +407,7 @@ impl Features {
             Feat::Crc32 => self.crc32,
             Feat::Fp => self.fp,
             Feat::AdvSimd => self.advsimd,
+            Feat::PAuth => self.pauth,
         }
     }
 }
@@ -463,6 +485,19 @@ pub enum Fmt {
     TestBranch,
     /// `Rn` — `BR`, `BLR`, `RET`.
     BranchReg,
+    /// `Xn, Xm|SP` — `BRAA`, `BLRAB`: a branch that authenticates its
+    /// target against a modifier register first.
+    BranchRegPac,
+    /// `Xd, Xn|SP` — `PACIA`, `AUTDB`: a pointer and its modifier.
+    PacReg,
+    /// `Xd` — `PACIZA`, `AUTDZB`, `XPACI`: a pointer alone, the modifier
+    /// being zero or absent.
+    PacZero,
+    /// `Xd, Xn, Xm|SP` — `PACGA`.
+    PacGa,
+    /// `Xt, [Xn|SP{, #simm}]{!}` — `LDRAA`/`LDRAB`, whose ten-bit offset is
+    /// scaled by eight and whose `W` bit chooses the pre-indexed form.
+    LdStPac,
     /// No operands — `ERET`, `NOP`, `WFI`.
     NoOperands,
     /// `#imm16` — `SVC`, `BRK`.
@@ -787,6 +822,8 @@ impl Fmt {
                 | Fmt::LdStStructPost
                 | Fmt::LdStStructSingle
                 | Fmt::LdStStructSinglePost
+                | Fmt::PacReg
+                | Fmt::LdStPac
         )
     }
 
@@ -977,6 +1014,26 @@ a64! {
     0xfffffc1f 0xd65f0000 Ret   "ret"  BranchReg  Base "return from a subroutine";
     0xffffffff 0xd69f03e0 Eret  "eret" NoOperands Base "return from an exception";
 
+    // -- Branches that authenticate (FEAT_PAuth) ---------------------------
+    //
+    // DDI 0487 C6.2 `BRAA`/`BLRAA`/`RETAA`/`ERETAA`: `Z` (bit 24) set takes
+    // the modifier from `Xm|SP`, clear takes zero and requires `Rm` to be
+    // `0b11111` — so the `Z` forms fix `Rm` in their mask, and a `Z`-clear
+    // word with any other `Rm` matches no row and is UNDEFINED, as the
+    // decode pseudocode says. `M` (bit 10) picks key B.
+    0xfffffc00 0xd71f0800 Braa   "braa"   BranchRegPac PAuth "authenticate with key A and a modifier, then branch";
+    0xfffffc00 0xd71f0c00 Brab   "brab"   BranchRegPac PAuth "authenticate with key B and a modifier, then branch";
+    0xfffffc00 0xd73f0800 Blraa  "blraa"  BranchRegPac PAuth "authenticate with key A and a modifier, then branch with link";
+    0xfffffc00 0xd73f0c00 Blrab  "blrab"  BranchRegPac PAuth "authenticate with key B and a modifier, then branch with link";
+    0xfffffc1f 0xd61f081f Braaz  "braaz"  BranchReg    PAuth "authenticate with key A and a zero modifier, then branch";
+    0xfffffc1f 0xd61f0c1f Brabz  "brabz"  BranchReg    PAuth "authenticate with key B and a zero modifier, then branch";
+    0xfffffc1f 0xd63f081f Blraaz "blraaz" BranchReg    PAuth "authenticate with key A and a zero modifier, then branch with link";
+    0xfffffc1f 0xd63f0c1f Blrabz "blrabz" BranchReg    PAuth "authenticate with key B and a zero modifier, then branch with link";
+    0xffffffff 0xd65f0bff Retaa  "retaa"  NoOperands   PAuth "authenticate LR with key A against SP, then return";
+    0xffffffff 0xd65f0fff Retab  "retab"  NoOperands   PAuth "authenticate LR with key B against SP, then return";
+    0xffffffff 0xd69f0bff Eretaa "eretaa" NoOperands   PAuth "authenticate ELR with key A against SP, then return from an exception";
+    0xffffffff 0xd69f0fff Eretab "eretab" NoOperands   PAuth "authenticate ELR with key B against SP, then return from an exception";
+
     // -- Exception generation ----------------------------------------------
     0xffe0001f 0xd4000001 Svc "svc" Exception Base "supervisor call";
     0xffe0001f 0xd4000002 Hvc "hvc" Exception Base "hypervisor call";
@@ -991,6 +1048,25 @@ a64! {
     0xffffffff 0xd503207f Wfi   "wfi"   NoOperands Base "wait for an interrupt";
     0xffffffff 0xd503209f Sev   "sev"   NoOperands Base "signal an event to every core";
     0xffffffff 0xd50320bf Sevl  "sevl"  NoOperands Base "signal an event locally";
+    // The pointer-authentication hints (DDI 0487 C6.2 `PACIA`, `AUTIA`,
+    // `PACIB`, `AUTIB`, `XPACLRI`, "System" class). Allocated in the `HINT`
+    // space so that code built for a part with FEAT_PAuth still runs on one
+    // without: there the feature filter skips these rows, the word falls
+    // through to `Hint` below, and it retires as the `NOP` the architecture
+    // says it is (`EndOfDecode(Decode_NOP)`).
+    0xffffffff 0xd50320ff Xpaclri   "xpaclri"   NoOperands PAuth "strip the authentication code from LR";
+    0xffffffff 0xd503211f Pacia1716 "pacia1716" NoOperands PAuth "sign X17 with key A, modifier X16";
+    0xffffffff 0xd503215f Pacib1716 "pacib1716" NoOperands PAuth "sign X17 with key B, modifier X16";
+    0xffffffff 0xd503219f Autia1716 "autia1716" NoOperands PAuth "authenticate X17 with key A, modifier X16";
+    0xffffffff 0xd50321df Autib1716 "autib1716" NoOperands PAuth "authenticate X17 with key B, modifier X16";
+    0xffffffff 0xd503231f Paciaz    "paciaz"    NoOperands PAuth "sign LR with key A and a zero modifier";
+    0xffffffff 0xd503233f Paciasp   "paciasp"   NoOperands PAuth "sign LR with key A, modifier SP";
+    0xffffffff 0xd503235f Pacibz    "pacibz"    NoOperands PAuth "sign LR with key B and a zero modifier";
+    0xffffffff 0xd503237f Pacibsp   "pacibsp"   NoOperands PAuth "sign LR with key B, modifier SP";
+    0xffffffff 0xd503239f Autiaz    "autiaz"    NoOperands PAuth "authenticate LR with key A and a zero modifier";
+    0xffffffff 0xd50323bf Autiasp   "autiasp"   NoOperands PAuth "authenticate LR with key A, modifier SP";
+    0xffffffff 0xd50323df Autibz    "autibz"    NoOperands PAuth "authenticate LR with key B and a zero modifier";
+    0xffffffff 0xd50323ff Autibsp   "autibsp"   NoOperands PAuth "authenticate LR with key B, modifier SP";
     0xfffff01f 0xd503201f Hint  "hint"  NoOperands Base "an unallocated hint, which executes as a no-op";
     0xfffff0ff 0xd503305f Clrex "clrex" Barrier    Base "clear the local exclusive monitor";
     0xfffff0ff 0xd503309f Dsb   "dsb"   Barrier    Base "data synchronization barrier";
@@ -1027,6 +1103,15 @@ a64! {
     0xffc00000 0xf9000000 StrXImm   "str"   LdStUImm Base "store a doubleword";
     0xffc00000 0xf9400000 LdrXImm   "ldr"   LdStUImm Base "load a doubleword";
     0xffc00000 0xf9800000 PrfmImm   "prfm"  LdStUImm Base "prefetch memory";
+
+    // -- Loads that authenticate their base (FEAT_PAuth) -------------------
+    //
+    // DDI 0487 C6.2 `LDRAA`/`LDRAB`: `M` (bit 23) picks the key, `S:imm9`
+    // is a ten-bit offset in doublewords, and `W` (bit 11) the pre-indexed
+    // form. Bit 10 set is what separates the group from the LSE atomics and
+    // the register-offset loads beside it.
+    0xffa00400 0xf8200400 Ldraa "ldraa" LdStPac PAuth "authenticate a base with key A, then load a doubleword";
+    0xffa00400 0xf8a00400 Ldrab "ldrab" LdStPac PAuth "authenticate a base with key B, then load a doubleword";
 
     // -- Loads and stores: register, unscaled 9-bit offset ------------------
     0xffe00c00 0x38000000 Sturb   "sturb"  LdStUnscaled Base "store a byte, unscaled offset";
@@ -1305,6 +1390,7 @@ a64! {
     0xffe0fc00 0x1ac05400 Crc32ch "crc32ch" CrcReg   Crc32 "CRC-32C checksum over a halfword";
     0xffe0fc00 0x1ac05800 Crc32cw "crc32cw" CrcReg   Crc32 "CRC-32C checksum over a word";
     0xffe0fc00 0x9ac05c00 Crc32cx "crc32cx" CrcReg   Crc32 "CRC-32C checksum over a doubleword";
+    0xffe0fc00 0x9ac03000 Pacga   "pacga"   PacGa    PAuth "compute a 32-bit generic authentication code";
 
     // -- Data processing (register): one-source -----------------------------
     0x7ffffc00 0x5ac00000 Rbit  "rbit"  TwoReg Base "reverse the bit order";
@@ -1314,6 +1400,29 @@ a64! {
     0xfffffc00 0xdac00c00 RevX  "rev"   TwoReg Base "reverse the bytes of a doubleword";
     0x7ffffc00 0x5ac01000 Clz   "clz"   TwoReg Base "count leading zeroes";
     0x7ffffc00 0x5ac01400 Cls   "cls"   TwoReg Base "count leading sign bits";
+    // The pointer-authentication group (DDI 0487 C6.2, "Integer" class):
+    // `opcode2 == 0b00001` with `Z` at bit 13 and the operation in bits
+    // 12:10. The `Z` forms require `Rn == 0b11111` and fix it in the mask;
+    // `Z` set with another `Rn` matches nothing, which is the UNDEFINED the
+    // decode pseudocode raises.
+    0xfffffc00 0xdac10000 Pacia  "pacia"  PacReg  PAuth "sign an instruction address with key A";
+    0xfffffc00 0xdac10400 Pacib  "pacib"  PacReg  PAuth "sign an instruction address with key B";
+    0xfffffc00 0xdac10800 Pacda  "pacda"  PacReg  PAuth "sign a data address with key A";
+    0xfffffc00 0xdac10c00 Pacdb  "pacdb"  PacReg  PAuth "sign a data address with key B";
+    0xfffffc00 0xdac11000 Autia  "autia"  PacReg  PAuth "authenticate an instruction address with key A";
+    0xfffffc00 0xdac11400 Autib  "autib"  PacReg  PAuth "authenticate an instruction address with key B";
+    0xfffffc00 0xdac11800 Autda  "autda"  PacReg  PAuth "authenticate a data address with key A";
+    0xfffffc00 0xdac11c00 Autdb  "autdb"  PacReg  PAuth "authenticate a data address with key B";
+    0xffffffe0 0xdac123e0 Paciza "paciza" PacZero PAuth "sign an instruction address with key A and a zero modifier";
+    0xffffffe0 0xdac127e0 Pacizb "pacizb" PacZero PAuth "sign an instruction address with key B and a zero modifier";
+    0xffffffe0 0xdac12be0 Pacdza "pacdza" PacZero PAuth "sign a data address with key A and a zero modifier";
+    0xffffffe0 0xdac12fe0 Pacdzb "pacdzb" PacZero PAuth "sign a data address with key B and a zero modifier";
+    0xffffffe0 0xdac133e0 Autiza "autiza" PacZero PAuth "authenticate an instruction address with key A and a zero modifier";
+    0xffffffe0 0xdac137e0 Autizb "autizb" PacZero PAuth "authenticate an instruction address with key B and a zero modifier";
+    0xffffffe0 0xdac13be0 Autdza "autdza" PacZero PAuth "authenticate a data address with key A and a zero modifier";
+    0xffffffe0 0xdac13fe0 Autdzb "autdzb" PacZero PAuth "authenticate a data address with key B and a zero modifier";
+    0xffffffe0 0xdac143e0 Xpaci  "xpaci"  PacZero PAuth "strip the authentication code from an instruction address";
+    0xffffffe0 0xdac147e0 Xpacd  "xpacd"  PacZero PAuth "strip the authentication code from a data address";
 
     // -- Data processing (register): three-source ---------------------------
     0x7fe08000 0x1b000000 Madd   "madd"   FourReg  Base "multiply and add";
@@ -2033,8 +2142,8 @@ const MEMO_BITS: u32 = 12;
 /// Where an entry keeps the feature set it was decoded under: above the word.
 const MEMO_FEATURES: u32 = 32;
 
-/// Where an entry keeps its answer: above the four feature bits.
-const MEMO_ROW: u32 = 36;
+/// Where an entry keeps its answer: above the five feature bits.
+const MEMO_ROW: u32 = 37;
 
 /// The word and the feature set — everything that must match for a hit.
 const MEMO_KEY: u64 = (1 << MEMO_ROW) - 1;

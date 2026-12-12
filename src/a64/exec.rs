@@ -38,6 +38,7 @@ use crate::float::{Env, Flags, Round};
 use super::fp;
 use super::isa::{self, Fmt, LsAccess, Nzcv, Op, ShiftKind};
 use super::mmu::{self, Access, Tlb};
+use super::pac::{self, Key};
 use super::psci;
 use super::simd::{self, Arrangement, FpCmp};
 use super::sysreg::{self, El, SysReg, SysRegs, VectorKind, cntctl, daif, ec, sctlr};
@@ -570,6 +571,11 @@ impl<'a> Exec<'a> {
             // on, and for a conformance run it is a diagnosis rather than a
             // jump into a vector table the guest never set up.
             ec::UNKNOWN | ec::FP_ACCESS => (ExitReason::FAULT, ExitAccess::None),
+            // A failed authentication is the other fault a level-3 consumer
+            // has to see rather than have vectored: it is a process's signal
+            // (Linux delivers `SIGILL`/`ILL_ILLOPN` for it), and the syndrome
+            // in the exit's detail says which key failed.
+            ec::PAC_FAIL => (ExitReason::FAULT, ExitAccess::None),
             _ => return None,
         };
         if !self.exits.contains(reason) {
@@ -1829,6 +1835,63 @@ impl<'a> Exec<'a> {
                 self.next_pc = elr;
             }
 
+            // -- branches that authenticate (FEAT_PAuth) -------------------
+            //
+            // DDI 0487 C6.2 `BRAA`, `BLRAA`, `RETAA`, `ERETAA`: authenticate,
+            // then branch exactly as the plain form would. The authenticated
+            // address is not written back, and with `FEAT_FPACCOMBINE` a
+            // failure faults here — before `X30` is written — rather than
+            // branching to a corrupted address.
+            Op::Braa | Op::Brab | Op::Blraa | Op::Blrab => {
+                let key = if matches!(op, Op::Braa | Op::Blraa) {
+                    Key::Ia
+                } else {
+                    Key::Ib
+                };
+                // `Rm` is bits 4:0 in this encoding, not 20:16.
+                let modifier = self.read_reg(d, 64, true);
+                let target = self.pac_auth(key, self.read_reg(n, 64, false), modifier)?;
+                if matches!(op, Op::Blraa | Op::Blrab) {
+                    self.st.x[30] = self.this_pc.wrapping_add(4);
+                }
+                self.next_pc = target;
+            }
+            Op::Braaz | Op::Brabz | Op::Blraaz | Op::Blrabz => {
+                let key = if matches!(op, Op::Braaz | Op::Blraaz) {
+                    Key::Ia
+                } else {
+                    Key::Ib
+                };
+                let target = self.pac_auth(key, self.read_reg(n, 64, false), 0)?;
+                if matches!(op, Op::Blraaz | Op::Blrabz) {
+                    self.st.x[30] = self.this_pc.wrapping_add(4);
+                }
+                self.next_pc = target;
+            }
+            Op::Retaa | Op::Retab => {
+                let key = if op == Op::Retaa { Key::Ia } else { Key::Ib };
+                let sp = self.st.sys.sp();
+                self.next_pc = self.pac_auth(key, self.st.x[30], sp)?;
+            }
+            Op::Eretaa | Op::Eretab => {
+                // "ERETAA and ERETAB are UNDEFINED at EL0."
+                if self.st.sys.el != El::El1 {
+                    return Err(Trap::undefined());
+                }
+                let key = if op == Op::Eretaa { Key::Ia } else { Key::Ib };
+                // The modifier is the *current* stack pointer, read before
+                // `restore_pstate` can change which one that is.
+                let sp = self.st.sys.sp();
+                let elr = self.pac_auth(key, self.st.sys.elr_el1, sp)?;
+                let spsr = self.st.sys.spsr_el1;
+                if !self.st.sys.restore_pstate(spsr) {
+                    return Err(Trap::undefined());
+                }
+                self.drop_reservation();
+                self.next_pc = elr;
+            }
+            Op::Ldraa | Op::Ldrab => return self.load_authenticated(word, op),
+
             // -- exception generation --------------------------------------
             Op::Svc => {
                 return Err(Trap {
@@ -1885,6 +1948,55 @@ impl<'a> Exec<'a> {
 
             // -- hints and barriers ----------------------------------------
             Op::Nop | Op::Yield | Op::Sev | Op::Sevl | Op::Hint => {}
+            // The pointer-authentication hints. Each is a `NOP` when its key's
+            // `SCTLR_EL1` enable is clear — `pac_add` and `pac_auth` return
+            // the operand unchanged then, which is `AddPACIA`'s own rule —
+            // and `XPACLRI` strips whatever the enables say.
+            Op::Pacia1716 | Op::Pacib1716 => {
+                let key = if op == Op::Pacia1716 {
+                    Key::Ia
+                } else {
+                    Key::Ib
+                };
+                self.st.x[17] = self.pac_add(key, self.st.x[17], self.st.x[16]);
+            }
+            Op::Autia1716 | Op::Autib1716 => {
+                let key = if op == Op::Autia1716 {
+                    Key::Ia
+                } else {
+                    Key::Ib
+                };
+                self.st.x[17] = self.pac_auth(key, self.st.x[17], self.st.x[16])?;
+            }
+            Op::Paciaz | Op::Pacibz | Op::Paciasp | Op::Pacibsp => {
+                let key = if matches!(op, Op::Paciaz | Op::Paciasp) {
+                    Key::Ia
+                } else {
+                    Key::Ib
+                };
+                let modifier = if matches!(op, Op::Paciasp | Op::Pacibsp) {
+                    self.st.sys.sp()
+                } else {
+                    0
+                };
+                self.st.x[30] = self.pac_add(key, self.st.x[30], modifier);
+            }
+            Op::Autiaz | Op::Autibz | Op::Autiasp | Op::Autibsp => {
+                let key = if matches!(op, Op::Autiaz | Op::Autiasp) {
+                    Key::Ia
+                } else {
+                    Key::Ib
+                };
+                let modifier = if matches!(op, Op::Autiasp | Op::Autibsp) {
+                    self.st.sys.sp()
+                } else {
+                    0
+                };
+                self.st.x[30] = self.pac_auth(key, self.st.x[30], modifier)?;
+            }
+            Op::Xpaclri => {
+                self.st.x[30] = pac::strip(self.st.x[30], false, self.st.sys.tcr);
+            }
             // `WFE` waits for an event, and this core models no event
             // register — so it retires rather than stalling, which is always
             // an architecturally legal wake-up and cannot deadlock a guest
@@ -2212,6 +2324,52 @@ impl<'a> Exec<'a> {
                 let a = self.read_reg(n, 64, false);
                 self.write_reg(d, 64, false, a.swap_bytes());
             }
+            // -- pointer authentication, data-processing forms -------------
+            //
+            // DDI 0487 C6.2 `PACIA` .. `AUTDB` with a modifier in `Xn|SP`,
+            // their `Z` forms with a zero modifier, `XPACI`/`XPACD`, and
+            // `PACGA`. Always 64-bit: the encodings have `sf` fixed.
+            Op::Pacia | Op::Pacib | Op::Pacda | Op::Pacdb => {
+                let key = Exec::pac_key(op);
+                let modifier = self.read_reg(n, 64, true);
+                let value = self.pac_add(key, self.read_reg(d, 64, false), modifier);
+                self.write_reg(d, 64, false, value);
+            }
+            Op::Paciza | Op::Pacizb | Op::Pacdza | Op::Pacdzb => {
+                let key = Exec::pac_key(op);
+                let value = self.pac_add(key, self.read_reg(d, 64, false), 0);
+                self.write_reg(d, 64, false, value);
+            }
+            Op::Autia | Op::Autib | Op::Autda | Op::Autdb => {
+                let key = Exec::pac_key(op);
+                let modifier = self.read_reg(n, 64, true);
+                let value = self.pac_auth(key, self.read_reg(d, 64, false), modifier)?;
+                self.write_reg(d, 64, false, value);
+            }
+            Op::Autiza | Op::Autizb | Op::Autdza | Op::Autdzb => {
+                let key = Exec::pac_key(op);
+                let value = self.pac_auth(key, self.read_reg(d, 64, false), 0)?;
+                self.write_reg(d, 64, false, value);
+            }
+            Op::Xpaci | Op::Xpacd => {
+                let value = pac::strip(
+                    self.read_reg(d, 64, false),
+                    op == Op::Xpacd,
+                    self.st.sys.tcr,
+                );
+                self.write_reg(d, 64, false, value);
+            }
+            Op::Pacga => {
+                // `AddPACGA` has no enable: with no EL2 or EL3 to trap it,
+                // it always computes.
+                let value = pac::pacga(
+                    self.read_reg(n, 64, false),
+                    self.read_reg(m, 64, true),
+                    self.st.sys.keys.ga,
+                );
+                self.write_reg(d, 64, false, value);
+            }
+
             Op::Clz => {
                 let a = self.read_reg(n, width, false);
                 let count = if width == 32 {
@@ -2303,6 +2461,79 @@ impl<'a> Exec<'a> {
     }
 
     // -----------------------------------------------------------------
+    // Pointer authentication
+    // -----------------------------------------------------------------
+
+    /// The key a data-processing `PAC*`/`AUT*` names: bit 10 is key B and
+    /// bit 11 a data key in all four groups, which the operation spells.
+    fn pac_key(op: Op) -> Key {
+        match op {
+            Op::Pacia | Op::Paciza | Op::Autia | Op::Autiza => Key::Ia,
+            Op::Pacib | Op::Pacizb | Op::Autib | Op::Autizb => Key::Ib,
+            Op::Pacda | Op::Pacdza | Op::Autda | Op::Autdza => Key::Da,
+            _ => Key::Db,
+        }
+    }
+
+    /// `AddPACIA` and its three siblings: `ptr` signed with `key` and
+    /// `modifier`, or `ptr` unchanged when `SCTLR_EL1` has the key disabled.
+    ///
+    /// The one enable serves EL0 and EL1 alike, because both are in the EL1&0
+    /// regime and there is no EL2 to route EL0 elsewhere.
+    fn pac_add(&self, key: Key, ptr: u64, modifier: u64) -> u64 {
+        let s = &self.st.sys;
+        if s.sctlr & key.enable() == 0 {
+            return ptr;
+        }
+        pac::add_pac(ptr, modifier, s.keys.get(key), key.is_data(), s.tcr)
+    }
+
+    /// `AuthIA` and its three siblings: `ptr` with its code checked and
+    /// removed, `ptr` unchanged when the key is disabled, or the PAC Fail
+    /// exception.
+    ///
+    /// `AArch64_PACFailException`: the preferred return is the instruction
+    /// itself, and the exception goes to EL1 from EL0 or EL1 alike.
+    fn pac_auth(&self, key: Key, ptr: u64, modifier: u64) -> Result<u64, Trap> {
+        let s = &self.st.sys;
+        if s.sctlr & key.enable() == 0 {
+            return Ok(ptr);
+        }
+        pac::auth(ptr, modifier, s.keys.get(key), key, s.tcr).map_err(|iss| Trap {
+            ec: ec::PAC_FAIL,
+            iss,
+            far: None,
+            advance: false,
+        })
+    }
+
+    /// `LDRAA`/`LDRAB` (DDI 0487 C6.2): authenticate the base with a data key
+    /// and a **zero** modifier, add the scaled offset, load a doubleword, and
+    /// — in the pre-indexed form — write the authenticated, offset address
+    /// back.
+    ///
+    /// With `FEAT_FPACCOMBINE` a failed authentication faults here rather
+    /// than loading from a corrupted address. `Rt == Rn` with write-back is
+    /// `CONSTRAINED UNPREDICTABLE`; this takes the same answer as the other
+    /// pre-indexed loads, [`Exec::single`]: the write-back lands last.
+    fn load_authenticated(&mut self, word: u32, op: Op) -> Result<(), Trap> {
+        let t = isa::rd(word);
+        let n = isa::rn(word);
+        let key = if op == Op::Ldraa { Key::Da } else { Key::Db };
+        // `S:imm9`, sign-extended and scaled by eight.
+        let s10 = (isa::field(word, 22, 22) << 9) | isa::field(word, 20, 12);
+        let offset = (isa::sext(u64::from(s10), 10) << 3) as u64;
+        let base = self.pac_auth(key, self.read_reg(n, 64, true), 0)?;
+        let addr = base.wrapping_add(offset);
+        let value = self.load(addr, 8)?;
+        self.write_reg(t, 64, false, value);
+        if isa::bit(word, 11) {
+            self.write_reg(n, 64, true, addr);
+        }
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------
     // System registers
     // -----------------------------------------------------------------
 
@@ -2321,6 +2552,9 @@ impl<'a> Exec<'a> {
         if !spec.access.readable_at(self.st.sys.el) {
             return Err(Trap::undefined());
         }
+        if spec.reg.is_pauth_key() && !self.cfg.features.pauth {
+            return Err(Trap::undefined());
+        }
         self.check_fp_sysreg(spec.reg)?;
         self.check_cnt_gate(spec, word, true)?;
         self.check_sctlr_gate(spec.reg, word, true)?;
@@ -2334,7 +2568,7 @@ impl<'a> Exec<'a> {
             SysReg::IdAa64Pfr0 => self.cfg.id_aa64pfr0(),
             SysReg::IdAa64Pfr1 => 0,
             SysReg::IdAa64Isar0 => self.cfg.id_aa64isar0(),
-            SysReg::IdAa64Isar1 => 0,
+            SysReg::IdAa64Isar1 => self.cfg.id_aa64isar1(),
             SysReg::IdAa64Mmfr0 => Config::ID_AA64MMFR0,
             SysReg::IdAa64Mmfr1 | SysReg::IdAa64Mmfr2 => 0,
             // `DebugVer` is 0b0110, the Armv8 debug architecture: it is the
@@ -2370,6 +2604,16 @@ impl<'a> Exec<'a> {
             // implement it.
             SysReg::Dczid => 0x10,
             SysReg::Sctlr => s.sctlr,
+            SysReg::ApiaKeyLo => s.keys.ia.lo,
+            SysReg::ApiaKeyHi => s.keys.ia.hi,
+            SysReg::ApibKeyLo => s.keys.ib.lo,
+            SysReg::ApibKeyHi => s.keys.ib.hi,
+            SysReg::ApdaKeyLo => s.keys.da.lo,
+            SysReg::ApdaKeyHi => s.keys.da.hi,
+            SysReg::ApdbKeyLo => s.keys.db.lo,
+            SysReg::ApdbKeyHi => s.keys.db.hi,
+            SysReg::ApgaKeyLo => s.keys.ga.lo,
+            SysReg::ApgaKeyHi => s.keys.ga.hi,
             SysReg::Actlr => s.actlr,
             SysReg::Cpacr => s.cpacr,
             SysReg::Ttbr0 => s.ttbr0,
@@ -2424,6 +2668,9 @@ impl<'a> Exec<'a> {
             // configured something.
             return Err(Trap::undefined());
         }
+        if spec.reg.is_pauth_key() && !self.cfg.features.pauth {
+            return Err(Trap::undefined());
+        }
         self.check_fp_sysreg(spec.reg)?;
         self.check_cnt_gate(spec, word, false)?;
         self.check_sctlr_gate(spec.reg, word, false)?;
@@ -2450,6 +2697,16 @@ impl<'a> Exec<'a> {
                 s.tcr = value;
                 retranslate();
             }
+            SysReg::ApiaKeyLo => s.keys.ia.lo = value,
+            SysReg::ApiaKeyHi => s.keys.ia.hi = value,
+            SysReg::ApibKeyLo => s.keys.ib.lo = value,
+            SysReg::ApibKeyHi => s.keys.ib.hi = value,
+            SysReg::ApdaKeyLo => s.keys.da.lo = value,
+            SysReg::ApdaKeyHi => s.keys.da.hi = value,
+            SysReg::ApdbKeyLo => s.keys.db.lo = value,
+            SysReg::ApdbKeyHi => s.keys.db.hi = value,
+            SysReg::ApgaKeyLo => s.keys.ga.lo = value,
+            SysReg::ApgaKeyHi => s.keys.ga.hi = value,
             SysReg::Mair => s.mair = value,
             SysReg::Amair => s.amair = value,
             SysReg::Actlr => s.actlr = value,

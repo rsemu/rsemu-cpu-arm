@@ -53,6 +53,7 @@
 //! | the stage-1 translation walk and the software TLB | [`mmu`] |
 //! | the SIMD&FP register file, `FPCR`/`FPSR`, and Arm's IEEE rules | [`fp`] |
 //! | Advanced SIMD: arrangements, lanes, and the lanewise rules | [`simd`] |
+//! | pointer authentication: QARMA5, the keys, sign/authenticate/strip | [`pac`] |
 //!
 //! # The generic timer counts this core's own ticks
 //!
@@ -127,11 +128,30 @@
 //! by-element forms. `FEAT_FP16` arithmetic (half precision exists
 //! here only as a conversion format, which is Armv8.0-A), EL2 and EL3 (so
 //! `HVC` and `SMC` are `UNDEFINED`, and so `CNTVOFF_EL2` does not exist and
-//! the virtual count equals the physical one), AArch32 at any level, the
-//! pointer authentication, MTE, SVE,
+//! the virtual count equals the physical one), AArch32 at any level, MTE,
+//! SVE,
 //! big-endian data, and the `DC ZVA` block operation — `DCZID_EL0.DZP` says
 //! so. Of the generic timer, the event stream (`CNTKCTL_EL1.EVNT*`) is storage
 //! and `WFE` does not stall, so nothing drives it.
+//!
+//! # Pointer authentication is here
+//!
+//! `FEAT_PAuth` with `FEAT_PAuth2`, `FEAT_FPAC` and `FEAT_FPACCOMBINE`, using
+//! the architected QARMA5 algorithm, on [`Config::max`]: every `PAC*`, `AUT*`
+//! and `XPAC*` form, `PACGA`, the authenticating branches (`BRAA`, `BLRAA`,
+//! `RETAA`, `ERETAA` and their key-B and zero-modifier forms) and
+//! `LDRAA`/`LDRAB`, the five keys as EL1 system registers and as snapshot
+//! state, and the `SCTLR_EL1` enables. A failed authentication raises the PAC
+//! Fail exception (`ESR_ELx.EC == 0x1C`) at the instruction, combined forms
+//! included, and a level-3 core armed with [`ExitMask::USER`] leaves with it as
+//! a fault. [`pac`] has the details and the manual sections; a user-mode
+//! embedder sets the keys with [`Cpu::set_pauth_keys`] and enables them with
+//! [`Cpu::set_pauth_enables`]. A part without the feature still runs code
+//! built for it: the `HINT`-space forms (`PACIASP`, `AUTIASP`, ...) are `NOP`s
+//! there, as they are on any part with the keys disabled. Not here:
+//! `FEAT_EPAC` (superseded by `FEAT_PAuth2`), `FEAT_PAuth_LR`,
+//! `FEAT_CONSTPACFIELD`, and the implicit `BTI` a `PACIASP` carries, because
+//! `FEAT_BTI` is not implemented.
 //!
 //! # Accuracy
 //!
@@ -271,6 +291,7 @@ mod exec;
 pub mod fp;
 pub mod isa;
 pub mod mmu;
+pub mod pac;
 pub mod psci;
 pub mod simd;
 pub mod sysreg;
@@ -529,6 +550,7 @@ impl Config {
                 crc32: true,
                 fp: true,
                 advsimd: true,
+                pauth: false,
             },
             midr: 0x410f_d034,
             ..Config::armv8_0()
@@ -553,8 +575,37 @@ impl Config {
     #[must_use]
     pub const fn neoverse_n1() -> Config {
         Config {
-            features: Features::ALL,
+            // Spelled out rather than `Features::ALL`: N1 is Armv8.2-A and
+            // has no pointer authentication, and `ALL` grows with the core.
+            features: Features {
+                lse: true,
+                crc32: true,
+                fp: true,
+                advsimd: true,
+                pauth: false,
+            },
             midr: 0x410f_d0c0,
+            ..Config::armv8_0()
+        }
+    }
+
+    /// Every optional feature this core implements — today that adds
+    /// pointer authentication (`FEAT_PAuth` with `FEAT_PAuth2`, `FEAT_FPAC`
+    /// and `FEAT_FPACCOMBINE`, QARMA5) to what [`Config::neoverse_n1`] has.
+    ///
+    /// Not a real part, so it reports implementer `0x00` like
+    /// [`Config::armv8_0`]: claiming a real `MIDR_EL1` would be a lie a guest
+    /// can read. It is the part arm64e code runs on, and the one a level-3
+    /// embedder picks when it wants everything.
+    #[must_use]
+    pub const fn max() -> Config {
+        Config {
+            features: Features::ALL,
+            // Implementer 0x00, architecture 0xF, part 0x001: distinct from
+            // `armv8_0`'s part 0x000, because a guest that keys an erratum
+            // or a feature probe off `MIDR_EL1` must be able to tell them
+            // apart.
+            midr: 0x0000_0f10,
             ..Config::armv8_0()
         }
     }
@@ -565,6 +616,7 @@ impl Config {
         ("cortex-a53", Config::cortex_a53),
         ("cortex-a72", Config::cortex_a72),
         ("neoverse-n1", Config::neoverse_n1),
+        ("max", Config::max),
     ];
 
     /// Look a named part up.
@@ -631,6 +683,30 @@ impl Config {
             value |= 2 << 20;
         }
         value
+    }
+
+    /// `ID_AA64ISAR1_EL1`, built from [`Config::features`]: zero, or the
+    /// pointer-authentication fields when the part has [`Features::pauth`].
+    ///
+    /// ```text
+    ///   [31:28] GPI = 0b0000  no IMPLEMENTATION DEFINED generic algorithm
+    ///   [27:24] GPA = 0b0001  generic authentication with QARMA5 (PACGA)
+    ///   [11: 8] API = 0b0000  no IMPLEMENTATION DEFINED address algorithm
+    ///   [ 7: 4] APA = 0b0101  QARMA5, FEAT_PAuth2, FEAT_FPAC, FEAT_FPACCOMBINE
+    /// ```
+    ///
+    /// DDI 0487's `ID_AA64ISAR1_EL1` description: `APA == 0b0101` is "Address
+    /// Authentication using the QARMA5 algorithm is implemented, FEAT_EPAC is
+    /// not implemented, FEAT_PAuth2, FEAT_FPAC, and FEAT_FPACCOMBINE are
+    /// implemented", and `API`/`GPI` must be zero when `APA`/`GPA` are not.
+    /// [`pac`] says why the four features travel together.
+    #[must_use]
+    pub const fn id_aa64isar1(&self) -> u64 {
+        if self.features.pauth {
+            (0b0001 << 24) | (0b0101 << 4)
+        } else {
+            0
+        }
     }
 
     /// `ID_AA64PFR0_EL1`: EL0 and EL1 implemented in AArch64 only, no EL2, no
@@ -760,6 +836,7 @@ fn exception_class_name(ec: u64) -> String {
         0x06 => "ldc-stc-cp14",
         0x07 => "fp-access",
         0x09 => "pauth",
+        0x1c => "pac-fail",
         0x0c => "mrrc-cp14",
         0x0d => "branch-target",
         0x0e => "illegal-state",
@@ -1500,6 +1577,48 @@ impl Cpu {
         if index < fp::V_COUNT as u32 {
             self.session.lock().state.v.set_q(index, value);
         }
+    }
+
+    /// Install the five pointer-authentication keys, as `MSR`s to the ten
+    /// `AP*Key{Hi,Lo}_EL1` registers would.
+    ///
+    /// The level-3 half of pointer authentication: a user-mode process never
+    /// writes its own keys — its kernel does, per process, and keeps them
+    /// across `fork` — so an embedder standing in for that kernel owns them
+    /// and installs them here, then turns the keys on with
+    /// [`Cpu::set_pauth_enables`]. Nothing checks the part has
+    /// [`isa::Features::pauth`]: on one without it the keys are stored and
+    /// never used, because no instruction that would read them decodes.
+    pub fn set_pauth_keys(&self, keys: &pac::PauthKeys) {
+        self.session.lock().state.sys.keys = *keys;
+    }
+
+    /// The five pointer-authentication keys.
+    #[must_use]
+    pub fn pauth_keys(&self) -> pac::PauthKeys {
+        self.session.lock().state.sys.keys
+    }
+
+    /// Set which of the four address keys are enabled —
+    /// `SCTLR_EL1.{EnIA, EnIB, EnDA, EnDB}` — leaving every other `SCTLR_EL1`
+    /// bit as it was.
+    ///
+    /// The one `SCTLR_EL1` serves EL0 and EL1 alike (there is no EL2 to route
+    /// EL0 elsewhere), so this is what a user-mode process runs under. A key
+    /// left disabled makes its `PAC*` and `AUT*` instructions return their
+    /// operand unchanged and its `HINT`-space forms `NOP`s — which is how
+    /// arm64e code runs on a kernel that has not turned the feature on.
+    /// `PACGA` has no enable and always computes.
+    pub fn set_pauth_enables(&self, enables: pac::PauthEnables) {
+        let mut session = self.session.lock();
+        let sctlr = &mut session.state.sys.sctlr;
+        *sctlr = (*sctlr & !sysreg::sctlr::EN_ALL) | (enables.0 & sysreg::sctlr::EN_ALL);
+    }
+
+    /// Which of the four address keys `SCTLR_EL1` has enabled.
+    #[must_use]
+    pub fn pauth_enables(&self) -> pac::PauthEnables {
+        pac::PauthEnables(self.session.lock().state.sys.sctlr & sysreg::sctlr::EN_ALL)
     }
 
     /// The current exception level.
@@ -2454,6 +2573,11 @@ impl Device for Cpu {
         w.write_bool(pending)?;
         w.write_u64(entry)?;
         w.write_u64(context)?;
+        // The pointer-authentication keys, appended after the power state on
+        // the same terms — see `load`.
+        for value in sys.keys.words() {
+            w.write_u64(value)?;
+        }
         Ok(())
     }
 
@@ -2523,6 +2647,17 @@ impl Device for Cpu {
         } else {
             (true, false, 0, 0)
         };
+        // The pointer-authentication keys, if this snapshot has them — and for
+        // the same reason as the power state, not a version bump: a snapshot
+        // written before the keys existed was of a core with no keys to
+        // carry, and all-zero is the reset value `State::new` already gave.
+        if r.remaining() >= 8 * pac::PauthKeys::WORDS {
+            let mut words = [0u64; pac::PauthKeys::WORDS];
+            for slot in &mut words {
+                *slot = r.read_u64()?;
+            }
+            s.sys.keys = pac::PauthKeys::from_words(&words);
+        }
         let mut session = self.session.lock();
         session.state = s;
         // `State::exclusive` is in the chunk; the slot this core holds in the

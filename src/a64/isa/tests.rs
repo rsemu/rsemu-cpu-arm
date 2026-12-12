@@ -19,12 +19,18 @@ fn the_decode_memo_agrees_with_the_table_scan() {
             crc32: false,
             fp: false,
             advsimd: false,
+            pauth: false,
         },
         Features {
             lse: false,
             crc32: true,
             fp: true,
             advsimd: true,
+            pauth: false,
+        },
+        Features {
+            pauth: true,
+            ..Features::NONE
         },
     ];
     let mut words = alloc::vec::Vec::new();

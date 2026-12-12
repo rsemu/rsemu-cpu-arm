@@ -742,6 +742,7 @@ fn the_lifted_isar0_is_the_configs() {
             crc32: bits & 2 != 0,
             fp: bits & 4 != 0,
             advsimd: bits & 8 != 0,
+            pauth: false,
         };
         let mut cfg = super::super::Config::cortex_a53();
         cfg.features = features;

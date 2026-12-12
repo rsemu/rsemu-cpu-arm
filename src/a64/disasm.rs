@@ -576,6 +576,36 @@ pub fn disassemble(word: u32, pc: u64, features: isa::Features) -> Disassembled 
             );
         }
         Fmt::BranchReg => ops.push_str(&reg(n, 64, false)),
+        Fmt::BranchRegPac => {
+            // The modifier's `Rm` is bits 4:0 here, where `Rd` usually is.
+            let _ = write!(ops, "{}, {}", reg(n, 64, false), reg(d, 64, true));
+        }
+        Fmt::PacReg => {
+            let _ = write!(ops, "{}, {}", reg(d, 64, false), reg(n, 64, rn_sp));
+        }
+        Fmt::PacZero => ops.push_str(&reg(d, 64, false)),
+        Fmt::PacGa => {
+            let _ = write!(
+                ops,
+                "{}, {}, {}",
+                reg(d, 64, false),
+                reg(n, 64, false),
+                reg(m, 64, true)
+            );
+        }
+        Fmt::LdStPac => {
+            let s10 = (isa::field(word, 22, 22) << 9) | isa::field(word, 20, 12);
+            let offset = isa::sext(u64::from(s10), 10) << 3;
+            let base = reg(n, 64, rn_sp);
+            let dest = reg(d, 64, false);
+            if isa::bit(word, 11) {
+                let _ = write!(ops, "{dest}, [{base}, {}]!", imm(offset));
+            } else if offset == 0 {
+                let _ = write!(ops, "{dest}, [{base}]");
+            } else {
+                let _ = write!(ops, "{dest}, [{base}, {}]", imm(offset));
+            }
+        }
         Fmt::NoOperands => {}
         Fmt::Exception => {
             let _ = write!(ops, "#0x{:x}", isa::imm16(word));
