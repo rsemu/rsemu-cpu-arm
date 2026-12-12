@@ -36,10 +36,59 @@ impl Exec<'_> {
                 self.ext_pmull(word, op);
                 Ok(())
             }
+            Op::Sha1c | Op::Sha1p | Op::Sha1m => {
+                let f = match op {
+                    Op::Sha1c => crypto::Sha1Fn::Choose,
+                    Op::Sha1p => crypto::Sha1Fn::Parity,
+                    _ => crypto::Sha1Fn::Majority,
+                };
+                let (d, n, m) = self.ext_operands(word);
+                self.st
+                    .v
+                    .set_q(isa::rd(word), crypto::sha1_hash(f, d, n as u32, m));
+                Ok(())
+            }
+            Op::Sha1h => {
+                // A scalar write: everything above the `S` register is zero.
+                let n = self.st.v.q(isa::rn(word)) as u32;
+                self.st.v.set_q(isa::rd(word), u128::from(crypto::sha1h(n)));
+                Ok(())
+            }
+            Op::Sha1su0
+            | Op::Sha1su1
+            | Op::Sha256h
+            | Op::Sha256h2
+            | Op::Sha256su0
+            | Op::Sha256su1 => {
+                let (d, n, m) = self.ext_operands(word);
+                let result = match op {
+                    Op::Sha1su0 => crypto::sha1su0(d, n, m),
+                    Op::Sha1su1 => crypto::sha1su1(d, n),
+                    // DDI 0487 C7.2 "SHA256H2": `SHA256hash(V[n], V[d], ...)`,
+                    // the operands the other way round from `SHA256H`.
+                    Op::Sha256h => crypto::sha256_hash(d, n, m, true),
+                    Op::Sha256h2 => crypto::sha256_hash(n, d, m, false),
+                    Op::Sha256su0 => crypto::sha256su0(d, n),
+                    _ => crypto::sha256su1(d, n, m),
+                };
+                self.st.v.set_q(isa::rd(word), result);
+                Ok(())
+            }
             // A row added to the table without a case here is a gap, and an
             // `UNDEFINED` is what a guest can see of a gap.
             _ => Err(Trap::undefined()),
         }
+    }
+
+    /// The three vector registers an encoding names — `Vd`, `Vn`, `Vm` —
+    /// read whole. `Vd` is an operand of most of the cryptographic
+    /// instructions, which accumulate into it.
+    fn ext_operands(&self, word: u32) -> (u128, u128, u128) {
+        (
+            self.st.v.q(isa::rd(word)),
+            self.st.v.q(isa::rn(word)),
+            self.st.v.q(isa::rm(word)),
+        )
     }
 
     /// `AESE`, `AESD`, `AESMC`, `AESIMC` (DDI 0487 C7.2 "AESE" and its

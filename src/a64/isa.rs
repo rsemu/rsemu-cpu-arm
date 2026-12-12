@@ -329,6 +329,12 @@ pub enum Feat {
     /// not `aes` decodes the instruction and reports neither — see
     /// [`Features::id_aa64isar0`].
     Pmull,
+    /// `FEAT_SHA1` — `SHA1C`, `SHA1P`, `SHA1M`, `SHA1H`, `SHA1SU0` and
+    /// `SHA1SU1`, reported in `ID_AA64ISAR0_EL1.SHA1`.
+    Sha1,
+    /// `FEAT_SHA256` — `SHA256H`, `SHA256H2`, `SHA256SU0` and
+    /// `SHA256SU1`, reported in `ID_AA64ISAR0_EL1.SHA2`.
+    Sha256,
 }
 
 impl Feat {
@@ -344,6 +350,8 @@ impl Feat {
             Feat::PAuth => "pauth",
             Feat::Aes => "aes",
             Feat::Pmull => "pmull",
+            Feat::Sha1 => "sha1",
+            Feat::Sha256 => "sha256",
         }
     }
 
@@ -358,7 +366,10 @@ impl Feat {
     #[inline]
     #[must_use]
     pub const fn is_simd_fp(self) -> bool {
-        matches!(self, Feat::Fp | Feat::AdvSimd | Feat::Pmull | Feat::Aes)
+        matches!(
+            self,
+            Feat::Fp | Feat::AdvSimd | Feat::Sha256 | Feat::Sha1 | Feat::Pmull | Feat::Aes
+        )
     }
 
     /// Whether this is one of the Armv8.x optional extensions the
@@ -432,6 +443,10 @@ pub struct Features {
     /// with [`Features::aes`], because the ID field has no encoding for it
     /// alone.
     pub pmull: bool,
+    /// `FEAT_SHA1`, the SHA-1 hash and schedule instructions.
+    pub sha1: bool,
+    /// `FEAT_SHA256`, the SHA-256 hash and schedule instructions.
+    pub sha256: bool,
 }
 
 impl Features {
@@ -444,6 +459,8 @@ impl Features {
         pauth: false,
         aes: false,
         pmull: false,
+        sha1: false,
+        sha256: false,
     };
 
     /// Everything this core implements.
@@ -455,6 +472,8 @@ impl Features {
         pauth: true,
         aes: true,
         pmull: true,
+        sha1: true,
+        sha256: true,
     };
 
     /// One bit per flag, for [`decode`]'s memo to key on. At most
@@ -469,6 +488,8 @@ impl Features {
             | ((self.pauth as u64) << 4)
             | ((self.aes as u64) << 5)
             | ((self.pmull as u64) << 6)
+            | ((self.sha1 as u64) << 7)
+            | ((self.sha256 as u64) << 8)
     }
 
     /// Whether an encoding requiring `feat` may decode here.
@@ -484,6 +505,8 @@ impl Features {
             Feat::PAuth => self.pauth,
             Feat::Aes => self.aes,
             Feat::Pmull => self.pmull,
+            Feat::Sha1 => self.sha1,
+            Feat::Sha256 => self.sha256,
         }
     }
 }
@@ -502,6 +525,8 @@ impl Features {
     ///
     /// ```text
     ///   [ 7: 4] AES     0b0001 FEAT_AES, 0b0010 FEAT_AES + FEAT_PMULL
+    ///   [11: 8] SHA1    0b0001 FEAT_SHA1
+    ///   [15:12] SHA2    0b0001 FEAT_SHA256
     ///   [19:16] CRC32   0b0001
     ///   [23:20] Atomic  0b0010 FEAT_LSE
     /// ```
@@ -513,6 +538,12 @@ impl Features {
         let mut value = 0u64;
         if self.aes {
             value |= if self.pmull { 2 } else { 1 } << 4;
+        }
+        if self.sha1 {
+            value |= 1 << 8;
+        }
+        if self.sha256 {
+            value |= 1 << 12;
         }
         if self.crc32 {
             value |= 1 << 16;
@@ -931,6 +962,17 @@ pub enum Fmt {
     /// `Vd.<Ta>, Vn.<Tb>, Vm.<Tb>` — `PMULL`/`PMULL2`, whose 64-bit form has
     /// a `1Q` destination no other instruction names.
     VecPmull,
+    /// `Qd, Sn, Vm.4S` — `SHA1C`, `SHA1P`, `SHA1M`: the `abcd` state, the
+    /// `e` word, and four schedule words.
+    CryptoHashS,
+    /// `Qd, Qn, Vm.<T>` — `SHA256H`, `SHA256H2` (`4S`), `SHA512H`,
+    /// `SHA512H2` (`2D`): two halves of a state and the schedule.
+    CryptoHashQ,
+    /// `Vd.<T>, Vn.<T>, Vm.<T>` with `<T>` fixed by the operation —
+    /// `SHA1SU0`, `SHA256SU1` (`4S`), `SHA512SU1`, `RAX1` (`2D`).
+    CryptoThree,
+    /// `Sd, Sn` — `SHA1H`.
+    CryptoScalarTwo,
 }
 
 impl Fmt {
@@ -2218,6 +2260,23 @@ a64! {
     0xfffffc00 0x4e287800 Aesimc "aesimc" CryptoTwo Aes "AES InvMixColumns";
     0xbfe0fc00 0x0e20e000 Pmull8  "pmull" VecPmull AdvSimd "polynomial multiply bytes into halfwords";
     0xbfe0fc00 0x0ee0e000 Pmull64 "pmull" VecPmull Pmull "polynomial multiply a doubleword into a quadword";
+
+    // -- FEAT_SHA1 and FEAT_SHA256 -----------------------------------------
+    //
+    // DDI 0487 C4.1.97 "Cryptographic three-register SHA" (`size` 23:22 and
+    // bits 15 and 11:10 zero, `opcode` 14:12) and C4.1.98 "Cryptographic
+    // two-register SHA" (`opcode` 16:12). Opcodes 0b111 and 0b00011 and up
+    // are unallocated.
+    0xffe0fc00 0x5e000000 Sha1c     "sha1c"     CryptoHashS     Sha1   "four SHA-1 rounds with the choose function";
+    0xffe0fc00 0x5e001000 Sha1p     "sha1p"     CryptoHashS     Sha1   "four SHA-1 rounds with the parity function";
+    0xffe0fc00 0x5e002000 Sha1m     "sha1m"     CryptoHashS     Sha1   "four SHA-1 rounds with the majority function";
+    0xffe0fc00 0x5e003000 Sha1su0   "sha1su0"   CryptoThree     Sha1   "the first half of the SHA-1 schedule update";
+    0xfffffc00 0x5e280800 Sha1h     "sha1h"     CryptoScalarTwo Sha1   "the fixed rotate of a SHA-1 state word";
+    0xfffffc00 0x5e281800 Sha1su1   "sha1su1"   CryptoTwo       Sha1   "the second half of the SHA-1 schedule update";
+    0xffe0fc00 0x5e004000 Sha256h   "sha256h"   CryptoHashQ     Sha256 "four SHA-256 rounds, the abcd half";
+    0xffe0fc00 0x5e005000 Sha256h2  "sha256h2"  CryptoHashQ     Sha256 "four SHA-256 rounds, the efgh half";
+    0xffe0fc00 0x5e006000 Sha256su1 "sha256su1" CryptoThree     Sha256 "the second half of the SHA-256 schedule update";
+    0xfffffc00 0x5e282800 Sha256su0 "sha256su0" CryptoTwo       Sha256 "the first half of the SHA-256 schedule update";
 }
 
 // ---------------------------------------------------------------------------

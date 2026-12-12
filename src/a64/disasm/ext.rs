@@ -2,13 +2,13 @@
 //! [`isa::Insn::is_extension`] names.
 //!
 //! The spellings are `llvm-mc`'s, which is what the rest of the
-//! disassembler is diffed against, and every row has a case in
-//! `disasm::tests` that holds it to that text.
+//! disassembler is diffed against, and every row has a case in the core's
+//! extension tests that holds it to that text.
 
 use alloc::format;
 use alloc::string::String;
 
-use super::super::isa::{self, Insn, Op};
+use super::super::isa::{self, Fmt, Insn, Op};
 
 /// The register and arrangement a fixed-shape crypto operand prints as.
 fn fixed(index: u32, arr: &str) -> String {
@@ -48,10 +48,19 @@ pub(super) fn text(insn: &Insn, word: u32) -> String {
                 fixed(m, narrow)
             )
         }
-        op => {
-            let arr = crypto_arr(op);
-            format!("{}, {}", fixed(d, arr), fixed(n, arr))
-        }
+        op => match insn.fmt {
+            Fmt::CryptoHashS => format!("q{d}, s{n}, {}", fixed(m, "4s")),
+            Fmt::CryptoHashQ => format!("q{d}, q{n}, {}", fixed(m, crypto_arr(op))),
+            Fmt::CryptoScalarTwo => format!("s{d}, s{n}"),
+            Fmt::CryptoThree => {
+                let arr = crypto_arr(op);
+                format!("{}, {}, {}", fixed(d, arr), fixed(n, arr), fixed(m, arr))
+            }
+            _ => {
+                let arr = crypto_arr(op);
+                format!("{}, {}", fixed(d, arr), fixed(n, arr))
+            }
+        },
     };
     format!("{mnemonic}\t{ops}")
 }

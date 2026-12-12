@@ -195,6 +195,8 @@
 //! | --- | --- | --- |
 //! | `FEAT_AES` | `AESE`, `AESD`, `AESMC`, `AESIMC` | `ID_AA64ISAR0_EL1.AES` ≥ 1 |
 //! | `FEAT_PMULL` | `PMULL`/`PMULL2` on doublewords | `ID_AA64ISAR0_EL1.AES` = 2 |
+//! | `FEAT_SHA1` | `SHA1C`, `SHA1P`, `SHA1M`, `SHA1H`, `SHA1SU0`, `SHA1SU1` | `ID_AA64ISAR0_EL1.SHA1` = 1 |
+//! | `FEAT_SHA256` | `SHA256H`, `SHA256H2`, `SHA256SU0`, `SHA256SU1` | `ID_AA64ISAR0_EL1.SHA2` ≥ 1 |
 //!
 //! The private `crypto` module has the arithmetic and the standards it is checked
 //! against.

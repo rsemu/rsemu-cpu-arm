@@ -180,5 +180,184 @@ pub(crate) fn clmul(a: u64, b: u64) -> u128 {
     out
 }
 
+/// Word `e` of a register.
+#[inline]
+const fn word(v: u128, e: u32) -> u32 {
+    (v >> (32 * e)) as u32
+}
+
+/// A register from four words, word 0 lowest.
+#[inline]
+const fn words(w: [u32; 4]) -> u128 {
+    (w[0] as u128) | ((w[1] as u128) << 32) | ((w[2] as u128) << 64) | ((w[3] as u128) << 96)
+}
+
+/// `SHAchoose` (DDI 0487 J1.3): FIPS 180-4's `Ch`.
+#[inline]
+const fn choose(x: u32, y: u32, z: u32) -> u32 {
+    ((y ^ z) & x) ^ z
+}
+
+/// `SHAparity`: FIPS 180-4's `Parity`.
+#[inline]
+const fn parity(x: u32, y: u32, z: u32) -> u32 {
+    x ^ y ^ z
+}
+
+/// `SHAmajority`: FIPS 180-4's `Maj`.
+#[inline]
+const fn majority(x: u32, y: u32, z: u32) -> u32 {
+    (x & y) | ((x | y) & z)
+}
+
+/// Which of FIPS 180-4's SHA-1 round functions `SHA1C`, `SHA1P` and `SHA1M`
+/// apply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Sha1Fn {
+    /// `SHA1C`: `Ch`, rounds 0 to 19.
+    Choose,
+    /// `SHA1P`: `Parity`, rounds 20 to 39 and 60 to 79.
+    Parity,
+    /// `SHA1M`: `Maj`, rounds 40 to 59.
+    Majority,
+}
+
+/// `SHA1C`/`SHA1P`/`SHA1M` (DDI 0487 C7.2 "SHA1C"): four SHA-1 rounds.
+///
+/// `x` is `abcd` with `a` in word 0, `y` is `e`, and `w` the four schedule
+/// words with the round constant already added. Each round adds into `y`
+/// and then rotates the 160-bit `y:x` left by a word, which is how the five
+/// working variables shift down without moving any of them by hand.
+#[must_use]
+pub(crate) fn sha1_hash(f: Sha1Fn, x: u128, y: u32, w: u128) -> u128 {
+    let mut x = [word(x, 0), word(x, 1), word(x, 2), word(x, 3)];
+    let mut y = y;
+    for e in 0..4 {
+        let t = match f {
+            Sha1Fn::Choose => choose(x[1], x[2], x[3]),
+            Sha1Fn::Parity => parity(x[1], x[2], x[3]),
+            Sha1Fn::Majority => majority(x[1], x[2], x[3]),
+        };
+        y = y
+            .wrapping_add(x[0].rotate_left(5))
+            .wrapping_add(t)
+            .wrapping_add(word(w, e));
+        x[1] = x[1].rotate_left(30);
+        // <Y, X> = ROL(Y:X, 32): the top word of X becomes Y, and Y the
+        // bottom word of X.
+        let top = x[3];
+        x = [y, x[0], x[1], x[2]];
+        y = top;
+    }
+    words(x)
+}
+
+/// `SHA1H`: the fixed rotate of `a` that becomes the next group's `e`.
+#[must_use]
+pub(crate) const fn sha1h(x: u32) -> u32 {
+    x.rotate_left(30)
+}
+
+/// `SHA1SU0` (DDI 0487 C7.2): the first half of the SHA-1 schedule update.
+#[must_use]
+pub(crate) const fn sha1su0(d: u128, n: u128, m: u128) -> u128 {
+    // `op2<63:0> : op1<127:64>`.
+    let t = (n << 64) | (d >> 64);
+    t ^ d ^ m
+}
+
+/// `SHA1SU1`: the second half, whose last word depends on the first, which
+/// the architecture spells as the extra `ROL(T<31:0>, 2)`.
+#[must_use]
+pub(crate) const fn sha1su1(d: u128, n: u128) -> u128 {
+    let t = d ^ (n >> 32);
+    let mut r = [0u32; 4];
+    let mut e = 0;
+    while e < 4 {
+        r[e] = word(t, e as u32).rotate_left(1);
+        e += 1;
+    }
+    r[3] ^= word(t, 0).rotate_left(2);
+    words(r)
+}
+
+/// `SHAhashSIGMA0`: FIPS 180-4's `Σ0` for SHA-256.
+#[inline]
+const fn sigma0_256(x: u32) -> u32 {
+    x.rotate_right(2) ^ x.rotate_right(13) ^ x.rotate_right(22)
+}
+
+/// `SHAhashSIGMA1`: `Σ1`.
+#[inline]
+const fn sigma1_256(x: u32) -> u32 {
+    x.rotate_right(6) ^ x.rotate_right(11) ^ x.rotate_right(25)
+}
+
+/// `SHA256hash` (DDI 0487 J1.3): four SHA-256 rounds over `x = abcd` and
+/// `y = efgh`, `a` and `e` in word 0. `SHA256H` returns the new `abcd`
+/// (`part1`) and `SHA256H2` the new `efgh`, which is why `SHA256H2` is
+/// given the *old* `abcd`: both halves of one step are computed from the
+/// same inputs.
+#[must_use]
+pub(crate) fn sha256_hash(x: u128, y: u128, w: u128, part1: bool) -> u128 {
+    let mut x = [word(x, 0), word(x, 1), word(x, 2), word(x, 3)];
+    let mut y = [word(y, 0), word(y, 1), word(y, 2), word(y, 3)];
+    for e in 0..4 {
+        let chs = choose(y[0], y[1], y[2]);
+        let maj = majority(x[0], x[1], x[2]);
+        let t = y[3]
+            .wrapping_add(sigma1_256(y[0]))
+            .wrapping_add(chs)
+            .wrapping_add(word(w, e));
+        x[3] = t.wrapping_add(x[3]);
+        y[3] = t.wrapping_add(sigma0_256(x[0])).wrapping_add(maj);
+        // <Y, X> = ROL(Y:X, 32) over 256 bits.
+        let (xt, yt) = (x[3], y[3]);
+        x = [yt, x[0], x[1], x[2]];
+        y = [xt, y[0], y[1], y[2]];
+    }
+    words(if part1 { x } else { y })
+}
+
+/// `SHA256SU0` (DDI 0487 C7.2): `σ0` of the next four schedule words, added
+/// to the current ones.
+#[must_use]
+pub(crate) const fn sha256su0(d: u128, n: u128) -> u128 {
+    // `op2<31:0> : op1<127:32>`.
+    let t = (n << 96) | (d >> 32);
+    let mut r = [0u32; 4];
+    let mut e = 0;
+    while e < 4 {
+        let elt = word(t, e as u32);
+        let s = elt.rotate_right(7) ^ elt.rotate_right(18) ^ (elt >> 3);
+        r[e] = s.wrapping_add(word(d, e as u32));
+        e += 1;
+    }
+    words(r)
+}
+
+/// `SHA256SU1`: `σ1` and the `W[t-7]` term, finishing four schedule words.
+/// The upper two depend on the lower two just computed.
+#[must_use]
+pub(crate) const fn sha256su1(d: u128, n: u128, m: u128) -> u128 {
+    // `op3<31:0> : op2<127:32>` — the `W[t-7]` terms.
+    let t0 = (m << 96) | (n >> 32);
+    let mut r = [0u32; 4];
+    let mut e = 0;
+    while e < 4 {
+        let elt = if e < 2 {
+            word(m, 2 + e as u32)
+        } else {
+            r[e - 2]
+        };
+        let s = elt.rotate_right(17) ^ elt.rotate_right(19) ^ (elt >> 10);
+        r[e] = s
+            .wrapping_add(word(d, e as u32))
+            .wrapping_add(word(t0, e as u32));
+        e += 1;
+    }
+    words(r)
+}
+
 #[cfg(test)]
 pub(super) mod tests;

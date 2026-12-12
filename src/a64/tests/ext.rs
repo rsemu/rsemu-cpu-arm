@@ -201,6 +201,182 @@ fn simd_byte(v: u128, i: u32) -> u64 {
     ((v >> (8 * i)) & 0xff) as u64
 }
 
+// -- FEAT_SHA1 and FEAT_SHA256 --------------------------------------------------
+
+/// `SHA1C`/`SHA1P`/`SHA1M`/`SHA1SU0`/`SHA256H`/`SHA256H2`/`SHA256SU1`:
+/// the three-register group, `opcode` in bits 14:12.
+const fn sha3reg(opcode: u32, rd: u32, rn: u32, rm: u32) -> u32 {
+    0x5e00_0000 | (rm << 16) | (opcode << 12) | (rn << 5) | rd
+}
+/// `SHA1H`/`SHA1SU1`/`SHA256SU0`: the two-register group.
+const fn sha2reg(opcode: u32, rd: u32, rn: u32) -> u32 {
+    0x5e28_0800 | (opcode << 12) | (rn << 5) | rd
+}
+/// `ADD Vd.4S, Vn.4S, Vm.4S`.
+const fn add4s(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x4ea0_8400 | (rm << 16) | (rn << 5) | rd
+}
+/// `MOV Vd.16B, Vn.16B` (`ORR` with both sources the same).
+const fn mov16(rd: u32, rn: u32) -> u32 {
+    0x4ea0_1c00 | (rn << 16) | (rn << 5) | rd
+}
+
+/// The padded one-block message `"abc"` (FIPS 180-4 5.1.1), as sixteen
+/// big-endian words, four to a register.
+fn abc_block() -> [u128; 4] {
+    let mut w = [0u32; 16];
+    w[0] = 0x6162_6380;
+    w[15] = 0x18;
+    let mut out = [0u128; 4];
+    for (g, reg) in out.iter_mut().enumerate() {
+        for e in 0..4 {
+            *reg |= u128::from(w[4 * g + e]) << (32 * e);
+        }
+    }
+    out
+}
+
+fn words4(w: [u32; 4]) -> u128 {
+    w.iter()
+        .enumerate()
+        .fold(0, |acc, (e, x)| acc | (u128::from(*x) << (32 * e)))
+}
+
+/// FIPS 180-4 appendix A.1's SHA-1 of `"abc"`, one whole compression
+/// through the instructions, in the order a compiler's intrinsics emit:
+/// the schedule by `SHA1SU0`/`SHA1SU1`, twenty groups of four rounds by
+/// `SHA1C`, `SHA1P`, `SHA1M`, `SHA1P`, each carrying `e` with `SHA1H`.
+#[test]
+fn sha1_compresses_fips_180_4s_abc_through_the_instructions() {
+    // V0 = abcd, V1 = e, V2 = next e, V3 = W+K, V4.. = the twenty schedule
+    // groups, V30 = the round constant, which the test loads per group.
+    let mut schedule = Vec::new();
+    for g in 0..16 {
+        let (out, a, b, c, d) = (8 + g, 4 + g, 5 + g, 6 + g, 7 + g);
+        schedule.push(mov16(out, a));
+        schedule.push(sha3reg(3, out, b, c)); // SHA1SU0
+        schedule.push(sha2reg(1, out, d)); // SHA1SU1
+    }
+    let h = fp_core(Config::max(), &schedule);
+    for (g, w) in abc_block().iter().enumerate() {
+        h.cpu.set_v(4 + g as u32, *w);
+    }
+    let h0 = [0x6745_2301u32, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
+    let e0 = 0xc3d2_e1f0u32;
+    h.cpu.set_v(0, words4(h0));
+    h.cpu.set_v(1, u128::from(e0));
+    h.steps(schedule.len());
+
+    let mut pc = 4 * schedule.len() as u64;
+    for g in 0..20u32 {
+        let (k, f) = match g / 5 {
+            0 => (0x5a82_7999u32, 0),
+            1 => (0x6ed9_eba1, 1),
+            2 => (0x8f1b_bcdc, 2),
+            _ => (0xca62_c1d6, 1),
+        };
+        let group = [
+            add4s(3, 4 + g, 30),
+            sha2reg(0, 2, 0),    // SHA1H S2, S0
+            sha3reg(f, 0, 1, 3), // SHA1C/P/M Q0, S1, V3.4S
+            mov16(1, 2),
+        ];
+        h.write_program(pc, &group);
+        h.cpu.set_v(30, words4([k; 4]));
+        h.steps(group.len());
+        pc += 4 * group.len() as u64;
+    }
+    let digest_abcd: Vec<u32> = (0..4)
+        .map(|e| ((h.cpu.v(0) >> (32 * e)) as u32).wrapping_add(h0[e]))
+        .collect();
+    let digest_e = (h.cpu.v(1) as u32).wrapping_add(e0);
+    assert_eq!(
+        digest_abcd,
+        [0xa999_3e36, 0x4706_816a, 0xba3e_2571, 0x7850_c26c]
+    );
+    assert_eq!(digest_e, 0x9cd0_d89d);
+    assert_eq!(h.cpu.v(2) >> 32, 0, "SHA1H is a scalar write");
+}
+
+/// FIPS 180-4 4.2.2, the SHA-256 constants.
+const K256: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+/// FIPS 180-4 appendix B.1's SHA-256 of `"abc"`, one whole compression
+/// through `SHA256SU0`/`SHA256SU1` and sixteen `SHA256H`/`SHA256H2` pairs.
+#[test]
+fn sha256_compresses_fips_180_4s_abc_through_the_instructions() {
+    // V0 = abcd, V1 = efgh, V2 = W+K, V3 = the old abcd, V4..V19 = the
+    // sixteen schedule groups, V30 = four round constants.
+    let mut schedule = Vec::new();
+    for g in 0..12 {
+        let (out, a, b, c, d) = (8 + g, 4 + g, 5 + g, 6 + g, 7 + g);
+        schedule.push(mov16(out, a));
+        schedule.push(sha2reg(2, out, b)); // SHA256SU0
+        schedule.push(sha3reg(6, out, c, d)); // SHA256SU1
+    }
+    let h = fp_core(Config::max(), &schedule);
+    for (g, w) in abc_block().iter().enumerate() {
+        h.cpu.set_v(4 + g as u32, *w);
+    }
+    let init = [
+        0x6a09_e667u32,
+        0xbb67_ae85,
+        0x3c6e_f372,
+        0xa54f_f53a,
+        0x510e_527f,
+        0x9b05_688c,
+        0x1f83_d9ab,
+        0x5be0_cd19,
+    ];
+    h.cpu.set_v(0, words4([init[0], init[1], init[2], init[3]]));
+    h.cpu.set_v(1, words4([init[4], init[5], init[6], init[7]]));
+    h.steps(schedule.len());
+
+    let mut pc = 4 * schedule.len() as u64;
+    for g in 0..16u32 {
+        let group = [
+            add4s(2, 4 + g, 30),
+            mov16(3, 0),
+            sha3reg(4, 0, 1, 2), // SHA256H Q0, Q1, V2.4S
+            sha3reg(5, 1, 3, 2), // SHA256H2 Q1, Q3, V2.4S
+        ];
+        h.write_program(pc, &group);
+        let k = 4 * g as usize;
+        h.cpu
+            .set_v(30, words4([K256[k], K256[k + 1], K256[k + 2], K256[k + 3]]));
+        h.steps(group.len());
+        pc += 4 * group.len() as u64;
+    }
+    let digest: Vec<u32> = (0..8)
+        .map(|i| {
+            let reg = h.cpu.v(i / 4);
+            ((reg >> (32 * (i % 4))) as u32).wrapping_add(init[i as usize])
+        })
+        .collect();
+    assert_eq!(
+        digest,
+        [
+            0xba78_16bf,
+            0x8f01_cfea,
+            0x4141_40de,
+            0x5dae_2223,
+            0xb003_61a3,
+            0x9617_7a9c,
+            0xb410_ff61,
+            0xf200_15ad
+        ]
+    );
+}
+
 // -- the lattice ---------------------------------------------------------------
 
 /// Each extension's instructions `UNDEF` on a part without it, and the
@@ -215,6 +391,10 @@ fn a_part_without_an_extension_refuses_its_instructions() {
         aes(AESIMC, 0, 1),
         pmull(false, 3, 0, 1, 2),
         pmull(true, 3, 0, 1, 2),
+        sha3reg(0, 0, 1, 2),
+        sha2reg(0, 0, 1),
+        sha3reg(4, 0, 1, 2),
+        sha2reg(2, 0, 1),
     ] {
         assert!(undefs_on(a53, word), "{word:08x} on a Cortex-A53");
         assert!(!undefs_on(Config::max(), word), "{word:08x} on max");
@@ -232,6 +412,14 @@ fn the_crypto_instructions_take_the_fp_access_trap() {
     let h = Harness::new(Config::max(), &[aes(AESE, 0, 1)]);
     h.steps(1);
     assert_eq!(h.cpu.sysregs().esr_el1 >> 26, ec::FP_ACCESS);
+}
+
+#[test]
+fn id_aa64isar0_reports_sha1_and_sha256() {
+    let isar0 = Config::max().features.id_aa64isar0();
+    assert_eq!((isar0 >> 8) & 0xf, 1, "SHA1");
+    assert_ne!((isar0 >> 12) & 0xf, 0, "SHA2");
+    assert_eq!(Config::neoverse_n1().features.id_aa64isar0() & 0xfff0, 0);
 }
 
 #[test]
@@ -260,6 +448,16 @@ const LLVM: &[(u32, &str)] = &[
     (0x4e22_e020, "pmull2\tv0.8h, v1.16b, v2.16b"),
     (0x0ee2_e020, "pmull\tv0.1q, v1.1d, v2.1d"),
     (0x4ee2_e020, "pmull2\tv0.1q, v1.2d, v2.2d"),
+    (0x5e02_0020, "sha1c\tq0, s1, v2.4s"),
+    (0x5e03_1041, "sha1p\tq1, s2, v3.4s"),
+    (0x5e04_2062, "sha1m\tq2, s3, v4.4s"),
+    (0x5e05_3083, "sha1su0\tv3.4s, v4.4s, v5.4s"),
+    (0x5e06_40a4, "sha256h\tq4, q5, v6.4s"),
+    (0x5e07_50c5, "sha256h2\tq5, q6, v7.4s"),
+    (0x5e08_60e6, "sha256su1\tv6.4s, v7.4s, v8.4s"),
+    (0x5e28_0907, "sha1h\ts7, s8"),
+    (0x5e28_1928, "sha1su1\tv8.4s, v9.4s"),
+    (0x5e28_2949, "sha256su0\tv9.4s, v10.4s"),
 ];
 
 #[test]

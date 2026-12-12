@@ -1683,7 +1683,12 @@ pub fn disassemble(word: u32, pc: u64, features: isa::Features) -> Disassembled 
         }
         // The extensions' own formats, which `ext::text` printed before this
         // match was reached.
-        Fmt::CryptoTwo | Fmt::VecPmull => {}
+        Fmt::CryptoTwo
+        | Fmt::VecPmull
+        | Fmt::CryptoHashS
+        | Fmt::CryptoHashQ
+        | Fmt::CryptoThree
+        | Fmt::CryptoScalarTwo => {}
     }
 
     if !ops.is_empty() {
