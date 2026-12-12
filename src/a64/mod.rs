@@ -215,6 +215,15 @@
 //! The private `crypto` module has the arithmetic and the standards it is checked
 //! against.
 //!
+//! Not here yet: `FEAT_FP16` (half-precision arithmetic, so also the
+//! half-precision `FCMLA`/`FCADD`), `FEAT_FHM` (`FMLAL`/`FMLSL`, which the
+//! architecture only allows beside FP16), `FEAT_BF16`, the SM3/SM4
+//! instructions, and `FEAT_LRCPC3`. Where an ID field's encodings nest —
+//! `AES` and `PMULL`, `SHA2` and SHA-512, `LRCPC` and `LRCPC2`, `TS` and
+//! FlagM2 — a [`isa::Features`] set naming the inner feature without the
+//! outer one decodes its rows but cannot report them, and no named part is
+//! built that way.
+//!
 //! # Accuracy
 //!
 //! `conformance` runs a suite this repository **builds** rather than fetches,

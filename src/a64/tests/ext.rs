@@ -479,6 +479,95 @@ fn id_aa64isar0_reports_sha1_and_sha256() {
     assert_eq!(Config::neoverse_n1().features.id_aa64isar0() & 0xfff0, 0);
 }
 
+/// A feature an ID field can only report beside another never appears
+/// without it on a part a guest can be given, so every part's ID registers
+/// describe exactly what it decodes.
+#[test]
+fn no_named_part_has_a_feature_its_id_registers_cannot_report() {
+    for (name, build) in Config::PARTS {
+        let f = build().features;
+        assert!(!f.pmull || f.aes, "{name}: PMULL without AES");
+        assert!(!f.sha512 || f.sha256, "{name}: SHA-512 without SHA-256");
+        assert!(!f.sha256 || f.sha1, "{name}: SHA-256 without SHA-1");
+        assert!(!f.lrcpc2 || f.lrcpc, "{name}: LRCPC2 without LRCPC");
+        assert!(!f.flagm2 || f.flagm, "{name}: FlagM2 without FlagM");
+        let simd_ext = f.aes || f.sha1 || f.rdm || f.dotprod || f.fcma || f.i8mm;
+        assert!(
+            !simd_ext || f.advsimd,
+            "{name}: a SIMD extension without SIMD"
+        );
+    }
+}
+
+/// Every engine runs a loop of extension instructions to the interpreter's
+/// state. The lifter ends a block in front of each (`lift`'s module
+/// documentation), so this is the test that the hand-over is exact: the
+/// general registers, the vector registers the crypto rows wrote, the flags
+/// `CFINV` flipped, the memory `STLUR` wrote, and the cycle count, in
+/// chunks of every size.
+#[test]
+fn every_engine_agrees_with_the_interpreter_on_extension_code() {
+    let program = [
+        0x9100_0421u32, // add x1, x1, #1
+        0x4e28_4820,    // aese v0.16b, v1.16b
+        0x4e28_6800,    // aesmc v0.16b, v0.16b
+        0x8b01_0042,    // add x2, x2, x1
+        0x5e00_4062,    // sha256h q2, q3, v0.4s
+        0x0ee2_e004,    // pmull v4.1q, v0.1d, v2.1d
+        0x9e66_0083,    // fmov x3, d4
+        0xca03_0084,    // eor x4, x4, x3
+        0xd500_401f,    // cfinv
+        0x9a87_24e7,    // cinc x7, x7, lo
+        0xf8bf_c0c5,    // ldapr x5, [x6]
+        0x8b04_00a5,    // add x5, x5, x4
+        0xd900_00c5,    // stlur x5, [x6]
+        0x17ff_fff3,    // b 0
+    ];
+    const TICKS: u64 = 3000;
+    let build = |engine: &str| {
+        let props = Props::new().with("cpu", "max").with("engine", engine);
+        let cpu = Cpu::from_props(&props).expect("the max part");
+        let ram = Arc::new(RamStore::new(RAM));
+        let space = AddressSpace::new("mem", 64);
+        space
+            .topology()
+            .map(Region::ram("ram", Arc::clone(&ram)), 0)
+            .expect("the map fits");
+        cpu.attach_space(Arc::new(space));
+        for (i, word) in program.iter().enumerate() {
+            for (b, byte) in word.to_le_bytes().iter().enumerate() {
+                ram.write_u8(4 * i as u64 + b as u64, *byte)
+                    .expect("in range");
+            }
+        }
+        let mut regs = cpu.sysregs();
+        regs.cpacr = 3 << 20;
+        cpu.set_sysregs(regs);
+        cpu.set_x(6, 0x8000);
+        cpu.set_v(1, 0x0f0e_0d0c_0b0a_0908_0706_0504_0302_0100);
+        cpu.set_v(3, 0x1234_5678_9abc_def0_0fed_cba9_8765_4321);
+        (cpu, ram)
+    };
+    let state = |cpu: &Cpu, ram: &RamStore| {
+        let v: Vec<u128> = (0..5).map(|i| cpu.v(i)).collect();
+        let mem = (0..8).fold(0u64, |acc, i| {
+            acc | (u64::from(ram.read_u8(0x8000 + i).expect("in range")) << (8 * i))
+        });
+        (observed(cpu), v, cpu.sysregs().nzcv, mem)
+    };
+    let (stepped, ram) = build("interp");
+    drive_by_step(&stepped, TICKS);
+    assert!(stepped.x(1) > 50, "the loop went round: {}", stepped.x(1));
+    let want = state(&stepped, &ram);
+    for engine in engines() {
+        for chunk in [TICKS, 97, 5] {
+            let (run, ram) = build(engine);
+            drive_by_run(&run, TICKS, chunk);
+            assert_eq!(state(&run, &ram), want, "{engine}, {chunk} ticks at a time");
+        }
+    }
+}
+
 /// The Neoverse N1 Technical Reference Manual's reset values for the two
 /// registers, in its configuration without the cryptographic unit.
 #[test]
