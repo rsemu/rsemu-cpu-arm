@@ -2301,14 +2301,20 @@ impl Cpu {
         let mut used = 0u64;
         while used < allowance {
             let (n, exit, _) = self.advance(allowance - used, None, None);
-            if n == 0 {
-                break;
-            }
             used += n;
+            // The exit is collected *before* a zero-tick step is read as "no
+            // address space": a step that exits must be reported whatever it
+            // charged. Every step is floored at one tick today, so the other
+            // order could not lose one yet — but it would the day a step that
+            // faults before its first access stops being charged, which is
+            // how the A-profile core lost its prefetch aborts.
             if let Some(exit) = exit {
                 let total = owed + used;
                 self.session.lock().state.debt = total.saturating_sub(ticks);
                 return Run::exited(Consumed::new(total.min(ticks)), exit);
+            }
+            if n == 0 {
+                break;
             }
         }
         if used >= allowance {

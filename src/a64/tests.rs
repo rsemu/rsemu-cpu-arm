@@ -1822,6 +1822,30 @@ fn an_armed_svc_exits_instead_of_vectoring() {
     assert_eq!(h.cpu.el(), El::El1, "no exception was taken");
 }
 
+/// An exit on the first instruction of a budget is reported, whatever that
+/// step charged: `run_to_exit_ticks` collects the exit before it reads a
+/// zero-tick step as "nothing to run". An `SVC`, and a fetch from an unmapped
+/// page — the step the A-profile core once lost.
+#[test]
+fn run_to_exit_ticks_reports_an_exit_on_the_first_step() {
+    use crate::core::exec::{ExitMask, ExitReason, ExitingCore};
+
+    let h = Harness::a53(&[0xd400_0001]); // svc #0
+    h.cpu.set_exit_mask(ExitMask::USER);
+    let run = h.cpu.run_to_exit_ticks(100);
+    assert_eq!(run.exit.map(|e| e.reason), Some(ExitReason::SYSCALL));
+    assert!(run.consumed.ticks >= 1 && run.consumed.ticks < 100);
+
+    let h = Harness::a53(&[NOP]);
+    map_tables(&h, 0x8000, desc::AF);
+    h.cpu.set_pc(0x40_0000); // past the level-3 table: unmapped
+    h.cpu.set_exit_mask(ExitMask::USER);
+    let run = h.cpu.run_to_exit_ticks(100);
+    let exit = run.exit.expect("the fetch fault left the core");
+    assert_eq!(exit.reason, ExitReason::FAULT);
+    assert_eq!(exit.pc, 0x40_0000);
+}
+
 /// The `exc` trace channel counts each exception delivered into the guest
 /// once, synchronous ones under their `ESR_EL1.EC` name and interrupts apart —
 /// and not one the exit mask handed to the host, which the guest never saw.
