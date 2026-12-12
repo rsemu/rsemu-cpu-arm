@@ -16,17 +16,13 @@ fn the_decode_memo_agrees_with_the_table_scan() {
         Features::ALL,
         Features {
             lse: true,
-            crc32: false,
-            fp: false,
-            advsimd: false,
-            pauth: false,
+            ..Features::NONE
         },
         Features {
-            lse: false,
             crc32: true,
             fp: true,
             advsimd: true,
-            pauth: false,
+            ..Features::NONE
         },
         Features {
             pauth: true,

@@ -580,7 +580,7 @@ impl Config {
                 crc32: true,
                 fp: true,
                 advsimd: true,
-                pauth: false,
+                ..Features::NONE
             },
             midr: 0x410f_d034,
             ..Config::armv8_0()
@@ -612,7 +612,7 @@ impl Config {
                 crc32: true,
                 fp: true,
                 advsimd: true,
-                pauth: false,
+                ..Features::NONE
             },
             midr: 0x410f_d0c0,
             ..Config::armv8_0()

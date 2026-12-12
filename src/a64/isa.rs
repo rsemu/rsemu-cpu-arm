@@ -273,7 +273,12 @@ impl fmt::Display for Nzcv {
 /// configured part lacks must not decode — a guest probes for `FEAT_LSE` by
 /// executing `CAS` and catching the `UNDEF`, and a core that executed it
 /// anyway would be reporting a CPU it is not.
+///
+/// `#[non_exhaustive]` for the reason [`Features`] is: each extension the
+/// core learns adds a variant, and a `match` outside this crate needs an arm
+/// for the ones it has not heard of yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Feat {
     /// Armv8.0-A: present on every A64 part there is.
     Base,
@@ -350,7 +355,31 @@ impl Feat {
 /// Deliberately **not** `PartialOrd`: `features >= X` is exactly the bug a
 /// lattice exists to prevent, and the x86 core's `Variant` omits `Ord` for the
 /// same reason.
+///
+/// # Building one outside this crate
+///
+/// `#[non_exhaustive]`, because every optional extension this core learns is
+/// a new field, and a struct literal naming all of them would stop compiling
+/// each time one is added. So a crate outside this one cannot write
+/// `Features { .. }` at all — not even with `..Features::NONE`, which Rust
+/// refuses for a non-exhaustive struct. It reads the fields freely, and it
+/// builds a set by starting from [`Features::NONE`] or [`Features::ALL`] (or a
+/// named part's `Config::features`) and assigning the fields it wants:
+///
+/// ```
+/// # #[cfg(feature = "cpu-arm-a64")] {
+/// use rsemu_cpu_arm::a64::isa::Features;
+/// let mut f = Features::NONE;
+/// f.fp = true;
+/// f.advsimd = true;
+/// assert!(f.fp && !f.lse);
+/// # }
+/// ```
+///
+/// A field nobody assigns keeps the value of the set it started from, which
+/// is what makes that spelling survive the next field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+#[non_exhaustive]
 pub struct Features {
     /// `FEAT_LSE`, the large-system atomics.
     pub lse: bool,
