@@ -10,6 +10,17 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.2.2](https://github.com/rsemu/rsemu-cpu-arm/compare/v0.2.1...v0.2.2) - 2026-12-12
+
+### Other
+
+- move the A64 engine, lift differential and LSE atomicity tests from rsemu
+- forward rsemu-core's `ram-wide`
+- run the translated engines on a native aarch64 runner
+- point v7m_dispatch at rsemu-dev-stm32's v7m_board_dispatch
+- point the usage snippet at the 0.2 series
+- move the a64, arm32 and v7m dispatch benches here from rsemu
+- move the `a64_lift` fuzz target here from rsemu
 ## [0.2.1](https://github.com/rsemu/rsemu-cpu-arm/compare/v0.2.0...v0.2.1) - 2026-12-11
 
 ### Other
