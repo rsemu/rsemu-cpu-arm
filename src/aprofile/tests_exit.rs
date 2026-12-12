@@ -359,6 +359,70 @@ fn a_fetch_from_nothing_is_an_execute_fault() {
     assert_eq!(cpu.mode(), Mode::USER);
 }
 
+/// An MMU that maps everything flat except one page, whose *fetches* fault
+/// in translation — the demand-paging case: the code page is not there yet.
+#[derive(Debug)]
+struct UnmappedCodePage;
+
+/// The page [`UnmappedCodePage`] refuses to fetch from.
+const UNMAPPED_CODE: u32 = 0x9000;
+
+impl super::cp::Mmu for UnmappedCodePage {
+    fn regime(&self) -> super::cp::Regime {
+        super::cp::Regime {
+            translating: true,
+            ..super::cp::Regime::FLAT
+        }
+    }
+
+    fn translate(
+        &self,
+        _mem: &dyn super::cp::PhysMem,
+        va: super::cp::Va,
+        kind: super::cp::AccessKind,
+        _privileged: bool,
+    ) -> ::core::result::Result<super::cp::Pa, super::cp::Fault> {
+        if va.0 & !0xfff == UNMAPPED_CODE && kind.is_fetch() {
+            return Err(super::cp::Fault::TRANSLATION_PAGE);
+        }
+        Ok(super::cp::Pa(va.0))
+    }
+}
+
+#[test]
+fn a_translation_fault_on_the_first_fetch_of_a_budget_still_exits() {
+    // A translation fault issues no bus access, so the step that raises it
+    // charges nothing; the run loop used to read that zero as "no address
+    // space" and drop the exit, and since resuming re-executes the same
+    // fetch, every run came back empty.
+    let (cpu, ram) = user(&[]);
+    cpu.attach_mmu(Arc::new(UnmappedCodePage));
+    cpu.set_pc(UNMAPPED_CODE);
+    cpu.set_exit_mask(ExitMask::USER);
+    let outcome = cpu.run_to_exit_ticks(1_000);
+    let exit = outcome.exit.expect("the prefetch abort is reported");
+    assert_eq!(exit.reason, ExitReason::FAULT);
+    assert_eq!(exit.access, Access::Execute);
+    assert_eq!(exit.address, u64::from(UNMAPPED_CODE));
+    assert_eq!(
+        exit.detail & fault_detail::VECTOR,
+        fault_detail::PREFETCH_ABORT
+    );
+    assert_eq!(
+        fault_detail::fsr(exit.detail),
+        0b00111,
+        "translation fault, page"
+    );
+    assert_eq!(outcome.consumed.ticks, 0, "nothing reached the bus");
+    assert_eq!(cpu.pc(), UNMAPPED_CODE);
+
+    // The consumer "maps the page" — here, moves the program off it — and
+    // the run goes on from where the fault left the core.
+    poke(&ram, CODE, svc(3));
+    cpu.set_pc(CODE);
+    assert_eq!(run(&cpu).reason, ExitReason::SYSCALL);
+}
+
 #[test]
 fn mapping_the_page_and_resuming_completes_the_access() {
     // The demand-paging shape: the fault leaves the core at the load, the

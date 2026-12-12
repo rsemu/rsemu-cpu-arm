@@ -1994,13 +1994,20 @@ impl Arm {
         let mut exit = None;
         while used < allowance {
             let n = self.step_runner(&mut runner);
-            if n == 0 {
-                // No address space. Stop — retrying would spin.
-                break;
-            }
             used += n;
+            // The exit is collected *before* a zero-cycle step is read as
+            // "no address space", because a step can exit having charged
+            // nothing: a fetch that faults in translation issues no bus
+            // access, and this core charges per access (`Exec::fetch`). Read
+            // the other way round, a prefetch abort on the first instruction
+            // of a budget was dropped and the run came back empty — every
+            // time, since resuming re-executes the same fetch.
             exit = runner.take_exit();
             if exit.is_some() {
+                break;
+            }
+            if n == 0 {
+                // No address space. Stop — retrying would spin.
                 break;
             }
             if self.idle.load(Ordering::Relaxed) && used < allowance {
