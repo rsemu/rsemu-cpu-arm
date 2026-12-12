@@ -634,6 +634,16 @@ impl Config {
     /// The pair with [`Config::cortex_a53`] is the lattice in one line: two
     /// parts of the same profile where one decodes `CAS` and the other must
     /// not.
+    ///
+    /// Beside the Armv8.2-A baseline the part implements `FEAT_RDM`
+    /// (mandatory from v8.1 with Advanced SIMD), `FEAT_DPB` (mandatory in
+    /// v8.2), and the optional `FEAT_DotProd` and `FEAT_LRCPC` its Technical
+    /// Reference Manual lists (`ID_AA64ISAR0_EL1.RDM` and `.DP`,
+    /// `ID_AA64ISAR1_EL1.LRCPC` and `.DPB` all `0b0001`). Its cryptographic
+    /// unit is a build option of the part, so this configuration leaves the
+    /// AES and SHA instructions out, as the A53's does. It also has
+    /// `FEAT_FP16`, which this core does not implement: `ID_AA64PFR0_EL1`
+    /// says so here rather than claiming instructions that would `UNDEF`.
     #[must_use]
     pub const fn neoverse_n1() -> Config {
         Config {
@@ -644,6 +654,10 @@ impl Config {
                 crc32: true,
                 fp: true,
                 advsimd: true,
+                rdm: true,
+                dotprod: true,
+                lrcpc: true,
+                dpb: true,
                 ..Features::NONE
             },
             midr: 0x410f_d0c0,

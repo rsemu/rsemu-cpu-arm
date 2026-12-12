@@ -478,6 +478,15 @@ fn id_aa64isar0_reports_sha1_and_sha256() {
     assert_eq!(Config::neoverse_n1().features.id_aa64isar0() & 0xfff0, 0);
 }
 
+/// The Neoverse N1 Technical Reference Manual's reset values for the two
+/// registers, in its configuration without the cryptographic unit.
+#[test]
+fn neoverse_n1_reports_its_trm_isar_values() {
+    let n1 = Config::neoverse_n1();
+    assert_eq!(n1.id_aa64isar0(), 0x0000_1000_1021_0000);
+    assert_eq!(n1.id_aa64isar1(), 0x0000_0000_0010_0001);
+}
+
 #[test]
 fn id_aa64isar0_reports_aes_and_pmull() {
     let field = |f: Features| (f.id_aa64isar0() >> 4) & 0xf;
