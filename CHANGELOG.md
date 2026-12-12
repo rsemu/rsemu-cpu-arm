@@ -10,6 +10,27 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.4.0](https://github.com/rsemu/rsemu-cpu-arm/compare/v0.3.0...v0.4.0) - 2026-12-12
+
+### Added
+
+- *(cpu-arm)* FEAT_BF16 in the A64 core
+- *(cpu-arm)* FEAT_FHM in the A64 core
+- *(cpu-arm)* FEAT_FP16 and FPCR.AHP in the A64 core
+- *(cpu-arm)* Cpu::flush_tlb on the A64 core
+- *(cpu-arm)* A64 scalar floating-point multiplies by element and FMULX
+
+### Fixed
+
+- *(cpu-arm)* take the CPACR_EL1 trap on every A64 extension that uses the SIMD&FP registers
+- *(cpu-arm)* collect the A64 step's exit before a zero-tick break
+- *(cpu-arm)* raise decode-time UNDEFINED ahead of the A64 SP alignment check
+- *(cpu-arm)* strip the tag from an A64 branch target
+- *(cpu-arm)* key A64 blocks on the whole feature set
+
+### Other
+
+- *(cpu-arm)* name the PSCI power device instead of linking across crates
 ## [0.3.0](https://github.com/rsemu/rsemu-cpu-arm/compare/v0.2.2...v0.3.0) - 2026-12-12
 
 ### Added
