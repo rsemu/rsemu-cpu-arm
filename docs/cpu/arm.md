@@ -36,7 +36,7 @@ secondary reference for the exception model.
   set. AArch64 is weakly ordered; emulating a TSO guest (x86) on it, or emulating
   it on a TSO host, both require deliberate barrier placement. DDI 0487's memory
   model chapter plus the Cambridge material in
-  [`../techniques/memory-models.md`](../techniques/memory-models.md) are the
+  [`../techniques/memory-models.md`](https://github.com/rsemu/rsemu-ir/blob/master/docs/techniques/memory-models.md) are the
   sources.
 - Exception levels, the translation regimes (EL0/1/2/3, stage 1 and stage 2),
   and `TTBR0`/`TTBR1` splitting all need modelling before Linux boots.
@@ -91,7 +91,7 @@ secondary reference for the exception model.
   the core* rather than a GIC beside it; and protection is PMSAv7 regions rather
   than a translation table. `cpu/arm/v7m` shares the `arm` family module with the
   A-profile core and nothing else. Its board is
-  [`../platforms/stm32f407.md`](../platforms/stm32f407.md), which also records
+  [`../platforms/stm32f407.md`](https://github.com/rsemu/rsemu-dev-stm32/blob/master/docs/platforms/stm32f407.md), which also records
   how a peripheral raises an interrupt when the NVIC has no wire of its own.
 - **Bit-banding is the core's, not the board's.** Cortex-M3 and Cortex-M4
   alias the low megabyte of SRAM bit-by-bit at `0x22000000` and the low
@@ -121,7 +121,7 @@ secondary reference for the exception model.
   `FPCAR` are that mechanism, and firmware's interrupt latency depends on it, so
   it is modelled rather than collapsed into an eager push. The arithmetic itself
   is `crate::float`, shared with every other core, because
-  [`ROADMAP.md`](../../ROADMAP.md) §9.1 makes guest floating point
+  [`ROADMAP.md`](https://github.com/rsemu/rsemu/blob/master/ROADMAP.md) §9.1 makes guest floating point
   bit-reproducible across hosts. `tests/conformance/ledgers/cpu-arm-v7m-fp.txt`
   is the list of what is deliberately absent.
 - **Armv8-M Mainline is the same core, not a fourth one.** A Cortex-M33 runs
