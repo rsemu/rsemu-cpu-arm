@@ -319,6 +319,10 @@ jit-x86 = ["rsemu-jit", "rsemu-jit/jit-x86", "jit", "std", "rsemu-ir", "rsemu-ir
 # every commit — the emulation core must never depend on `std` (ROADMAP.md §0).
 std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std"]
 
+# `core`'s `ram-wide`, forwarded: tests/a64_lse_atomicity.rs has a case that
+# holds only when guest RAM has a wide host atomic, and names it.
+ram-wide = ["rsemu-core/ram-wide"]
+
 # `core`'s `test-support`, forwarded: the code here names it.
 test-support = ["rsemu-core/test-support"]
 
