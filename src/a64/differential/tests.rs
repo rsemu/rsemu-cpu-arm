@@ -290,6 +290,51 @@ fn every_pointer_authentication_row_is_left_to_the_interpreter() {
     }
 }
 
+/// The long and saturating multiplies by element touch the SIMD&FP register
+/// file, which the lifter leaves to the interpreter whole (`isa::Feat::
+/// is_simd_fp`). Every row ends the block in front of itself — as a first
+/// instruction there is nothing to compare, and in the middle of a block the
+/// prefix is compared and the row is not swallowed.
+#[test]
+fn every_by_element_multiply_row_is_left_to_the_interpreter() {
+    use super::super::isa::{Fmt, Op, TABLE};
+    let rows: Vec<_> = TABLE
+        .iter()
+        .filter(|r| {
+            matches!(
+                r.fmt,
+                Fmt::VecByElem
+                    | Fmt::VecByElemLong
+                    | Fmt::SimdScalarByElem
+                    | Fmt::SimdScalarByElemLong
+            ) && !matches!(r.op, Op::FmulElem | Op::FmlaElem | Op::FmlsElem)
+        })
+        .collect();
+    assert_eq!(
+        rows.len(),
+        19,
+        "every integer by-element row is asked about"
+    );
+    for row in rows {
+        // `size == 0b01`, so every row is an allocated encoding.
+        let word = row.bits | (1 << 22);
+        let alone = Case::seeded(vec![word, SVC]);
+        assert_eq!(
+            compare(&alone).expect("no divergence"),
+            Verdict::Nothing,
+            "{:?}",
+            row.op
+        );
+        let prefixed = Case::new(vec![MOVZ, 0x9100_04a5, word, 0x9100_04a5, SVC]);
+        assert_eq!(
+            compare(&prefixed).expect("agreement"),
+            Verdict::Agreed { insns: 2, ticks: 2 },
+            "{:?}",
+            row.op
+        );
+    }
+}
+
 /// In the middle of a block, the prefix before it is lifted and compared —
 /// and on a part *without* the feature the `HINT`-space forms are the `NOP`s
 /// the interpreter retires them as, and lift as such.

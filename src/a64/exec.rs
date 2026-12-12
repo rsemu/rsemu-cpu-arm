@@ -4158,6 +4158,10 @@ impl<'a> Exec<'a> {
             Fmt::VecThreeDiff | Fmt::VecThreeWide => self.simd_three_diff(word, op, fmt),
             Fmt::VecThreeNarrow => self.simd_three_narrow(word, op),
             Fmt::VecByElem => self.simd_by_elem(word, op),
+            Fmt::VecByElemLong => self.simd_by_elem_long(word, op),
+            Fmt::SimdScalarByElem | Fmt::SimdScalarByElemLong => {
+                self.simd_scalar_by_elem(word, op, fmt)
+            }
             Fmt::SimdScalarThree
             | Fmt::SimdScalarTwo
             | Fmt::SimdScalarCmpZero
@@ -5270,7 +5274,6 @@ impl<'a> Exec<'a> {
     fn simd_by_elem(&mut self, word: u32, op: Op) -> Result<(), Trap> {
         let floating = matches!(op, Op::FmulElem | Op::FmlaElem | Op::FmlsElem);
         let l = u32::from(isa::bit(word, 21));
-        let m_bit = u32::from(isa::bit(word, 20));
         let h = u32::from(isa::bit(word, 11));
         let (arr, index, m) = if floating {
             let arr = self.arr_sz(word)?;
@@ -5285,19 +5288,8 @@ impl<'a> Exec<'a> {
                 (arr, (h << 1) | l, isa::rm(word))
             }
         } else {
-            match isa::simd_size(word) {
-                // A halfword element has eight of them, so the index needs
-                // three bits and `M` is one of them — which costs `Vm` its
-                // top bit, and is why `MUL Vd.8H, Vn.8H, V16.H[0]` does not
-                // exist.
-                0b01 => (
-                    self.arr_size(word)?,
-                    (h << 2) | (l << 1) | m_bit,
-                    isa::field(word, 19, 16),
-                ),
-                0b10 => (self.arr_size(word)?, (h << 1) | l, isa::rm(word)),
-                _ => return Err(Trap::undefined()),
-            }
+            let (index, m) = int_elem_index(word)?;
+            (self.arr_size(word)?, index, m)
         };
         let e = arr.esize;
         let d = isa::rd(word);
@@ -5305,6 +5297,7 @@ impl<'a> Exec<'a> {
         let current = self.st.v.q(d);
         let y = simd::elem(self.st.v.q(m), e, index);
         let mut flags = Flags::NONE;
+        let mut saturated = false;
         let mut out = 0u128;
         for lane in 0..arr.lanes {
             let x = simd::elem(a, e, lane);
@@ -5313,6 +5306,11 @@ impl<'a> Exec<'a> {
                 Op::MulElem => simd::mul(e, x, y),
                 Op::MlaElem => simd::add(e, acc, simd::mul(e, x, y)),
                 Op::MlsElem => simd::sub(e, acc, simd::mul(e, x, y)),
+                Op::SqdmulhElem | Op::SqrdmulhElem => {
+                    let (value, q) = simd::sqdmulh(e, x, y, op == Op::SqrdmulhElem);
+                    saturated |= q;
+                    value
+                }
                 _ => {
                     let prec = arr.prec().ok_or_else(Trap::undefined)?;
                     let env = fp::env(self.st.sys.fpcr, prec);
@@ -5328,7 +5326,93 @@ impl<'a> Exec<'a> {
             out = simd::set_elem(out, e, lane, value);
         }
         self.set_fp_flags(flags);
+        self.set_qc(saturated);
         self.vset(d, arr, out);
+        Ok(())
+    }
+
+    /// The widening multiplies by element: [`Exec::simd_three_diff`]'s
+    /// `SMULL` family with the second operand one lane of `Vm`, broadcast.
+    ///
+    /// DDI 0487 C7.2 (`SMLAL`/`UMLAL`/`SMLSL`/`UMLSL`/`SMULL`/`UMULL` and
+    /// `SQDMLAL`/`SQDMLSL`/`SQDMULL`, by element): `size` is the source width,
+    /// only `0b01` and `0b10` are allocated, and `Q` (the `2` suffix) selects
+    /// the upper half of `Vn`. The destination is always a full 128 bits.
+    fn simd_by_elem_long(&mut self, word: u32, op: Op) -> Result<(), Trap> {
+        let src = isa::simd_size(word);
+        let (index, m) = int_elem_index(word)?;
+        let dst = src + 1;
+        let lanes = 64 / (8 << src);
+        let offset = if isa::q(word) { lanes } else { 0 };
+        let d = isa::rd(word);
+        let a = self.st.v.q(isa::rn(word));
+        let raw_y = simd::elem(self.st.v.q(m), src, index);
+        let current = self.st.v.q(d);
+        let signed = matches!(op, Op::SmlalElem | Op::SmlslElem | Op::SmullElem);
+        let widen = |x: u64| {
+            if signed {
+                simd::trunc(simd::sext(x, src) as u64, dst)
+            } else {
+                x
+            }
+        };
+        let y = widen(raw_y);
+        let mut out = 0u128;
+        let mut saturated = false;
+        for lane in 0..lanes {
+            let raw_x = simd::elem(a, src, lane + offset);
+            let x = widen(raw_x);
+            let acc = simd::elem(current, dst, lane);
+            let value = match op {
+                Op::SmullElem | Op::UmullElem => simd::mul(dst, x, y),
+                Op::SmlalElem | Op::UmlalElem => simd::add(dst, acc, simd::mul(dst, x, y)),
+                Op::SmlslElem | Op::UmlslElem => simd::sub(dst, acc, simd::mul(dst, x, y)),
+                Op::SqdmullElem | Op::SqdmlalElem | Op::SqdmlslElem => {
+                    let (value, q) = sqdmlal_lane(op, src, raw_x, raw_y, acc);
+                    saturated |= q;
+                    value
+                }
+                _ => return Err(Trap::undefined()),
+            };
+            out = simd::set_elem(out, dst, lane, value);
+        }
+        self.set_qc(saturated);
+        self.st.v.set_q(d, out);
+        Ok(())
+    }
+
+    /// The scalar saturating multiplies by element: one lane of `Vn` against
+    /// one lane of `Vm`, and a destination that zeroes the rest of its
+    /// register.
+    ///
+    /// DDI 0487 C7.2, the scalar encodings of `SQDMULH`, `SQRDMULH`,
+    /// `SQDMULL`, `SQDMLAL` and `SQDMLSL` (by element): `size` names the
+    /// source width, and only `0b01` and `0b10` are allocated.
+    fn simd_scalar_by_elem(&mut self, word: u32, op: Op, fmt: Fmt) -> Result<(), Trap> {
+        let e = isa::simd_size(word);
+        let (index, m) = int_elem_index(word)?;
+        let d = isa::rd(word);
+        let x = self.st.v.read(isa::rn(word), 1u64 << e);
+        let y = simd::elem(self.st.v.q(m), e, index);
+        let (dst, (value, saturated)) = if fmt == Fmt::SimdScalarByElemLong {
+            let acc = self.st.v.read(d, 1u64 << (e + 1));
+            let op = match op {
+                Op::SqdmullElemScalar => Op::SqdmullElem,
+                Op::SqdmlalElemScalar => Op::SqdmlalElem,
+                Op::SqdmlslElemScalar => Op::SqdmlslElem,
+                _ => return Err(Trap::undefined()),
+            };
+            (e + 1, sqdmlal_lane(op, e, x, y, acc))
+        } else {
+            let rounding = match op {
+                Op::SqdmulhElemScalar => false,
+                Op::SqrdmulhElemScalar => true,
+                _ => return Err(Trap::undefined()),
+            };
+            (e, simd::sqdmulh(e, x, y, rounding))
+        };
+        self.set_qc(saturated);
+        self.st.v.write(d, 1u64 << dst, value);
         Ok(())
     }
 
@@ -5954,6 +6038,50 @@ fn sat_width_reserved(kind: SatOp, esize: u32) -> bool {
         SatOp::MulHigh { .. } => esize == 0 || esize == 3,
         _ => false,
     }
+}
+
+/// The lane index and `Vm` of an **integer** by-element encoding.
+///
+/// DDI 0487 C4.1 ("Advanced SIMD vector x indexed element"): a halfword
+/// element has eight lanes, so the index is `H:L:M` and `Vm` loses its top
+/// bit to `M` — which is why `MUL Vd.8H, Vn.8H, V16.H[0]` does not exist; a
+/// word element has four, indexed by `H:L`, with `M:Rm` naming `Vm`. A byte
+/// or a doubleword element has no integer by-element form at all, so `size`
+/// `0b00` and `0b11` are unallocated.
+fn int_elem_index(word: u32) -> Result<(u32, u32), Trap> {
+    let l = u32::from(isa::bit(word, 21));
+    let m_bit = u32::from(isa::bit(word, 20));
+    let h = u32::from(isa::bit(word, 11));
+    match isa::simd_size(word) {
+        0b01 => Ok(((h << 2) | (l << 1) | m_bit, isa::field(word, 19, 16))),
+        0b10 => Ok(((h << 1) | l, isa::rm(word))),
+        _ => Err(Trap::undefined()),
+    }
+}
+
+/// One lane of `SQDMULL`, `SQDMLAL` or `SQDMLSL` by element (the scalar forms
+/// map onto these three ops): `x` and `y` are `src`-wide raw elements, `acc`
+/// is the `src + 1`-wide destination lane.
+///
+/// Two saturations, in the order of DDI 0487's pseudocode: the doubled
+/// product is clamped to the wide element first (`SignedSatQ(2 * e1 * e2,
+/// 2 * esize)`), and the accumulation is clamped again. Either sets `QC`.
+fn sqdmlal_lane(op: Op, src: u32, x: u64, y: u64, acc: u64) -> (u64, bool) {
+    let dst = src + 1;
+    let (product, q) = simd::sqdmull(src, x, y);
+    if op == Op::SqdmullElem {
+        return (product, q);
+    }
+    let acc = simd::value_of(acc, dst, true);
+    let p = simd::value_of(product, dst, true);
+    // Exact in `i128`: two 64-bit values cannot overflow it.
+    let exact = if op == Op::SqdmlalElem {
+        acc + p
+    } else {
+        acc - p
+    };
+    let (value, q2) = simd::SatTo::Signed.apply(exact, dst);
+    (value, q | q2)
 }
 
 /// How a narrowing operation reads its source, whether it rounds, and how its

@@ -211,6 +211,20 @@ fn vlane(index: u32, esize: u32, lane: u32) -> String {
     format!("v{index}.{}[{lane}]", simd::elem_letter(esize))
 }
 
+/// The lane and the `Vm` an **integer** by-element encoding names: `H:L:M`
+/// and a four-bit `Rm` for a halfword element, `H:L` and `M:Rm` for a word.
+/// DDI 0487 C4.1, "Advanced SIMD vector x indexed element".
+fn int_lane(word: u32) -> (u32, u32) {
+    let l = u32::from(isa::bit(word, 21));
+    let h = u32::from(isa::bit(word, 11));
+    let m_bit = u32::from(isa::bit(word, 20));
+    if isa::simd_size(word) == 1 {
+        ((h << 2) | (l << 1) | m_bit, isa::field(word, 19, 16))
+    } else {
+        ((h << 1) | l, isa::rm(word))
+    }
+}
+
 /// The element width and lane index an `imm5` field names.
 ///
 /// A zero low nibble names no width, so this reports `4` — which every caller
@@ -1469,7 +1483,6 @@ pub fn disassemble(word: u32, pc: u64, features: isa::Features) -> Disassembled 
             );
             let l = u32::from(isa::bit(word, 21));
             let h = u32::from(isa::bit(word, 11));
-            let m_bit = u32::from(isa::bit(word, 20));
             let (arr, esize, index, source) = if floating {
                 let arr = simd::Arrangement::from_sz(isa::simd_sz(word), isa::q(word));
                 let esize = 2 + u32::from(isa::simd_sz(word));
@@ -1485,16 +1498,8 @@ pub fn disassemble(word: u32, pc: u64, features: isa::Features) -> Disassembled 
                 } else {
                     None
                 };
-                if size == 1 {
-                    (
-                        arr,
-                        size,
-                        (h << 2) | (l << 1) | m_bit,
-                        isa::field(word, 19, 16),
-                    )
-                } else {
-                    (arr, size, (h << 1) | l, m)
-                }
+                let (index, source) = int_lane(word);
+                (arr, size, index, source)
             };
             let _ = write!(
                 ops,
@@ -1502,6 +1507,44 @@ pub fn disassemble(word: u32, pc: u64, features: isa::Features) -> Disassembled 
                 varr(d, arr),
                 varr(n, arr),
                 vlane(source, esize, index)
+            );
+        }
+        Fmt::VecByElemLong => {
+            // The three-different group's operands with `Vm` replaced by one
+            // lane; `Q`, the half of `Vn` read, is the `2` suffix.
+            let src = isa::simd_size(word);
+            let lanes = 64 / (8 << src);
+            let wide = simd::Arrangement {
+                esize: src + 1,
+                lanes,
+            };
+            let narrow = simd::Arrangement {
+                esize: src,
+                lanes: lanes * (1 + u32::from(isa::q(word))),
+            };
+            let (index, source) = int_lane(word);
+            let _ = write!(
+                ops,
+                "{}, {}, {}",
+                varr(d, Some(wide)),
+                varr(n, Some(narrow)),
+                vlane(source, src, index)
+            );
+        }
+        Fmt::SimdScalarByElem | Fmt::SimdScalarByElemLong => {
+            let src = isa::simd_size(word);
+            let dst = if insn.fmt == Fmt::SimdScalarByElemLong {
+                src + 1
+            } else {
+                src
+            };
+            let (index, source) = int_lane(word);
+            let _ = write!(
+                ops,
+                "{}{d}, {}{n}, {}",
+                simd::elem_letter(dst),
+                simd::elem_letter(src),
+                vlane(source, src, index)
             );
         }
         Fmt::SimdScalarTwo | Fmt::SimdScalarThree | Fmt::SimdScalarCmpZero => {

@@ -7034,4 +7034,5 @@ fn a_load_and_a_fetch_after_a_remap_come_from_where_the_space_now_says() {
     assert_eq!(h.cpu.bus_faults(), faults + 1, "a load from a hole aborts");
 }
 
+mod by_elem;
 mod pauth;

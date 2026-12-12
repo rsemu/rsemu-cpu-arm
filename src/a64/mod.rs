@@ -123,9 +123,10 @@
 //! # What is deliberately absent
 //!
 //! The reciprocal-estimate family, polynomial multiply, the pairwise long
-//! adds, the absolute-difference-long group, `FCVTXN`, and the by-element
-//! multiplies other than the four already here — including the saturating
-//! by-element forms. `FEAT_FP16` arithmetic (half precision exists
+//! adds, the absolute-difference-long group, `FCVTXN`, the scalar
+//! floating-point by-element forms (`FMUL S0, S1, V2.S[1]`), `FMULX`, and
+//! the Armv8.1+ by-element forms (`SQRDMLAH`, the dot products).
+//! `FEAT_FP16` arithmetic (half precision exists
 //! here only as a conversion format, which is Armv8.0-A), EL2 and EL3 (so
 //! `HVC` and `SMC` are `UNDEFINED`, and so `CNTVOFF_EL2` does not exist and
 //! the virtual count equals the physical one), AArch32 at any level, MTE,
@@ -133,6 +134,22 @@
 //! big-endian data, and the `DC ZVA` block operation — `DCZID_EL0.DZP` says
 //! so. Of the generic timer, the event stream (`CNTKCTL_EL1.EVNT*`) is storage
 //! and `WFE` does not stall, so nothing drives it.
+//!
+//! # The integer multiplies by element are here
+//!
+//! All of Armv8.0's: `MUL`/`MLA`/`MLS`, the long `SMLAL`/`UMLAL`,
+//! `SMLSL`/`UMLSL`, `SMULL`/`UMULL` and their `2` forms, the saturating
+//! `SQDMLAL`/`SQDMLSL`/`SQDMULL` (vector and scalar) and `SQDMULH`/`SQRDMULH`
+//! (vector and scalar), every `size`, `Q` and `H:L:M` index. Compilers emit
+//! them unconditionally for bignum, codec and vectorised loop code, and a
+//! user-mode embedder's Alpine `apk add` stopped on `UMLAL V6.2D, V28.2S,
+//! V0.S[0]` before they were. They were swept against `llvm-mc` when they
+//! landed: every `Q`, `size`, `L`, `M` and `H` of all sixteen rows over six
+//! register choices, plus every one- and two-bit flip of each row's
+//! canonical word — 11 746 words, nothing this core accepts that `llvm-mc`
+//! rejects, and all 5 202 words the new rows decode disassembling to
+//! `llvm-mc`'s own text. Like the rest of the SIMD&FP file they are
+//! interpreted, never lifted.
 //!
 //! # Pointer authentication is here
 //!

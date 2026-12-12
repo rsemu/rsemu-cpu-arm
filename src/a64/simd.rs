@@ -66,9 +66,7 @@
 //! Polynomial multiply, the reciprocal-estimate family (`FRECPE`, `FRSQRTE`,
 //! `FRECPS`, `FRSQRTS`, `FMULX`, `FRECPX`), `FEAT_FP16` arithmetic, the
 //! pairwise long adds (`SADDLP`, `UADALP`), the absolute-difference-long
-//! group (`SABAL`, `UABDL`), the saturating **by-element** forms
-//! (`SQDMULH`/`SQRDMULH`/`SQDMULL` and relatives with a lane index),
-//! `FCVTXN`, the **scalar fixed-point conversions** (`SCVTF S0, S1, #32` and
+//! group (`SABAL`, `UABDL`), `FCVTXN`, the **scalar fixed-point conversions** (`SCVTF S0, S1, #32` and
 //! its three relatives, which share the scalar shift-by-immediate encoding
 //! with the shifts below and are the only thing left in it),
 //! `LD2`/`LD3`/`LD4` of a *single* structure and the replicating loads other

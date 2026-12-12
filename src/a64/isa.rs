@@ -710,6 +710,14 @@ pub enum Fmt {
     VecThreeNarrow,
     /// `Vd.<T>, Vn.<T>, Vm.<Ts>[index]` — an operation by a scalar element.
     VecByElem,
+    /// `Vd.<Ta>, Vn.<Tb>, Vm.<Ts>[index]` — a **widening** operation by a
+    /// scalar element (`SMLAL`, `UMULL`, `SQDMULL` by element).
+    ///
+    /// `size` names the *source* width and `Q` the half of `Vn` that is read,
+    /// as for [`Fmt::VecThreeDiff`]; the element is indexed exactly as for
+    /// [`Fmt::VecByElem`]. A format of its own because the destination is one
+    /// width wider than anything `size`:`Q` spells.
+    VecByElemLong,
     /// `<V>d, <V>n, <V>m` — a scalar SIMD three-register operation, which is
     /// the lanewise rule applied to one lane and is why it is here rather
     /// than beside the scalar floating point.
@@ -743,6 +751,13 @@ pub enum Fmt {
     /// `<Va>d, <Vb>n, <Vb>m` — a widening scalar, whose sources are `size`
     /// wide and whose destination is one wider (`SQDMULL S0, H1, H2`).
     SimdScalarDiff,
+    /// `<V>d, <V>n, Vm.<Ts>[index]` — a scalar operation by an element
+    /// (`SQDMULH H0, H1, V2.H[3]`), with the width from `size`.
+    SimdScalarByElem,
+    /// `<Va>d, <Vb>n, Vm.<Ts>[index]` — a **widening** scalar operation by an
+    /// element (`SQDMULL S0, H1, V2.H[3]`): `size` is the source width and
+    /// the destination is one wider.
+    SimdScalarByElemLong,
     /// `<V>d, <V>n, #shift` — a scalar shift by an immediate, whose width
     /// comes from `immh`.
     SimdScalarShift,
@@ -841,7 +856,8 @@ impl Fmt {
             | Fmt::VecShiftLongFixed
             | Fmt::VecThreeDiff
             | Fmt::VecThreeWide
-            | Fmt::VecThreeNarrow => Suffix::Wide,
+            | Fmt::VecThreeNarrow
+            | Fmt::VecByElemLong => Suffix::Wide,
             _ => Suffix::None,
         }
     }
@@ -1789,6 +1805,25 @@ a64! {
     0xbf80f400 0x0f801000 FmlaElem "fmla" VecByElem AdvSimd "fused multiply-add by one element";
     0xbf80f400 0x0f805000 FmlsElem "fmls" VecByElem AdvSimd "fused multiply-subtract by one element";
     0xbf80f400 0x0f809000 FmulElem "fmul" VecByElem AdvSimd "multiply each lane by one element";
+    // The doubling multiply-highs by element are the `SQDMULH`/`SQRDMULH` of
+    // the three-same group with the second operand broadcast from one lane,
+    // and share their shape with `MUL` by element. DDI 0487 C7.2: SQDMULH
+    // (by element), SQRDMULH (by element).
+    0xbf00f400 0x0f00c000 SqdmulhElem "sqdmulh" VecByElem AdvSimd "the high half of a doubled signed product by one element, saturating";
+    0xbf00f400 0x0f00d000 SqrdmulhElem "sqrdmulh" VecByElem AdvSimd "the high half of a doubled signed product by one element, rounding and saturating";
+    // The long forms by element: the three-different group's widening
+    // multiplies with `Vm` replaced by one lane. `Q` selects the half of `Vn`
+    // that is read, as it does for `SMULL2`. DDI 0487 C7.2: SMLAL, SMLSL,
+    // SMULL, UMLAL, UMLSL, UMULL, SQDMLAL, SQDMLSL, SQDMULL (by element).
+    0xbf00f400 0x0f002000 SmlalElem "smlal" VecByElemLong AdvSimd "signed multiply by one element and accumulate into wider lanes";
+    0xbf00f400 0x2f002000 UmlalElem "umlal" VecByElemLong AdvSimd "unsigned multiply by one element and accumulate into wider lanes";
+    0xbf00f400 0x0f006000 SmlslElem "smlsl" VecByElemLong AdvSimd "signed multiply by one element and subtract from wider lanes";
+    0xbf00f400 0x2f006000 UmlslElem "umlsl" VecByElemLong AdvSimd "unsigned multiply by one element and subtract from wider lanes";
+    0xbf00f400 0x0f00a000 SmullElem "smull" VecByElemLong AdvSimd "signed multiply by one element into wider lanes";
+    0xbf00f400 0x2f00a000 UmullElem "umull" VecByElemLong AdvSimd "unsigned multiply by one element into wider lanes";
+    0xbf00f400 0x0f003000 SqdmlalElem "sqdmlal" VecByElemLong AdvSimd "doubled signed multiply by one element and accumulate into wider lanes, saturating";
+    0xbf00f400 0x0f007000 SqdmlslElem "sqdmlsl" VecByElemLong AdvSimd "doubled signed multiply by one element and subtract from wider lanes, saturating";
+    0xbf00f400 0x0f00b000 SqdmullElem "sqdmull" VecByElemLong AdvSimd "doubled signed multiply by one element into wider lanes, saturating";
 
     // -- Advanced SIMD: the scalar forms -------------------------------------
     0xffe0fc00 0x5e000400 DupElemScalar "mov" SimdScalarTwo AdvSimd "move one vector element to a scalar";
@@ -1854,6 +1889,14 @@ a64! {
     0xff20fc00 0x5e209000 SqdmlalScalar "sqdmlal" SimdScalarDiff AdvSimd "doubled signed multiply-accumulate into a wider scalar, saturating";
     0xff20fc00 0x5e20b000 SqdmlslScalar "sqdmlsl" SimdScalarDiff AdvSimd "doubled signed multiply-subtract from a wider scalar, saturating";
     0xff20fc00 0x5e20d000 SqdmullScalar "sqdmull" SimdScalarDiff AdvSimd "doubled signed multiply into a wider scalar, saturating";
+    // The same five by element: `Vm` is one lane of a register rather than a
+    // scalar, indexed exactly as the vector by-element forms are. DDI 0487
+    // C7.2, the scalar encodings of each.
+    0xff00f400 0x5f003000 SqdmlalElemScalar "sqdmlal" SimdScalarByElemLong AdvSimd "doubled signed multiply by one element and accumulate into a wider scalar, saturating";
+    0xff00f400 0x5f007000 SqdmlslElemScalar "sqdmlsl" SimdScalarByElemLong AdvSimd "doubled signed multiply by one element and subtract from a wider scalar, saturating";
+    0xff00f400 0x5f00b000 SqdmullElemScalar "sqdmull" SimdScalarByElemLong AdvSimd "doubled signed multiply by one element into a wider scalar, saturating";
+    0xff00f400 0x5f00c000 SqdmulhElemScalar "sqdmulh" SimdScalarByElem AdvSimd "the high half of a doubled signed product by one element, saturating";
+    0xff00f400 0x5f00d000 SqrdmulhElemScalar "sqrdmulh" SimdScalarByElem AdvSimd "the high half of a doubled signed product by one element, rounding and saturating";
     0xff80fc00 0x7f006400 SqshluImmScalar "sqshlu" SimdScalarShift AdvSimd "shift a signed scalar left, saturating unsigned";
     0xff80fc00 0x5f007400 SqshlImmScalar "sqshl" SimdScalarShift AdvSimd "shift a scalar left signed, saturating";
     0xff80fc00 0x7f007400 UqshlImmScalar "uqshl" SimdScalarShift AdvSimd "shift a scalar left unsigned, saturating";
