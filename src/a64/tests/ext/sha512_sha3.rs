@@ -37,7 +37,10 @@ fn k512() -> Vec<u64> {
     let mut primes = Vec::new();
     let mut n = 2u64;
     while primes.len() < 80 {
-        if (2..n).take_while(|d| d * d <= n).all(|d| !n.is_multiple_of(d)) {
+        if (2..n)
+            .take_while(|d| d * d <= n)
+            .all(|d| !n.is_multiple_of(d))
+        {
             primes.push(n);
         }
         n += 1;

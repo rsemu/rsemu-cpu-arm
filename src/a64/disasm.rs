@@ -449,7 +449,7 @@ pub fn disassemble(word: u32, pc: u64, features: isa::Features) -> Disassembled 
         };
     };
 
-    if insn.is_extension() {
+    if insn.is_extension() && insn.fmt.is_extension_only() {
         return Disassembled {
             addr: pc,
             encoding: word,
@@ -1690,7 +1690,10 @@ pub fn disassemble(word: u32, pc: u64, features: isa::Features) -> Disassembled 
         | Fmt::CryptoThree
         | Fmt::CryptoScalarTwo
         | Fmt::CryptoFour
-        | Fmt::CryptoXar => {}
+        | Fmt::CryptoXar
+        | Fmt::ExtScalarByElem
+        | Fmt::VecDot
+        | Fmt::VecDotElem => {}
     }
 
     if !ops.is_empty() {

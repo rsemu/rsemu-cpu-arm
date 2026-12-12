@@ -406,6 +406,7 @@ fn run_at(h: &Harness, pc: u64, code: &[u32]) {
     h.steps(code.len());
 }
 
+mod rdm_dot;
 mod sha512_sha3;
 
 // -- the lattice ---------------------------------------------------------------
@@ -431,6 +432,12 @@ fn a_part_without_an_extension_refuses_its_instructions() {
         sha512_3(3, 0, 1, 2),
         four(false, 0, 1, 2, 3),
         xar(0, 1, 2, 3),
+        0x2e42_8420,
+        0x7e83_8c41,
+        0x2f52_d820,
+        0x7f42_d020,
+        0x0e82_9420,
+        0x6f92_e020,
     ] {
         assert!(undefs_on(a53, word), "{word:08x} on a Cortex-A53");
         assert!(!undefs_on(Config::max(), word), "{word:08x} on max");
@@ -509,6 +516,20 @@ const LLVM: &[(u32, &str)] = &[
     (0xce02_18a1, "eor3\tv1.16b, v5.16b, v2.16b, v6.16b"),
     (0xce23_38e2, "bcax\tv2.16b, v7.16b, v3.16b, v14.16b"),
     (0xce84_2c83, "xar\tv3.2d, v4.2d, v4.2d, #11"),
+    (0x2e42_8420, "sqrdmlah\tv0.4h, v1.4h, v2.4h"),
+    (0x6e83_8c41, "sqrdmlsh\tv1.4s, v2.4s, v3.4s"),
+    (0x7e42_8420, "sqrdmlah\th0, h1, h2"),
+    (0x7e83_8c41, "sqrdmlsh\ts1, s2, s3"),
+    (0x2f52_d820, "sqrdmlah\tv0.4h, v1.4h, v2.h[5]"),
+    (0x6f93_f041, "sqrdmlsh\tv1.4s, v2.4s, v19.s[0]"),
+    (0x7f42_d020, "sqrdmlah\th0, h1, v2.h[0]"),
+    (0x7fa3_f841, "sqrdmlsh\ts1, s2, v3.s[3]"),
+    (0x0e82_9420, "sdot\tv0.2s, v1.8b, v2.8b"),
+    (0x4e82_9420, "sdot\tv0.4s, v1.16b, v2.16b"),
+    (0x2e82_9420, "udot\tv0.2s, v1.8b, v2.8b"),
+    (0x0f82_e020, "sdot\tv0.2s, v1.8b, v2.4b[0]"),
+    (0x4fa2_e820, "sdot\tv0.4s, v1.16b, v2.4b[3]"),
+    (0x6f92_e020, "udot\tv0.4s, v1.16b, v18.4b[0]"),
 ];
 
 #[test]

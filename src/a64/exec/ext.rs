@@ -99,6 +99,18 @@ impl Exec<'_> {
                 self.st.v.set_q(isa::rd(word), result);
                 Ok(())
             }
+            Op::SqrdmlahVec
+            | Op::SqrdmlshVec
+            | Op::SqrdmlahScalar
+            | Op::SqrdmlshScalar
+            | Op::SqrdmlahElem
+            | Op::SqrdmlshElem
+            | Op::SqrdmlahScalarElem
+            | Op::SqrdmlshScalarElem => self.ext_rdm(word, op),
+            Op::SdotVec | Op::UdotVec | Op::SdotElem | Op::UdotElem => {
+                self.ext_dot(word, op);
+                Ok(())
+            }
             // A row added to the table without a case here is a gap, and an
             // `UNDEFINED` is what a guest can see of a gap.
             _ => Err(Trap::undefined()),
@@ -114,6 +126,125 @@ impl Exec<'_> {
             self.st.v.q(isa::rn(word)),
             self.st.v.q(isa::rm(word)),
         )
+    }
+
+    /// `SQRDMLAH`/`SQRDMLSH` in all four forms (DDI 0487 C7.2 "SQRDMLAH
+    /// (vector)", "SQRDMLAH (by element)" and their `SQRDMLSH` twins).
+    ///
+    /// Per element, exactly as the pseudocode: `(acc << esize) ± 2·a·b +
+    /// 2^(esize-1)`, shifted down by `esize` and saturated, with `FPSR.QC`
+    /// set if any lane clamped. Unlike `SQRDMULH` there is no single
+    /// overflowing input pair; the accumulator is what saturates.
+    fn ext_rdm(&mut self, word: u32, op: Op) -> Result<(), Trap> {
+        let size = isa::simd_size(word);
+        if !matches!(size, 1 | 2) {
+            return Err(Trap::undefined());
+        }
+        let esize = 8u32 << size;
+        let log = size;
+        let sub = matches!(
+            op,
+            Op::SqrdmlshVec | Op::SqrdmlshScalar | Op::SqrdmlshElem | Op::SqrdmlshScalarElem
+        );
+        let scalar = matches!(
+            op,
+            Op::SqrdmlahScalar
+                | Op::SqrdmlshScalar
+                | Op::SqrdmlahScalarElem
+                | Op::SqrdmlshScalarElem
+        );
+        let by_elem = matches!(
+            op,
+            Op::SqrdmlahElem | Op::SqrdmlshElem | Op::SqrdmlahScalarElem | Op::SqrdmlshScalarElem
+        );
+        let lanes = if scalar {
+            1
+        } else if isa::q(word) {
+            128 / esize
+        } else {
+            64 / esize
+        };
+        let (n, d) = (self.st.v.q(isa::rn(word)), isa::rd(word));
+        let acc = self.st.v.q(d);
+        // By element: `size` 0b01 indexes with H:L:M and a four-bit `Vm`,
+        // 0b10 with H:L and the whole five (DDI 0487's `Rmhi`).
+        let fixed = if by_elem {
+            let (h, l, mbit) = (
+                u32::from(isa::bit(word, 11)),
+                u32::from(isa::bit(word, 21)),
+                u32::from(isa::bit(word, 20)),
+            );
+            let (m, index) = if size == 1 {
+                (isa::field(word, 19, 16), (h << 2) | (l << 1) | mbit)
+            } else {
+                (isa::rm(word), (h << 1) | l)
+            };
+            Some(simd::elem(self.st.v.q(m), log, index))
+        } else {
+            None
+        };
+        let mvec = self.st.v.q(isa::rm(word));
+        let mut out = 0u128;
+        let mut saturated = false;
+        for e in 0..lanes {
+            let a = i128::from(simd::sext(simd::elem(n, log, e), log));
+            let b = i128::from(simd::sext(
+                fixed.unwrap_or_else(|| simd::elem(mvec, log, e)),
+                log,
+            ));
+            let c = i128::from(simd::sext(simd::elem(acc, log, e), log));
+            let product = 2 * a * b;
+            let accum =
+                (c << esize) + if sub { -product } else { product } + (1i128 << (esize - 1));
+            let shifted = accum >> esize;
+            let (lo, hi) = (-(1i128 << (esize - 1)), (1i128 << (esize - 1)) - 1);
+            let clamped = shifted.clamp(lo, hi);
+            saturated |= clamped != shifted;
+            out = simd::set_elem(out, log, e, clamped as u64 & simd::trunc(u64::MAX, log));
+        }
+        self.set_qc(saturated);
+        // A scalar or 64-bit vector write clears the rest of the register.
+        let width = if scalar { esize } else { lanes * esize };
+        let mask = if width == 128 {
+            u128::MAX
+        } else {
+            (1u128 << width) - 1
+        };
+        self.st.v.set_q(d, out & mask);
+        Ok(())
+    }
+
+    /// `SDOT`/`UDOT`, vector and by element (DDI 0487 C7.2 "SDOT (vector)",
+    /// "SDOT (by element)"): each word lane accumulates the four products of
+    /// the byte lanes beneath it. By element, every word lane uses the same
+    /// group of four bytes of `Vm`, picked by `H:L`.
+    fn ext_dot(&mut self, word: u32, op: Op) {
+        let signed = matches!(op, Op::SdotVec | Op::SdotElem);
+        let by_elem = matches!(op, Op::SdotElem | Op::UdotElem);
+        let lanes = if isa::q(word) { 4 } else { 2 };
+        let (n, m) = (self.st.v.q(isa::rn(word)), self.st.v.q(isa::rm(word)));
+        let d = isa::rd(word);
+        let acc = self.st.v.q(d);
+        let index = (u32::from(isa::bit(word, 11)) << 1) | u32::from(isa::bit(word, 21));
+        let byte = |v: u128, i: u32| {
+            let b = simd::elem(v, 0, i);
+            if signed {
+                i64::from(b as u8 as i8)
+            } else {
+                b as i64
+            }
+        };
+        let mut out = 0u128;
+        for e in 0..lanes {
+            let group = if by_elem { index } else { e };
+            let mut sum = simd::elem(acc, 2, e) as u32;
+            for i in 0..4 {
+                let product = byte(n, 4 * e + i) * byte(m, 4 * group + i);
+                sum = sum.wrapping_add(product as u32);
+            }
+            out = simd::set_elem(out, 2, e, u64::from(sum));
+        }
+        self.st.v.set_q(d, out);
     }
 
     /// `AESE`, `AESD`, `AESMC`, `AESIMC` (DDI 0487 C7.2 "AESE" and its

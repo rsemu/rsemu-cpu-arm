@@ -342,6 +342,13 @@ pub enum Feat {
     /// `FEAT_SHA3` — `EOR3`, `RAX1`, `XAR` and `BCAX`, the Keccak helpers,
     /// reported in `ID_AA64ISAR0_EL1.SHA3`.
     Sha3,
+    /// `FEAT_RDM` — `SQRDMLAH` and `SQRDMLSH`, vector, scalar and by element.
+    /// Mandatory from Armv8.1 where Advanced SIMD is implemented; reported in
+    /// `ID_AA64ISAR0_EL1.RDM`.
+    Rdm,
+    /// `FEAT_DotProd` — `SDOT` and `UDOT`, vector and by element, reported in
+    /// `ID_AA64ISAR0_EL1.DP`.
+    DotProd,
 }
 
 impl Feat {
@@ -361,6 +368,8 @@ impl Feat {
             Feat::Sha256 => "sha256",
             Feat::Sha512 => "sha512",
             Feat::Sha3 => "sha3",
+            Feat::Rdm => "rdm",
+            Feat::DotProd => "dotprod",
         }
     }
 
@@ -461,6 +470,10 @@ pub struct Features {
     pub sha512: bool,
     /// `FEAT_SHA3`, the Keccak helpers `EOR3`, `RAX1`, `XAR` and `BCAX`.
     pub sha3: bool,
+    /// `FEAT_RDM`, the rounding doubling multiply-accumulates.
+    pub rdm: bool,
+    /// `FEAT_DotProd`, the 8-bit dot products.
+    pub dotprod: bool,
 }
 
 impl Features {
@@ -477,6 +490,8 @@ impl Features {
         sha256: false,
         sha512: false,
         sha3: false,
+        rdm: false,
+        dotprod: false,
     };
 
     /// Everything this core implements.
@@ -492,6 +507,8 @@ impl Features {
         sha256: true,
         sha512: true,
         sha3: true,
+        rdm: true,
+        dotprod: true,
     };
 
     /// One bit per flag, for [`decode`]'s memo to key on. At most
@@ -510,6 +527,8 @@ impl Features {
             | ((self.sha256 as u64) << 8)
             | ((self.sha512 as u64) << 9)
             | ((self.sha3 as u64) << 10)
+            | ((self.rdm as u64) << 11)
+            | ((self.dotprod as u64) << 12)
     }
 
     /// Whether an encoding requiring `feat` may decode here.
@@ -529,6 +548,8 @@ impl Features {
             Feat::Sha256 => self.sha256,
             Feat::Sha512 => self.sha512,
             Feat::Sha3 => self.sha3,
+            Feat::Rdm => self.rdm,
+            Feat::DotProd => self.dotprod,
         }
     }
 }
@@ -551,7 +572,9 @@ impl Features {
     ///   [15:12] SHA2    0b0001 FEAT_SHA256, 0b0010 FEAT_SHA256 + FEAT_SHA512
     ///   [19:16] CRC32   0b0001
     ///   [23:20] Atomic  0b0010 FEAT_LSE
+    ///   [31:28] RDM     0b0001 FEAT_RDM
     ///   [35:32] SHA3    0b0001 FEAT_SHA3
+    ///   [47:44] DP      0b0001 FEAT_DotProd
     /// ```
     ///
     /// A field whose encodings nest (`AES` and `SHA2` above) can only report
@@ -569,8 +592,14 @@ impl Features {
         if self.sha256 {
             value |= if self.sha512 { 2 } else { 1 } << 12;
         }
+        if self.rdm {
+            value |= 1 << 28;
+        }
         if self.sha3 {
             value |= 1 << 32;
+        }
+        if self.dotprod {
+            value |= 1 << 44;
         }
         if self.crc32 {
             value |= 1 << 16;
@@ -1004,6 +1033,15 @@ pub enum Fmt {
     CryptoFour,
     /// `Vd.2D, Vn.2D, Vm.2D, #imm6` — `XAR`.
     CryptoXar,
+    /// `<V>d, <V>n, Vm.<Ts>[index]` — a scalar by one element (`SQRDMLAH H0,
+    /// H1, V2.H[3]`), `<V>` from `size`.
+    ExtScalarByElem,
+    /// `Vd.<Ta>, Vn.<Tb>, Vm.<Tb>` — `SDOT`/`UDOT`: words accumulated from
+    /// four bytes each, `2S`/`8B` or `4S`/`16B` by `Q`.
+    VecDot,
+    /// `Vd.<Ta>, Vn.<Tb>, Vm.4B[index]` — `SDOT`/`UDOT` by one group of four
+    /// bytes.
+    VecDotElem,
 }
 
 impl Fmt {
@@ -1178,6 +1216,30 @@ pub struct Insn {
     pub fmt: Fmt,
     /// The architectural feature it needs.
     pub feat: Feat,
+}
+
+impl Fmt {
+    /// Whether this format is one only the extension rows use, which
+    /// `disasm::ext` prints. An extension row in a base format (`SQRDMLAH`
+    /// is a three-same) is printed by the base disassembler.
+    #[inline]
+    #[must_use]
+    pub const fn is_extension_only(self) -> bool {
+        matches!(
+            self,
+            Fmt::CryptoTwo
+                | Fmt::VecPmull
+                | Fmt::CryptoHashS
+                | Fmt::CryptoHashQ
+                | Fmt::CryptoThree
+                | Fmt::CryptoScalarTwo
+                | Fmt::CryptoFour
+                | Fmt::CryptoXar
+                | Fmt::ExtScalarByElem
+                | Fmt::VecDot
+                | Fmt::VecDotElem
+        )
+    }
 }
 
 impl Insn {
@@ -2324,6 +2386,31 @@ a64! {
     0xffe08000 0xce000000 Eor3      "eor3"      CryptoFour  Sha3   "three-way exclusive-OR";
     0xffe08000 0xce200000 Bcax      "bcax"      CryptoFour  Sha3   "exclusive-OR with a bit-cleared AND";
     0xffe00000 0xce800000 Xar       "xar"       CryptoXar   Sha3   "exclusive-OR and rotate each doubleword right";
+
+    // -- FEAT_RDM -------------------------------------------------------------
+    //
+    // DDI 0487 C4.1.69 "Advanced SIMD three same (extra)" and its scalar
+    // twin (`opcode` 15:11 `0b1000S`), and C4.1.70 "Advanced SIMD vector x
+    // indexed element" (`opcode` 15:12 `0b11S1`, `U` set). `S` (bit 11, or
+    // 13 by element) picks the subtract. `size` is left free here and 0b00
+    // and 0b11 are refused by `exec::ext`, as the decode pseudocode does.
+    0xbf20fc00 0x2e008400 SqrdmlahVec    "sqrdmlah" VecThreeSame      Rdm "rounding doubling multiply-accumulate the high halves, saturating";
+    0xbf20fc00 0x2e008c00 SqrdmlshVec    "sqrdmlsh" VecThreeSame      Rdm "rounding doubling multiply-subtract the high halves, saturating";
+    0xff20fc00 0x7e008400 SqrdmlahScalar "sqrdmlah" SimdScalarThreeSz Rdm "scalar rounding doubling multiply-accumulate, saturating";
+    0xff20fc00 0x7e008c00 SqrdmlshScalar "sqrdmlsh" SimdScalarThreeSz Rdm "scalar rounding doubling multiply-subtract, saturating";
+    0xbf00f400 0x2f00d000 SqrdmlahElem   "sqrdmlah" VecByElem         Rdm "rounding doubling multiply-accumulate by one element, saturating";
+    0xbf00f400 0x2f00f000 SqrdmlshElem   "sqrdmlsh" VecByElem         Rdm "rounding doubling multiply-subtract by one element, saturating";
+    0xff00f400 0x7f00d000 SqrdmlahScalarElem "sqrdmlah" ExtScalarByElem Rdm "scalar rounding doubling multiply-accumulate by one element, saturating";
+    0xff00f400 0x7f00f000 SqrdmlshScalarElem "sqrdmlsh" ExtScalarByElem Rdm "scalar rounding doubling multiply-subtract by one element, saturating";
+
+    // -- FEAT_DotProd ---------------------------------------------------------
+    //
+    // C4.1.69 `opcode` 0b10010 and C4.1.70 `opcode` 0b1110, both with `size`
+    // fixed at 0b10 in the mask: every other `size` is UNDEFINED.
+    0xbfe0fc00 0x0e809400 SdotVec  "sdot" VecDot     DotProd "signed dot product of byte quadruples into words";
+    0xbfe0fc00 0x2e809400 UdotVec  "udot" VecDot     DotProd "unsigned dot product of byte quadruples into words";
+    0xbfc0f400 0x0f80e000 SdotElem "sdot" VecDotElem DotProd "signed dot product with one byte quadruple";
+    0xbfc0f400 0x2f80e000 UdotElem "udot" VecDotElem DotProd "unsigned dot product with one byte quadruple";
 }
 
 // ---------------------------------------------------------------------------

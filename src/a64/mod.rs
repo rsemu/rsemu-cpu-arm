@@ -199,6 +199,8 @@
 //! | `FEAT_SHA256` | `SHA256H`, `SHA256H2`, `SHA256SU0`, `SHA256SU1` | `ID_AA64ISAR0_EL1.SHA2` ≥ 1 |
 //! | `FEAT_SHA512` | `SHA512H`, `SHA512H2`, `SHA512SU0`, `SHA512SU1` | `ID_AA64ISAR0_EL1.SHA2` = 2 |
 //! | `FEAT_SHA3` | `EOR3`, `RAX1`, `XAR`, `BCAX` | `ID_AA64ISAR0_EL1.SHA3` = 1 |
+//! | `FEAT_RDM` | `SQRDMLAH`, `SQRDMLSH`: vector, scalar, by element | `ID_AA64ISAR0_EL1.RDM` = 1 |
+//! | `FEAT_DotProd` | `SDOT`, `UDOT`: vector, by element | `ID_AA64ISAR0_EL1.DP` = 1 |
 //!
 //! The private `crypto` module has the arithmetic and the standards it is checked
 //! against.
