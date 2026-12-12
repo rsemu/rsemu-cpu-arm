@@ -11,7 +11,10 @@
 //! filters the row out first and the word is `UNDEFINED`, which is how a
 //! guest probes for it.
 
+use crate::float::Flags;
+
 use super::super::crypto;
+use super::super::fp;
 use super::super::isa::{self, Insn, LsAccess, Nzcv, Op};
 use super::super::mmu::Access;
 use super::super::simd;
@@ -140,6 +143,10 @@ impl Exec<'_> {
             // write is already there; what is left is the EL0 permission
             // `SCTLR_EL1.UCI` grants, which it shares with `DC CVAC`.
             Op::DcCvap => self.check_el0_gate(sctlr::UCI, word, false),
+            Op::Fjcvtzs => {
+                self.ext_fjcvtzs(word);
+                Ok(())
+            }
             // A row added to the table without a case here is a gap, and an
             // `UNDEFINED` is what a guest can see of a gap.
             _ => Err(Trap::undefined()),
@@ -366,6 +373,73 @@ impl Exec<'_> {
             // XAFLAG
             _ => Nzcv::new(!c && !z, z && c, c || z, !c && z),
         };
+    }
+
+    /// `FJCVTZS` (DDI 0487 C7.2 "FJCVTZS", and the shared `FPToFixedJS`).
+    ///
+    /// The double rounded toward zero and reduced modulo 2^32 — so an
+    /// out-of-range value wraps where `FCVTZS` saturates, which is
+    /// ECMAScript's `ToInt32` — with `Z` set exactly when the conversion
+    /// was exact, in range and not minus zero, and the other three flags
+    /// cleared. Out of range (infinity included) raises Invalid Operation
+    /// and not Inexact; a NaN raises Invalid Operation and gives zero.
+    /// Done in integers on the encoding rather than through the soft-float
+    /// conversion, because the modular result is not one any IEEE
+    /// operation produces.
+    fn ext_fjcvtzs(&mut self, word: u32) {
+        let bits = self.st.v.read(isa::rn(word), 8);
+        let sign = bits >> 63 != 0;
+        let exp = ((bits >> 52) & 0x7ff) as i32;
+        let frac = bits & ((1u64 << 52) - 1);
+        let (mut result, mut z, mut flags) = (0u32, false, Flags::NONE);
+        if exp == 0x7ff {
+            // Infinity or NaN: both are Invalid Operation with a zero result.
+            flags = Flags::INVALID;
+        } else if exp == 0 {
+            if frac != 0 && self.st.sys.fpcr & fp::fpcr::FZ != 0 {
+                // A subnormal flushed to zero on input: Input Denormal, and
+                // `Z` clear because the operand was not a true zero.
+                flags = Flags::DENORMAL;
+            } else if frac != 0 {
+                flags = Flags::INEXACT;
+            } else {
+                z = !sign;
+            }
+        } else {
+            let mant = frac | (1u64 << 52);
+            let shift = exp - 1075;
+            // The magnitude truncated toward zero, the low 32 bits of it, and
+            // whether anything was dropped or it did not fit.
+            let (low, inexact, too_big) = if shift >= 0 {
+                let low = if shift >= 64 {
+                    0
+                } else {
+                    ((u128::from(mant) << shift) & 0xffff_ffff) as u32
+                };
+                (low, false, true)
+            } else {
+                let s = (-shift) as u32;
+                let int = if s >= 64 { 0 } else { mant >> s };
+                let dropped = if s >= 64 {
+                    mant != 0
+                } else {
+                    mant & ((1u64 << s) - 1) != 0
+                };
+                let limit = if sign { 1u64 << 31 } else { (1u64 << 31) - 1 };
+                (int as u32, dropped, int > limit)
+            };
+            result = if sign { low.wrapping_neg() } else { low };
+            if too_big {
+                flags = Flags::INVALID;
+            } else if inexact {
+                flags = Flags::INEXACT;
+            } else {
+                z = true;
+            }
+        }
+        self.set_fp_flags(flags);
+        self.write_reg(isa::rd(word), 32, false, u64::from(result));
+        self.st.sys.nzcv = Nzcv::new(false, z, false, false);
     }
 
     /// `AESE`, `AESD`, `AESMC`, `AESIMC` (DDI 0487 C7.2 "AESE" and its

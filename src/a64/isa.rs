@@ -369,6 +369,9 @@ pub enum Feat {
     /// `FEAT_DPB` — `DC CVAP`, clean to the point of persistence, reported in
     /// `ID_AA64ISAR1_EL1.DPB`. Mandatory from Armv8.2.
     Dpb,
+    /// `FEAT_JSCVT` — `FJCVTZS`, the JavaScript double-to-int32 conversion,
+    /// reported in `ID_AA64ISAR1_EL1.JSCVT`.
+    Jscvt,
 }
 
 impl Feat {
@@ -396,6 +399,7 @@ impl Feat {
             Feat::FlagM2 => "flagm2",
             Feat::Sb => "sb",
             Feat::Dpb => "dpb",
+            Feat::Jscvt => "jscvt",
         }
     }
 
@@ -514,6 +518,8 @@ pub struct Features {
     pub sb: bool,
     /// `FEAT_DPB`, `DC CVAP`.
     pub dpb: bool,
+    /// `FEAT_JSCVT`, `FJCVTZS`.
+    pub jscvt: bool,
 }
 
 impl Features {
@@ -538,6 +544,7 @@ impl Features {
         flagm2: false,
         sb: false,
         dpb: false,
+        jscvt: false,
     };
 
     /// Everything this core implements.
@@ -561,6 +568,7 @@ impl Features {
         flagm2: true,
         sb: true,
         dpb: true,
+        jscvt: true,
     };
 
     /// One bit per flag, for [`decode`]'s memo to key on. At most
@@ -587,6 +595,7 @@ impl Features {
             | ((self.flagm2 as u64) << 16)
             | ((self.sb as u64) << 17)
             | ((self.dpb as u64) << 18)
+            | ((self.jscvt as u64) << 19)
     }
 
     /// Whether an encoding requiring `feat` may decode here.
@@ -614,6 +623,7 @@ impl Features {
             Feat::FlagM2 => self.flagm2,
             Feat::Sb => self.sb,
             Feat::Dpb => self.dpb,
+            Feat::Jscvt => self.jscvt,
         }
     }
 }
@@ -685,6 +695,7 @@ impl Features {
     ///   [23:20] LRCPC = 0b0001  FEAT_LRCPC, 0b0010 FEAT_LRCPC + FEAT_LRCPC2
     ///   [ 7: 4] APA   = 0b0101  QARMA5, FEAT_PAuth2, FEAT_FPAC, FEAT_FPACCOMBINE
     ///   [ 3: 0] DPB   = 0b0001  FEAT_DPB
+    ///   [15:12] JSCVT = 0b0001  FEAT_JSCVT
     ///   [39:36] SB    = 0b0001  FEAT_SB
     /// ```
     ///
@@ -694,6 +705,9 @@ impl Features {
         let mut value = 0u64;
         if self.dpb {
             value |= 1;
+        }
+        if self.jscvt {
+            value |= 1 << 12;
         }
         if self.sb {
             value |= 1 << 36;
@@ -1128,6 +1142,8 @@ pub enum Fmt {
     FlagSetf,
     /// `<dc_op>, Xt` — a `DC` alias of `SYS` this core names (`DC CVAP`).
     SysDc,
+    /// `Wd, Dn` — `FJCVTZS`.
+    ExtFjcvtzs,
 }
 
 impl Fmt {
@@ -1327,6 +1343,7 @@ impl Fmt {
                 | Fmt::FlagRmif
                 | Fmt::FlagSetf
                 | Fmt::SysDc
+                | Fmt::ExtFjcvtzs
         )
     }
 }
@@ -2553,6 +2570,13 @@ a64! {
     // DDI 0487 C6.2 "SB": the barrier encoding with `op2` 0b111 and `CRm`
     // zero, beside `ISB`'s 0b110.
     0xffffffff 0xd50330ff Sb "sb" NoOperands Sb "speculation barrier";
+
+    // -- FEAT_JSCVT -------------------------------------------------------------
+    //
+    // DDI 0487 C4.1 "Conversion between floating-point and integer" with
+    // `sf` 0, `ftype` 0b01, `rmode` 0b11 and `opcode` 0b110: an encoding
+    // the base rows leave unallocated.
+    0xfffffc00 0x1e7e0000 Fjcvtzs "fjcvtzs" ExtFjcvtzs Jscvt "convert a double to a signed word the way JavaScript does";
 }
 
 // ---------------------------------------------------------------------------

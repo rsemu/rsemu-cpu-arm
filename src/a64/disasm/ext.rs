@@ -53,6 +53,7 @@ pub(super) fn text(insn: &Insn, word: u32) -> String {
             Fmt::CryptoHashS => format!("q{d}, s{n}, {}", fixed(m, "4s")),
             Fmt::CryptoHashQ => format!("q{d}, q{n}, {}", fixed(m, crypto_arr(op))),
             Fmt::CryptoScalarTwo => format!("s{d}, s{n}"),
+            Fmt::ExtFjcvtzs => format!("w{d}, d{n}"),
             Fmt::SysDc => format!("cvap, x{d}"),
             Fmt::FlagRmif => format!(
                 "x{n}, #{}, #{}",

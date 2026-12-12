@@ -407,6 +407,7 @@ fn run_at(h: &Harness, pc: u64, code: &[u32]) {
 }
 
 mod flagm;
+mod jscvt;
 mod rcpc;
 mod rdm_dot;
 mod sb_dpb;
@@ -563,6 +564,7 @@ const LLVM: &[(u32, &str)] = &[
     (0x3a00_494d, "setf16\tw10"),
     (0xd503_30ff, "sb"),
     (0xd50b_7c20, "dc\tcvap, x0"),
+    (0x1e7e_0041, "fjcvtzs\tw1, d2"),
 ];
 
 #[test]

@@ -207,6 +207,7 @@
 //! | `FEAT_FlagM2` | `AXFLAG`, `XAFLAG` | `ID_AA64ISAR0_EL1.TS` = 2 |
 //! | `FEAT_SB` | `SB` | `ID_AA64ISAR1_EL1.SB` = 1 |
 //! | `FEAT_DPB` | `DC CVAP` | `ID_AA64ISAR1_EL1.DPB` = 1 |
+//! | `FEAT_JSCVT` | `FJCVTZS` | `ID_AA64ISAR1_EL1.JSCVT` = 1 |
 //!
 //! The private `crypto` module has the arithmetic and the standards it is checked
 //! against.
