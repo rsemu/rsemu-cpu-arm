@@ -1,0 +1,659 @@
+//! How fast the 32-bit ARM A-profile interpreter runs, by what the guest does.
+//!
+//! The A-profile core (`cpu::arm::aprofile`: ARM, Thumb and Thumb-2, ARMv4T
+//! through ARMv7-A) has no translator, so unlike `a64_dispatch` and
+//! `x86_dispatch` there is no mechanism ladder to climb here. What this file
+//! measures instead is the interpreter itself, one row per *kind of guest
+//! work*, so a change to the core can be priced against each of the things an
+//! interpreter spends its time on: fetch, decode, the condition test, the
+//! barrel shifter, the data path, translation, and exception entry.
+//!
+//! `harness = false` because libtest's bench harness is nightly-only and this
+//! project is stable, and no `criterion` because the dependency policy is
+//! absolute.
+//!
+//! # What is timed
+//!
+//! [`Arm::run_budget`], called with a fixed quantum until a fixed number of
+//! quanta have passed — the call the scheduler makes, so the per-quantum costs
+//! (the lock, the debt, sampling the interrupt lines) are in the number.
+//! `Arm::step` is deliberately *not* what is timed: a core that hoists work
+//! out of the instruction loop would show nothing through it.
+//!
+//! # A fixed number of guest instructions
+//!
+//! The core counts cycles, not instructions, so each workload is first run
+//! once *untimed* through [`Arm::step`], with this file's own copy of
+//! `run_budget`'s loop (the allowance and the debt it carries), counting the
+//! steps until at least `--insns` have run at a quantum boundary. That gives
+//! the number of quanta, the number of instructions in them, and a fingerprint
+//! of the machine at the end: every register, the cycle counter and all of
+//! RAM. Each timed run then replays the same quanta through `run_budget` on a
+//! fresh machine and must end on the same fingerprint — so a timed run that
+//! diverged from the stepped one is a failure, not a number, and the
+//! fingerprints printed are comparable between two builds of the core.
+//!
+//! # The workloads
+//!
+//! Written here rather than fetched (CLAUDE.md, "Testing"). Every encoding was
+//! assembled with `llvm-mc -triple=armv5te` or `-triple=armv7a` and carries
+//! its source beside it. All of them loop forever; the run length is the
+//! harness's.
+//!
+//! * **`arm-alu`** — eleven data-processing instructions and a backward
+//!   branch, in ARM state on an ARM926EJ-S: immediate, shifted-register and
+//!   register-shifted operands, with and without `S`. No data access at all,
+//!   so it is fetch, decode and the ALU.
+//! * **`a9-alu`** — the same words on a Cortex-A9, which decodes through the
+//!   ARMv6/v7 tables and tests for the VFP space first.
+//! * **`thumb-alu`** — the same shape in 16-bit Thumb on the ARM926EJ-S.
+//! * **`t2-alu`** — the same in Thumb-2 on the Cortex-A9: 32-bit encodings
+//!   (two fetches each), a bit-field extract, a `MOVW`, and an `IT` block.
+//! * **`mem`** — word, byte and halfword loads and stores with immediate and
+//!   register offsets, and a six-register `PUSH`/`POP`, MMU off.
+//! * **`call`** — conditional execution (half the conditional instructions
+//!   fail their test), `BL`/`BX LR`, and a nested call returning through
+//!   `POP {…, PC}`.
+//! * **`mmu-v5`** — the ARM926EJ-S with its MMU on: code under a section, and
+//!   a load/store loop striding across 64 small pages mapped through a coarse
+//!   table to shuffled frames, so every data access is a different page and
+//!   the data and fetch TLBs both work.
+//! * **`mmu-v7`** — the same loop on the Cortex-A9's VMSAv7 short-descriptor
+//!   tables.
+//! * **`irq`** — a three-instruction loop interrupted every 250 ticks: the
+//!   line is raised before each quantum, the handler saves five registers,
+//!   acknowledges by writing a device register that drops the line, and
+//!   returns with `LDM … ^`. Exception entry, the mode switch and banking in
+//!   both directions, an MMIO write, and a short quantum.
+//!
+//! ```text
+//! cargo bench --bench arm32_dispatch --features cpu-arm-aprofile
+//! cargo bench --bench arm32_dispatch --features cpu-arm-aprofile -- --insns 50000000 --reps 9
+//! cargo bench --bench arm32_dispatch --features cpu-arm-aprofile -- --only mmu-v5
+//! cargo bench --bench arm32_dispatch --features cpu-arm-aprofile -- --smoke
+//! ```
+
+use std::sync::{Arc, OnceLock, Weak};
+use std::time::Instant;
+
+use rsemu_core::space::{
+    AddressSpace, MemAttrs, MemOps, MemResult, RamStore, Region, UnassignedPolicy,
+};
+use rsemu_core::value::{Endian, Width};
+use rsemu_cpu_arm::aprofile::{Arm, Config, Regs};
+
+/// RAM is mapped at zero, where the vectors are.
+const RAM_SIZE: u64 = 2 << 20;
+/// Every program is loaded just above the eight vectors.
+const START: u64 = 0x20;
+/// Where the vector table sends an IRQ: [`START`] plus the handler's offset
+/// in the `irq` program.
+const IRQ_HANDLER_OFFSET: usize = 0x60;
+/// The first-level translation table (16 KiB, so 16 KiB aligned).
+const L1: u64 = 0x4000;
+/// The one second-level table, for the megabyte the `mmu` loop strides over.
+const L2: u64 = 0x8000;
+/// The megabyte mapped through [`L2`], virtual and physical.
+const PAGED: u64 = 0x10_0000;
+/// The interrupt-acknowledge register of the `irq` workload.
+const ACK: u64 = 0x1000_0000;
+
+/// The scheduler's quantum for everything but `irq`.
+const QUANTUM: u64 = 10_000;
+/// `irq`'s quantum, which is also its interrupt period.
+const IRQ_QUANTUM: u64 = 250;
+
+fn main() {
+    let args = Args::parse(std::env::args().skip(1));
+    println!(
+        "rsemu arm32 interpreter benchmark — at least {} guest instructions per run, {} runs\n",
+        args.insns, args.reps
+    );
+    println!(
+        "{:<10} {:>10} {:>10} {:>10} {:>12} {:>9}  fingerprint",
+        "workload", "median", "min", "max", "insns", "cyc/insn"
+    );
+    println!(
+        "{:<10} {:>10} {:>10} {:>10} {:>12} {:>9}",
+        "", "MIPS", "MIPS", "MIPS", "", ""
+    );
+    for w in workloads() {
+        if args.only.as_deref().is_some_and(|only| only != w.name) {
+            continue;
+        }
+        let plan = calibrate(&w, args.insns);
+        let mut mips: Vec<f64> = (0..args.reps).map(|_| timed(&w, &plan)).collect();
+        mips.sort_by(f64::total_cmp);
+        println!(
+            "{:<10} {:>10.2} {:>10.2} {:>10.2} {:>12} {:>9.3}  {:016x}",
+            w.name,
+            mips[mips.len() / 2],
+            mips[0],
+            mips[mips.len() - 1],
+            plan.insns,
+            plan.cycles as f64 / plan.insns as f64,
+            plan.fingerprint,
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Running one
+// ---------------------------------------------------------------------------
+
+/// What the untimed, stepped run established about a workload.
+struct Plan {
+    /// How many quanta a run is.
+    quanta: u64,
+    /// How many guest instructions (and exception entries) those quanta hold.
+    insns: u64,
+    /// The cycles they charged.
+    cycles: u64,
+    /// The machine's state at the end.
+    fingerprint: u64,
+}
+
+/// Run `w` through `Arm::step`, counting, until at least `insns` have run.
+fn calibrate(w: &Workload, insns: u64) -> Plan {
+    let m = Machine::new(w);
+    let (mut steps, mut debt, mut quanta) = (0u64, 0u64, 0u64);
+    while steps < insns {
+        if w.interrupts {
+            m.cpu.set_irq(true);
+        }
+        // `Arm::run_budget`, restated: an overshoot is owed to the next
+        // budget, and a budget smaller than what is owed executes nothing.
+        if debt >= w.quantum {
+            debt -= w.quantum;
+        } else {
+            let allowance = w.quantum - debt;
+            let mut used = 0u64;
+            while used < allowance {
+                let n = m.cpu.step();
+                assert_ne!(n, 0, "{}: the core has no address space", w.name);
+                steps += 1;
+                used += n;
+            }
+            debt = used - allowance;
+        }
+        quanta += 1;
+    }
+    m.check(w);
+    Plan {
+        quanta,
+        insns: steps,
+        cycles: m.cpu.cycles(),
+        fingerprint: m.fingerprint(),
+    }
+}
+
+/// Replay `plan` through `Arm::run_budget` on a fresh machine and report
+/// millions of guest instructions per second.
+fn timed(w: &Workload, plan: &Plan) -> f64 {
+    let m = Machine::new(w);
+    let start = Instant::now();
+    for _ in 0..plan.quanta {
+        if w.interrupts {
+            m.cpu.set_irq(true);
+        }
+        let used = m.cpu.run_budget(w.quantum);
+        assert_eq!(used, w.quantum, "{}: the core stopped early", w.name);
+    }
+    let elapsed = start.elapsed();
+    assert_eq!(
+        m.fingerprint(),
+        plan.fingerprint,
+        "{}: run_budget and step disagree about where the machine ends up",
+        w.name
+    );
+    plan.insns as f64 / elapsed.as_secs_f64() / 1e6
+}
+
+// ---------------------------------------------------------------------------
+// The machine
+// ---------------------------------------------------------------------------
+
+/// The `irq` workload's interrupt controller, all of it: any write drops the
+/// core's IRQ line.
+///
+/// The line is an atomic outside the core's lock precisely so that a device
+/// can do this from inside a write the core itself issued.
+#[derive(Debug)]
+struct Ack {
+    cpu: OnceLock<Weak<Arm>>,
+}
+
+impl MemOps for Ack {
+    fn read(&self, _offset: u64, dst: &mut [u8], _attrs: MemAttrs) -> MemResult {
+        dst.fill(0);
+        Ok(())
+    }
+
+    fn write(&self, _offset: u64, _src: &[u8], _attrs: MemAttrs) -> MemResult {
+        if let Some(cpu) = self.cpu.get().and_then(Weak::upgrade) {
+            cpu.set_irq(false);
+        }
+        Ok(())
+    }
+}
+
+struct Machine {
+    cpu: Arc<Arm>,
+    ram: Arc<RamStore>,
+}
+
+impl Machine {
+    fn new(w: &Workload) -> Machine {
+        let ram = Arc::new(RamStore::new(RAM_SIZE));
+        let word = |at: u64, value: u32| {
+            ram.write_value(at, Width::U32, u64::from(value), Endian::Little)
+                .expect("fits");
+        };
+        // The vectors: reset to the program, IRQ to the `irq` program's
+        // handler, everything else to itself — a workload that faults spins
+        // there, and `check` notices.
+        //   b 0x20 ; b . (x5) ; b 0x80 ; b .
+        for (n, v) in [
+            0xea00_0006u32,
+            0xeaff_fffe,
+            0xeaff_fffe,
+            0xeaff_fffe,
+            0xeaff_fffe,
+            0xeaff_fffe,
+            0xea00_0018,
+            0xeaff_fffe,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            word(n as u64 * 4, v);
+        }
+        for (n, byte) in w.program.iter().enumerate() {
+            ram.write_u8(START + n as u64, *byte).expect("fits");
+        }
+        // Something other than zero for the loads to read.
+        for at in (0x1_0000..0x2_0000u64).chain(PAGED..PAGED + (1 << 20)) {
+            ram.write_u8(at, (at.wrapping_mul(31) >> 3) as u8)
+                .expect("fits");
+        }
+        if let Some(tables) = w.tables {
+            // Megabyte 0 — the code, the stack and the tables themselves — is
+            // an identity section; megabyte 1 goes through the second-level
+            // table, page `n` to frame `37 n mod 256` so that a translation
+            // which was skipped would read the wrong memory.
+            word(L1, tables.section);
+            word(L1 + 4, L2 as u32 | 0b01);
+            for n in 0..256u64 {
+                let frame = PAGED + ((n * 37) & 0xff) * 0x1000;
+                word(L2 + n * 4, frame as u32 | tables.small_page);
+            }
+        }
+
+        let space = AddressSpace::new("mem", 32).with_unassigned(UnassignedPolicy::FAULT);
+        let ack = Arc::new(Ack {
+            cpu: OnceLock::new(),
+        });
+        {
+            let mut topo = space.topology();
+            topo.map(Region::ram("ram", Arc::clone(&ram)), 0)
+                .expect("ram maps");
+            topo.map(
+                Region::io("ack", 0x1000, Arc::clone(&ack) as Arc<dyn MemOps>),
+                ACK,
+            )
+            .expect("ack maps");
+        }
+        let cpu = Arc::new(Arm::new(w.config));
+        cpu.attach_space(Arc::new(space));
+        ack.cpu.set(Arc::downgrade(&cpu)).expect("set once");
+        Machine { cpu, ram }
+    }
+
+    /// Refuse to time a workload that is not doing what its description says.
+    fn check(&self, w: &Workload) {
+        let regs = self.cpu.regs();
+        // `r[15]` between steps is the next instruction's address.
+        assert!(
+            u64::from(regs.pc()) >= START,
+            "{}: the guest is spinning in a vector at {:#x}",
+            w.name,
+            regs.pc()
+        );
+        assert_eq!(
+            regs.is_thumb(),
+            w.thumb,
+            "{}: wrong instruction set",
+            w.name
+        );
+        if w.tables.is_some() {
+            let (hits, misses) = self.cpu.tlb_stats();
+            assert!(
+                hits > misses && misses > 0,
+                "{}: the MMU is not on ({hits} hits, {misses} misses)",
+                w.name
+            );
+        }
+        if w.interrupts {
+            assert!(regs.r[9] > 0, "{}: no interrupt was ever taken", w.name);
+        }
+    }
+
+    /// FNV-1a over every register, the cycle counter and all of RAM.
+    fn fingerprint(&self) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        let mut eat = |bytes: &[u8]| {
+            for b in bytes {
+                h = (h ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        };
+        let Regs {
+            r,
+            cpsr,
+            banked_sp_lr,
+            banked_r8_r12,
+            spsr,
+        } = self.cpu.regs();
+        for v in r
+            .iter()
+            .chain([cpsr].iter())
+            .chain(banked_sp_lr.iter().flatten())
+            .chain(banked_r8_r12.iter().flatten())
+            .chain(spsr.iter())
+        {
+            eat(&v.to_le_bytes());
+        }
+        eat(&self.cpu.cycles().to_le_bytes());
+        let mut page = [0u8; 4096];
+        for at in (0..RAM_SIZE).step_by(page.len()) {
+            self.ram.read_at(at, &mut page).expect("in range");
+            eat(&page);
+        }
+        h
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The workloads
+// ---------------------------------------------------------------------------
+
+/// The two descriptors a workload's translation tables are built from, which
+/// is all that differs between VMSAv5 and VMSAv7 here.
+#[derive(Clone, Copy)]
+struct Tables {
+    /// The first-level section descriptor for megabyte 0.
+    section: u32,
+    /// The low bits of a second-level small-page descriptor.
+    small_page: u32,
+}
+
+impl Tables {
+    /// VMSAv5 (ARM ARM B4.7): a section with `AP = 0b11` in domain 0, and a
+    /// small page whose four subpages are all `AP = 0b11`.
+    const V5: Tables = Tables {
+        section: (0b11 << 10) | 0b10,
+        small_page: 0xff0 | 0b10,
+    };
+    /// VMSAv7 short descriptors (DDI 0406C B3.5.1): a section with
+    /// `AP[2:0] = 0b011` in domain 0, and an executable small page with the
+    /// same permission. `SCTLR.AFE` is clear, so `AP[0]` is a permission bit.
+    const V7: Tables = Tables {
+        section: (0b11 << 10) | 0b10,
+        small_page: (0b11 << 4) | 0b10,
+    };
+}
+
+struct Workload {
+    name: &'static str,
+    config: Config,
+    program: Vec<u8>,
+    /// Ends in Thumb state.
+    thumb: bool,
+    /// Build translation tables; the program switches the MMU on itself.
+    tables: Option<Tables>,
+    /// Raise IRQ before every quantum.
+    interrupts: bool,
+    quantum: u64,
+}
+
+impl Workload {
+    fn new(name: &'static str, config: Config, program: Vec<u8>) -> Workload {
+        Workload {
+            name,
+            config,
+            program,
+            thumb: false,
+            tables: None,
+            interrupts: false,
+            quantum: QUANTUM,
+        }
+    }
+}
+
+/// ARM words, little-endian.
+fn arm(words: &[u32]) -> Vec<u8> {
+    words.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+/// Thumb halfwords, little-endian, after an ARM-state veneer that enters
+/// them: a core leaves reset in ARM state.
+fn thumb(halves: &[u16]) -> Vec<u8> {
+    let mut out = arm(&[
+        0xe28f_0001, // add r0, pc, #1
+        0xe12f_ff10, // bx  r0
+    ]);
+    out.extend(halves.iter().flat_map(|h| h.to_le_bytes()));
+    out
+}
+
+#[allow(clippy::too_many_lines)] // One listing per workload.
+fn workloads() -> Vec<Workload> {
+    let alu = arm(&[
+        0xe3a0_0000, //    mov  r0, #0
+        0xe3a0_1001, //    mov  r1, #1
+        0xe080_0001, // 1: add  r0, r0, r1
+        0xe020_2181, //    eor  r2, r0, r1, lsl #3
+        0xe042_3120, //    sub  r3, r2, r0, lsr #2
+        0xe383_4cff, //    orr  r4, r3, #0xff00
+        0xe094_53e2, //    adds r5, r4, r2, ror #7
+        0xe0a5_6000, //    adc  r6, r5, r0
+        0xe006_7155, //    and  r7, r6, r5, asr r1
+        0xe281_1001, //    add  r1, r1, #1
+        0xe351_0000, //    cmp  r1, #0
+        0x1aff_fff5, //    bne  1b
+        0xeaff_fff4, //    b    1b
+    ]);
+    let thumb_alu = thumb(&[
+        0x2000, //    movs r0, #0
+        0x2101, //    movs r1, #1
+        0x1840, // 1: adds r0, r0, r1
+        0x00c2, //    lsls r2, r0, #3
+        0x404a, //    eors r2, r1
+        0x0883, //    lsrs r3, r0, #2
+        0x1ad3, //    subs r3, r2, r3
+        0x4303, //    orrs r3, r0
+        0x415c, //    adcs r4, r3
+        0x46a0, //    mov  r8, r4
+        0x3101, //    adds r1, #1
+        0x2900, //    cmp  r1, #0
+        0xd1f4, //    bne  1b
+        0xe7f3, //    b    1b
+    ]);
+    let t2_alu = thumb(&[
+        0xf04f, 0x0000, //    mov.w  r0, #0
+        0xf04f, 0x0101, //    mov.w  r1, #1
+        0xeb00, 0x0001, // 1: add.w  r0, r0, r1
+        0xea80, 0x02c1, //    eor.w  r2, r0, r1, lsl #3
+        0xeba2, 0x0390, //    sub.w  r3, r2, r0, lsr #2
+        0xf443, 0x447f, //    orr    r4, r3, #0xff00
+        0xeb14, 0x15f2, //    adds.w r5, r4, r2, ror #7
+        0xeb45, 0x0600, //    adc.w  r6, r5, r0
+        0xf3c6, 0x1707, //    ubfx   r7, r6, #4, #8
+        0xf241, 0x2934, //    movw   r9, #0x1234
+        0x3101, //            adds   r1, #1
+        0xf011, 0x0f01, //    tst.w  r1, #1
+        0xbf18, //            it     ne
+        0xeb08, 0x0801, //    addne.w r8, r8, r1
+        0x2900, //            cmp    r1, #0
+        0xf47f, 0xafe7, //    bne.w  1b
+        0xe7e5, //            b      1b
+    ]);
+    let mem = arm(&[
+        0xe3a0_d802, //    mov   sp, #0x20000
+        0xe3a0_a801, //    mov   r10, #0x10000
+        0xe3a0_1000, //    mov   r1, #0
+        0xe201_2d3f, // 1: and   r2, r1, #0xfc0
+        0xe08a_3002, //    add   r3, r10, r2
+        0xe593_4000, //    ldr   r4, [r3]
+        0xe593_5004, //    ldr   r5, [r3, #4]
+        0xe084_4005, //    add   r4, r4, r5
+        0xe583_4008, //    str   r4, [r3, #8]
+        0xe5d3_600d, //    ldrb  r6, [r3, #13]
+        0xe5c3_600e, //    strb  r6, [r3, #14]
+        0xe1d3_71b0, //    ldrh  r7, [r3, #16]
+        0xe1c3_71b2, //    strh  r7, [r3, #18]
+        0xe79a_8002, //    ldr   r8, [r10, r2]
+        0xe92d_41f0, //    push  {r4-r8, lr}
+        0xe8bd_41f0, //    pop   {r4-r8, lr}
+        0xe281_1040, //    add   r1, r1, #0x40
+        0xeaff_fff0, //    b     1b
+    ]);
+    let call = arm(&[
+        0xe3a0_d802, //    mov   sp, #0x20000
+        0xe3a0_0000, //    mov   r0, #0
+        0xe3a0_1000, //    mov   r1, #0
+        0xe281_1001, // 1: add   r1, r1, #1
+        0xe311_0001, //    tst   r1, #1
+        0x1280_0003, //    addne r0, r0, #3
+        0x0240_0001, //    subeq r0, r0, #1
+        0xe311_0006, //    tst   r1, #6
+        0x01a0_2001, //    moveq r2, r1
+        0x11a0_2000, //    movne r2, r0
+        0xe352_0064, //    cmp   r2, #100
+        0xa283_3001, //    addge r3, r3, #1
+        0xb283_3002, //    addlt r3, r3, #2
+        0xeb00_0002, //    bl    2f
+        0xe311_0008, //    tst   r1, #8
+        0x1b00_0002, //    blne  3f
+        0xeaff_fff1, //    b     1b
+        0xe084_4000, // 2: add   r4, r4, r0
+        0xe12f_ff1e, //    bx    lr
+        0xe92d_4010, // 3: push  {r4, lr}
+        0xebff_fffb, //    bl    2b
+        0xe8bd_8010, //    pop   {r4, pc}
+    ]);
+    let mmu = arm(&[
+        0xe3a0_0901, //    mov   r0, #0x4000
+        0xee02_0f10, //    mcr   p15, 0, r0, c2, c0, 0   @ TTBR0
+        0xe3a0_0001, //    mov   r0, #1
+        0xee03_0f10, //    mcr   p15, 0, r0, c3, c0, 0   @ domain 0: client
+        0xee11_0f10, //    mrc   p15, 0, r0, c1, c0, 0
+        0xe380_0001, //    orr   r0, r0, #1
+        0xee01_0f10, //    mcr   p15, 0, r0, c1, c0, 0   @ M
+        0xe1a0_0000, //    nop
+        0xe1a0_0000, //    nop
+        0xe3a0_a601, //    mov   r10, #0x100000
+        0xe3a0_1000, //    mov   r1, #0
+        0xe08a_3601, // 1: add   r3, r10, r1, lsl #12
+        0xe593_4010, //    ldr   r4, [r3, #0x10]
+        0xe084_4001, //    add   r4, r4, r1
+        0xe583_4020, //    str   r4, [r3, #0x20]
+        0xe5d3_5031, //    ldrb  r5, [r3, #0x31]
+        0xe086_6005, //    add   r6, r6, r5
+        0xe281_1001, //    add   r1, r1, #1
+        0xe201_103f, //    and   r1, r1, #63
+        0xeaff_fff6, //    b     1b
+    ]);
+    let mut irq = arm(&[
+        0xe3a0_d802, //    mov   sp, #0x20000
+        0xe321_f0d2, //    msr   cpsr_c, #0xd2           @ IRQ mode, masked
+        0xe3a0_d803, //    mov   sp, #0x30000
+        0xe321_f013, //    msr   cpsr_c, #0x13           @ SVC, IRQ unmasked
+        0xe3a0_a201, //    mov   r10, #0x10000000
+        0xe280_0001, // 1: add   r0, r0, #1
+        0xe021_1000, //    eor   r1, r1, r0
+        0xeaff_fffc, //    b     1b
+    ]);
+    irq.resize(IRQ_HANDLER_OFFSET, 0);
+    irq.extend(arm(&[
+        0xe24e_e004, //    sub   lr, lr, #4
+        0xe92d_400f, //    push  {r0-r3, lr}
+        0xe58a_0000, //    str   r0, [r10]               @ acknowledge
+        0xe289_9001, //    add   r9, r9, #1
+        0xe8fd_800f, //    ldm   sp!, {r0-r3, pc}^
+    ]));
+
+    vec![
+        Workload::new("arm-alu", Config::ARM926EJS_MMU, alu.clone()),
+        Workload::new("a9-alu", Config::CORTEX_A9, alu),
+        Workload {
+            thumb: true,
+            ..Workload::new("thumb-alu", Config::ARM926EJS_MMU, thumb_alu)
+        },
+        Workload {
+            thumb: true,
+            ..Workload::new("t2-alu", Config::CORTEX_A9, t2_alu)
+        },
+        Workload::new("mem", Config::ARM926EJS_MMU, mem),
+        Workload::new("call", Config::ARM926EJS_MMU, call),
+        Workload {
+            tables: Some(Tables::V5),
+            ..Workload::new("mmu-v5", Config::ARM926EJS_MMU, mmu.clone())
+        },
+        Workload {
+            tables: Some(Tables::V7),
+            ..Workload::new("mmu-v7", Config::CORTEX_A9, mmu)
+        },
+        Workload {
+            interrupts: true,
+            quantum: IRQ_QUANTUM,
+            ..Workload::new("irq", Config::ARM926EJS_MMU, irq)
+        },
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Arguments
+// ---------------------------------------------------------------------------
+
+struct Args {
+    insns: u64,
+    reps: usize,
+    only: Option<String>,
+}
+
+impl Args {
+    fn parse(mut argv: impl Iterator<Item = String>) -> Args {
+        let mut args = Args {
+            insns: 20_000_000,
+            reps: 5,
+            only: None,
+        };
+        while let Some(arg) = argv.next() {
+            match arg.as_str() {
+                "--insns" => {
+                    args.insns = argv
+                        .next()
+                        .and_then(|v| v.parse().ok())
+                        .expect("--insns <n>");
+                }
+                "--reps" => {
+                    args.reps = argv
+                        .next()
+                        .and_then(|v| v.parse().ok())
+                        .filter(|n| *n > 0)
+                        .expect("--reps <n>");
+                }
+                "--only" => args.only = Some(argv.next().expect("--only <workload>")),
+                // What a test run of the bench target wants: prove every
+                // workload runs and agrees with itself, quickly.
+                "--smoke" => {
+                    args.insns = 20_000;
+                    args.reps = 1;
+                }
+                // `cargo bench` passes `--bench`; nothing else is expected.
+                _ => {}
+            }
+        }
+        args
+    }
+}
