@@ -18,7 +18,8 @@ fn fixed(index: u32, arr: &str) -> String {
 /// The fixed arrangement of a [`isa::Fmt::CryptoTwo`] operation.
 fn crypto_arr(op: Op) -> &'static str {
     match op {
-        Op::Aese | Op::Aesd | Op::Aesmc | Op::Aesimc => "16b",
+        Op::Aese | Op::Aesd | Op::Aesmc | Op::Aesimc | Op::Eor3 | Op::Bcax => "16b",
+        Op::Sha512h | Op::Sha512h2 | Op::Sha512su0 | Op::Sha512su1 | Op::Rax1 | Op::Xar => "2d",
         _ => "4s",
     }
 }
@@ -52,6 +53,20 @@ pub(super) fn text(insn: &Insn, word: u32) -> String {
             Fmt::CryptoHashS => format!("q{d}, s{n}, {}", fixed(m, "4s")),
             Fmt::CryptoHashQ => format!("q{d}, q{n}, {}", fixed(m, crypto_arr(op))),
             Fmt::CryptoScalarTwo => format!("s{d}, s{n}"),
+            Fmt::CryptoFour => format!(
+                "{}, {}, {}, {}",
+                fixed(d, "16b"),
+                fixed(n, "16b"),
+                fixed(m, "16b"),
+                fixed(isa::field(word, 14, 10), "16b")
+            ),
+            Fmt::CryptoXar => format!(
+                "{}, {}, {}, #{}",
+                fixed(d, "2d"),
+                fixed(n, "2d"),
+                fixed(m, "2d"),
+                isa::field(word, 15, 10)
+            ),
             Fmt::CryptoThree => {
                 let arr = crypto_arr(op);
                 format!("{}, {}, {}", fixed(d, arr), fixed(n, arr), fixed(m, arr))

@@ -377,6 +377,37 @@ fn sha256_compresses_fips_180_4s_abc_through_the_instructions() {
     );
 }
 
+// -- FEAT_SHA512 and FEAT_SHA3 ------------------------------------------------
+
+/// The SHA-512 three-register group: `SHA512H` 0, `SHA512H2` 1,
+/// `SHA512SU1` 2, `RAX1` 3.
+const fn sha512_3(op: u32, rd: u32, rn: u32, rm: u32) -> u32 {
+    0xce60_8000 | (rm << 16) | (op << 10) | (rn << 5) | rd
+}
+const fn sha512su0(rd: u32, rn: u32) -> u32 {
+    0xcec0_8000 | (rn << 5) | rd
+}
+/// `EOR3` (`bcax` false) or `BCAX Vd, Vn, Vm, Va`.
+const fn four(bcax: bool, rd: u32, rn: u32, rm: u32, ra: u32) -> u32 {
+    0xce00_0000 | ((bcax as u32) << 21) | (rm << 16) | (ra << 10) | (rn << 5) | rd
+}
+const fn xar(rd: u32, rn: u32, rm: u32, imm6: u32) -> u32 {
+    0xce80_0000 | (rm << 16) | (imm6 << 10) | (rn << 5) | rd
+}
+/// `ADD Vd.2D, Vn.2D, Vm.2D`.
+const fn add2d(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x4ee0_8400 | (rm << 16) | (rn << 5) | rd
+}
+
+/// Run `code` at `pc` on `h`, one step per word.
+fn run_at(h: &Harness, pc: u64, code: &[u32]) {
+    h.write_program(pc, code);
+    h.cpu.set_pc(pc);
+    h.steps(code.len());
+}
+
+mod sha512_sha3;
+
 // -- the lattice ---------------------------------------------------------------
 
 /// Each extension's instructions `UNDEF` on a part without it, and the
@@ -395,6 +426,11 @@ fn a_part_without_an_extension_refuses_its_instructions() {
         sha2reg(0, 0, 1),
         sha3reg(4, 0, 1, 2),
         sha2reg(2, 0, 1),
+        sha512_3(0, 0, 1, 2),
+        sha512su0(0, 1),
+        sha512_3(3, 0, 1, 2),
+        four(false, 0, 1, 2, 3),
+        xar(0, 1, 2, 3),
     ] {
         assert!(undefs_on(a53, word), "{word:08x} on a Cortex-A53");
         assert!(!undefs_on(Config::max(), word), "{word:08x} on max");
@@ -418,7 +454,14 @@ fn the_crypto_instructions_take_the_fp_access_trap() {
 fn id_aa64isar0_reports_sha1_and_sha256() {
     let isar0 = Config::max().features.id_aa64isar0();
     assert_eq!((isar0 >> 8) & 0xf, 1, "SHA1");
-    assert_ne!((isar0 >> 12) & 0xf, 0, "SHA2");
+    assert_eq!((isar0 >> 12) & 0xf, 2, "SHA2: SHA-256 and SHA-512");
+    assert_eq!((isar0 >> 32) & 0xf, 1, "SHA3");
+    let mut only = Features::NONE;
+    only.sha256 = true;
+    assert_eq!((only.id_aa64isar0() >> 12) & 0xf, 1);
+    only.sha256 = false;
+    only.sha512 = true;
+    assert_eq!(only.id_aa64isar0(), 0, "no encoding for SHA-512 alone");
     assert_eq!(Config::neoverse_n1().features.id_aa64isar0() & 0xfff0, 0);
 }
 
@@ -458,6 +501,14 @@ const LLVM: &[(u32, &str)] = &[
     (0x5e28_0907, "sha1h\ts7, s8"),
     (0x5e28_1928, "sha1su1\tv8.4s, v9.4s"),
     (0x5e28_2949, "sha256su0\tv9.4s, v10.4s"),
+    (0xce62_8020, "sha512h\tq0, q1, v2.2d"),
+    (0xce63_8441, "sha512h2\tq1, q2, v3.2d"),
+    (0xce64_8862, "sha512su1\tv2.2d, v3.2d, v4.2d"),
+    (0xcec0_8083, "sha512su0\tv3.2d, v4.2d"),
+    (0xce66_8ca4, "rax1\tv4.2d, v5.2d, v6.2d"),
+    (0xce02_18a1, "eor3\tv1.16b, v5.16b, v2.16b, v6.16b"),
+    (0xce23_38e2, "bcax\tv2.16b, v7.16b, v3.16b, v14.16b"),
+    (0xce84_2c83, "xar\tv3.2d, v4.2d, v4.2d, #11"),
 ];
 
 #[test]

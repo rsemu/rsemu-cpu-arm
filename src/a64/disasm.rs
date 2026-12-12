@@ -1688,7 +1688,9 @@ pub fn disassemble(word: u32, pc: u64, features: isa::Features) -> Disassembled 
         | Fmt::CryptoHashS
         | Fmt::CryptoHashQ
         | Fmt::CryptoThree
-        | Fmt::CryptoScalarTwo => {}
+        | Fmt::CryptoScalarTwo
+        | Fmt::CryptoFour
+        | Fmt::CryptoXar => {}
     }
 
     if !ops.is_empty() {

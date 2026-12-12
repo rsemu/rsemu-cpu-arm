@@ -74,6 +74,31 @@ impl Exec<'_> {
                 self.st.v.set_q(isa::rd(word), result);
                 Ok(())
             }
+            Op::Sha512h | Op::Sha512h2 | Op::Sha512su0 | Op::Sha512su1 | Op::Rax1 | Op::Xar => {
+                let (d, n, m) = self.ext_operands(word);
+                let result = match op {
+                    Op::Sha512h => crypto::sha512h(d, n, m),
+                    Op::Sha512h2 => crypto::sha512h2(d, n, m),
+                    Op::Sha512su0 => crypto::sha512su0(d, n),
+                    Op::Sha512su1 => crypto::sha512su1(d, n, m),
+                    Op::Rax1 => crypto::rax1(n, m),
+                    _ => crypto::xar(n, m, isa::field(word, 15, 10)),
+                };
+                self.st.v.set_q(isa::rd(word), result);
+                Ok(())
+            }
+            Op::Eor3 | Op::Bcax => {
+                // DDI 0487 C7.2 "EOR3", "BCAX": `Ra` is bits 14:10.
+                let (_, n, m) = self.ext_operands(word);
+                let a = self.st.v.q(isa::field(word, 14, 10));
+                let result = if op == Op::Eor3 {
+                    n ^ m ^ a
+                } else {
+                    n ^ (m & !a)
+                };
+                self.st.v.set_q(isa::rd(word), result);
+                Ok(())
+            }
             // A row added to the table without a case here is a gap, and an
             // `UNDEFINED` is what a guest can see of a gap.
             _ => Err(Trap::undefined()),

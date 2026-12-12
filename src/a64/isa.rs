@@ -335,6 +335,13 @@ pub enum Feat {
     /// `FEAT_SHA256` — `SHA256H`, `SHA256H2`, `SHA256SU0` and
     /// `SHA256SU1`, reported in `ID_AA64ISAR0_EL1.SHA2`.
     Sha256,
+    /// `FEAT_SHA512` — `SHA512H`, `SHA512H2`, `SHA512SU0` and
+    /// `SHA512SU1`, reported as `ID_AA64ISAR0_EL1.SHA2 == 0b0010`, which also
+    /// means [`Feat::Sha256`].
+    Sha512,
+    /// `FEAT_SHA3` — `EOR3`, `RAX1`, `XAR` and `BCAX`, the Keccak helpers,
+    /// reported in `ID_AA64ISAR0_EL1.SHA3`.
+    Sha3,
 }
 
 impl Feat {
@@ -352,6 +359,8 @@ impl Feat {
             Feat::Pmull => "pmull",
             Feat::Sha1 => "sha1",
             Feat::Sha256 => "sha256",
+            Feat::Sha512 => "sha512",
+            Feat::Sha3 => "sha3",
         }
     }
 
@@ -447,6 +456,11 @@ pub struct Features {
     pub sha1: bool,
     /// `FEAT_SHA256`, the SHA-256 hash and schedule instructions.
     pub sha256: bool,
+    /// `FEAT_SHA512`, the SHA-512 hash and schedule instructions. Reported only
+    /// together with [`Features::sha256`]: the `SHA2` field's `0b0010` means both.
+    pub sha512: bool,
+    /// `FEAT_SHA3`, the Keccak helpers `EOR3`, `RAX1`, `XAR` and `BCAX`.
+    pub sha3: bool,
 }
 
 impl Features {
@@ -461,6 +475,8 @@ impl Features {
         pmull: false,
         sha1: false,
         sha256: false,
+        sha512: false,
+        sha3: false,
     };
 
     /// Everything this core implements.
@@ -474,6 +490,8 @@ impl Features {
         pmull: true,
         sha1: true,
         sha256: true,
+        sha512: true,
+        sha3: true,
     };
 
     /// One bit per flag, for [`decode`]'s memo to key on. At most
@@ -490,6 +508,8 @@ impl Features {
             | ((self.pmull as u64) << 6)
             | ((self.sha1 as u64) << 7)
             | ((self.sha256 as u64) << 8)
+            | ((self.sha512 as u64) << 9)
+            | ((self.sha3 as u64) << 10)
     }
 
     /// Whether an encoding requiring `feat` may decode here.
@@ -507,6 +527,8 @@ impl Features {
             Feat::Pmull => self.pmull,
             Feat::Sha1 => self.sha1,
             Feat::Sha256 => self.sha256,
+            Feat::Sha512 => self.sha512,
+            Feat::Sha3 => self.sha3,
         }
     }
 }
@@ -526,13 +548,15 @@ impl Features {
     /// ```text
     ///   [ 7: 4] AES     0b0001 FEAT_AES, 0b0010 FEAT_AES + FEAT_PMULL
     ///   [11: 8] SHA1    0b0001 FEAT_SHA1
-    ///   [15:12] SHA2    0b0001 FEAT_SHA256
+    ///   [15:12] SHA2    0b0001 FEAT_SHA256, 0b0010 FEAT_SHA256 + FEAT_SHA512
     ///   [19:16] CRC32   0b0001
     ///   [23:20] Atomic  0b0010 FEAT_LSE
+    ///   [35:32] SHA3    0b0001 FEAT_SHA3
     /// ```
     ///
-    /// A field whose encodings nest (`AES` above) can only report the
-    /// combinations it has values for: `pmull` without `aes` reports `0`.
+    /// A field whose encodings nest (`AES` and `SHA2` above) can only report
+    /// the combinations it has values for: `pmull` without `aes` reports `0`,
+    /// and `sha512` without `sha256` reports nothing for either.
     #[must_use]
     pub const fn id_aa64isar0(self) -> u64 {
         let mut value = 0u64;
@@ -543,7 +567,10 @@ impl Features {
             value |= 1 << 8;
         }
         if self.sha256 {
-            value |= 1 << 12;
+            value |= if self.sha512 { 2 } else { 1 } << 12;
+        }
+        if self.sha3 {
+            value |= 1 << 32;
         }
         if self.crc32 {
             value |= 1 << 16;
@@ -973,6 +1000,10 @@ pub enum Fmt {
     CryptoThree,
     /// `Sd, Sn` — `SHA1H`.
     CryptoScalarTwo,
+    /// `Vd.16B, Vn.16B, Vm.16B, Va.16B` — `EOR3`, `BCAX`.
+    CryptoFour,
+    /// `Vd.2D, Vn.2D, Vm.2D, #imm6` — `XAR`.
+    CryptoXar,
 }
 
 impl Fmt {
@@ -2277,6 +2308,22 @@ a64! {
     0xffe0fc00 0x5e005000 Sha256h2  "sha256h2"  CryptoHashQ     Sha256 "four SHA-256 rounds, the efgh half";
     0xffe0fc00 0x5e006000 Sha256su1 "sha256su1" CryptoThree     Sha256 "the second half of the SHA-256 schedule update";
     0xfffffc00 0x5e282800 Sha256su0 "sha256su0" CryptoTwo       Sha256 "the first half of the SHA-256 schedule update";
+
+    // -- FEAT_SHA512 and FEAT_SHA3 -----------------------------------------
+    //
+    // DDI 0487 C4.1.92 "Cryptographic three-register SHA 512" (`O` bit 14
+    // and `opcode` 11:10), C4.1.93 "Cryptographic four-register" (`Op0`
+    // 22:21) and C4.1.94 "Cryptographic three-register, imm6" (`XAR`), and
+    // C4.1.91's two-register `SHA512SU0`. `Op0 == 0b10` of the four-register
+    // group is the SM3 `SM3SS1`, which this core does not implement.
+    0xffe0fc00 0xce608000 Sha512h   "sha512h"   CryptoHashQ Sha512 "two SHA-512 rounds, the T1 half";
+    0xffe0fc00 0xce608400 Sha512h2  "sha512h2"  CryptoHashQ Sha512 "two SHA-512 rounds, the T2 half";
+    0xffe0fc00 0xce608800 Sha512su1 "sha512su1" CryptoThree Sha512 "the second half of the SHA-512 schedule update";
+    0xfffffc00 0xcec08000 Sha512su0 "sha512su0" CryptoTwo   Sha512 "the first half of the SHA-512 schedule update";
+    0xffe0fc00 0xce608c00 Rax1      "rax1"      CryptoThree Sha3   "exclusive-OR with a doubleword rotated left by one";
+    0xffe08000 0xce000000 Eor3      "eor3"      CryptoFour  Sha3   "three-way exclusive-OR";
+    0xffe08000 0xce200000 Bcax      "bcax"      CryptoFour  Sha3   "exclusive-OR with a bit-cleared AND";
+    0xffe00000 0xce800000 Xar       "xar"       CryptoXar   Sha3   "exclusive-OR and rotate each doubleword right";
 }
 
 // ---------------------------------------------------------------------------

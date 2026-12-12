@@ -359,5 +359,114 @@ pub(crate) const fn sha256su1(d: u128, n: u128, m: u128) -> u128 {
     words(r)
 }
 
+/// The two doublewords of a register, low first.
+#[inline]
+const fn dwords(v: u128) -> (u64, u64) {
+    (v as u64, (v >> 64) as u64)
+}
+
+/// A register from two doublewords, low first.
+#[inline]
+const fn from_dwords(lo: u64, hi: u64) -> u128 {
+    (lo as u128) | ((hi as u128) << 64)
+}
+
+/// FIPS 180-4's `Σ1` for SHA-512.
+#[inline]
+const fn sigma1_512(x: u64) -> u64 {
+    x.rotate_right(14) ^ x.rotate_right(18) ^ x.rotate_right(41)
+}
+
+/// FIPS 180-4's `Σ0` for SHA-512.
+#[inline]
+const fn sigma0_512(x: u64) -> u64 {
+    x.rotate_right(28) ^ x.rotate_right(34) ^ x.rotate_right(39)
+}
+
+/// `SHA512H` (DDI 0487 C7.2 "SHA512H"; the operation pseudocode of Arm's
+/// A64 ISA XML): two rounds' `T1`, where `x = V[n]`, `y = V[m]` and
+/// `w = V[d]`. The high half is the first round's and the low half the
+/// second's, which already uses the first round's new `e`.
+#[must_use]
+pub(crate) const fn sha512h(w: u128, x: u128, y: u128) -> u128 {
+    let (xl, xh) = dwords(x);
+    let (yl, yh) = dwords(y);
+    let (wl, wh) = dwords(w);
+    let hi = ((yh & xl) ^ (!yh & xh))
+        .wrapping_add(sigma1_512(yh))
+        .wrapping_add(wh);
+    let tmp = hi.wrapping_add(yl);
+    let lo = ((tmp & yh) ^ (!tmp & xl))
+        .wrapping_add(sigma1_512(tmp))
+        .wrapping_add(wl);
+    from_dwords(lo, hi)
+}
+
+/// `SHA512H2`: two rounds' new `a`, from `T1` in `w = V[d]`, `x = V[n]` and
+/// `y = V[m]`.
+#[must_use]
+pub(crate) const fn sha512h2(w: u128, x: u128, y: u128) -> u128 {
+    let (xl, _) = dwords(x);
+    let (yl, yh) = dwords(y);
+    let (wl, wh) = dwords(w);
+    let hi = ((xl & yh) ^ (xl & yl) ^ (yh & yl))
+        .wrapping_add(sigma0_512(yl))
+        .wrapping_add(wh);
+    let lo = ((hi & yl) ^ (hi & yh) ^ (yh & yl))
+        .wrapping_add(sigma0_512(hi))
+        .wrapping_add(wl);
+    from_dwords(lo, hi)
+}
+
+/// FIPS 180-4's `σ0` for SHA-512.
+#[inline]
+const fn small_sigma0_512(x: u64) -> u64 {
+    x.rotate_right(1) ^ x.rotate_right(8) ^ (x >> 7)
+}
+
+/// FIPS 180-4's `σ1` for SHA-512.
+#[inline]
+const fn small_sigma1_512(x: u64) -> u64 {
+    x.rotate_right(19) ^ x.rotate_right(61) ^ (x >> 6)
+}
+
+/// `SHA512SU0`: `w = V[d]`, `x = V[n]`.
+#[must_use]
+pub(crate) const fn sha512su0(w: u128, x: u128) -> u128 {
+    let (wl, wh) = dwords(w);
+    let (xl, _) = dwords(x);
+    from_dwords(
+        wl.wrapping_add(small_sigma0_512(wh)),
+        wh.wrapping_add(small_sigma0_512(xl)),
+    )
+}
+
+/// `SHA512SU1`: `w = V[d]`, `x = V[n]`, `y = V[m]`.
+#[must_use]
+pub(crate) const fn sha512su1(w: u128, x: u128, y: u128) -> u128 {
+    let (wl, wh) = dwords(w);
+    let (xl, xh) = dwords(x);
+    let (yl, yh) = dwords(y);
+    from_dwords(
+        wl.wrapping_add(small_sigma1_512(xl)).wrapping_add(yl),
+        wh.wrapping_add(small_sigma1_512(xh)).wrapping_add(yh),
+    )
+}
+
+/// `RAX1`: `Vn EOR (ROL(Vm<127:64>, 1) : ROL(Vm<63:0>, 1))`, Keccak's
+/// θ step for two lanes.
+#[must_use]
+pub(crate) const fn rax1(n: u128, m: u128) -> u128 {
+    let (ml, mh) = dwords(m);
+    n ^ from_dwords(ml.rotate_left(1), mh.rotate_left(1))
+}
+
+/// `XAR`: each doubleword of `Vn EOR Vm` rotated right by `imm6`.
+#[must_use]
+pub(crate) const fn xar(n: u128, m: u128, imm6: u32) -> u128 {
+    let (l, h) = dwords(n ^ m);
+    from_dwords(l.rotate_right(imm6), h.rotate_right(imm6))
+}
+
 #[cfg(test)]
 pub(super) mod tests;
