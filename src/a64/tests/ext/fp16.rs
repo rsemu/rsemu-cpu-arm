@@ -818,6 +818,29 @@ fn the_new_rows_take_the_fp_access_trap() {
     }
 }
 
+/// The same holds for every extension whose instructions use the register
+/// file, which a feature column that named only the first crypto
+/// extensions used to let through: a guest with `CPACR_EL1.FPEN` clear ran
+/// `SHA512H`, `SQRDMLAH`, `SDOT`, `FJCVTZS`, `FRINT32Z`, `FCMLA` and
+/// `SMMLA` as if it were open.
+#[test]
+fn every_register_file_extension_takes_the_fp_access_trap() {
+    for word in [
+        0xce62_8020u32, // sha512h q0, q1, v2.2d
+        0xce02_18a1,    // eor3 v1.16b, v5.16b, v2.16b, v6.16b
+        0x2e42_8420,    // sqrdmlah v0.4h, v1.4h, v2.4h
+        0x0e82_9420,    // sdot v0.2s, v1.8b, v2.8b
+        0x1e7e_0041,    // fjcvtzs w1, d2
+        0x1e28_4062,    // frint32z s2, s3
+        0x6ec0_c420,    // fcmla v0.2d, v1.2d, v0.2d, #0
+        0x4e82_a420,    // smmla v0.4s, v1.16b, v2.16b
+    ] {
+        let h = Harness::new(Config::max(), &[word]);
+        h.steps(1);
+        assert_eq!(h.cpu.sysregs().esr_el1 >> 26, ec::FP_ACCESS, "{word:08x}");
+    }
+}
+
 /// Every row decodes to itself on a part with everything: nothing earlier
 /// in the table shadows it, which is how `BFCVT` would have been lost
 /// behind `FCVT`.

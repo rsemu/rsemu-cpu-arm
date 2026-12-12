@@ -459,6 +459,14 @@ impl Feat {
                 | Feat::Sha1
                 | Feat::Pmull
                 | Feat::Aes
+                | Feat::Sha512
+                | Feat::Sha3
+                | Feat::Rdm
+                | Feat::DotProd
+                | Feat::Jscvt
+                | Feat::FrintTs
+                | Feat::Fcma
+                | Feat::I8mm
                 | Feat::Fp16
                 | Feat::Fhm
                 | Feat::Bf16
