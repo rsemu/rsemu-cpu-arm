@@ -31,7 +31,7 @@ impl Exec<'_> {
         if insn.feat.is_simd_fp() && self.st.sys.fp_access_trapped() {
             return Err(self.fp_trap());
         }
-        if matches!(insn.feat, Feat::Fp16 | Feat::Fhm) {
+        if matches!(insn.feat, Feat::Fp16 | Feat::Fhm | Feat::Bf16) {
             return self.fp16_execute(word, insn);
         }
         let op = insn.op;

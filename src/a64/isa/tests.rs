@@ -145,7 +145,9 @@ fn no_unintended_overlap() {
         (Fmt::VecModImm, Fmt::VecShiftNarrow),
         // `DC CVAP` is a `SYS` encoding a part with FEAT_DPB names.
         (Fmt::SysDc, Fmt::SysOp),
-        // FP16's `FMOV Vd.<T>, #imm` is a modified immediate.
+        // `BFCVT` is `FCVT` with the destination type `FCVT` leaves
+        // unallocated, and FP16's `FMOV Vd.<T>, #imm` a modified immediate.
+        (Fmt::Bf16Cvt, Fmt::FpCvt),
         (Fmt::Fp16Imm, Fmt::VecShiftImm),
     ];
     for (i, a) in TABLE.iter().enumerate() {

@@ -84,7 +84,12 @@ pub(super) fn text(insn: &Insn, word: u32) -> String {
             | Fmt::Fp16ScalarElem
             | Fmt::Fp16Imm
             | Fmt::FhmVec
-            | Fmt::FhmElem => super::fp16::operands(insn, word),
+            | Fmt::FhmElem
+            | Fmt::Bf16Vec
+            | Fmt::Bf16DotElem
+            | Fmt::Bf16MlalElem
+            | Fmt::Bf16Cvt
+            | Fmt::Bf16Cvtn => super::fp16::operands(insn, word),
             Fmt::ExtFjcvtzs => format!("w{d}, d{n}"),
             Fmt::SysDc => format!("cvap, x{d}"),
             Fmt::FlagRmif => format!(

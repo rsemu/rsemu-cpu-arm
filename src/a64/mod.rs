@@ -216,6 +216,7 @@
 //! | `FEAT_I8MM` | `SMMLA`, `UMMLA`, `USMMLA`, `USDOT`, `SUDOT` | `ID_AA64ISAR1_EL1.I8MM` = 1 |
 //! | `FEAT_FP16` | half-precision arithmetic: every scalar `F*` at `ftype` 0b11, the Advanced SIMD FP16 groups, by element, `FCMLA`/`FCADD` on halves | `ID_AA64PFR0_EL1.FP` = `.AdvSIMD` = 1 |
 //! | `FEAT_FHM` | `FMLAL`, `FMLAL2`, `FMLSL`, `FMLSL2`: vector, by element | `ID_AA64ISAR0_EL1.FHM` = 1 |
+//! | `FEAT_BF16` | `BFDOT`, `BFMMLA`, `BFMLALB`, `BFMLALT`, `BFCVT`, `BFCVTN`, `BFCVTN2` | `ID_AA64ISAR1_EL1.BF16` = 1 |
 //!
 //! The private `crypto` module has the arithmetic and the standards it is checked
 //! against.
@@ -225,13 +226,15 @@
 //! point; `FPCR.FZ16` exists with `FEAT_FP16`. [`fp`] has the rules, and
 //! the private `exec::fp16` module the half-precision functions that are
 //! not one IEEE operation (`FPMulX`, the reciprocal steps and estimates,
-//! `FPMulAddH`).
+//! `FPMulAddH`) and the BFloat16 dot product's round-to-odd. `FEAT_EBF16`
+//! is not implemented, so `FPCR.EBF` does not exist here and `BFDOT` is
+//! always the round-to-odd, flags-free form.
 //!
 //! Not here yet: the single- and double-precision reciprocal estimates
 //! and steps (`FRECPE`, `FRSQRTE`, `FRECPS`, `FRSQRTS`, `FRECPX` and
 //! `FMULX` exist here at half precision only), the scalar fixed-point
 //! conversions in the Advanced SIMD shift-by-immediate encoding at every
-//! precision, `FEAT_BF16`, the SM3/SM4 instructions, and `FEAT_LRCPC3`.
+//! precision, the SM3/SM4 instructions, and `FEAT_LRCPC3`.
 //!
 //! Where an ID field's encodings nest —
 //! `AES` and `PMULL`, `SHA2` and SHA-512, `LRCPC` and `LRCPC2`, `TS` and
@@ -669,8 +672,9 @@ impl Config {
     /// AES and SHA instructions out, as the A53's does. It also has
     /// `FEAT_FP16`, the Armv8.2 half-precision extension its Technical
     /// Reference Manual lists, so `ID_AA64PFR0_EL1.FP` and `.AdvSIMD` are
-    /// `0b0001` here; but not `FEAT_FHM` (`ID_AA64ISAR0_EL1.FHM` is zero in
-    /// the TRM value `neoverse_n1_reports_its_trm_isar_values` checks).
+    /// `0b0001` here; and neither `FEAT_FHM` (`ID_AA64ISAR0_EL1.FHM` is zero in
+    /// the TRM value `neoverse_n1_reports_its_trm_isar_values` checks) nor
+    /// `FEAT_BF16`, which is Armv8.6.
     #[must_use]
     pub const fn neoverse_n1() -> Config {
         Config {

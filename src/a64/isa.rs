@@ -400,6 +400,9 @@ pub enum Feat {
     /// `ID_AA64ISAR0_EL1.FHM`; the architecture allows it only beside
     /// [`Feat::Fp16`].
     Fhm,
+    /// `FEAT_BF16` — `BFDOT`, `BFMMLA`, `BFMLALB`/`BFMLALT`, `BFCVT`,
+    /// `BFCVTN`/`BFCVTN2`. Reported in `ID_AA64ISAR1_EL1.BF16`.
+    Bf16,
 }
 
 impl Feat {
@@ -433,6 +436,7 @@ impl Feat {
             Feat::I8mm => "i8mm",
             Feat::Fp16 => "fp16",
             Feat::Fhm => "fhm",
+            Feat::Bf16 => "bf16",
         }
     }
 
@@ -457,6 +461,7 @@ impl Feat {
                 | Feat::Aes
                 | Feat::Fp16
                 | Feat::Fhm
+                | Feat::Bf16
         )
     }
 
@@ -572,6 +577,9 @@ pub struct Features {
     /// `FEAT_FHM`, the widening half-precision multiply-accumulates. Needs
     /// [`Features::fp16`] beside it, as the architecture does.
     pub fhm: bool,
+    /// `FEAT_BF16`, the BFloat16 dot products, matrix multiply and
+    /// conversions.
+    pub bf16: bool,
 }
 
 impl Features {
@@ -602,6 +610,7 @@ impl Features {
         i8mm: false,
         fp16: false,
         fhm: false,
+        bf16: false,
     };
 
     /// Everything this core implements.
@@ -631,6 +640,7 @@ impl Features {
         i8mm: true,
         fp16: true,
         fhm: true,
+        bf16: true,
     };
 
     /// One bit per flag, for [`decode`]'s memo and the lifter's block key
@@ -667,6 +677,7 @@ impl Features {
             | ((self.i8mm as u64) << 22)
             | ((self.fp16 as u64) << 23)
             | ((self.fhm as u64) << 24)
+            | ((self.bf16 as u64) << 25)
     }
 
     /// Whether an encoding requiring `feat` may decode here.
@@ -700,6 +711,7 @@ impl Features {
             Feat::I8mm => self.i8mm,
             Feat::Fp16 => self.fp16,
             Feat::Fhm => self.fhm,
+            Feat::Bf16 => self.bf16,
         }
     }
 }
@@ -780,6 +792,7 @@ impl Features {
     ///   [35:32] FRINTTS = 0b0001  FEAT_FRINTTS
     ///   [39:36] SB    = 0b0001  FEAT_SB
     ///   [55:52] I8MM  = 0b0001  FEAT_I8MM
+    ///   [47:44] BF16  = 0b0001  FEAT_BF16 (0b0010 would add FEAT_EBF16)
     /// ```
     ///
     /// `Config::id_aa64isar1` has the pointer-authentication argument.
@@ -800,6 +813,9 @@ impl Features {
         }
         if self.i8mm {
             value |= 1 << 52;
+        }
+        if self.bf16 {
+            value |= 1 << 44;
         }
         if self.sb {
             value |= 1 << 36;
@@ -1247,7 +1263,7 @@ pub enum Fmt {
     /// `Vd.<T>, Vn.<T>, Vm.<Ts>[index], #rot` — `FCMLA` by one complex pair.
     VecFcmlaElem,
 
-    // -- FEAT_FP16 and FEAT_FHM ------------------------------------------
+    // -- FEAT_FP16, FEAT_FHM and FEAT_BF16 -------------------------------
     //
     // Printed by `disasm::fp16` and executed by `exec::fp16`.
     /// `Vd.<T>, Vn.<T>, Vm.<T>` on halfwords, `4H` or `8H` by `Q` — the
@@ -1276,6 +1292,17 @@ pub enum Fmt {
     FhmVec,
     /// `Vd.<Ta>, Vn.<Tb>, Vm.H[index]` — the same by one halfword.
     FhmElem,
+    /// `Vd.<Ta>, Vn.<Tb>, Vm.<Tb>` — `BFDOT` (`2S`/`4H` or `4S`/`8H`),
+    /// `BFMMLA`, `BFMLALB`/`BFMLALT` (the last two always `4S`/`8H`).
+    Bf16Vec,
+    /// `Vd.<Ta>, Vn.<Tb>, Vm.2H[index]` — `BFDOT` by one pair.
+    Bf16DotElem,
+    /// `Vd.4S, Vn.8H, Vm.H[index]` — `BFMLALB`/`BFMLALT` by one halfword.
+    Bf16MlalElem,
+    /// `Hd, Sn` — `BFCVT`.
+    Bf16Cvt,
+    /// `Vd.<T>, Vn.4S` — `BFCVTN` (`4H`) and `BFCVTN2` (`8H`).
+    Bf16Cvtn,
 }
 
 impl Fmt {
@@ -1489,6 +1516,11 @@ impl Fmt {
                 | Fmt::Fp16Imm
                 | Fmt::FhmVec
                 | Fmt::FhmElem
+                | Fmt::Bf16Vec
+                | Fmt::Bf16DotElem
+                | Fmt::Bf16MlalElem
+                | Fmt::Bf16Cvt
+                | Fmt::Bf16Cvtn
         )
     }
 }
@@ -2034,6 +2066,12 @@ a64! {
     0xff3ffc00 0x1e20c000 Fabs   "fabs"   FpOneSrc Fp "floating-point absolute value";
     0xff3ffc00 0x1e214000 Fneg   "fneg"   FpOneSrc Fp "floating-point negate";
     0xff3ffc00 0x1e21c000 Fsqrt  "fsqrt"  FpOneSrc Fp "floating-point square root";
+    // FEAT_BF16's `BFCVT Hd, Sn` is `FCVT`'s encoding with `opc` 0b10, the
+    // destination type `FCVT` leaves unallocated — so its row sits here,
+    // ahead of the row it would otherwise be shadowed by (decode takes the
+    // first match). Without the feature the word falls through to `Fcvt`,
+    // which refuses `opc` 0b10 as it always has.
+    0xfffffc00 0x1e634000 Bfcvt  "bfcvt"  Bf16Cvt  Bf16 "convert a single to BFloat16";
     0xff3e7c00 0x1e224000 Fcvt   "fcvt"   FpCvt    Fp "convert between floating-point precisions";
     0xff3ffc00 0x1e244000 Frintn "frintn" FpOneSrc Fp "round to an integral value, ties to even";
     0xff3ffc00 0x1e24c000 Frintp "frintp" FpOneSrc Fp "round to an integral value, toward +infinity";
@@ -2913,6 +2951,24 @@ a64! {
     0xbfc0f400 0x0f804000 FmlslElem  "fmlsl"  FhmElem Fhm "widening half-precision multiply-subtract by one element, low halves";
     0xbfc0f400 0x2f808000 Fmlal2Elem "fmlal2" FhmElem Fhm "widening half-precision multiply-add by one element, high halves";
     0xbfc0f400 0x2f80c000 Fmlsl2Elem "fmlsl2" FhmElem Fhm "widening half-precision multiply-subtract by one element, high halves";
+
+    // -- FEAT_BF16 -----------------------------------------------------------------
+    //
+    // DDI 0487 C4.1 "Advanced SIMD three-register extension" `opcode`
+    // 0b1111 (`BFDOT` with `size` 0b01, `BFMLALB`/`T` with 0b11, `Q`
+    // picking bottom or top) and 0b1101 (`BFMMLA`); "vector x indexed
+    // element" `opcode` 0b1111 with `U` clear and `size` 0b01/0b11; and
+    // "two-register miscellaneous" `opcode` 0b10110 with `size` 0b10. `BFCVT`
+    // is beside `FCVT`, which it would otherwise be shadowed by.
+    0xbfe0fc00 0x2e40fc00 BfdotVec     "bfdot"    Bf16Vec      Bf16 "BFloat16 pair dot product accumulated into single precision";
+    0xffe0fc00 0x6e40ec00 Bfmmla       "bfmmla"   Bf16Vec      Bf16 "BFloat16 matrix multiply-accumulate into single precision";
+    0xffe0fc00 0x2ec0fc00 Bfmlalb      "bfmlalb"  Bf16Vec      Bf16 "BFloat16 multiply-add of the even lanes into single precision";
+    0xffe0fc00 0x6ec0fc00 Bfmlalt      "bfmlalt"  Bf16Vec      Bf16 "BFloat16 multiply-add of the odd lanes into single precision";
+    0xbfc0f400 0x0f40f000 BfdotElem    "bfdot"    Bf16DotElem  Bf16 "BFloat16 dot product with one pair";
+    0xffc0f400 0x0fc0f000 BfmlalbElem  "bfmlalb"  Bf16MlalElem Bf16 "BFloat16 multiply-add of the even lanes by one element";
+    0xffc0f400 0x4fc0f000 BfmlaltElem  "bfmlalt"  Bf16MlalElem Bf16 "BFloat16 multiply-add of the odd lanes by one element";
+    0xfffffc00 0x0ea16800 Bfcvtn       "bfcvtn"   Bf16Cvtn     Bf16 "convert singles to BFloat16 into the low half";
+    0xfffffc00 0x4ea16800 Bfcvtn2      "bfcvtn2"  Bf16Cvtn     Bf16 "convert singles to BFloat16 into the high half";
 }
 
 // ---------------------------------------------------------------------------

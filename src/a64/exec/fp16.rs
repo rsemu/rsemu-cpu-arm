@@ -1,15 +1,17 @@
-//! `FEAT_FP16` and `FEAT_FHM`: the encodings only half precision has.
+//! `FEAT_FP16`, `FEAT_FHM` and `FEAT_BF16`: the encodings only half
+//! precision and BFloat16 have.
 //!
 //! The scalar half-precision instructions that share their encodings with
 //! single and double precision (`FADD Hd, Hn, Hm` is `FADD`'s `ftype ==
 //! 0b11`) are the base interpreter's, which asks `FEAT_FP16` when it meets
-//! that `ftype`. What is here is every row whose feature is `Fp16` or
-//! `Fhm`: the Advanced SIMD "FP16" groups, the half-precision by-element
-//! forms, and the widening multiply-accumulates.
+//! that `ftype`. What is here is every row whose feature is `Fp16`, `Fhm` or
+//! `Bf16`: the Advanced SIMD "FP16" groups, the half-precision by-element
+//! forms, the widening multiply-accumulates, and the BFloat16 instructions.
 //! The arithmetic is [`crate::float`] through [`fp`], as everywhere else, plus
 //! the handful of Arm functions that are not an IEEE operation — `FPMulX`,
 //! `FPRecipStepFused`, `FPRSqrtStepFused`, `FPRecipEstimate`,
-//! `FPRSqrtEstimate`, `FPRecpX` and `FPMulAddH` — each written from its DDI 0487 shared pseudocode and
+//! `FPRSqrtEstimate`, `FPRecpX`, `FPMulAddH` and the BFloat16 dot product's
+//! round-to-odd — each written from its DDI 0487 shared pseudocode and
 //! cited where it is.
 //!
 //! Nothing here is reached on a part without the feature: [`isa::decode`]
@@ -26,8 +28,21 @@ use super::{Exec, Trap};
 /// module is at.
 const H: Prec = Prec::Half;
 
+/// BFloat16 as an interchange-shaped format: binary32's exponent with seven
+/// stored fraction bits. Only `BFCVT`/`BFCVTN` round to it — `FPRoundBF`
+/// is `FPRoundBase` at `F = 7` with single precision's exponent range — so
+/// `float::convert` into it is that rounding exactly, flags, `FZ` and `DN`
+/// included.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Bf16;
+
+impl Format for Bf16 {
+    const SIG_BITS: u32 = 7;
+    const EXP_BITS: u32 = 8;
+}
+
 impl Exec<'_> {
-    /// Execute one `FEAT_FP16` or `FEAT_FHM` row. The caller,
+    /// Execute one `FEAT_FP16`, `FEAT_FHM` or `FEAT_BF16` row. The caller,
     /// `Exec::ext_execute`, has taken the `CPACR_EL1` trap already.
     pub(super) fn fp16_execute(&mut self, word: u32, insn: &Insn) -> Result<(), Trap> {
         let op = insn.op;
@@ -56,6 +71,41 @@ impl Exec<'_> {
             }
             Fmt::FhmVec | Fmt::FhmElem => {
                 self.fhm(word, op);
+                Ok(())
+            }
+            Fmt::Bf16Vec | Fmt::Bf16DotElem | Fmt::Bf16MlalElem => {
+                self.bf16_arith(word, op);
+                Ok(())
+            }
+            Fmt::Bf16Cvt => {
+                // DDI 0487 C7.2 "BFCVT": `FPConvertBF(V[n], FPCR)` into the
+                // bottom halfword, the rest zero (no `FEAT_AFP`, so
+                // `IsMerging` is false).
+                let (r, flags) = bf16_convert(self.st.v.read(isa::rn(word), 4), self.st.sys.fpcr);
+                self.set_fp_flags(flags);
+                self.st.v.write(isa::rd(word), 2, r);
+                Ok(())
+            }
+            Fmt::Bf16Cvtn => {
+                // "BFCVTN, BFCVTN2": four singles to four BFloat16 values,
+                // written with `Vpart[d, part]` — the low half with the top
+                // cleared, or the top half with the low half kept.
+                let a = self.st.v.q(isa::rn(word));
+                let mut half = 0u128;
+                let mut flags = Flags::NONE;
+                for e in 0..4 {
+                    let (r, f) = bf16_convert(simd::elem(a, 2, e), self.st.sys.fpcr);
+                    flags |= f;
+                    half = simd::set_elem(half, 1, e, r);
+                }
+                self.set_fp_flags(flags);
+                let d = isa::rd(word);
+                let value = if op == Op::Bfcvtn2 {
+                    (self.st.v.q(d) & u128::from(u64::MAX)) | (half << 64)
+                } else {
+                    half
+                };
+                self.st.v.set_q(d, value);
                 Ok(())
             }
             _ => Err(Trap::undefined()),
@@ -263,6 +313,93 @@ impl Exec<'_> {
         self.set_fp_flags(flags);
         let arr = Arrangement { esize: 2, lanes };
         self.vset(d, arr, out);
+    }
+
+    /// `BFDOT`, `BFMMLA`, `BFMLALB`/`BFMLALT`, vector and by element.
+    fn bf16_arith(&mut self, word: u32, op: Op) {
+        let d = isa::rd(word);
+        let a = self.st.v.q(isa::rn(word));
+        let acc = self.st.v.q(d);
+        let fpcr = self.st.sys.fpcr;
+        match op {
+            Op::BfdotVec | Op::BfdotElem => {
+                // DDI 0487 C7.2 "BFDOT (vector)", "BFDOT (by element)":
+                // each word lane adds the dot product of a pair of
+                // BFloat16 lanes, `BFDotAdd`. By element the `Vm` pair is
+                // `H:L` and `Vm` is `M:Rm`.
+                let lanes: u32 = if isa::q(word) { 4 } else { 2 };
+                let b = self.st.v.q(isa::rm(word));
+                let pair = if op == Op::BfdotElem {
+                    Some((u32::from(isa::bit(word, 11)) << 1) | u32::from(isa::bit(word, 21)))
+                } else {
+                    None
+                };
+                let mut out = 0u128;
+                for e in 0..lanes {
+                    let p = pair.unwrap_or(e);
+                    let sum = bf_dot_add(
+                        simd::elem(acc, 2, e),
+                        simd::elem(a, 1, 2 * e),
+                        simd::elem(a, 1, 2 * e + 1),
+                        simd::elem(b, 1, 2 * p),
+                        simd::elem(b, 1, 2 * p + 1),
+                    );
+                    out = simd::set_elem(out, 2, e, sum);
+                }
+                self.vset(d, Arrangement { esize: 2, lanes }, out);
+            }
+            Op::Bfmmla => {
+                // "BFMMLA" and `BFMatMulAddH`: `Vn` a 2x4 matrix by rows,
+                // `Vm` a 4x2 one by columns, accumulated into the 2x2
+                // single-precision `Vd` by two `BFDotAdd`s per element.
+                let b = self.st.v.q(isa::rm(word));
+                let mut out = 0u128;
+                for i in 0..2 {
+                    for j in 0..2 {
+                        let mut sum = simd::elem(acc, 2, 2 * i + j);
+                        for k in 0..2 {
+                            sum = bf_dot_add(
+                                sum,
+                                simd::elem(a, 1, 4 * i + 2 * k),
+                                simd::elem(a, 1, 4 * i + 2 * k + 1),
+                                simd::elem(b, 1, 4 * j + 2 * k),
+                                simd::elem(b, 1, 4 * j + 2 * k + 1),
+                            );
+                        }
+                        out = simd::set_elem(out, 2, 2 * i + j, sum);
+                    }
+                }
+                self.st.v.set_q(d, out);
+            }
+            _ => {
+                // "BFMLALB, BFMLALT" (vector and by element) and
+                // `BFMulAddH`: the even (`B`) or odd (`T`) BFloat16 lanes,
+                // widened by appending sixteen zero bits, through an
+                // ordinary single-precision `FPMulAdd` under `FPCR` — flags,
+                // `FZ`, `DN` and the rounding mode all apply. By element
+                // `Vm` is four bits and the index `H:L:M`.
+                let sel = u32::from(matches!(op, Op::Bfmlalt | Op::BfmlaltElem));
+                let fixed = if matches!(op, Op::BfmlalbElem | Op::BfmlaltElem) {
+                    let m = self.st.v.q(isa::field(word, 19, 16));
+                    Some(simd::elem(m, 1, elem_index_hlm(word)))
+                } else {
+                    None
+                };
+                let b = self.st.v.q(isa::rm(word));
+                let env = fp::env(fpcr, Prec::Single);
+                let mut flags = Flags::NONE;
+                let mut out = 0u128;
+                for e in 0..4 {
+                    let x = simd::elem(a, 1, 2 * e + sel) << 16;
+                    let y = fixed.unwrap_or_else(|| simd::elem(b, 1, 2 * e + sel)) << 16;
+                    let (value, f) = fp::mul_add(Prec::Single, simd::elem(acc, 2, e), x, y, env);
+                    flags |= f;
+                    out = simd::set_elem(out, 2, e, value);
+                }
+                self.set_fp_flags(flags);
+                self.st.v.set_q(d, out);
+            }
+        }
     }
 }
 
@@ -815,6 +952,63 @@ fn mul_add_h(addend: u64, x: u64, y: u64, fpcr: u64) -> (u64, Flags) {
     let widen = |h: u64| float::convert::<B16, B32>(h, Env::ARM).0;
     let (r, f) = fp::mul_add(Prec::Single, a, widen(x), widen(y), env_s);
     (r, f | ia)
+}
+
+/// The environment of the BFloat16 dot product's arithmetic (`BFMulH`,
+/// `FPAdd_BF16`, `BFRound`): `FPCR` is not consulted at all. Every
+/// subnormal input is a zero (`BFUnpack`'s "Fixed Flush to Zero"), every
+/// tiny result is a zero (`BFRound`), every NaN gives the default NaN, and
+/// the rounding is to odd — which is truncation, with the last bit set when
+/// anything was dropped, so it is computed as round-toward-zero and fixed up
+/// in [`bf_round_odd`]. No exception is ever recorded.
+const BF_ENV: Env = Env {
+    round: Round::TowardZero,
+    subnormal_inputs: float::InputSubnormal::Flushed,
+    flush_outputs: true,
+    ..Env::ARM_DEFAULT_NAN
+};
+
+/// `BFRound`'s round-to-odd from a round-toward-zero result and its flags.
+///
+/// Truncation, then the last bit forced to one if the value was inexact: an
+/// even truncation becomes the odd number above it, an odd one stays. An
+/// overflow is an infinity — `BFRound` checks the exponent before it rounds,
+/// so a value of 2^128 or more is infinite whatever the direction — where
+/// toward zero would give the largest finite value. A flushed result is a
+/// zero and stays one.
+fn bf_round_odd(r: u64, flags: Flags) -> u64 {
+    if flags.contains(Flags::OVERFLOW) {
+        return (r & 0x8000_0000) | 0x7f80_0000;
+    }
+    if flags.contains(Flags::INEXACT) && r & 0x7fff_ffff != 0 {
+        return r | 1;
+    }
+    r
+}
+
+/// `BFDotAdd` without `FEAT_EBF16` (DDI 0487 shared pseudocode): `addend +
+/// a1·b1 + a2·b2` as `FPAdd_BF16(addend, FPAdd_BF16(BFMulH(a1, b1),
+/// BFMulH(a2, b2)))`, each step rounded to odd in single precision.
+fn bf_dot_add(addend: u64, a1: u64, a2: u64, b1: u64, b2: u64) -> u64 {
+    let mul = |x: u64, y: u64| {
+        let (r, f) = float::mul::<B32>(x << 16, y << 16, BF_ENV);
+        bf_round_odd(r, f)
+    };
+    let add = |x: u64, y: u64| {
+        let (r, f) = float::add::<B32>(x, y, BF_ENV);
+        bf_round_odd(r, f)
+    };
+    let prod = add(mul(a1, b1), mul(a2, b2));
+    add(addend, prod)
+}
+
+/// `FPConvertBF` (DDI 0487 shared pseudocode): a single to BFloat16 under
+/// `FPCR` — `FPUnpack` with `FZ`, the NaN quietened (or the default one
+/// under `DN`) keeping its top payload bits, and `FPRoundBF`, which is
+/// `FPRoundBase` at seven fraction bits with single precision's exponent
+/// range, so overflow, underflow, inexact and `FZ`'s flush all apply.
+fn bf16_convert(value: u64, fpcr: u64) -> (u64, Flags) {
+    float::convert::<B32, Bf16>(value, fp::env(fpcr, Prec::Single))
 }
 
 /// `FixedToFP` and `FPToFixed` on a half, for the fixed-point conversions

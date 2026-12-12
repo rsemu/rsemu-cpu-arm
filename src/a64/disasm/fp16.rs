@@ -1,4 +1,4 @@
-//! Printing the `FEAT_FP16` and `FEAT_FHM` rows: every format
+//! Printing the `FEAT_FP16`, `FEAT_FHM` and `FEAT_BF16` rows: every format
 //! `isa::Fmt` lists under that heading.
 //!
 //! The spellings are `llvm-mc`'s, with one exception that predates these
@@ -51,6 +51,24 @@ pub(super) fn operands(insn: &Insn, word: u32) -> String {
             let (wide, narrow) = if q { ("4s", "4h") } else { ("2s", "2h") };
             format!("v{d}.{wide}, v{n}.{narrow}, v{m4}.h[{hlm}]")
         }
+        Fmt::Bf16Vec => {
+            // `BFDOT` has both widths; `BFMMLA` and `BFMLALB`/`BFMLALT` are
+            // always a whole register, `Q` being the bottom/top choice.
+            let (wide, narrow) = if q || insn.op != Op::BfdotVec {
+                ("4s", "8h")
+            } else {
+                ("2s", "4h")
+            };
+            format!("v{d}.{wide}, v{n}.{narrow}, v{m}.{narrow}")
+        }
+        Fmt::Bf16DotElem => {
+            let wide = if q { "4s" } else { "2s" };
+            let pair = (u32::from(isa::bit(word, 11)) << 1) | u32::from(isa::bit(word, 21));
+            format!("v{d}.{wide}, v{n}.{h}, v{m}.2h[{pair}]")
+        }
+        Fmt::Bf16MlalElem => format!("v{d}.4s, v{n}.8h, v{m4}.h[{hlm}]"),
+        Fmt::Bf16Cvt => format!("h{d}, s{n}"),
+        Fmt::Bf16Cvtn => format!("v{d}.{h}, v{n}.4s"),
         _ => String::from("?"),
     }
 }
