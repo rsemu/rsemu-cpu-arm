@@ -197,7 +197,7 @@ use crate::core::exec::{ExitMask, ExitingCore, Run};
 use crate::core::props::{Props, ValueKind};
 use crate::core::registry::Registry;
 use crate::core::sched::{Budget, Consumed, TickCursor};
-use crate::core::space::{AddressSpace, MemAttrs, RequesterId};
+use crate::core::space::{AddressSpace, MemAttrs, MonitorSlot, RequesterId};
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{self, AtomicBool, AtomicU32, AtomicU64, LockRank, Ordering};
 use crate::core::value::Endian;
@@ -1034,6 +1034,10 @@ struct Session {
     derived: Derived,
     /// The global exclusive monitor, when the machine has several cores.
     global_monitor: Option<Arc<dyn GlobalMonitor>>,
+    /// This core's slot in the attached space's exclusive monitor, claimed
+    /// with the space and given back when the core is given another one or
+    /// dropped (`MonitorSlot`'s own `Drop`).
+    slot: Option<MonitorSlot>,
 }
 
 impl fmt::Debug for Session {
@@ -1049,6 +1053,7 @@ impl fmt::Debug for Session {
             .field("tlb", &self.tlb.stats())
             .field("derived", &self.derived)
             .field("global_monitor", &self.global_monitor.is_some())
+            .field("slot", &self.slot.as_ref().map(MonitorSlot::id))
             .finish()
     }
 }
@@ -1184,6 +1189,22 @@ struct Pins {
     hold: Option<Arc<HoldPin>>,
 }
 
+/// The exclusives granule as a shift, for the space's monitor:
+/// [`monitor::GRANULE`] is 32 bytes.
+const GRANULE_SHIFT: u32 = monitor::GRANULE.trailing_zeros();
+
+impl Drop for Arm {
+    /// A shared monitor keeps a slot per requester for as long as it is
+    /// told to, and a core going away is the end of that. The slot in the
+    /// space's own monitor goes back by itself, with the session.
+    fn drop(&mut self) {
+        let requester = RequesterId(*self.requester.get_mut());
+        if let Some(global) = &self.session.get_mut().global_monitor {
+            global.release(requester);
+        }
+    }
+}
+
 impl Arm {
     /// A core in its power-on state, with no address space and no
     /// coprocessors.
@@ -1257,6 +1278,7 @@ impl Arm {
                     tlb: Tlb::new(),
                     derived: Derived::default(),
                     global_monitor: None,
+                    slot: None,
                 },
             ),
             reset_address: Arc::new(AtomicU64::new(NO_RESET_ADDRESS)),
@@ -1480,7 +1502,15 @@ impl Arm {
     /// The machine layer calls this from `bind`; a crate driving the core
     /// directly usually sets [`Config::requester`] at construction instead.
     pub fn set_requester(&self, id: RequesterId) {
-        self.requester.store(id.0, Ordering::Relaxed);
+        let old = RequesterId(self.requester.swap(id.0, Ordering::Relaxed));
+        // A shared monitor keyed on the old identity would otherwise keep its
+        // slot for as long as the monitor lives.
+        let global = self.session.lock().global_monitor.clone();
+        if old != id
+            && let Some(global) = global
+        {
+            global.release(old);
+        }
     }
 
     /// Give the core the address space it executes from.
@@ -1489,6 +1519,11 @@ impl Arm {
     /// assembly layer; a crate driving the core directly calls this itself.
     pub fn attach_space(&self, space: Arc<AddressSpace>) {
         let mut session = self.session.lock();
+        // A slot in the new space's exclusive monitor, which every store to
+        // that space breaks; the old one goes back to the old space as it is
+        // replaced. A reservation held across a change of space means
+        // nothing anyway.
+        session.slot = MonitorSlot::new(Arc::clone(&space), GRANULE_SHIFT);
         session.space = Some(space);
         // Whatever was resolved against the old space says nothing about
         // this one.
@@ -1546,7 +1581,13 @@ impl Arm {
     /// Without one, a store-exclusive answers to this core's local monitor
     /// alone, which is exactly right for a single core.
     pub fn attach_global_monitor(&self, monitor: Arc<dyn GlobalMonitor>) {
-        self.session.lock().global_monitor = Some(monitor);
+        let requester = self.config().requester;
+        let old = self.session.lock().global_monitor.replace(monitor);
+        // Outside the session lock: the monitor's own lock, if it has one,
+        // is not ordered against it here.
+        if let Some(old) = old {
+            old.release(requester);
+        }
     }
 
     /// Deliver an event, as another core's `SEV` does (ARMv6K).
@@ -1763,6 +1804,7 @@ impl Arm {
             tlb,
             derived,
             global_monitor,
+            slot,
         } = session;
         // All borrowed rather than cloned: the session lock is held for as
         // long as the runner lives, so none of them can go away, and each
@@ -1777,6 +1819,7 @@ impl Arm {
                 coprocessors,
                 cfg,
                 global_monitor.as_deref(),
+                slot.as_ref(),
                 &self.lines.exceptions,
                 ExitMask::from_bits(self.exits.load(Ordering::Relaxed)),
             )),

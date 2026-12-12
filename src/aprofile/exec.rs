@@ -93,7 +93,9 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::core::exec::{Access as ExitAccess, Exit, ExitMask, ExitReason};
-use crate::core::space::{AccessCache, AccessPurpose, AddressSpace, MemAttrs};
+use crate::core::space::{
+    AccessCache, AccessPurpose, AddressSpace, BusLockGuard, MemAttrs, MonitorSlot,
+};
 use crate::core::sync::{AtomicU64, Ordering};
 use crate::core::value::{Endian, Width};
 
@@ -102,8 +104,8 @@ use super::cp::{
     Tlb, Va,
 };
 use super::isa::{
-    Cond, Decoded, DpOp, ExtraOp, Half, HalfMulOp, Index, Insn, Offset, Operand, SatOp, Shift,
-    ShiftType,
+    Cond, Decoded, DpOp, ExSize, ExtraOp, Half, HalfMulOp, Index, Insn, Offset, Operand, SatOp,
+    Shift, ShiftType,
 };
 use super::monitor::{GlobalMonitor, LocalMonitor};
 use super::thumb::{AluOp, HiOp, ImmOp, MemRegOp, MemSize, SmallOperand, Thumb};
@@ -217,6 +219,20 @@ struct Abort {
 /// `Ok` or "an access aborted; abandon this instruction".
 type Ex<T = ()> = ::core::result::Result<T, Abort>;
 
+/// A load-exclusive's access, as its store-exclusive needs it: where, how
+/// wide, and the register values it returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ExclusiveRead {
+    /// The physical address read.
+    pub pa: u32,
+    /// The access size.
+    pub size: ExSize,
+    /// The first (or only) register's value.
+    pub low: u32,
+    /// The second register's value, for `LDREXD`; zero otherwise.
+    pub high: u32,
+}
+
 /// The architectural state one core owns.
 ///
 /// Separate from [`Arm`](super::Arm) because the interrupt *lines* live
@@ -257,6 +273,13 @@ pub(super) struct State {
     pub vfp: super::vfp::VfpRegs,
     /// The local exclusive monitor (ARMv6; see [`super::monitor`]).
     pub monitor: LocalMonitor,
+    /// What the last load-exclusive read, for its store-exclusive to compare
+    /// memory against (`Exec::commit_exclusive`).
+    ///
+    /// Not architectural and not saved: a restored core has `None` here and
+    /// its next store-exclusive, if the monitor still passes it, is the plain
+    /// store it always was.
+    pub exclusive_read: Option<ExclusiveRead>,
     /// The event register `SEV` sets and `WFE` consumes (ARMv6K; DDI 0406C
     /// B1.8, "Wait For Event and Send Event").
     pub event: bool,
@@ -285,6 +308,7 @@ impl State {
             #[cfg(feature = "cpu-arm-aprofile-vfp")]
             vfp: super::vfp::VfpRegs::new(),
             monitor: LocalMonitor::OPEN,
+            exclusive_read: None,
             event: false,
             waiting_for_event: false,
             flat_fetch: false,
@@ -510,6 +534,11 @@ pub(super) struct Exec<'a> {
     /// The shared exclusive monitor, when a machine with several cores has
     /// attached one. `None` is one core and the local monitor alone.
     global: Option<&'a dyn GlobalMonitor>,
+    /// This core's slot in the space's own exclusive monitor
+    /// (`core::space::ExclusiveMonitor`), which every store to the space —
+    /// any core's, any DMA engine's — breaks. `None` only past that
+    /// monitor's slot ceiling.
+    slot: Option<&'a MonitorSlot>,
     /// The MMU's control bits, as of the top of this instruction.
     regime: Regime,
     /// [`Mmu::regime_stamp`], borrowed once for as long as the MMU is: the
@@ -561,6 +590,7 @@ impl<'a> Exec<'a> {
         coprocessors: &'a [Option<Arc<dyn Coprocessor>>; 16],
         cfg: &'a Config,
         global: Option<&'a dyn GlobalMonitor>,
+        slot: Option<&'a MonitorSlot>,
         exceptions: &'a crate::core::trace::Exceptions,
         exits: ExitMask,
     ) -> Exec<'a> {
@@ -574,6 +604,7 @@ impl<'a> Exec<'a> {
             coprocessors,
             cfg,
             global,
+            slot,
             // Overwritten before anything reads it: see `step`.
             regime: Regime::FLAT,
             stamp: mmu.regime_stamp(),
@@ -593,6 +624,15 @@ impl<'a> Exec<'a> {
     /// Take the exit the last step produced, if it produced one.
     pub(super) fn take_exit(&mut self) -> Option<Exit> {
         self.exit.take()
+    }
+
+    /// Take the space's bus lock for the rest of an exclusive.
+    ///
+    /// The guard borrows the *space* for `'a`, not `self`, so the
+    /// instruction can go on borrowing `self` mutably underneath it.
+    pub(super) fn lock_bus(&self) -> BusLockGuard<'a> {
+        let space: &'a AddressSpace = self.space;
+        space.bus_lock().acquire()
     }
 
     /// Run one reset sequence, one exception entry, or one instruction.

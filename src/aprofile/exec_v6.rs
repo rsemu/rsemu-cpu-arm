@@ -14,13 +14,14 @@
 //! and the event register; B9.3's `CPS`, `RFE` and `SRS` pages. No emulator source of any licence was
 //! consulted (`ROADMAP.md` §1).
 
-use crate::core::value::Width;
+use crate::core::space::MonitorSlot;
+use crate::core::value::{Endian, Width};
 
-use super::super::cp::AccessKind;
+use super::super::cp::{AccessKind, Fault};
 use super::super::isa::{BitfieldOp, Decoded, ExSize, HintOp, Index, Insn};
 use super::super::media;
 use super::super::{Mode, psr};
-use super::{Ex, Exec};
+use super::{Abort, Ex, ExclusiveRead, Exec};
 
 impl Exec<'_> {
     /// Execute one of the instructions this module owns.
@@ -463,28 +464,60 @@ impl Exec<'_> {
     }
 
     /// `LDREX`, `LDREXB`, `LDREXH`, `LDREXD` (A8.8's `LDREX*` pages).
+    ///
+    /// # Under the bus lock, and mark-then-read
+    ///
+    /// A load-exclusive marks *and* reads, and on hardware the two are one
+    /// coherent access. Here they are two acts, and a sibling's store can
+    /// land between them unless both are ordered against it:
+    ///
+    /// * the global marks are taken **before** the read, so a store that
+    ///   lands after the read finds a live mark and breaks it. Read first, a
+    ///   store between the read and the mark broke nothing, and the
+    ///   store-exclusive wrote a value derived from what that store
+    ///   overwrote;
+    /// * the space's [`BusLock`](crate::core::space::BusLock) is held across
+    ///   both, because a sibling's store-exclusive holds it from its check to
+    ///   its write: without it this read could fall inside that window and
+    ///   return the value the sibling is about to replace.
+    ///
+    /// The a64 core's load-exclusive is built the same way and says why at
+    /// more length (`a64::exec`, `Exec::reserve_then_read`).
+    ///
+    /// A read that aborts leaves the space's monitor cleared, which the
+    /// architecture permits (a store-exclusive may fail for IMPLEMENTATION
+    /// DEFINED reasons, DDI 0406C A3.4.5).
     fn load_exclusive(&mut self, size: ExSize, rt: u8, rt2: u8, rn: u8, imm: u16) -> Ex {
         if self.bad_a32_pair(size, rt) {
             self.undefined_instruction();
             return Ok(());
         }
         let address = self.reg(rn).wrapping_add(u32::from(imm));
+        let _bus = self.lock_bus();
         let pa = self.exclusive_pa(address, size.bytes(), AccessKind::Read)?;
-        let privileged = self.privileged();
-        let (low, high) = match size {
-            ExSize::Byte => (self.load(address, Width::U8, privileged)?, 0),
-            ExSize::Half => (self.load(address, Width::U16, privileged)?, 0),
-            ExSize::Word => (self.load(address, Width::U32, privileged)?, 0),
-            ExSize::Double => (
-                self.load(address, Width::U32, privileged)?,
-                self.load(address.wrapping_add(4), Width::U32, privileged)?,
-            ),
-        };
-        self.cycle(1);
-        self.state.monitor.mark(pa);
+        if let Some(slot) = self.slot {
+            slot.reserve(u64::from(pa));
+        }
         if let Some(global) = self.global {
             global.mark(self.cfg.requester, u64::from(pa), size.bytes());
         }
+        let (low, high) = match self.load_exclusive_value(size, address) {
+            Ok(values) => values,
+            Err(abort) => {
+                if let Some(slot) = self.slot {
+                    slot.clear();
+                }
+                return Err(abort);
+            }
+        };
+        self.cycle(1);
+        self.state.monitor.mark(pa);
+        self.state.exclusive_read = Some(ExclusiveRead {
+            pa,
+            size,
+            low,
+            high,
+        });
         self.set_reg(rt, low);
         if size == ExSize::Double {
             self.set_reg(rt2, high);
@@ -492,39 +525,184 @@ impl Exec<'_> {
         Ok(())
     }
 
+    /// The read half of a load-exclusive: one register's value, or two.
+    fn load_exclusive_value(&mut self, size: ExSize, address: u32) -> Ex<(u32, u32)> {
+        let privileged = self.privileged();
+        Ok(match size {
+            ExSize::Byte => (self.load(address, Width::U8, privileged)?, 0),
+            ExSize::Half => (self.load(address, Width::U16, privileged)?, 0),
+            ExSize::Word => (self.load(address, Width::U32, privileged)?, 0),
+            ExSize::Double => (
+                self.load(address, Width::U32, privileged)?,
+                self.load(address.wrapping_add(4), Width::U32, privileged)?,
+            ),
+        })
+    }
+
     /// `STREX`, `STREXB`, `STREXH`, `STREXD` (A8.8's `STREX*` pages).
+    ///
+    /// # Check and store are one transaction
+    ///
+    /// Consulting the monitors and writing memory are two acts, and on
+    /// several host threads they have to be one, or two cores that marked the
+    /// same lock word both read their monitors as passing and only then store
+    /// — both report success and one update is lost. Two things close that:
+    ///
+    /// * the space's bus lock is held from the check through the store, so
+    ///   two store-exclusives into one space are serialized: the second is
+    ///   checked only after the first's store has broken its mark;
+    /// * the store is a host **compare-exchange** against what the
+    ///   load-exclusive read ([`commit_exclusive`](Exec::commit_exclusive)),
+    ///   so a *plain* store — which takes no lock — that landed anywhere
+    ///   between the load-exclusive's read and this write fails the pair
+    ///   instead of being overwritten. That is the window the bus lock alone
+    ///   cannot see into, and Linux walks into it: its ARM ticket-lock unlock
+    ///   is a plain halfword store beside the `LDREX`/`STREX` that takes the
+    ///   next ticket.
+    ///
+    /// The compare-exchange also keeps two cores on *different* address
+    /// spaces over one shared memory correct, where the bus locks are not
+    /// shared: the loser finds the value moved and fails.
     fn store_exclusive(&mut self, size: ExSize, rd: u8, rt: u8, rt2: u8, rn: u8, imm: u16) -> Ex {
         if self.bad_a32_pair(size, rt) {
             self.undefined_instruction();
             return Ok(());
         }
         let address = self.reg(rn).wrapping_add(u32::from(imm));
+        let _bus = self.lock_bus();
         // Translation and its faults come first, pass or fail: the
         // pseudocode's `ExclusiveMonitorsPass` translates before it looks at
         // either monitor.
         let pa = self.exclusive_pa(address, size.bytes(), AccessKind::Write)?;
         let passed = self.state.monitor.covers(pa)
+            && self.slot.is_none_or(MonitorSlot::holds)
             && self.global.is_none_or(|global| {
                 global.store_exclusive(self.cfg.requester, u64::from(pa), size.bytes())
             });
-        // A store-exclusive always leaves the local monitor open.
+        // A store-exclusive always leaves the local monitor open, and this
+        // core's slot in the space's monitor with it.
         self.state.monitor.clear();
-        if passed {
-            let privileged = self.privileged();
-            let value = self.reg(rt);
-            match size {
-                ExSize::Byte => self.store(address, Width::U8, value & 0xff, privileged)?,
-                ExSize::Half => self.store(address, Width::U16, value & 0xffff, privileged)?,
-                ExSize::Word => self.store(address, Width::U32, value, privileged)?,
-                ExSize::Double => {
-                    let high = self.reg(rt2);
-                    self.store(address, Width::U32, value, privileged)?;
-                    self.store(address.wrapping_add(4), Width::U32, high, privileged)?;
+        let read = self.state.exclusive_read.take();
+        if let Some(slot) = self.slot {
+            slot.clear();
+        }
+        let stored = if passed {
+            self.commit_exclusive(address, pa, size, (rt, rt2), read)?
+        } else {
+            false
+        };
+        self.set_reg(rd, u32::from(!stored));
+        Ok(())
+    }
+
+    /// The store of a store-exclusive whose monitors passed: whether it
+    /// landed.
+    ///
+    /// A compare-exchange against the value the load-exclusive read, when
+    /// that read is known to be this access — same physical address, same
+    /// size — and the target is plain RAM. `false` is "memory no longer holds
+    /// what was read", which only a store the monitors did not see can have
+    /// done, and the guest's retry loop goes round again.
+    ///
+    /// Otherwise — a restored snapshot, a load-exclusive of another size or
+    /// address in the granule (which the architecture leaves to the
+    /// implementation, DDI 0406C A3.4.5), a target that is not RAM — it is
+    /// the plain store it always was, still under the bus lock.
+    fn commit_exclusive(
+        &mut self,
+        va: u32,
+        pa: u32,
+        size: ExSize,
+        (rt, rt2): (u8, u8),
+        read: Option<ExclusiveRead>,
+    ) -> Ex<bool> {
+        let privileged = self.privileged();
+        let value = self.reg(rt);
+        let high = self.reg(rt2);
+        let exchanged = read
+            .filter(|r| r.pa == pa && r.size == size)
+            .and_then(|r| self.exchange_ram(pa, size, (r.low, r.high), (value, high)));
+        match exchanged {
+            Some(Ok(stored)) => {
+                // What the plain store charges: one per word.
+                self.cycle(if size == ExSize::Double { 2 } else { 1 });
+                if stored && let Some(global) = self.global {
+                    global.observe_store(self.cfg.requester, u64::from(pa), size.bytes());
                 }
+                Ok(stored)
+            }
+            Some(Err(())) => {
+                self.state.faults = self.state.faults.wrapping_add(1);
+                self.state.last_fault = va;
+                Err(Abort {
+                    kind: AccessKind::Write,
+                    va,
+                    fault: Fault::EXTERNAL,
+                })
+            }
+            None => {
+                match size {
+                    ExSize::Byte => self.store(va, Width::U8, value & 0xff, privileged)?,
+                    ExSize::Half => self.store(va, Width::U16, value & 0xffff, privileged)?,
+                    ExSize::Word => self.store(va, Width::U32, value, privileged)?,
+                    ExSize::Double => {
+                        self.store(va, Width::U32, value, privileged)?;
+                        self.store(va.wrapping_add(4), Width::U32, high, privileged)?;
+                    }
+                }
+                Ok(true)
             }
         }
-        self.set_reg(rd, u32::from(!passed));
-        Ok(())
+    }
+
+    /// Exchange `old` for `new` at `pa` as one host compare-exchange, if
+    /// `pa` is plain RAM: `Some(Ok(whether it held old))`, `Some(Err(()))`
+    /// for a bus fault, `None` when the space cannot do it there.
+    ///
+    /// The register values are put in bus order exactly as
+    /// [`store`](Exec::store) puts them (`CPSR.E`, then the region's byte
+    /// order), and a doubleword's two words are combined the way the region
+    /// reads eight bytes: the word at `pa` low on a little-endian region,
+    /// high on a big-endian one.
+    fn exchange_ram(
+        &self,
+        pa: u32,
+        size: ExSize,
+        old: (u32, u32),
+        new: (u32, u32),
+    ) -> Option<::core::result::Result<bool, ()>> {
+        let bus = |width: Width, value: u32| -> u64 {
+            u64::from(self.to_cpu_order(pa, width, self.data_order(width, value)))
+        };
+        let (width, expected, replacement) = match size {
+            ExSize::Byte => (
+                Width::U8,
+                bus(Width::U8, old.0 & 0xff),
+                bus(Width::U8, new.0 & 0xff),
+            ),
+            ExSize::Half => (
+                Width::U16,
+                bus(Width::U16, old.0 & 0xffff),
+                bus(Width::U16, new.0 & 0xffff),
+            ),
+            ExSize::Word => (Width::U32, bus(Width::U32, old.0), bus(Width::U32, new.0)),
+            ExSize::Double => {
+                let little = self.space.endian_at(u64::from(pa)) != Endian::Big;
+                let pair = |(first, second): (u32, u32)| {
+                    let (first, second) = (bus(Width::U32, first), bus(Width::U32, second));
+                    if little {
+                        first | (second << 32)
+                    } else {
+                        (first << 32) | second
+                    }
+                };
+                (Width::U64, pair(old), pair(new))
+            }
+        };
+        self.space
+            .try_view()?
+            .compare_exchange_ram(u64::from(pa), width, expected, replacement)
+            .map(|done| done.map_err(|_| ()))
     }
 
     /// `TBB` and `TBH` (A8.8.411): a forward branch by twice a table entry.

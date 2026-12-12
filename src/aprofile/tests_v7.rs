@@ -824,6 +824,112 @@ fn a_global_monitor_can_veto_a_store_exclusive() {
     assert_eq!(veto.stores.load(crate::core::sync::Ordering::Relaxed), 1);
 }
 
+#[test]
+fn another_masters_store_through_the_space_fails_the_pair_without_a_shared_monitor() {
+    // No `arm.exclusive` attached: the space's own monitor is what sees the
+    // store, as it sees a DMA engine's.
+    let m = V7::a9();
+    // ldrex r0, [r1]; strex r2, r3, [r1]
+    m.run(&[0xe191_0f9f, 0xe181_2f93]);
+    m.poke(0x4000, 5);
+    m.set(1, 0x4000);
+    m.set(3, 6);
+    m.steps(1);
+    let space = m.cpu.space().expect("a space");
+    space
+        .write(
+            0x4004,
+            crate::core::value::Width::U32,
+            9,
+            crate::core::space::MemAttrs::DEFAULT,
+        )
+        .expect("the store lands");
+    m.steps(1);
+    assert_eq!(m.r(2), 1, "the store in the granule broke the pair");
+    assert_eq!(m.peek(0x4000), 5, "and nothing was written");
+}
+
+#[test]
+fn a_store_no_monitor_saw_still_fails_the_pair() {
+    // Written straight into the RAM store, behind every monitor's back: the
+    // store-exclusive's compare-exchange is what notices that the word no
+    // longer holds what the load-exclusive read.
+    let m = V7::a9();
+    // ldrex r0, [r1]; strex r2, r3, [r1]
+    m.run(&[0xe191_0f9f, 0xe181_2f93]);
+    m.poke(0x4000, 5);
+    m.set(1, 0x4000);
+    m.set(3, 6);
+    m.steps(1);
+    m.poke(0x4000, 7);
+    m.steps(1);
+    assert_eq!(m.r(2), 1, "the word moved, so the pair failed");
+    assert_eq!(m.peek(0x4000), 7, "and the plain store stands");
+
+    // The same pair with nothing in between succeeds, through the same path.
+    let m = V7::a9();
+    m.run(&[0xe191_0f9f, 0xe181_2f93]);
+    m.poke(0x4000, 5);
+    m.set(1, 0x4000);
+    m.set(3, 6);
+    m.steps(2);
+    assert_eq!(m.r(2), 0);
+    assert_eq!(m.peek(0x4000), 6);
+}
+
+#[test]
+fn a_doubleword_pair_compares_and_stores_both_words() {
+    // ldrexd r4, r5, [r1]; strexd r3, r6, r7, [r1]
+    let m = V7::a9();
+    m.run(&[0xe1b1_4f9f, 0xe1a1_3f96]);
+    m.poke(0x4000, 0x1111_1111);
+    m.poke(0x4004, 0x2222_2222);
+    m.set(1, 0x4000);
+    m.set(6, 0xaaaa_aaaa);
+    m.set(7, 0xbbbb_bbbb);
+    m.steps(1);
+    // The high word moves behind the monitors' back.
+    m.poke(0x4004, 0x3333_3333);
+    m.steps(1);
+    assert_eq!(m.r(3), 1, "the second word moved, so the pair failed");
+    assert_eq!((m.peek(0x4000), m.peek(0x4004)), (0x1111_1111, 0x3333_3333));
+}
+
+#[test]
+fn a_dropped_core_gives_back_both_monitor_slots() {
+    #[derive(Debug)]
+    struct Released(crate::core::sync::Mutex<Vec<crate::core::space::RequesterId>>);
+    impl GlobalMonitor for Released {
+        fn mark(&self, _: crate::core::space::RequesterId, _: u64, _: u32) {}
+        fn store_exclusive(&self, _: crate::core::space::RequesterId, _: u64, _: u32) -> bool {
+            true
+        }
+        fn observe_store(&self, _: crate::core::space::RequesterId, _: u64, _: u32) {}
+        fn release(&self, requester: crate::core::space::RequesterId) {
+            self.0.lock().push(requester);
+        }
+    }
+    let monitor = Arc::new(Released(crate::core::sync::Mutex::new(Vec::new())));
+    let m = V7::a9();
+    m.cpu.set_requester(crate::core::space::RequesterId(42));
+    m.cpu.attach_global_monitor(monitor.clone());
+    let space = m.cpu.space().expect("a space");
+    assert!(
+        space.monitor().has_registrations(),
+        "the core claimed a slot in the space's monitor"
+    );
+    drop(m);
+    assert!(
+        !space.monitor().has_registrations(),
+        "and gave it back when it was dropped"
+    );
+    assert_eq!(
+        *monitor.0.lock(),
+        [crate::core::space::RequesterId(42)],
+        "the shared monitor was told the requester is gone"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // PSR, CPS, SETEND, SRS, RFE, exception entry
 // ---------------------------------------------------------------------------

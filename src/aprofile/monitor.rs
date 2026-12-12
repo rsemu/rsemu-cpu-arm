@@ -28,11 +28,25 @@
 //! [`Arm::attach_global_monitor`](super::Arm::attach_global_monitor), and
 //! the interpreter consults it at exactly the three points the architecture
 //! names — mark, check-on-store-exclusive, and every other store — without
-//! any change to the instruction implementations. Without one, a
-//! store-exclusive answers to its own core's local monitor, which is right
-//! for a single core and wrong for several: another core's store between a
-//! load-exclusive and its store-exclusive goes unseen, and two threads both
-//! take one lock.
+//! any change to the instruction implementations.
+//!
+//! Beneath both, every core also holds a slot in its address space's own
+//! exclusive monitor (`core::space::ExclusiveMonitor`), which every store
+//! into that space breaks — another core's, a DMA engine's — so cores that
+//! share a space need no `arm.exclusive` to see each other's stores. A
+//! store-exclusive passes only if the local monitor, that slot and the
+//! global monitor, if any, all agree.
+//!
+//! # Atomic across host threads
+//!
+//! Passing the monitors and writing memory are two acts, and cores on
+//! different host threads can interleave between them. The load-exclusive
+//! and the store-exclusive both hold the space's bus lock, and the
+//! store-exclusive's write is a compare-exchange against the value the
+//! load-exclusive read, so neither a sibling's store-exclusive nor a plain
+//! store landing inside the window can be overwritten
+//! (`exec`'s `store_exclusive` has the interleavings;
+//! `tests/aprofile_exclusive_smp.rs` the measured rates).
 //!
 //! # The granule
 //!
@@ -96,11 +110,24 @@ impl LocalMonitor {
 
 /// A global exclusive monitor, shared by every core in a coherence domain.
 ///
-/// Not implemented by anything in this crate yet; see the module docs.
-/// Every method is called from inside a core's step with its execution lock
-/// held, so an implementation takes its own lock at a rank below
-/// [`LockRank::BUS`](crate::core::sync::LockRank::BUS) and must not call
-/// back into any core.
+/// [`SharedMonitor`] is this crate's. Every method but
+/// [`release`](GlobalMonitor::release) is called from inside a core's step
+/// with its execution lock held
+/// ([`LockRank::BUS`](crate::core::sync::LockRank::BUS)) — and, for `mark`
+/// and `store_exclusive`, the space's bus lock too
+/// ([`LockRank::BUS_LOCK`](crate::core::sync::LockRank::BUS_LOCK)) — so a
+/// lock an implementation takes of its own has to rank after both, and it
+/// must not call back into any core.
+///
+/// # What an implementation does not have to make atomic
+///
+/// The store-exclusive's check and its store. The core holds the space's
+/// bus lock from the check through the store and makes the store a
+/// compare-exchange against what the load-exclusive read
+/// (`aprofile::exec`'s `store_exclusive`), so two cores that both pass
+/// [`store_exclusive`](GlobalMonitor::store_exclusive) on one granule cannot
+/// both write it. What this trait adds is the cross-core *veto*: a mark a
+/// sibling's store broke fails the pair before it reaches memory at all.
 pub trait GlobalMonitor: Send + Sync + fmt::Debug {
     /// `MarkExclusiveGlobal`: `requester` has load-exclusived `size` bytes at
     /// `pa`.
@@ -114,12 +141,22 @@ pub trait GlobalMonitor: Send + Sync + fmt::Debug {
     /// `requester` wrote `size` bytes at `pa` — any store, exclusive or not
     /// — so every *other* requester's mark on that granule is lost.
     fn observe_store(&self, requester: RequesterId, pa: u64, size: u32);
+
+    /// `requester` is gone — its core was dropped, given another identity,
+    /// or given another monitor — and whatever this monitor keeps for it can
+    /// be reused. Called outside any core's step.
+    ///
+    /// The default keeps nothing per requester and does nothing.
+    fn release(&self, requester: RequesterId) {
+        let _ = requester;
+    }
 }
 
 /// A global exclusive monitor shared by the cores of one machine.
 ///
 /// One mark per core, kept in a slot a core claims the first time it marks
-/// anything. Lock-free, because [`observe_store`](GlobalMonitor::observe_store)
+/// anything and gives back when it is dropped
+/// ([`release`](GlobalMonitor::release)). Lock-free, because [`observe_store`](GlobalMonitor::observe_store)
 /// runs on every store every core makes: a store compares one word per
 /// other core and writes nothing unless it hits a mark.
 ///
@@ -205,6 +242,25 @@ impl GlobalMonitor for SharedMonitor {
             return true;
         };
         slot.tag.swap(UNMARKED, crate::core::sync::Ordering::AcqRel) == Self::granule(pa)
+    }
+
+    fn release(&self, requester: RequesterId) {
+        use crate::core::sync::Ordering;
+        // The mark goes first, so the slot is never handed to a new owner
+        // still carrying the old one's; then the slot itself. Only a slot
+        // this requester owns is touched, so a release racing another core's
+        // claim of a *free* slot cannot take that slot away from it.
+        for slot in &self.slots {
+            if slot.owner.load(Ordering::Acquire) == requester.0 {
+                slot.tag.store(UNMARKED, Ordering::Release);
+                let _ = slot.owner.compare_exchange(
+                    requester.0,
+                    RequesterId::ANONYMOUS.0,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+            }
+        }
     }
 
     fn observe_store(&self, requester: RequesterId, pa: u64, size: u32) {
