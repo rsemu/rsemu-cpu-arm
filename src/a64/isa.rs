@@ -842,6 +842,30 @@ impl Fmt {
         )
     }
 
+    /// Whether this format is a memory access whose base address is
+    /// `Rn|SP`, so that `Rn == 31` owes `CheckSPAlignment()` (DDI 0487
+    /// `aarch64/functions/memory/CheckSPAlignment`) before it reaches memory.
+    ///
+    /// [`Fmt::rn_is_sp`] without the arithmetic and the `PAC*` forms, whose
+    /// `SP` is an operand rather than an address, and without
+    /// [`Fmt::LdStPac`]: `LDRAA` checks the alignment *after* authenticating
+    /// the base, so its handler makes the check itself. The prefetches have
+    /// formats here and are exempted by operation, because their pseudocode
+    /// skips the check for `MemOp_PREFETCH`.
+    #[inline]
+    #[must_use]
+    pub const fn checks_sp_alignment(self) -> bool {
+        !matches!(
+            self,
+            Fmt::AddSubImm
+                | Fmt::AddSubImmS
+                | Fmt::AddSubExt
+                | Fmt::AddSubExtS
+                | Fmt::PacReg
+                | Fmt::LdStPac
+        ) && self.rn_is_sp()
+    }
+
     /// Which suffix this format spells out of the encoding.
     #[inline]
     #[must_use]

@@ -16,7 +16,23 @@
 //! chosen by `T0SZ`/`T1SZ`, block descriptors at levels 1 and 2, the access
 //! flag, `AP[2:1]`, `UXN`/`PXN`, the hierarchical `APTable`/`UXNTable`/
 //! `PXNTable` accumulation, `SCTLR_EL1.WXN`, ASIDs from whichever `TTBR`
-//! `TCR_EL1.A1` names, and `EPD0`/`EPD1`.
+//! `TCR_EL1.A1` names, `EPD0`/`EPD1`, and **top-byte ignore**:
+//! `TCR_EL1.TBI0`/`TBI1`, with `TBID0`/`TBID1` exempting instruction fetches
+//! on a part with `FEAT_PAuth`.
+//!
+//! # Top-byte ignore is applied once, before the TLB
+//!
+//! DDI 0487 `AArch64.AddrTop()` and `EffectiveTBI()`: with `TBIn` set for
+//! the half bit 55 selects, bits 63:56 of a virtual address are not part of
+//! the translation — `AArch64.VAIsOutOfRange()` checks `va[55:iasize]`
+//! rather than `va[63:iasize]`. [`untag`] expresses that by replacing the top
+//! byte with copies of bit 55, after which the full-width range check here is
+//! the architecture's check, and the TLB is keyed on the address the walk
+//! actually translates — so two pointers that differ only in their tag share
+//! one entry and one walk. With the MMU off (`AArch64.S1DisabledOutput()`)
+//! the output address is the low bits of the input, so there the tag is
+//! cleared instead. The interpreter's `Exec::translate` is the one place
+//! that calls it; a fault still reports the tagged address in `FAR_EL1`.
 //!
 //! # What is not
 //!
@@ -198,6 +214,28 @@ pub mod tcr {
     #[must_use]
     pub const fn asid16(tcr: u64) -> bool {
         tcr & (1u64 << 36) != 0
+    }
+}
+
+/// The address translation sees for `va`, given whether `EffectiveTBI()`
+/// holds for it and whether stage 1 is enabled — see the module
+/// documentation.
+///
+/// Bit 55 is kept in place either way: it is what selects `TTBR0_EL1` or
+/// `TTBR1_EL1`, and `EffectiveTBI()` already read it to choose between
+/// `TBI0` and `TBI1`.
+#[inline]
+#[must_use]
+pub const fn untag(va: u64, tbi: bool, translating: bool) -> u64 {
+    const TOP_BYTE: u64 = 0xff00_0000_0000_0000;
+    if !tbi {
+        va
+    } else if !translating {
+        va & !TOP_BYTE
+    } else if va & (1 << 55) != 0 {
+        va | TOP_BYTE
+    } else {
+        va & !TOP_BYTE
     }
 }
 
@@ -486,6 +524,9 @@ pub fn translate<M: ReadDescriptor>(
 /// `None` means the tables map nothing there.
 #[must_use]
 pub fn translate_debug<M: ReadDescriptor>(regs: &SysRegs, mem: &mut M, va: u64) -> Option<u64> {
+    // A debugger's address is a data address, so `TBIDn` has nothing to say.
+    let tbi = super::pac::effective_tbi(regs.tcr, va, true);
+    let va = untag(va, tbi, regs.mmu_enabled());
     if !regs.mmu_enabled() {
         return Some(va);
     }

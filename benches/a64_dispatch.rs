@@ -992,6 +992,8 @@ impl Lifter {
                 // This host keeps no system registers, so no `MRS` is lifted
                 // for it: the workloads read none.
                 mode: Mode::Unstated,
+                // Nor `SCTLR_EL1`, so no stack-alignment check either.
+                sp_align: false,
             },
             shape,
             smc,

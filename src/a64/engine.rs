@@ -241,14 +241,16 @@
 //! Three things about this architecture looked as though they might forbid it,
 //! and none does:
 //!
-//! * **`TCR_EL1.TBI`.** Address tagging would put two virtual addresses that
-//!   differ in their top byte on one page, so a shadow keyed on the tagged
-//!   address and a walk that ignored the tag would disagree. This core does
-//!   not implement `TBI` at all — `mmu`'s regime selection reads the full
-//!   64-bit address, and an address carrying a tag falls in neither half and
-//!   takes a translation fault — so there is nothing to strip and nothing to
-//!   get wrong. If it is ever implemented, the tag must be stripped in exactly
-//!   one place and both tables must read it.
+//! * **`TCR_EL1.TBI`.** Address tagging puts two virtual addresses that
+//!   differ in their top byte on one page. The tag is stripped in exactly one
+//!   place, `Exec::translate` (`mmu::untag`), so this core's TLB is keyed on
+//!   the address the walk translates. The shadow is filled under the
+//!   *tagged* address, because that is what compiled code looks it up by;
+//!   the slot index is bits 19:12 in both tables, which a tag never reaches,
+//!   so the two are still written at the same index in lockstep, and a
+//!   shadow hit for a tagged address implies a hit for its untagged one in
+//!   the table that owes the walk. A `TCR_EL1` write that moves `TBIn` bumps
+//!   the generation both are stamped with.
 //! * **The two `TTBR`s.** Which base a walk starts from is a pure function of
 //!   the virtual address, so it cannot change under a cached entry the way an
 //!   x86 segment base can. That is what makes AArch64 structurally closer to
@@ -853,6 +855,7 @@ fn admit(cfg: &Config, subset: &mut Subset, exec: &mut Exec<'_>, pc: u64) -> Adm
         origin: key_origin(translating, phys),
         strict_align,
         mode,
+        sp_align: lift::sp_align(&exec.st.sys),
     };
     let key = lift::key(&world, SHAPE, SMC);
 
@@ -1154,6 +1157,17 @@ pub(super) fn advance(
         // reaches for an entry PC outside the subset, one dispatcher round
         // trip earlier than before.
         Stop::Declined | Stop::Untranslatable { .. } => {
+            exec.st.pc = run.pc;
+            interpret(interpreted, smc, disp, subset, exec)
+        }
+        // A chain that retired nothing and is still where it started: the
+        // block's first instruction left through a side exit *to itself*,
+        // which is how a lifted access tells the interpreter it owes a fault
+        // the block cannot raise (`lift`'s `CheckSPAlignment()` test). The
+        // side exit charges nothing, so re-entering the block would spin
+        // until the chain ran out and then do it again; the interpreter takes
+        // the instruction instead, for the reason the arm above gives.
+        Stop::Budget if run.insns == 0 && run.pc == pc => {
             exec.st.pc = run.pc;
             interpret(interpreted, smc, disp, subset, exec)
         }

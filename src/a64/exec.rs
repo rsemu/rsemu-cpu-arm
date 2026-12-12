@@ -576,6 +576,9 @@ impl<'a> Exec<'a> {
             // (Linux delivers `SIGILL`/`ILL_ILLOPN` for it), and the syndrome
             // in the exit's detail says which key failed.
             ec::PAC_FAIL => (ExitReason::FAULT, ExitAccess::None),
+            // A misaligned stack is a process's `SIGBUS` on Linux, and the
+            // fault has no address beyond the `SP` the exit's state holds.
+            ec::SP_ALIGN => (ExitReason::FAULT, ExitAccess::None),
             _ => return None,
         };
         if !self.exits.contains(reason) {
@@ -923,7 +926,8 @@ impl<'a> Exec<'a> {
     /// to make room for a walk it was not going to do. Everything else — bare
     /// mode's shadow fill, the walk, the insert — is [`Exec::translate_miss`].
     #[inline]
-    pub(super) fn translate(&mut self, va: u64, kind: Access) -> Result<u64, mmu::Fault> {
+    pub(super) fn translate(&mut self, tagged: u64, kind: Access) -> Result<u64, mmu::Fault> {
+        let va = self.untag(tagged, kind);
         if self.st.sys.mmu_enabled() {
             let (el, generation, asid) = self.tlb_tag();
             if let Some(base) = self
@@ -941,7 +945,21 @@ impl<'a> Exec<'a> {
             // called for every data access to find that out and return.
             return Ok(va);
         }
-        self.translate_miss(va, kind)
+        self.translate_miss(tagged, va, kind)
+    }
+
+    /// `tagged` with its top byte ignored where `TCR_EL1.TBIn` says so —
+    /// DDI 0487 `AddrTop()`/`EffectiveTBI()`, applied by [`mmu::untag`].
+    ///
+    /// `TBIDn` exempts an instruction fetch only on a part with `FEAT_PAuth`:
+    /// `EffectiveTBI()` reads it under `IsFeatureImplemented(FEAT_PAuth)`, and
+    /// on a part without it the bits are RES0 and a guest's write to them
+    /// changes nothing. Passing "data" for such a fetch is that rule.
+    #[inline]
+    fn untag(&self, tagged: u64, kind: Access) -> u64 {
+        let data = !matches!(kind, Access::Fetch) || !self.cfg.features.pauth;
+        let tbi = pac::effective_tbi(self.st.sys.tcr, tagged, data);
+        mmu::untag(tagged, tbi, self.st.sys.mmu_enabled())
     }
 
     /// Whether this core's TLB has a shadow for compiled code to read, which
@@ -980,8 +998,17 @@ impl<'a> Exec<'a> {
     ///
     /// The lookup that missed has been made and counted by the caller, so
     /// this goes straight to the walk.
+    ///
+    /// `va` is the address translated, `tagged` the one the instruction
+    /// named. The shadow is filled for `tagged`, because that is the address
+    /// compiled code looks it up by; the index is bits 19:12 in both tables,
+    /// which a tag never reaches, so the lockstep holds — and a `TCR_EL1`
+    /// write that changes `TBIn` bumps the generation both are stamped with.
     #[inline(never)]
-    fn translate_miss(&mut self, va: u64, kind: Access) -> Result<u64, mmu::Fault> {
+    fn translate_miss(&mut self, tagged: u64, va: u64, kind: Access) -> Result<u64, mmu::Fault> {
+        // Only the shadow reads it, and a build without the engine has none.
+        #[cfg(not(all(feature = "cpu-arm-a64-lift", feature = "jit")))]
+        let _ = tagged;
         if !self.st.sys.mmu_enabled() {
             // Bare mode reaches this on every access rather than on a miss, so
             // the shadow's flat-view probe is asked for only where there is
@@ -991,7 +1018,7 @@ impl<'a> Exec<'a> {
             #[cfg(all(feature = "cpu-arm-a64-lift", feature = "jit"))]
             {
                 let el = self.st.sys.el;
-                self.refresh_shadow(kind, va, va, el, false);
+                self.refresh_shadow(kind, tagged, va, el, false);
             }
             return Ok(va);
         }
@@ -1026,7 +1053,7 @@ impl<'a> Exec<'a> {
         // hit here, so the walk it skips is a walk that has already happened
         // and already been charged.
         #[cfg(all(feature = "cpu-arm-a64-lift", feature = "jit"))]
-        self.refresh_shadow(kind, va, t.pa, el, true);
+        self.refresh_shadow(kind, tagged, t.pa, el, true);
         Ok(t.pa)
     }
 
@@ -1613,12 +1640,16 @@ impl<'a> Exec<'a> {
             if self.st.sys.fp_access_trapped() {
                 return Err(self.fp_trap());
             }
+            // After the access check, as in the SIMD&FP loads' pseudocode:
+            // `CheckFPAdvSIMDEnabled64()` comes first.
+            self.check_sp_alignment(word, insn)?;
             return if insn.feat == isa::Feat::AdvSimd {
                 self.simd_execute(word, insn.op, insn.fmt)
             } else {
                 self.fp_execute(word, insn.op, insn.fmt)
             };
         }
+        self.check_sp_alignment(word, insn)?;
         if insn.fmt.is_load_store() {
             return self.load_store(word, insn.fmt);
         }
@@ -1631,6 +1662,48 @@ impl<'a> Exec<'a> {
             _ => {}
         }
         self.data_processing(word, insn.op, insn.fmt)
+    }
+
+    /// `CheckSPAlignment()` for a memory access based on `SP`.
+    ///
+    /// DDI 0487 `aarch64/functions/memory/CheckSPAlignment`: when the base
+    /// register is `SP` and `SCTLR_EL1.SA0` (at EL0) or `SCTLR_EL1.SA` (at
+    /// EL1) is set, an `SP` that is not 16-byte aligned raises an SP alignment
+    /// fault — `ESR_ELx.EC == 0x26`, ISS zero, no `FAR`, returning to the
+    /// instruction (`AArch64.SPAlignmentFault()`). It is the *base* that is
+    /// checked, before any offset or write-back, so `LDR X0, [SP, #8]` with an
+    /// aligned `SP` is fine and `STR X0, [SP, #-8]!` with a misaligned one is
+    /// not. `PSTATE.EL` decides which bit applies, so an `LDTR` at EL1 is
+    /// checked against `SA`. The prefetches are exempt: their pseudocode
+    /// skips the check for `MemOp_PREFETCH`.
+    #[inline]
+    fn check_sp_alignment(&self, word: u32, insn: &isa::Insn) -> Result<(), Trap> {
+        if !insn.fmt.checks_sp_alignment()
+            || isa::rn(word) != 31
+            || matches!(insn.op, Op::PrfmImm | Op::Prfum | Op::PrfmReg)
+        {
+            return Ok(());
+        }
+        self.sp_alignment()
+    }
+
+    /// The check itself, for the callers that have already decided the base
+    /// is `SP` — [`Exec::check_sp_alignment`] and `LDRAA`.
+    fn sp_alignment(&self) -> Result<(), Trap> {
+        let bit = if self.st.sys.el == El::El0 {
+            sctlr::SA0
+        } else {
+            sctlr::SA
+        };
+        if self.st.sys.sctlr & bit != 0 && !self.read_reg(31, 64, true).is_multiple_of(16) {
+            return Err(Trap {
+                ec: ec::SP_ALIGN,
+                iss: 0,
+                far: None,
+                advance: false,
+            });
+        }
+        Ok(())
     }
 
     /// Everything that is not a load or a store.
@@ -2524,6 +2597,10 @@ impl<'a> Exec<'a> {
         let s10 = (isa::field(word, 22, 22) << 9) | isa::field(word, 20, 12);
         let offset = (isa::sext(u64::from(s10), 10) << 3) as u64;
         let base = self.pac_auth(key, self.read_reg(n, 64, true), 0)?;
+        // After the authentication, as the pseudocode orders it.
+        if n == 31 {
+            self.sp_alignment()?;
+        }
         let addr = base.wrapping_add(offset);
         let value = self.load(addr, 8)?;
         self.write_reg(t, 64, false, value);

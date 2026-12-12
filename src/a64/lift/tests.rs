@@ -12,6 +12,7 @@ fn world() -> World {
         origin: Origin::Bare,
         strict_align: false,
         mode: Mode::Unstated,
+        sp_align: false,
     }
 }
 
@@ -748,6 +749,47 @@ fn the_lifted_isar0_is_the_configs() {
         cfg.features = features;
         assert_eq!(id_aa64isar0(features), cfg.id_aa64isar0(), "{features:?}");
     }
+}
+
+#[test]
+fn sp_alignment_checking_is_in_the_block_key_in_both_worlds() {
+    // A block lifted with the `SP[3:0]` test and one lifted without it are
+    // different code; neither world's other fields may absorb the bit.
+    for origin in [
+        Origin::Bare,
+        Origin::Paged { generation: 1 },
+        Origin::Paged {
+            generation: u64::MAX,
+        },
+    ] {
+        let k = |sp_align| {
+            key(
+                &World {
+                    origin,
+                    sp_align,
+                    ..world()
+                },
+                Shape::Trace,
+                Smc::HostGuard,
+            )
+        };
+        assert_ne!(k(false), k(true), "{origin:?}");
+    }
+    let paged = |generation| {
+        key(
+            &World {
+                origin: Origin::Paged { generation },
+                ..world()
+            },
+            Shape::BasicBlock,
+            Smc::EndBlock,
+        )
+    };
+    assert_eq!(
+        paged(u64::MAX) & (1 << 11),
+        0,
+        "a generation reached bit 11"
+    );
 }
 
 #[test]

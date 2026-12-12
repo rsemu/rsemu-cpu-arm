@@ -41,13 +41,10 @@
 //! which `FEAT_PAuth` adds so that instruction addresses can be signed over the
 //! top byte while data addresses keep their tags (`EffectiveTBI`).
 //!
-//! **Translation itself does not implement `TBI`** in this core (see
-//! [`super::lift`] and the engine for the reason), so a guest that sets
-//! `TBI0` and then dereferences a *tagged* pointer still faults. That is a
-//! separate, pre-existing gap: what this module computes follows `TCR_EL1`
-//! exactly, so a pointer signed and authenticated under `TBI0` comes back
-//! with its top byte as it went in, which is what a Linux process (which runs
-//! with `TBI0` set and untagged pointers) needs.
+//! Translation reads the same rule: [`super::mmu::untag`] ignores the top
+//! byte of an address [`effective_tbi`] says is tagged, so a guest that sets
+//! `TBI0` can dereference a tagged pointer, and a pointer signed and
+//! authenticated under `TBI0` comes back with its top byte as it went in.
 //!
 //! # Choices the manual leaves open
 //!

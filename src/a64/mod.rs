@@ -151,6 +151,19 @@
 //! `llvm-mc`'s own text. Like the rest of the SIMD&FP file they are
 //! interpreted, never lifted.
 //!
+//! # Stack alignment checking and top-byte ignore
+//!
+//! `SCTLR_EL1.SA0` (EL0) and `SCTLR_EL1.SA` (EL1) make a load or store whose
+//! base register is `SP` raise an SP alignment fault (`ESR_ELx.EC == 0x26`)
+//! when `SP` is not 16-byte aligned — DDI 0487 `CheckSPAlignment()`, which a
+//! level-3 core armed with [`ExitMask::USER`] leaves with as a fault.
+//! `TCR_EL1.TBI0`/`TBI1` make translation ignore the top byte of a data
+//! address, and of an instruction address unless `TBID0`/`TBID1` say
+//! otherwise on a part with `FEAT_PAuth` (`AddrTop()`, `EffectiveTBI()`);
+//! [`mmu`] has the details. Branch targets are not stripped of a tag
+//! (`AArch64.BranchAddr()`): a tagged `BR` target is fetched through, with
+//! the tag still in the PC.
+//!
 //! # Pointer authentication is here
 //!
 //! `FEAT_PAuth` with `FEAT_PAuth2`, `FEAT_FPAC` and `FEAT_FPACCOMBINE`, using

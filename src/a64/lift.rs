@@ -34,6 +34,16 @@
 //!   and the rest of `CRn` 7 but `DC ZVA` — which this core, having no
 //!   cache, retires with no effect. See "Cache maintenance" below.
 //!
+//! **Stack-pointer alignment checking** (`SCTLR_EL1.SA`/`SA0`,
+//! [`World::sp_align`]) is honoured rather than refused: under it, every
+//! lifted access based on `SP` is preceded by a test of `SP[3:0]` and a
+//! precise side exit to the access itself, taken ahead of its boundary so
+//! nothing of it retires or is charged. The interpreter then executes it and
+//! raises the SP alignment fault. A side exit at a block's *first*
+//! instruction leaves the chain where it started, having retired nothing,
+//! and `engine` hands that instruction to the interpreter rather than
+//! re-entering the block.
+//!
 //! Deliberately **not** lifted, each ending the block with a terminator that
 //! hands the PC back to the interpreter:
 //!
@@ -651,15 +661,17 @@ impl Origin {
     /// This origin's contribution to [`Block::key`].
     ///
     /// Bit 10 separates the two worlds, so a physical lift and a virtual lift
-    /// of the same number never collide; above it sits the generation, exact
-    /// until it passes 2^53. It was bit 7 until [`Smc`] needed one below it
-    /// and bit 8 until [`Mode`] needed two, and moving the whole field up
-    /// each time is what keeps the key a partition rather than a set of
+    /// of the same number never collide; bit 11 is [`World::sp_align`]'s, and
+    /// above it sits the generation, exact until it passes 2^52. It was bit 7
+    /// until [`Smc`] needed one below it, bit 8 until [`Mode`] needed two and
+    /// bit 11 until `sp_align` needed one, and moving the whole field up each
+    /// time is what keeps the key a partition rather than a set of
     /// overlapping claims on the same bits.
     const fn key_bits(self) -> u64 {
         match self {
             Origin::Bare => 0,
-            Origin::Paged { generation } => (1 << 10) | generation.wrapping_shl(11),
+            // Bit 11 is `World::sp_align`'s; the generation starts above it.
+            Origin::Paged { generation } => (1 << 10) | generation.wrapping_shl(12),
         }
     }
 }
@@ -793,6 +805,26 @@ pub struct World {
     /// The exception level and stack-pointer selection, which decide what an
     /// `MRS` means. [`Mode::Unstated`] lifts none.
     pub mode: Mode,
+    /// Whether an access based on `SP` owes `CheckSPAlignment()`:
+    /// `SCTLR_EL1.SA0` at EL0, `SCTLR_EL1.SA` at EL1 — [`sp_align`].
+    ///
+    /// Set, every lifted load or store whose base is `SP` is preceded by a
+    /// test of `SP[3:0]` and a precise side exit to the instruction itself, so
+    /// the interpreter executes it and raises the SP alignment fault. The
+    /// aligned case — every correct program — stays compiled.
+    pub sp_align: bool,
+}
+
+/// [`World::sp_align`] for a register file: DDI 0487
+/// `CheckSPAlignment()` reads `SCTLR_ELx.SA0` at EL0 and `SCTLR_ELx.SA`
+/// above it.
+#[must_use]
+pub const fn sp_align(sys: &SysRegs) -> bool {
+    let bit = match sys.el {
+        El::El0 => sysreg::sctlr::SA0,
+        El::El1 => sysreg::sctlr::SA,
+    };
+    sys.sctlr & bit != 0
 }
 
 /// A lifted block, and what is true about it.
@@ -979,6 +1011,9 @@ pub fn key(world: &World, shape: Shape, smc: Smc) -> u64 {
     }
     if world.strict_align {
         key |= 16;
+    }
+    if world.sp_align {
+        key |= 1 << 11;
     }
     key | shape.key_bits() | smc.key_bits() | world.mode.key_bits() | world.origin.key_bits()
 }
@@ -2331,6 +2366,23 @@ impl<'a> Lifter<'a> {
         let Some(plan) = classify(self.world, row.op, row.fmt, word, pc) else {
             return Flow::Rejected;
         };
+
+        // `CheckSPAlignment()`, ahead of the boundary so that leaving here
+        // retires nothing of this instruction and charges nothing for it: the
+        // interpreter takes it from its own fetch and raises the fault. A
+        // prefetch is exempt and classifies as `Plan::Nop`.
+        if self.world.sp_align
+            && row.fmt.checks_sp_alignment()
+            && isa::rn(word) == 31
+            && !matches!(plan, Plan::Nop)
+        {
+            let sp = self.read_x(31, true);
+            let mask = self.konst(64, 15);
+            let low = self.b.binary(Opcode::AND, Type::I64, sp, mask);
+            let zero = self.konst(64, 0);
+            let misaligned = self.b.setcond(IrCond::Ne, Type::I64, low, zero);
+            self.side_exit(misaligned, true, pc);
+        }
 
         // The boundary, then the fetch charge. Nothing has been emitted for
         // this instruction yet, so a fault inside it publishes the state as of

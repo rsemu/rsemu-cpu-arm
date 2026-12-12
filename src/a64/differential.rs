@@ -254,6 +254,7 @@ impl Case {
             origin: Origin::Bare,
             strict_align: self.strict_align,
             mode: self.sys.as_ref().map_or(Mode::Unstated, Mode::of),
+            sp_align: self.sys.as_ref().is_some_and(lift::sp_align),
         }
     }
 }

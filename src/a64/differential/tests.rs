@@ -335,6 +335,45 @@ fn every_by_element_multiply_row_is_left_to_the_interpreter() {
     }
 }
 
+/// `SCTLR_EL1.SA` makes every lifted SP-based access test `SP[3:0]` and
+/// leave in front of itself when it is misaligned, so the interpreter raises
+/// the fault: the prefix agrees, and nothing of the access happened. With
+/// `SP` aligned the access stays in the block.
+#[test]
+fn a_misaligned_sp_leaves_the_block_in_front_of_the_access() {
+    use super::super::sysreg::{SysRegs, sctlr};
+    // `ldr x6, [sp]`, `str x5, [sp, #-16]!`.
+    let program = vec![MOVZ, 0xf940_03e6, 0xf81f_0fe5, SVC];
+    let mut sys = SysRegs::new();
+    sys.spsel = true;
+    sys.sctlr |= sctlr::SA;
+    let case = |sp: u64| {
+        let mut c = Case::seeded(program.clone()).with_sys(sys.clone());
+        c.sp = sp;
+        c
+    };
+    assert_eq!(
+        compare(&case(BASE + STACK + 8)).expect("agreement"),
+        Verdict::Agreed { insns: 1, ticks: 1 },
+        "only the MOVZ retired"
+    );
+    assert_eq!(
+        compare(&case(BASE + STACK)).expect("agreement"),
+        Verdict::Agreed { insns: 3, ticks: 5 },
+        "three fetches, a load and a store"
+    );
+    // And with the check off, the misaligned SP is just an address.
+    let mut off = case(BASE + STACK + 8);
+    off.sys = Some(SysRegs {
+        sctlr: 0,
+        ..sys.clone()
+    });
+    assert_eq!(
+        compare(&off).expect("agreement"),
+        Verdict::Agreed { insns: 3, ticks: 5 }
+    );
+}
+
 /// In the middle of a block, the prefix before it is lifted and compared —
 /// and on a part *without* the feature the `HINT`-space forms are the `NOP`s
 /// the interpreter retires them as, and lift as such.
