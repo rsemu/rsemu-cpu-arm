@@ -381,6 +381,10 @@ pub enum Feat {
     /// `ID_AA64ISAR1_EL1.FCMA`. Their half-precision forms also need
     /// `FEAT_FP16`.
     Fcma,
+    /// `FEAT_I8MM` — `SMMLA`, `UMMLA`, `USMMLA`, the 8-bit integer matrix
+    /// multiply-accumulates, and the mixed-sign dot products `USDOT` and
+    /// `SUDOT`. Reported in `ID_AA64ISAR1_EL1.I8MM`.
+    I8mm,
 }
 
 impl Feat {
@@ -411,6 +415,7 @@ impl Feat {
             Feat::Jscvt => "jscvt",
             Feat::FrintTs => "frintts",
             Feat::Fcma => "fcma",
+            Feat::I8mm => "i8mm",
         }
     }
 
@@ -535,6 +540,9 @@ pub struct Features {
     pub frintts: bool,
     /// `FEAT_FCMA`, `FCMLA` and `FCADD`.
     pub fcma: bool,
+    /// `FEAT_I8MM`, the 8-bit integer matrix multiplies and mixed-sign dot
+    /// products.
+    pub i8mm: bool,
 }
 
 impl Features {
@@ -562,6 +570,7 @@ impl Features {
         jscvt: false,
         frintts: false,
         fcma: false,
+        i8mm: false,
     };
 
     /// Everything this core implements.
@@ -588,6 +597,7 @@ impl Features {
         jscvt: true,
         frintts: true,
         fcma: true,
+        i8mm: true,
     };
 
     /// One bit per flag, for [`decode`]'s memo to key on. At most
@@ -617,6 +627,7 @@ impl Features {
             | ((self.jscvt as u64) << 19)
             | ((self.frintts as u64) << 20)
             | ((self.fcma as u64) << 21)
+            | ((self.i8mm as u64) << 22)
     }
 
     /// Whether an encoding requiring `feat` may decode here.
@@ -647,6 +658,7 @@ impl Features {
             Feat::Jscvt => self.jscvt,
             Feat::FrintTs => self.frintts,
             Feat::Fcma => self.fcma,
+            Feat::I8mm => self.i8mm,
         }
     }
 }
@@ -722,6 +734,7 @@ impl Features {
     ///   [19:16] FCMA  = 0b0001  FEAT_FCMA
     ///   [35:32] FRINTTS = 0b0001  FEAT_FRINTTS
     ///   [39:36] SB    = 0b0001  FEAT_SB
+    ///   [55:52] I8MM  = 0b0001  FEAT_I8MM
     /// ```
     ///
     /// `Config::id_aa64isar1` has the pointer-authentication argument.
@@ -739,6 +752,9 @@ impl Features {
         }
         if self.frintts {
             value |= 1 << 32;
+        }
+        if self.i8mm {
+            value |= 1 << 52;
         }
         if self.sb {
             value |= 1 << 36;
@@ -2646,6 +2662,19 @@ a64! {
     0xbf20e400 0x2e00c400 FcmlaVec  "fcmla" VecFcmla     Fcma "complex multiply-accumulate with rotation";
     0xbf20ec00 0x2e00e400 FcaddVec  "fcadd" VecFcadd     Fcma "complex add with rotation";
     0xbf009400 0x2f001000 FcmlaElem "fcmla" VecFcmlaElem Fcma "complex multiply-accumulate by one element, with rotation";
+
+    // -- FEAT_I8MM -----------------------------------------------------------------
+    //
+    // DDI 0487 C4.1.69 "Advanced SIMD three same (extra)" `opcode` 0b10100
+    // (`SMMLA`/`UMMLA` by `U`), 0b10101 (`USMMLA`) and 0b10011 (`USDOT`),
+    // all with `size` 0b10 and the matrix forms with `Q` set; and C4.1.70's
+    // `opcode` 0b1111 with `U` clear, `size` 0b00 `SUDOT` and 0b10 `USDOT`.
+    0xffe0fc00 0x4e80a400 Smmla     "smmla"  VecDot     I8mm "signed 8-bit integer matrix multiply-accumulate";
+    0xffe0fc00 0x6e80a400 Ummla     "ummla"  VecDot     I8mm "unsigned 8-bit integer matrix multiply-accumulate";
+    0xffe0fc00 0x4e80ac00 Usmmla    "usmmla" VecDot     I8mm "unsigned by signed 8-bit integer matrix multiply-accumulate";
+    0xbfe0fc00 0x0e809c00 UsdotVec  "usdot"  VecDot     I8mm "dot product of unsigned by signed byte quadruples into words";
+    0xbfc0f400 0x0f80f000 UsdotElem "usdot"  VecDotElem I8mm "dot product of unsigned bytes with one signed quadruple";
+    0xbfc0f400 0x0f00f000 SudotElem "sudot"  VecDotElem I8mm "dot product of signed bytes with one unsigned quadruple";
 }
 
 // ---------------------------------------------------------------------------

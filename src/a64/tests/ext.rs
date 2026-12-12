@@ -409,6 +409,7 @@ fn run_at(h: &Harness, pc: u64, code: &[u32]) {
 mod fcma;
 mod flagm;
 mod frintts;
+mod i8mm;
 mod jscvt;
 mod rcpc;
 mod rdm_dot;
@@ -590,6 +591,14 @@ const LLVM: &[(u32, &str)] = &[
     (0x6e85_f4a4, "fcadd\tv4.4s, v5.4s, v5.4s, #270"),
     (0x6f87_1a00, "fcmla\tv0.4s, v16.4s, v7.s[1], #0"),
     (0x6f82_50c1, "fcmla\tv1.4s, v6.4s, v2.s[0], #180"),
+    (0x4e82_a420, "smmla\tv0.4s, v1.16b, v2.16b"),
+    (0x6e82_a420, "ummla\tv0.4s, v1.16b, v2.16b"),
+    (0x4e82_ac20, "usmmla\tv0.4s, v1.16b, v2.16b"),
+    (0x0e82_9c20, "usdot\tv0.2s, v1.8b, v2.8b"),
+    (0x4e82_9c20, "usdot\tv0.4s, v1.16b, v2.16b"),
+    (0x4fa2_f820, "usdot\tv0.4s, v1.16b, v2.4b[3]"),
+    (0x0fa2_f020, "usdot\tv0.2s, v1.8b, v2.4b[1]"),
+    (0x4f22_f820, "sudot\tv0.4s, v1.16b, v2.4b[3]"),
 ];
 
 #[test]

@@ -156,6 +156,39 @@ impl Exec<'_> {
             | Op::Frint64zVec
             | Op::Frint64xVec => self.ext_frintts(word, op),
             Op::FcmlaVec | Op::FcaddVec | Op::FcmlaElem => self.ext_fcma(word, op),
+            Op::UsdotVec | Op::UsdotElem | Op::SudotElem => {
+                self.ext_dot(word, op);
+                Ok(())
+            }
+            Op::Smmla | Op::Ummla | Op::Usmmla => {
+                // DDI 0487 C7.2 "SMMLA" and the shared `MatMulAdd`: Vn is a
+                // 2x8 matrix of bytes by rows, Vm an 8x2 one by columns, and
+                // Vd the 2x2 word accumulator.
+                let (acc, a, b) = self.ext_operands(word);
+                let a_signed = op == Op::Smmla;
+                let b_signed = op != Op::Ummla;
+                let byte = |v: u128, i: u32, signed: bool| {
+                    let x = simd::elem(v, 0, i);
+                    if signed {
+                        i64::from(x as u8 as i8)
+                    } else {
+                        x as i64
+                    }
+                };
+                let mut out = 0u128;
+                for i in 0..2 {
+                    for j in 0..2 {
+                        let mut sum = simd::elem(acc, 2, 2 * i + j) as u32;
+                        for k in 0..8 {
+                            let p = byte(a, 8 * i + k, a_signed) * byte(b, 8 * j + k, b_signed);
+                            sum = sum.wrapping_add(p as u32);
+                        }
+                        out = simd::set_elem(out, 2, 2 * i + j, u64::from(sum));
+                    }
+                }
+                self.st.v.set_q(isa::rd(word), out);
+                Ok(())
+            }
             // A row added to the table without a case here is a gap, and an
             // `UNDEFINED` is what a guest can see of a gap.
             _ => Err(Trap::undefined()),
@@ -264,14 +297,24 @@ impl Exec<'_> {
     /// the byte lanes beneath it. By element, every word lane uses the same
     /// group of four bytes of `Vm`, picked by `H:L`.
     fn ext_dot(&mut self, word: u32, op: Op) {
-        let signed = matches!(op, Op::SdotVec | Op::SdotElem);
-        let by_elem = matches!(op, Op::SdotElem | Op::UdotElem);
+        // Which operand's bytes are signed: both for `SDOT`, neither for
+        // `UDOT`, and one of each for FEAT_I8MM's `USDOT` and `SUDOT`.
+        let (n_signed, m_signed) = match op {
+            Op::SdotVec | Op::SdotElem => (true, true),
+            Op::UsdotVec | Op::UsdotElem => (false, true),
+            Op::SudotElem => (true, false),
+            _ => (false, false),
+        };
+        let by_elem = matches!(
+            op,
+            Op::SdotElem | Op::UdotElem | Op::UsdotElem | Op::SudotElem
+        );
         let lanes = if isa::q(word) { 4 } else { 2 };
         let (n, m) = (self.st.v.q(isa::rn(word)), self.st.v.q(isa::rm(word)));
         let d = isa::rd(word);
         let acc = self.st.v.q(d);
         let index = (u32::from(isa::bit(word, 11)) << 1) | u32::from(isa::bit(word, 21));
-        let byte = |v: u128, i: u32| {
+        let byte = |v: u128, i: u32, signed: bool| {
             let b = simd::elem(v, 0, i);
             if signed {
                 i64::from(b as u8 as i8)
@@ -284,7 +327,7 @@ impl Exec<'_> {
             let group = if by_elem { index } else { e };
             let mut sum = simd::elem(acc, 2, e) as u32;
             for i in 0..4 {
-                let product = byte(n, 4 * e + i) * byte(m, 4 * group + i);
+                let product = byte(n, 4 * e + i, n_signed) * byte(m, 4 * group + i, m_signed);
                 sum = sum.wrapping_add(product as u32);
             }
             out = simd::set_elem(out, 2, e, u64::from(sum));
