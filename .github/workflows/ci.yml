@@ -15,4 +15,14 @@ jobs:
     # fmt, clippy, tests, the no_std gate, wasm, cross-target checks, the
     # dependency policy and docs: shared by every rsemu crate.
     uses: rsemu/.github/.github/workflows/crate-ci.yml@master
+    with:
+      # The translated engines with the arm64 backend as their host: the
+      # v7-M lift against the interpreter in lockstep under interp, jit and
+      # jit-host (`v7m::liftdiff`, all features and then without the FPU),
+      # and the A64 engine's tests. Moved from rsemu's aarch64-jit workflow.
+      arm64-tests: |
+        cargo test --release --all-features
+        cargo test --release --no-default-features \
+          --features std,cpu-arm-v7m,cpu-arm-v7m-lift,jit,jit-arm64 \
+          --lib v7m::liftdiff
 
