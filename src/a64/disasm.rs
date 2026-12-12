@@ -1691,7 +1691,6 @@ pub fn disassemble(word: u32, pc: u64, features: isa::Features) -> Disassembled 
         | Fmt::CryptoScalarTwo
         | Fmt::CryptoFour
         | Fmt::CryptoXar
-        | Fmt::ExtScalarByElem
         | Fmt::VecDot
         | Fmt::VecDotElem
         | Fmt::FlagRmif

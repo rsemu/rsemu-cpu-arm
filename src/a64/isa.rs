@@ -1174,9 +1174,6 @@ pub enum Fmt {
     CryptoFour,
     /// `Vd.2D, Vn.2D, Vm.2D, #imm6` — `XAR`.
     CryptoXar,
-    /// `<V>d, <V>n, Vm.<Ts>[index]` — a scalar by one element (`SQRDMLAH H0,
-    /// H1, V2.H[3]`), `<V>` from `size`.
-    ExtScalarByElem,
     /// `Vd.<Ta>, Vn.<Tb>, Vm.<Tb>` — `SDOT`/`UDOT`: words accumulated from
     /// four bytes each, `2S`/`8B` or `4S`/`16B` by `Q`.
     VecDot,
@@ -1392,7 +1389,6 @@ impl Fmt {
                 | Fmt::CryptoScalarTwo
                 | Fmt::CryptoFour
                 | Fmt::CryptoXar
-                | Fmt::ExtScalarByElem
                 | Fmt::VecDot
                 | Fmt::VecDotElem
                 | Fmt::FlagRmif
@@ -2570,8 +2566,8 @@ a64! {
     0xff20fc00 0x7e008c00 SqrdmlshScalar "sqrdmlsh" SimdScalarThreeSz Rdm "scalar rounding doubling multiply-subtract, saturating";
     0xbf00f400 0x2f00d000 SqrdmlahElem   "sqrdmlah" VecByElem         Rdm "rounding doubling multiply-accumulate by one element, saturating";
     0xbf00f400 0x2f00f000 SqrdmlshElem   "sqrdmlsh" VecByElem         Rdm "rounding doubling multiply-subtract by one element, saturating";
-    0xff00f400 0x7f00d000 SqrdmlahScalarElem "sqrdmlah" ExtScalarByElem Rdm "scalar rounding doubling multiply-accumulate by one element, saturating";
-    0xff00f400 0x7f00f000 SqrdmlshScalarElem "sqrdmlsh" ExtScalarByElem Rdm "scalar rounding doubling multiply-subtract by one element, saturating";
+    0xff00f400 0x7f00d000 SqrdmlahScalarElem "sqrdmlah" SimdScalarByElem Rdm "scalar rounding doubling multiply-accumulate by one element, saturating";
+    0xff00f400 0x7f00f000 SqrdmlshScalarElem "sqrdmlsh" SimdScalarByElem Rdm "scalar rounding doubling multiply-subtract by one element, saturating";
 
     // -- FEAT_DotProd ---------------------------------------------------------
     //

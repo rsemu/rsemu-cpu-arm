@@ -308,6 +308,9 @@ fn every_by_element_multiply_row_is_left_to_the_interpreter() {
                     | Fmt::SimdScalarByElem
                     | Fmt::SimdScalarByElemLong
             ) && !matches!(r.op, Op::FmulElem | Op::FmlaElem | Op::FmlsElem)
+                // FEAT_RDM's by-element rows share these formats and are
+                // asked about by `every_extension_row_is_left_to_the_interpreter`.
+                && !r.is_extension()
         })
         .collect();
     assert_eq!(

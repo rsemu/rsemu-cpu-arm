@@ -82,24 +82,6 @@ pub(super) fn text(insn: &Insn, word: u32) -> String {
                 isa::field(word, 3, 0)
             ),
             Fmt::FlagSetf => format!("w{n}"),
-            Fmt::ExtScalarByElem => {
-                // `size` 0b01 is a halfword, indexed by H:L:M with a four-bit
-                // `Vm`; 0b10 a word, indexed by H:L.
-                let (h, l, mbit) = (
-                    u32::from(isa::bit(word, 11)),
-                    u32::from(isa::bit(word, 21)),
-                    u32::from(isa::bit(word, 20)),
-                );
-                match isa::simd_size(word) {
-                    1 => format!(
-                        "h{d}, h{n}, v{}.h[{}]",
-                        isa::field(word, 19, 16),
-                        (h << 2) | (l << 1) | mbit
-                    ),
-                    2 => format!("s{d}, s{n}, v{m}.s[{}]", (h << 1) | l),
-                    _ => format!("v{d}.?, v{n}.?, v{m}.?"),
-                }
-            }
             Fmt::VecDot => {
                 let (wide, narrow) = if q { ("4s", "16b") } else { ("2s", "8b") };
                 format!(
