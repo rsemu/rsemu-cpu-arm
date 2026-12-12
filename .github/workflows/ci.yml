@@ -25,4 +25,11 @@ jobs:
         cargo test --release --no-default-features \
           --features std,cpu-arm-v7m,cpu-arm-v7m-lift,jit,jit-arm64 \
           --lib v7m::liftdiff
+      # Two A64 cores on two host threads, racing LDXR/STXR and the LSE
+      # atomics, executed on the threaded wasm target, where core::sync's
+      # wasm backend runs. Moved from rsemu's wasm-threads job with the test.
+      wasm-threads-tests: |
+        cargo test --no-default-features \
+          --features std,cpu-arm-a64,rsemu-core/wasm-threads \
+          --test a64_lse_atomicity -- --test-threads=1
 
