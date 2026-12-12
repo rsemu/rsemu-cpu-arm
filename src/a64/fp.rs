@@ -484,6 +484,39 @@ pub fn mul_add(prec: Prec, addend: u64, op1: u64, op2: u64, env: Env) -> (u64, F
     by_prec!(prec, fma, op1, op2, addend, env)
 }
 
+/// `FMULX`: DDI 0487 `FPMulX`, which is [`mul`] but for one case.
+///
+/// `∞ × 0`, either way round, is `2.0` with the sign of the product — not
+/// the default NaN, and raising nothing — so that `FRECPE`/`FRSQRTE`
+/// Newton-Raphson steps built on it survive their edge inputs. The zero is
+/// the one `FPUnpack` sees: under `FPCR.FZ` a subnormal operand is a zero
+/// there, and its flush is reported through `FPSR.IDC` as for any other
+/// operation. NaNs are processed first, exactly as `FPMul` does, so a NaN
+/// operand still wins over the special case.
+#[must_use]
+pub fn mulx(prec: Prec, a: u64, b: u64, env: Env) -> (u64, Flags) {
+    let (ca, cb) = (classify(prec, a), classify(prec, b));
+    let is_inf = |c: Category| matches!(c, Category::NegativeInfinity | Category::PositiveInfinity);
+    let is_sub =
+        |c: Category| matches!(c, Category::NegativeSubnormal | Category::PositiveSubnormal);
+    let flushes = env.subnormal_inputs.flushes();
+    let is_zero = |c: Category| {
+        matches!(c, Category::NegativeZero | Category::PositiveZero) || (flushes && is_sub(c))
+    };
+    if (is_inf(ca) && is_zero(cb)) || (is_zero(ca) && is_inf(cb)) {
+        let flags = if flushes && (is_sub(ca) || is_sub(cb)) {
+            Flags::DENORMAL
+        } else {
+            Flags::NONE
+        };
+        // `FPTwo(sign)`: exponent one above the bias and a zero fraction,
+        // which at every precision is the top two bits `01`.
+        let two = 1u64 << (8 * prec.bytes() - 2);
+        return (two | ((a ^ b) & sign_bit(prec)), flags);
+    }
+    mul(prec, a, b, env)
+}
+
 /// `FPProcessNaNs3`: which NaN a three-operand instruction returns.
 ///
 /// Written out here rather than borrowed from `float` because the *order* is

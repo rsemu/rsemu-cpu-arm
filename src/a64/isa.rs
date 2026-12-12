@@ -1119,6 +1119,11 @@ pub enum Fmt {
     /// element (`SQDMULL S0, H1, V2.H[3]`): `size` is the source width and
     /// the destination is one wider.
     SimdScalarByElemLong,
+    /// `<V>d, <V>n, Vm.<Ts>[index]` — a **floating-point** scalar operation
+    /// by an element (`FMUL S0, S1, V2.S[3]`): the precision is `sz` and the
+    /// index is `H:L` for a single, `H` for a double, as the vector
+    /// floating-point by-element forms read it.
+    SimdScalarByElemFp,
     /// `<V>d, <V>n, #shift` — a scalar shift by an immediate, whose width
     /// comes from `immh`.
     SimdScalarShift,
@@ -2384,6 +2389,24 @@ a64! {
     0xff00f400 0x5f00b000 SqdmullElemScalar "sqdmull" SimdScalarByElemLong AdvSimd "doubled signed multiply by one element into a wider scalar, saturating";
     0xff00f400 0x5f00c000 SqdmulhElemScalar "sqdmulh" SimdScalarByElem AdvSimd "the high half of a doubled signed product by one element, saturating";
     0xff00f400 0x5f00d000 SqrdmulhElemScalar "sqrdmulh" SimdScalarByElem AdvSimd "the high half of a doubled signed product by one element, rounding and saturating";
+
+    // -- Armv8.0 floating point: scalar by element, and FMULX ----------------
+    //
+    // DDI 0487 C7.2 "FMLA (by element)", "FMLS (by element)" and "FMUL (by
+    // element)" in their scalar encodings, and "FMULX" and "FMULX (by
+    // element)" in every form, at single and double precision. All Armv8.0
+    // Advanced SIMD. The half-precision encodings (`size<1>` clear in the
+    // by-element forms, their own three-same opcode) are FEAT_FP16's and are
+    // not rows here.
+    0xff80f400 0x5f801000 FmlaElemScalar "fmla" SimdScalarByElemFp AdvSimd "fused multiply-add of a scalar by one element";
+    0xff80f400 0x5f805000 FmlsElemScalar "fmls" SimdScalarByElemFp AdvSimd "fused multiply-subtract of a scalar by one element";
+    0xff80f400 0x5f809000 FmulElemScalar "fmul" SimdScalarByElemFp AdvSimd "multiply a scalar by one element";
+    0xff80f400 0x7f809000 FmulxElemScalar "fmulx" SimdScalarByElemFp AdvSimd "multiply extended a scalar by one element";
+    0xbf80f400 0x2f809000 FmulxElem "fmulx" VecByElem AdvSimd "multiply extended each lane by one element";
+    0xbfa0fc00 0x0e20dc00 FmulxVec "fmulx" VecThreeSameFp AdvSimd "lanewise multiply extended";
+    0xffa0fc00 0x5e20dc00 FmulxScalar "fmulx" SimdScalarThree AdvSimd "multiply extended two scalars";
+
+    // -- Advanced SIMD: the saturating scalar shifts by an immediate --------
     0xff80fc00 0x7f006400 SqshluImmScalar "sqshlu" SimdScalarShift AdvSimd "shift a signed scalar left, saturating unsigned";
     0xff80fc00 0x5f007400 SqshlImmScalar "sqshl" SimdScalarShift AdvSimd "shift a scalar left signed, saturating";
     0xff80fc00 0x7f007400 UqshlImmScalar "uqshl" SimdScalarShift AdvSimd "shift a scalar left unsigned, saturating";

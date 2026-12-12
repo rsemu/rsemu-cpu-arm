@@ -332,6 +332,7 @@ fn fp_scalar(op: isa::Op) -> bool {
             | isa::Op::FcmgeScalar
             | isa::Op::FcmgtScalar
             | isa::Op::FabdScalar
+            | isa::Op::FmulxScalar
             | isa::Op::FcmeqZeroScalar
             | isa::Op::FcmgeZeroScalar
             | isa::Op::FcmgtZeroScalar
@@ -1488,7 +1489,7 @@ pub fn disassemble(word: u32, pc: u64, features: isa::Features) -> Disassembled 
         Fmt::VecByElem => {
             let floating = matches!(
                 insn.op,
-                isa::Op::FmulElem | isa::Op::FmlaElem | isa::Op::FmlsElem
+                isa::Op::FmulElem | isa::Op::FmlaElem | isa::Op::FmlsElem | isa::Op::FmulxElem
             );
             let l = u32::from(isa::bit(word, 21));
             let h = u32::from(isa::bit(word, 11));
@@ -1539,6 +1540,17 @@ pub fn disassemble(word: u32, pc: u64, features: isa::Features) -> Disassembled 
                 varr(n, Some(narrow)),
                 vlane(source, src, index)
             );
+        }
+        Fmt::SimdScalarByElemFp => {
+            // `sz` is the precision; the lane is `H:L` for a single and `H`
+            // for a double, as in the vector floating-point by-element forms.
+            let sz = isa::simd_sz(word);
+            let esize = 2 + u32::from(sz);
+            let h = u32::from(isa::bit(word, 11));
+            let l = u32::from(isa::bit(word, 21));
+            let index = if sz { h } else { (h << 1) | l };
+            let letter = simd::elem_letter(esize);
+            let _ = write!(ops, "{letter}{d}, {letter}{n}, {}", vlane(m, esize, index));
         }
         Fmt::SimdScalarByElem | Fmt::SimdScalarByElemLong => {
             let src = isa::simd_size(word);

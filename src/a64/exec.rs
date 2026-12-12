@@ -4281,6 +4281,7 @@ impl<'a> Exec<'a> {
             Fmt::SimdScalarByElem | Fmt::SimdScalarByElemLong => {
                 self.simd_scalar_by_elem(word, op, fmt)
             }
+            Fmt::SimdScalarByElemFp => self.simd_scalar_by_elem_fp(word, op),
             Fmt::SimdScalarThree
             | Fmt::SimdScalarTwo
             | Fmt::SimdScalarCmpZero
@@ -4612,6 +4613,7 @@ impl<'a> Exec<'a> {
                 Op::FaddVec | Op::FaddpVec => fp::add(prec, x, y, env),
                 Op::FsubVec => fp::sub(prec, x, y, env),
                 Op::FmulVec => fp::mul(prec, x, y, env),
+                Op::FmulxVec => fp::mulx(prec, x, y, env),
                 Op::FdivVec => fp::div(prec, x, y, env),
                 Op::FmaxVec | Op::FmaxpVec => fp::max_min(prec, x, y, false, env),
                 Op::FminVec | Op::FminpVec => fp::max_min(prec, x, y, true, env),
@@ -5391,7 +5393,10 @@ impl<'a> Exec<'a> {
     /// An operation whose second source is one element of a register, chosen
     /// by an index the encoding spells across three separate bits.
     fn simd_by_elem(&mut self, word: u32, op: Op) -> Result<(), Trap> {
-        let floating = matches!(op, Op::FmulElem | Op::FmlaElem | Op::FmlsElem);
+        let floating = matches!(
+            op,
+            Op::FmulElem | Op::FmlaElem | Op::FmlsElem | Op::FmulxElem
+        );
         let l = u32::from(isa::bit(word, 21));
         let h = u32::from(isa::bit(word, 11));
         let (arr, index, m) = if floating {
@@ -5435,6 +5440,7 @@ impl<'a> Exec<'a> {
                     let env = fp::env(self.st.sys.fpcr, prec);
                     let (value, f) = match op {
                         Op::FmulElem => fp::mul(prec, x, y, env),
+                        Op::FmulxElem => fp::mulx(prec, x, y, env),
                         Op::FmlaElem => fp::mul_add(prec, acc, x, y, env),
                         _ => fp::mul_add(prec, acc, fp::neg(prec, x), y, env),
                     };
@@ -5555,6 +5561,7 @@ impl<'a> Exec<'a> {
                 | Op::FcmgeScalar
                 | Op::FcmgtScalar
                 | Op::FabdScalar
+                | Op::FmulxScalar
                 | Op::FcmeqZeroScalar
                 | Op::FcmgeZeroScalar
                 | Op::FcmgtZeroScalar
@@ -5602,6 +5609,7 @@ impl<'a> Exec<'a> {
                 };
                 let (value, f) = match op {
                     Op::FabdScalar => simd::fabd(prec, x, y, env),
+                    Op::FmulxScalar => fp::mulx(prec, x, y, env),
                     Op::FaddpScalar => fp::add(prec, x, y, env),
                     Op::FmaxpScalar => fp::max_min(prec, x, y, false, env),
                     Op::FminpScalar => fp::max_min(prec, x, y, true, env),
@@ -6315,6 +6323,7 @@ fn crc32(acc: u32, value: u64, bytes: u32, castagnoli: bool) -> u32 {
 }
 
 mod ext;
+mod fp_elem;
 
 #[cfg(test)]
 mod tests;
