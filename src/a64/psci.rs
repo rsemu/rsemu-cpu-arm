@@ -22,10 +22,11 @@
 //! file.
 //!
 //! What is *not* here is what the board does about it. `SYSTEM_OFF` and
-//! `SYSTEM_RESET` leave the core on a wire, and
-//! [`dev::arm::power`](crate::dev::arm::power) is one board's answer to them;
-//! another board could answer differently, and a core that decided for itself
-//! would have taken that choice away.
+//! `SYSTEM_RESET` leave the core on a wire, and the `arm::power` device in
+//! `rsemu-dev-platform` is one board's answer to them — a crate above this
+//! one, so a name rather than a link; another board could answer
+//! differently, and a core that decided for itself would have taken that
+//! choice away.
 //!
 //! # Why `SMC` works on a core with no EL3
 //!
