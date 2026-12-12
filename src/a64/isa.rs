@@ -600,11 +600,15 @@ impl Features {
         i8mm: true,
     };
 
-    /// One bit per flag, for [`decode`]'s memo to key on. At most
-    /// [`MEMO_FEATURE_BITS`] of them; a const assertion beside the memo
-    /// holds that.
+    /// One bit per flag, for [`decode`]'s memo and the lifter's block key
+    /// (`lift::key`) to key on. At most [`MEMO_FEATURE_BITS`] of them; a
+    /// const assertion beside the memo holds that.
+    ///
+    /// **Every field belongs here.** Both keys are only as complete as this
+    /// word: a flag left out lets a memo or a block cache answer one part with
+    /// another's decode.
     #[inline]
-    const fn bits(self) -> u64 {
+    pub(crate) const fn bits(self) -> u64 {
         (self.lse as u64)
             | ((self.crc32 as u64) << 1)
             | ((self.fp as u64) << 2)

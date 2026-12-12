@@ -1024,8 +1024,59 @@ pub fn key(world: &World, shape: Shape, smc: Smc) -> u64 {
     if world.sp_align {
         key |= 1 << 11;
     }
-    key | shape.key_bits() | smc.key_bits() | world.mode.key_bits() | world.origin.key_bits()
+    key |= shape.key_bits() | smc.key_bits() | world.mode.key_bits() | world.origin.key_bits();
+    key ^ features_key_bits(world.features.bits(), world.origin)
 }
+
+/// The **whole** feature set's contribution to [`key`], beyond the four base
+/// flags the low bits already carry. `features` is [`Features::bits`].
+///
+/// Every flag changes what [`isa::decode`] accepts, and some change what a
+/// lift emits besides — `MRS ID_AA64ISAR0_EL1` lifts to a constant built from
+/// them, and a pointer-authentication hint is a `NOP` on one part and the end
+/// of the block on another. So a cache shared by two parts that differ only in
+/// an extension must not hand one the other's block, and the key has to see
+/// every flag ([`Features::bits`], which `decode`'s own memo keys on too, so
+/// a flag added there is in both keys at once).
+///
+/// * Under [`Origin::Bare`] bits 12 and up are free, and the feature word goes
+///   there **exactly**: two different sets never share a key.
+/// * Under [`Origin::Paged`] those bits hold the physical page number, which
+///   is at most [`PA_BITS`](super::mmu::PA_BITS)` - 12` = 36 bits wide
+///   (bits 12–47), and the feature
+///   word does not fit beside it in a `u64` — the `jit` cache's key width. It
+///   goes in as a 16-bit fold in bits 48–63, which the page never reaches.
+///   A fold is not injective; `every_named_part_has_a_block_key_of_its_own`
+///   holds the catalogue's parts apart, and every single-flag difference
+///   apart, which is the shape real parts differ in.
+///
+/// XORed in rather than ORed, so that even a generation wider than a
+/// physical page number — which the engine never makes — cannot make two
+/// feature sets agree under the same origin.
+const fn features_key_bits(features: u64, origin: Origin) -> u64 {
+    // The four base flags are bits 0–3 of `bits()` and of the key already.
+    let ext = features >> 4;
+    match origin {
+        Origin::Bare => ext << 12,
+        Origin::Paged { .. } => {
+            // The SplitMix64 finaliser (Steele, Lea and Flood, "Fast
+            // splittable pseudorandom number generators", OOPSLA 2014): every
+            // input bit reaches every bit of the top half.
+            let mut x = ext;
+            x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            x ^= x >> 31;
+            x & 0xffff_0000_0000_0000
+        }
+    }
+}
+
+// The exact placement under `Origin::Bare` keeps the extension flags below
+// bit 64 only while `bits()` stays within the memo's 32: 28 extension bits
+// from bit 12 end at bit 39.
+const _: () = assert!(Features::ALL.bits() >> 4 < 1 << (64 - 12));
+// And the fold's 16 bits are above every physical page number.
+const _: () = assert!(super::mmu::PA_BITS <= 48);
 
 // ---------------------------------------------------------------------------
 // The plan: what an encoding means, decided before anything is emitted
@@ -1735,12 +1786,9 @@ const DCZID: u64 = 0x10;
 /// lifted constant that drifted from the interpreter's register would be a
 /// feature probe answered two ways.
 ///
-/// The block key ([`key`]) carries only the flags the base instruction set
-/// reads, so a block cache shared between two parts that differ only in an
-/// extension would hand one the other's constant. That is the same
-/// assumption the pointer-authentication hints already make (they lift as
-/// `NOP`s on one part and end the block on another): a cache serves one
-/// configuration.
+/// The block key ([`key`]) carries the whole feature set, so a block cache
+/// shared between two parts that differ only in an extension does not hand
+/// one the other's constant.
 const fn id_aa64isar0(features: Features) -> u64 {
     features.id_aa64isar0()
 }

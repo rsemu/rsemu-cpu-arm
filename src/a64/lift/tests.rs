@@ -1089,3 +1089,170 @@ fn cache_maintenance_agrees_with_the_interpreter_in_every_mode() {
         }
     }
 }
+
+/// The block key of `world` with its feature word replaced by `bits`, built
+/// the way [`key`] builds it — so the tests below can visit flags by number
+/// rather than by field, and a flag added to [`Features::bits`] is visited
+/// without this file naming it.
+fn key_with_bits(world: &World, bits: u64) -> u64 {
+    let w = World {
+        features: Features::NONE,
+        ..*world
+    };
+    // `NONE` contributes no base flag and the fold of zero; swap in `bits`.
+    key(&w, Shape::Trace, Smc::HostGuard)
+        ^ features_key_bits(0, w.origin)
+        ^ (bits & 0xf)
+        ^ features_key_bits(bits, w.origin)
+}
+
+#[test]
+fn every_named_part_has_a_block_key_of_its_own() {
+    // A key two parts share is a cache that serves one of them the other's
+    // blocks. The catalogue, under both origins…
+    let parts = super::super::Config::PARTS;
+    for origin in [
+        Origin::Bare,
+        Origin::Paged {
+            generation: 0x8_0000,
+        },
+    ] {
+        let keys: Vec<(&str, u64)> = parts
+            .iter()
+            .map(|(name, build)| {
+                let w = World {
+                    features: build().features,
+                    origin,
+                    ..world()
+                };
+                (*name, key(&w, Shape::Trace, Smc::HostGuard))
+            })
+            .collect();
+        // Two parts with the same feature set lift the same blocks, and
+        // sharing those is correct (Cortex-A53 and Cortex-A72 are one set).
+        for (i, (a, ka)) in keys.iter().enumerate() {
+            for (j, (b, kb)) in keys.iter().enumerate().skip(i + 1) {
+                let same = parts[i].1().features == parts[j].1().features;
+                assert_eq!(ka == kb, same, "{a} and {b} under {origin:?}");
+            }
+        }
+        // …and every flag alone, from either end, because a part is most
+        // often a neighbour of another with one extension more or less. Under
+        // `Bare` the word is placed exactly; under `Paged` it is folded, and
+        // these are the differences the fold has to keep apart.
+        let w = World { origin, ..world() };
+        for base in [0, Features::ALL.bits()] {
+            let mut keys = vec![key_with_bits(&w, base)];
+            for bit in 0..64 {
+                if Features::ALL.bits() & (1 << bit) != 0 {
+                    keys.push(key_with_bits(&w, base ^ (1 << bit)));
+                }
+            }
+            for (i, a) in keys.iter().enumerate() {
+                for b in &keys[i + 1..] {
+                    assert_ne!(a, b, "two flag sets share a key under {origin:?}");
+                }
+            }
+        }
+    }
+    // The helper is `key` itself for a set that exists.
+    let w = World {
+        origin: Origin::Paged { generation: 3 },
+        ..world()
+    };
+    assert_eq!(
+        key_with_bits(&w, Features::ALL.bits()),
+        key(&w, Shape::Trace, Smc::HostGuard)
+    );
+}
+
+#[test]
+fn the_feature_fold_stays_above_every_physical_page() {
+    // A page number is at most `PA_BITS - 12` bits, from bit 12; the fold is
+    // bits 48–63, so neither can absorb the other.
+    const FOLD: u64 = 0xffff_0000_0000_0000;
+    let top = (1u64 << (super::super::mmu::PA_BITS - 12)) - 1;
+    let paged = Origin::Paged { generation: top };
+    assert_eq!(paged.key_bits() & FOLD, 0, "a page number reached the fold");
+    for bits in [0, 0x10, 0x20, Features::ALL.bits()] {
+        assert_eq!(features_key_bits(bits, paged) & !FOLD, 0, "{bits:#x}");
+    }
+    let w = World {
+        origin: paged,
+        ..world()
+    };
+    assert_ne!(
+        key_with_bits(&w, 0),
+        key_with_bits(&w, Features::ALL.bits())
+    );
+}
+
+#[cfg(feature = "jit")]
+#[test]
+fn two_parts_sharing_a_block_cache_never_serve_each_other() {
+    use crate::jit::BlockCache;
+    // Two parts that agree on every base flag and differ in one extension:
+    // the same `MRS X0, ID_AA64ISAR0_EL1` lifts to a different constant on
+    // each, so a cache that confused them would hand one core the other's
+    // ID register. Then every pair of named parts.
+    let isar0 = LIFTED[8].1;
+    let mut without_sha3 = Features::ALL;
+    without_sha3.sha3 = false;
+    let mut pairs: Vec<(Features, Features)> = vec![(Features::ALL, without_sha3)];
+    let parts = super::super::Config::PARTS;
+    for (i, (_, a)) in parts.iter().enumerate() {
+        for (_, b) in &parts[i + 1..] {
+            // A pair with one feature set lifts one set of blocks, which a
+            // shared cache may serve to both.
+            if a().features != b().features {
+                pairs.push((a().features, b().features));
+            }
+        }
+    }
+    for origin in [
+        Origin::Bare,
+        Origin::Paged {
+            generation: 0x4_0123,
+        },
+    ] {
+        for (a, b) in &pairs {
+            let wa = World {
+                features: *a,
+                origin,
+                mode: Mode::El1h,
+                ..world()
+            };
+            let wb = World { features: *b, ..wa };
+            let la = lift_at(&wa, AT, &[isar0], Shape::Trace);
+            let lb = lift_at(&wb, AT, &[isar0], Shape::Trace);
+            let ka = key(&wa, Shape::Trace, Smc::HostGuard);
+            let kb = key(&wb, Shape::Trace, Smc::HostGuard);
+            let mut cache = BlockCache::new();
+            let ia = cache.insert(AT, ka, AT, la.insns, la.block.clone());
+            assert_eq!(
+                cache.lookup(AT, kb),
+                None,
+                "{b:?} was served a block lifted for {a:?} under {origin:?}"
+            );
+            let ib = cache.insert(AT, kb, AT, lb.insns, lb.block.clone());
+            assert_eq!(cache.lookup(AT, ka), Some(ia), "{a:?} lost its block");
+            assert_eq!(cache.lookup(AT, kb), Some(ib), "{b:?} lost its block");
+            assert_eq!(cache.block(ia), Some(&la.block));
+            assert_eq!(cache.block(ib), Some(&lb.block));
+        }
+    }
+    // And the hazard is real for the synthetic pair: the blocks differ.
+    let w = World {
+        mode: Mode::El1h,
+        ..world()
+    };
+    let other = World {
+        features: without_sha3,
+        ..w
+    };
+    assert_ne!(
+        lift_at(&w, AT, &[isar0], Shape::Trace).block,
+        lift_at(&other, AT, &[isar0], Shape::Trace).block,
+        "the two parts lift the same block, so the test proves nothing"
+    );
+}
