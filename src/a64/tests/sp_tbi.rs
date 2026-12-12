@@ -7,6 +7,7 @@
 
 use super::*;
 use crate::core::exec::{ExitMask, ExitReason, ExitingCore};
+use alloc::format;
 
 /// `ldr x0, [sp]`.
 const LDR_X0_SP: u32 = 0xf940_03e0;
@@ -421,4 +422,137 @@ fn every_engine_agrees_with_the_interpreter_on_tagged_pointers() {
             assert_eq!(observed(&run), want, "{engine}, {chunk} ticks at a time");
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// A branch strips the tag: `AArch64.BranchAddr()`
+// ---------------------------------------------------------------------------
+
+/// A loop that branches through a tagged register and then reads its own PC
+/// three ways: `BL`'s link, `ADR`, and `RET` back through that link.
+const TAGGED_BRANCH: &[u32] = &[
+    0xd61f_0000, // 00: br x0            (x0 = tag | 0x10)
+    0xd420_0000, // 04: brk #0           (never reached)
+    0xd420_0000, // 08: brk #0
+    0xd420_0000, // 0c: brk #0
+    0x9400_0002, // 10: bl 0x18
+    0x17ff_fffb, // 14: b 0x00
+    0x1000_0001, // 18: adr x1, .
+    0x9100_04a5, // 1c: add x5, x5, #1
+    0xd65f_03c0, // 20: ret
+];
+
+/// A core running [`TAGGED_BRANCH`] under `engine`, on part `cpu`, with
+/// `tcr_bits` in `TCR_EL1` and the MMU on or off. Under the MMU the program
+/// is identity-mapped by `map_tables`' 2 MiB block, and the vector table at
+/// 0x4000 parks a fault at its current-EL synchronous entry.
+fn tagged_branch_core(engine: &str, cpu: &str, tcr_bits: u64, mmu: bool) -> Cpu {
+    let props = Props::new().with("cpu", cpu).with("engine", engine);
+    let core = Cpu::from_props(&props).expect("a part");
+    let ram = Arc::new(RamStore::new(RAM));
+    let space = AddressSpace::new("mem", 64);
+    space
+        .topology()
+        .map(Region::ram("ram", Arc::clone(&ram)), 0)
+        .expect("the map fits");
+    core.attach_space(Arc::new(space));
+    let put = |at: u64, value: u64, bytes: usize| {
+        for (b, byte) in value.to_le_bytes().iter().take(bytes).enumerate() {
+            ram.write_u8(at + b as u64, *byte).expect("in range");
+        }
+    };
+    for (i, word) in TAGGED_BRANCH.iter().enumerate() {
+        put(4 * i as u64, u64::from(*word), 4);
+    }
+    put(0x4200, 0x1400_0000, 4); // b .
+    put(0x1_0000, 0x1_1000 | desc::VALID | desc::TABLE, 8);
+    put(0x1_1000, desc::VALID | desc::AF, 8);
+    let mut regs = core.sysregs();
+    regs.ttbr0 = 0x1_0000;
+    regs.tcr = 25 | (25 << 16) | (0b10 << 30) | tcr_bits;
+    regs.vbar_el1 = 0x4000;
+    if mmu {
+        regs.sctlr |= sctlr::M;
+    }
+    core.set_sysregs(regs);
+    core.set_x(0, TAG | 0x10);
+    core
+}
+
+#[test]
+fn a_branch_to_a_tagged_target_leaves_no_tag_in_the_pc() {
+    const TICKS: u64 = 2000;
+    for (cpu, tcr_bits, mmu) in [
+        ("cortex-a53", TBI0, true),
+        ("max", TBI0, true),
+        // `AArch64.BranchAddr()` reads `TCR_EL1`, not `SCTLR_EL1.M`.
+        ("cortex-a53", TBI0, false),
+        // Without FEAT_PAuth, `TBID0` is RES0 and the tag still goes.
+        ("cortex-a53", TBI0 | TBID0, true),
+    ] {
+        let stepped = tagged_branch_core("interp", cpu, tcr_bits, mmu);
+        drive_by_step(&stepped, TICKS);
+        let at = format!("{cpu}, {tcr_bits:#x}, mmu {mmu}");
+        assert!(stepped.x(5) > 20, "the loop went round: {at}");
+        assert_eq!(stepped.x(30), 0x14, "BL linked an untagged PC: {at}");
+        assert_eq!(stepped.x(1), 0x18, "ADR read an untagged PC: {at}");
+        assert_eq!(stepped.pc() >> 56, 0, "{at}");
+        let want = observed(&stepped);
+        for engine in engines() {
+            for chunk in [TICKS, 97, 5] {
+                let run = tagged_branch_core(engine, cpu, tcr_bits, mmu);
+                drive_by_run(&run, TICKS, chunk);
+                assert_eq!(observed(&run), want, "{engine}, {chunk} at a time: {at}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_branch_keeps_the_tag_where_the_fetch_would_not_ignore_it() {
+    // `AddrTop()` is 63 for an instruction address without `TBI0`, and with
+    // `TBID0` on a FEAT_PAuth part: the PC keeps the tag, and the fetch
+    // through it faults with the tagged address in `ELR_EL1` and `FAR_EL1`.
+    const TICKS: u64 = 400;
+    for (cpu, tcr_bits) in [("max", TBI0 | TBID0), ("cortex-a53", 0)] {
+        let stepped = tagged_branch_core("interp", cpu, tcr_bits, true);
+        drive_by_step(&stepped, TICKS);
+        let regs = stepped.sysregs();
+        assert_eq!(stepped.pc(), 0x4200, "{cpu}");
+        assert_eq!(regs.esr_el1 >> 26, ec::IABT_SAME, "{cpu}");
+        assert_eq!(regs.elr_el1, TAG | 0x10, "{cpu}");
+        assert_eq!(regs.far_el1, TAG | 0x10, "{cpu}");
+        let want = (observed(&stepped), stepped.sysregs().elr_el1);
+        for engine in engines() {
+            for chunk in [TICKS, 7] {
+                let run = tagged_branch_core(engine, cpu, tcr_bits, true);
+                drive_by_run(&run, TICKS, chunk);
+                assert_eq!(
+                    (observed(&run), run.sysregs().elr_el1),
+                    want,
+                    "{engine}, {chunk} at a time: {cpu}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn eret_and_the_exception_vector_strip_the_tag_too() {
+    // `ERET` writes the PC through `BranchTo()`, and so does taking an
+    // exception to a tagged `VBAR_EL1`.
+    let h = mapped(Config::cortex_a53(), &[0xd69f_03e0], TBI0); // eret
+    let mut regs = h.cpu.sysregs();
+    regs.elr_el1 = TAG | 0x40;
+    regs.spsr_el1 = 0b0101; // EL1h
+    h.cpu.set_sysregs(regs);
+    h.steps(1);
+    assert_eq!(h.cpu.pc(), 0x40);
+
+    let h = mapped(Config::cortex_a53(), &[0xd420_0000], TBI0); // brk #0
+    let mut regs = h.cpu.sysregs();
+    regs.vbar_el1 = TAG | 0x4000;
+    h.cpu.set_sysregs(regs);
+    h.steps(1);
+    assert_eq!(h.cpu.pc(), 0x4200);
 }

@@ -1082,6 +1082,12 @@ const _: () = assert!(super::mmu::PA_BITS <= 48);
 // The plan: what an encoding means, decided before anything is emitted
 // ---------------------------------------------------------------------------
 
+/// Whether `va`'s top byte is a copy of bit 55, so that
+/// `AArch64.BranchAddr()` returns it unchanged under any `TCR_EL1`.
+const fn canonical(va: u64) -> bool {
+    super::mmu::sign_extend_55(va) == va
+}
+
 /// How a load or store computes its address, and what it writes back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Addr {
@@ -1342,6 +1348,19 @@ enum Plan {
     },
     /// A load or store of a register pair.
     Pair(Pair),
+}
+
+impl Plan {
+    /// The statically known branch target, for the four forms that have one.
+    const fn target(self) -> Option<u64> {
+        match self {
+            Plan::Branch { target, .. }
+            | Plan::CondBranch { target, .. }
+            | Plan::CompareBranch { target, .. }
+            | Plan::TestBranch { target, .. } => Some(target),
+            _ => None,
+        }
+    }
 }
 
 /// What a pair load or store does, in one struct.
@@ -2429,6 +2448,14 @@ impl<'a> Lifter<'a> {
         let Some(plan) = classify(self.world, row.op, row.fmt, word, pc) else {
             return Flow::Rejected;
         };
+        // `BranchTo()` strips a tag (`AArch64.BranchAddr()`), which depends
+        // on `TCR_EL1` — not in the [`World`]. A block keeps that question
+        // out of its own code: it is never lifted at a tagged PC, a branch
+        // to a constant target that is not canonical is the interpreter's,
+        // and a register target is tested below.
+        if !canonical(pc) || plan.target().is_some_and(|t| !canonical(t)) {
+            return Flow::Rejected;
+        }
 
         // `CheckSPAlignment()`, ahead of the boundary so that leaving here
         // retires nothing of this instruction and charges nothing for it: the
@@ -2445,6 +2472,22 @@ impl<'a> Lifter<'a> {
             let zero = self.konst(64, 0);
             let misaligned = self.b.setcond(IrCond::Ne, Type::I64, low, zero);
             self.side_exit(misaligned, true, pc);
+        }
+
+        // A register target whose top byte is not a copy of bit 55 is a
+        // tagged pointer, or one the fetch will fault on: the interpreter
+        // decides which and writes the PC `AArch64.BranchAddr()` makes of
+        // it. The same precise side exit as the SP check, for the same
+        // reason; every canonical target — every untagged program — stays
+        // compiled, and a canonical target is one `BranchAddr()` leaves
+        // unchanged whatever `TCR_EL1` says.
+        if matches!(plan, Plan::BranchReg { .. }) {
+            let target = self.read_x(isa::rn(word), false);
+            let eight = self.konst(64, 8);
+            let up = self.b.binary(Opcode::SHL, Type::I64, target, eight);
+            let back = self.b.binary(Opcode::SAR, Type::I64, up, eight);
+            let tagged = self.b.setcond(IrCond::Ne, Type::I64, back, target);
+            self.side_exit(tagged, true, pc);
         }
 
         // The boundary, then the fetch charge. Nothing has been emitted for

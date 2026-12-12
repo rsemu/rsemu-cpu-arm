@@ -239,6 +239,33 @@ pub const fn untag(va: u64, tbi: bool, translating: bool) -> u64 {
     }
 }
 
+/// DDI 0487 `AArch64.BranchAddr()` for the EL1&0 regime: `target` as a
+/// branch writes it to the PC, with `tcr` as `TCR_EL1` and `pauth` whether
+/// the part has `FEAT_PAuth` (which is what makes `TBIDn` mean anything).
+///
+/// When `EffectiveTBI()` ignores the top byte of an instruction address,
+/// `AddrTop()` is 55 and the address is sign-extended from bit 55 — this
+/// core has no EL2, so the `el IN {EL0, EL1}` arm is the only one; otherwise
+/// it is 63 and the address is returned unchanged.
+#[inline]
+#[must_use]
+pub const fn branch_addr(target: u64, tcr: u64, pauth: bool) -> u64 {
+    if super::pac::effective_tbi(tcr, target, !pauth) {
+        sign_extend_55(target)
+    } else {
+        target
+    }
+}
+
+/// `target` sign-extended from bit 55: the address with its top byte
+/// replaced by copies of the range bit. Equal to `target` exactly when the
+/// top byte carries no tag, which is what [`branch_addr`] preserves.
+#[inline]
+#[must_use]
+pub const fn sign_extend_55(target: u64) -> u64 {
+    (((target << 8) as i64) >> 8) as u64
+}
+
 /// Physical memory as the walker reads it.
 ///
 /// Read-only by construction: without `FEAT_HAFDBS` an AArch64 walk never

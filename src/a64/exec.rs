@@ -825,12 +825,15 @@ impl<'a> Exec<'a> {
         // load-exclusive interrupted before its store-exclusive fails rather
         // than succeeding against a context that has changed underneath it.
         self.drop_reservation();
-        self.next_pc = self
+        let vector = self
             .st
             .sys
             .vbar_el1
             .wrapping_add(group)
             .wrapping_add(kind.offset());
+        // `AArch64.TakeException()` reaches the vector through `BranchTo()`
+        // too, so a tagged `VBAR_EL1` loses its tag the same way.
+        self.next_pc = self.branch_addr(vector);
     }
 
     /// The exception class a data abort takes, which depends on whether the
@@ -960,6 +963,26 @@ impl<'a> Exec<'a> {
         let data = !matches!(kind, Access::Fetch) || !self.cfg.features.pauth;
         let tbi = pac::effective_tbi(self.st.sys.tcr, tagged, data);
         mmu::untag(tagged, tbi, self.st.sys.mmu_enabled())
+    }
+
+    /// `target` as `BranchTo()` writes it to the PC: DDI 0487
+    /// `AArch64.BranchAddr()`, which removes the tag.
+    ///
+    /// `AddrTop(target, IsInstr = TRUE, el)` is bit 55 when `EffectiveTBI()`
+    /// says the top byte of an *instruction* address is ignored — so `TBIDn`
+    /// takes it back on a part with `FEAT_PAuth`, as [`Exec::untag`] reads it
+    /// for a fetch — and bit 63 otherwise. At EL0 and EL1 the address is then
+    /// sign-extended from bit 55, which leaves a canonical address unchanged
+    /// and turns a tagged one into the address its fetch translates. Without
+    /// this, a tagged `BR` target ran (the fetch ignores the tag) but the tag
+    /// stayed in the PC, and a later `BL`, `ADR` or `ADRP` handed it on.
+    ///
+    /// Every branch goes through here, the immediate forms included: their
+    /// targets are `PC`-relative, and a `PC` an embedder set tagged is
+    /// stripped by the first one, as the pseudocode's `BranchTo()` does.
+    #[inline]
+    pub(super) fn branch_addr(&self, target: u64) -> u64 {
+        mmu::branch_addr(target, self.st.sys.tcr, self.cfg.features.pauth)
     }
 
     /// Whether this core's TLB has a shadow for compiled code to read, which
@@ -1862,11 +1885,12 @@ impl<'a> Exec<'a> {
                 if op == Op::Bl {
                     self.st.x[30] = self.this_pc.wrapping_add(4);
                 }
-                self.next_pc = self.this_pc.wrapping_add(isa::imm26(word) as u64);
+                self.next_pc = self.branch_addr(self.this_pc.wrapping_add(isa::imm26(word) as u64));
             }
             Op::Bcond => {
                 if isa::cond_lo(word).holds(self.st.sys.nzcv) {
-                    self.next_pc = self.this_pc.wrapping_add(isa::imm19(word) as u64);
+                    self.next_pc =
+                        self.branch_addr(self.this_pc.wrapping_add(isa::imm19(word) as u64));
                 }
             }
             Op::Cbz | Op::Cbnz => {
@@ -1877,7 +1901,8 @@ impl<'a> Exec<'a> {
                     value != 0
                 };
                 if taken {
-                    self.next_pc = self.this_pc.wrapping_add(isa::imm19(word) as u64);
+                    self.next_pc =
+                        self.branch_addr(self.this_pc.wrapping_add(isa::imm19(word) as u64));
                 }
             }
             Op::Tbz | Op::Tbnz => {
@@ -1888,7 +1913,8 @@ impl<'a> Exec<'a> {
                 let set = value & (1u64 << pos) != 0;
                 let taken = if op == Op::Tbz { !set } else { set };
                 if taken {
-                    self.next_pc = self.this_pc.wrapping_add(isa::imm14(word) as u64);
+                    self.next_pc =
+                        self.branch_addr(self.this_pc.wrapping_add(isa::imm14(word) as u64));
                 }
             }
             Op::Br | Op::Blr | Op::Ret => {
@@ -1896,7 +1922,7 @@ impl<'a> Exec<'a> {
                 if op == Op::Blr {
                     self.st.x[30] = self.this_pc.wrapping_add(4);
                 }
-                self.next_pc = target;
+                self.next_pc = self.branch_addr(target);
             }
             Op::Eret => {
                 if self.st.sys.el != El::El1 {
@@ -1908,7 +1934,7 @@ impl<'a> Exec<'a> {
                     return Err(Trap::undefined());
                 }
                 self.drop_reservation();
-                self.next_pc = elr;
+                self.next_pc = self.branch_addr(elr);
             }
 
             // -- branches that authenticate (FEAT_PAuth) -------------------
@@ -1930,7 +1956,7 @@ impl<'a> Exec<'a> {
                 if matches!(op, Op::Blraa | Op::Blrab) {
                     self.st.x[30] = self.this_pc.wrapping_add(4);
                 }
-                self.next_pc = target;
+                self.next_pc = self.branch_addr(target);
             }
             Op::Braaz | Op::Brabz | Op::Blraaz | Op::Blrabz => {
                 let key = if matches!(op, Op::Braaz | Op::Blraaz) {
@@ -1942,12 +1968,13 @@ impl<'a> Exec<'a> {
                 if matches!(op, Op::Blraaz | Op::Blrabz) {
                     self.st.x[30] = self.this_pc.wrapping_add(4);
                 }
-                self.next_pc = target;
+                self.next_pc = self.branch_addr(target);
             }
             Op::Retaa | Op::Retab => {
                 let key = if op == Op::Retaa { Key::Ia } else { Key::Ib };
                 let sp = self.st.sys.sp();
-                self.next_pc = self.pac_auth(key, self.st.x[30], sp)?;
+                let target = self.pac_auth(key, self.st.x[30], sp)?;
+                self.next_pc = self.branch_addr(target);
             }
             Op::Eretaa | Op::Eretab => {
                 // "ERETAA and ERETAB are UNDEFINED at EL0."
@@ -1964,7 +1991,7 @@ impl<'a> Exec<'a> {
                     return Err(Trap::undefined());
                 }
                 self.drop_reservation();
-                self.next_pc = elr;
+                self.next_pc = self.branch_addr(elr);
             }
             Op::Ldraa | Op::Ldrab => return self.load_authenticated(word, op),
 

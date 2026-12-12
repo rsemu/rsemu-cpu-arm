@@ -335,3 +335,42 @@ fn the_generation_invalidates_every_entry_at_once() {
     // And a different exception level is a different entry.
     assert_eq!(tlb.lookup(Access::Load, 1, 0, El::El0, 0), None);
 }
+
+#[test]
+fn branch_addr_sign_extends_from_bit_55_only_where_an_instruction_tag_is_ignored() {
+    const TBI0: u64 = 1 << 37;
+    const TBI1: u64 = 1 << 38;
+    const TBID0: u64 = 1 << 51;
+    const TBID1: u64 = 1 << 52;
+    let low = 0x5a00_0000_0040_0000_u64;
+    let high = 0x5aff_ff80_0040_0000_u64;
+    // DDI 0487 `AArch64.BranchAddr()`: the low half comes out with zeros
+    // above bit 55, the high half with ones, each under its own `TBIn`.
+    assert_eq!(branch_addr(low, TBI0, false), 0x0000_0000_0040_0000);
+    assert_eq!(branch_addr(high, TBI1, false), 0xffff_ff80_0040_0000);
+    assert_eq!(
+        branch_addr(low, TBI1, false),
+        low,
+        "TBI1 is not the low half's"
+    );
+    assert_eq!(
+        branch_addr(high, TBI0, false),
+        high,
+        "TBI0 is not the high half's"
+    );
+    // `TBIDn` keeps the tag of an instruction address, on a FEAT_PAuth part.
+    assert_eq!(branch_addr(low, TBI0 | TBID0, true), low);
+    assert_eq!(branch_addr(high, TBI1 | TBID1, true), high);
+    assert_eq!(
+        branch_addr(low, TBI0 | TBID0, false),
+        0x40_0000,
+        "RES0 without"
+    );
+    // A canonical address is unchanged whatever `TCR_EL1` says.
+    for tcr in [0, TBI0, TBI1, TBI0 | TBI1, TBI0 | TBID0] {
+        for va in [0x40_0000, 0xffff_ff80_0040_0000] {
+            assert_eq!(branch_addr(va, tcr, true), va);
+            assert_eq!(sign_extend_55(va), va);
+        }
+    }
+}

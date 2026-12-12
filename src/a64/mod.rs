@@ -160,9 +160,12 @@
 //! `TCR_EL1.TBI0`/`TBI1` make translation ignore the top byte of a data
 //! address, and of an instruction address unless `TBID0`/`TBID1` say
 //! otherwise on a part with `FEAT_PAuth` (`AddrTop()`, `EffectiveTBI()`);
-//! [`mmu`] has the details. Branch targets are not stripped of a tag
-//! (`AArch64.BranchAddr()`): a tagged `BR` target is fetched through, with
-//! the tag still in the PC.
+//! [`mmu`] has the details. A branch strips the tag from its target as it
+//! writes the PC (`BranchTo()`, `AArch64.BranchAddr()`: sign-extended from
+//! bit 55 where an instruction address's top byte is ignored), so a `BL`,
+//! `ADR` or `ADRP` after a tagged `BR` sees the untagged address; `ERET` and
+//! the exception vector do the same. Compiled code leaves a tagged register
+//! target to the interpreter through a precise side exit.
 //!
 //! # Pointer authentication is here
 //!
