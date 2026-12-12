@@ -409,6 +409,7 @@ fn run_at(h: &Harness, pc: u64, code: &[u32]) {
 mod flagm;
 mod rcpc;
 mod rdm_dot;
+mod sb_dpb;
 mod sha512_sha3;
 
 // -- the lattice ---------------------------------------------------------------
@@ -560,6 +561,8 @@ const LLVM: &[(u32, &str)] = &[
     (0xba1f_8425, "rmif\tx1, #63, #5"),
     (0x3a00_092d, "setf8\tw9"),
     (0x3a00_494d, "setf16\tw10"),
+    (0xd503_30ff, "sb"),
+    (0xd50b_7c20, "dc\tcvap, x0"),
 ];
 
 #[test]

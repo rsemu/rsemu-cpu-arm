@@ -15,6 +15,7 @@ use super::super::crypto;
 use super::super::isa::{self, Insn, LsAccess, Nzcv, Op};
 use super::super::mmu::Access;
 use super::super::simd;
+use super::super::sysreg::sctlr;
 use super::{Exec, Trap};
 
 impl Exec<'_> {
@@ -130,6 +131,15 @@ impl Exec<'_> {
                 self.ext_flags(word, op);
                 Ok(())
             }
+            // DDI 0487 C6.2 "SB": no later instruction may be executed
+            // speculatively until the barrier completes. Nothing here
+            // speculates, so it retires as it stands.
+            Op::Sb => Ok(()),
+            // DDI 0487 C5.3 "DC CVAP": clean to the point of persistence.
+            // There is no cache between this core and memory, so every
+            // write is already there; what is left is the EL0 permission
+            // `SCTLR_EL1.UCI` grants, which it shares with `DC CVAC`.
+            Op::DcCvap => self.check_el0_gate(sctlr::UCI, word, false),
             // A row added to the table without a case here is a gap, and an
             // `UNDEFINED` is what a guest can see of a gap.
             _ => Err(Trap::undefined()),

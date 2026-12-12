@@ -1695,7 +1695,8 @@ pub fn disassemble(word: u32, pc: u64, features: isa::Features) -> Disassembled 
         | Fmt::VecDot
         | Fmt::VecDotElem
         | Fmt::FlagRmif
-        | Fmt::FlagSetf => {}
+        | Fmt::FlagSetf
+        | Fmt::SysDc => {}
     }
 
     if !ops.is_empty() {

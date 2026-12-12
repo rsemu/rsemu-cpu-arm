@@ -143,6 +143,8 @@ fn no_unintended_overlap() {
         (Fmt::VecModImm, Fmt::VecShiftImm),
         (Fmt::VecModImm, Fmt::VecShiftLong),
         (Fmt::VecModImm, Fmt::VecShiftNarrow),
+        // `DC CVAP` is a `SYS` encoding a part with FEAT_DPB names.
+        (Fmt::SysDc, Fmt::SysOp),
     ];
     for (i, a) in TABLE.iter().enumerate() {
         for b in &TABLE[i + 1..] {

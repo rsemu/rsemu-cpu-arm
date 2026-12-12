@@ -363,6 +363,12 @@ pub enum Feat {
     /// external floating-point comparison format. Reported as
     /// `ID_AA64ISAR0_EL1.TS == 0b0010`, which also means [`Feat::FlagM`].
     FlagM2,
+    /// `FEAT_SB` — the `SB` speculation barrier, reported in
+    /// `ID_AA64ISAR1_EL1.SB`.
+    Sb,
+    /// `FEAT_DPB` — `DC CVAP`, clean to the point of persistence, reported in
+    /// `ID_AA64ISAR1_EL1.DPB`. Mandatory from Armv8.2.
+    Dpb,
 }
 
 impl Feat {
@@ -388,6 +394,8 @@ impl Feat {
             Feat::Lrcpc2 => "lrcpc2",
             Feat::FlagM => "flagm",
             Feat::FlagM2 => "flagm2",
+            Feat::Sb => "sb",
+            Feat::Dpb => "dpb",
         }
     }
 
@@ -502,6 +510,10 @@ pub struct Features {
     /// `FEAT_FlagM2`, `AXFLAG` and `XAFLAG`. Reported only together with
     /// [`Features::flagm`].
     pub flagm2: bool,
+    /// `FEAT_SB`, the speculation barrier.
+    pub sb: bool,
+    /// `FEAT_DPB`, `DC CVAP`.
+    pub dpb: bool,
 }
 
 impl Features {
@@ -524,6 +536,8 @@ impl Features {
         lrcpc2: false,
         flagm: false,
         flagm2: false,
+        sb: false,
+        dpb: false,
     };
 
     /// Everything this core implements.
@@ -545,6 +559,8 @@ impl Features {
         lrcpc2: true,
         flagm: true,
         flagm2: true,
+        sb: true,
+        dpb: true,
     };
 
     /// One bit per flag, for [`decode`]'s memo to key on. At most
@@ -569,6 +585,8 @@ impl Features {
             | ((self.lrcpc2 as u64) << 14)
             | ((self.flagm as u64) << 15)
             | ((self.flagm2 as u64) << 16)
+            | ((self.sb as u64) << 17)
+            | ((self.dpb as u64) << 18)
     }
 
     /// Whether an encoding requiring `feat` may decode here.
@@ -594,6 +612,8 @@ impl Features {
             Feat::Lrcpc2 => self.lrcpc2,
             Feat::FlagM => self.flagm,
             Feat::FlagM2 => self.flagm2,
+            Feat::Sb => self.sb,
+            Feat::Dpb => self.dpb,
         }
     }
 }
@@ -664,12 +684,20 @@ impl Features {
     ///   [27:24] GPA   = 0b0001  generic authentication with QARMA5 (PACGA)
     ///   [23:20] LRCPC = 0b0001  FEAT_LRCPC, 0b0010 FEAT_LRCPC + FEAT_LRCPC2
     ///   [ 7: 4] APA   = 0b0101  QARMA5, FEAT_PAuth2, FEAT_FPAC, FEAT_FPACCOMBINE
+    ///   [ 3: 0] DPB   = 0b0001  FEAT_DPB
+    ///   [39:36] SB    = 0b0001  FEAT_SB
     /// ```
     ///
     /// `Config::id_aa64isar1` has the pointer-authentication argument.
     #[must_use]
     pub const fn id_aa64isar1(self) -> u64 {
         let mut value = 0u64;
+        if self.dpb {
+            value |= 1;
+        }
+        if self.sb {
+            value |= 1 << 36;
+        }
         if self.pauth {
             value |= (0b0001 << 24) | (0b0101 << 4);
         }
@@ -1098,6 +1126,8 @@ pub enum Fmt {
     FlagRmif,
     /// `Wn` — `SETF8`, `SETF16`.
     FlagSetf,
+    /// `<dc_op>, Xt` — a `DC` alias of `SYS` this core names (`DC CVAP`).
+    SysDc,
 }
 
 impl Fmt {
@@ -1296,6 +1326,7 @@ impl Fmt {
                 | Fmt::VecDotElem
                 | Fmt::FlagRmif
                 | Fmt::FlagSetf
+                | Fmt::SysDc
         )
     }
 }
@@ -1470,6 +1501,12 @@ a64! {
     0xfffff0ff 0xd50340ff MsrDaifclr "msr"  PstateImm Base "clear interrupt mask bits";
     0xfff00000 0xd5300000 Mrs        "mrs"  SysRead   Base "read a system register";
     0xfff00000 0xd5100000 Msr        "msr"  SysWrite  Base "write a system register";
+    // FEAT_DPB's `DC CVAP` (`SYS #3, C7, C12, #1`), ahead of the `SYS`
+    // row it is a spelling of, so that a part with the feature decodes and
+    // prints it by name. Without the feature the word falls through to
+    // `Sys`, which retires a cache operation at EL1 as the no-op it is on
+    // a core with no cache — as it always has.
+    0xffffffe0 0xd50b7c20 DcCvap     "dc"   SysDc     Dpb  "clean a data cache line to the point of persistence";
     0xfff80000 0xd5080000 Sys        "sys"  SysOp     Base "a system operation: the TLBI, DC and IC aliases";
     0xfff80000 0xd5280000 Sysl       "sysl" SysOp     Base "a system operation with a result";
 
@@ -2510,6 +2547,12 @@ a64! {
     0xfffffc1f 0x3a00480d Setf16 "setf16" FlagSetf   FlagM  "set the flags from a 16-bit value";
     0xffffffff 0xd500403f Xaflag "xaflag" NoOperands FlagM2 "convert the flags from the external comparison format";
     0xffffffff 0xd500405f Axflag "axflag" NoOperands FlagM2 "convert the flags to the external comparison format";
+
+    // -- FEAT_SB ----------------------------------------------------------------
+    //
+    // DDI 0487 C6.2 "SB": the barrier encoding with `op2` 0b111 and `CRm`
+    // zero, beside `ISB`'s 0b110.
+    0xffffffff 0xd50330ff Sb "sb" NoOperands Sb "speculation barrier";
 }
 
 // ---------------------------------------------------------------------------
