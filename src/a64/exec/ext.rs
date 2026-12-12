@@ -155,6 +155,7 @@ impl Exec<'_> {
             | Op::Frint32xVec
             | Op::Frint64zVec
             | Op::Frint64xVec => self.ext_frintts(word, op),
+            Op::FcmlaVec | Op::FcaddVec | Op::FcmlaElem => self.ext_fcma(word, op),
             // A row added to the table without a case here is a gap, and an
             // `UNDEFINED` is what a guest can see of a gap.
             _ => Err(Trap::undefined()),
@@ -532,6 +533,98 @@ impl Exec<'_> {
         }
         self.set_fp_flags(all);
         self.vset(d, arr, out);
+        Ok(())
+    }
+
+    /// `FCMLA` (vector and by element) and `FCADD` (DDI 0487 C7.2): even
+    /// lanes are real parts and odd lanes imaginary ones.
+    ///
+    /// `FCMLA` adds one of the two partial products of a complex multiply,
+    /// rotated: a full multiply is two `FCMLA`s, rotations 0 and 90. Each
+    /// product is fused into the accumulator (`FPMulAdd`), with the
+    /// negations the rotation asks for applied to the `Vm` element first,
+    /// exactly as the pseudocode orders them. `FCADD` adds `Vm` rotated by
+    /// 90 or 270 degrees.
+    fn ext_fcma(&mut self, word: u32, op: Op) -> Result<(), Trap> {
+        let size = isa::simd_size(word);
+        let q = isa::q(word);
+        let prec = match size {
+            // Half precision needs FEAT_FP16 as well, which this core does
+            // not implement, so `size` 0b01 is UNDEFINED with 0b00.
+            2 => fp::Prec::Single,
+            3 if q && op != Op::FcmlaElem => fp::Prec::Double,
+            _ => return Err(Trap::undefined()),
+        };
+        let lanes = if q { 128 } else { 64 } / (8u32 << size);
+        let (h, l) = (u32::from(isa::bit(word, 11)), u32::from(isa::bit(word, 21)));
+        // By element, the pair index: H:L for halves, H for singles (where
+        // L must be clear and Q set); a half with H set needs Q too.
+        // `FCMLA`'s rotation: bits 12:11 in the vector form, 14:13 by
+        // element (where 12:11 are the fixed bit and `H`).
+        let rot = if op == Op::FcmlaElem {
+            isa::field(word, 14, 13)
+        } else {
+            isa::field(word, 12, 11)
+        };
+        let index = if op == Op::FcmlaElem {
+            match size {
+                1 if h == 0 || q => Some((h << 1) | l),
+                2 if l == 0 && q => Some(h),
+                _ => return Err(Trap::undefined()),
+            }
+        } else {
+            None
+        };
+        let d = isa::rd(word);
+        let (acc, a, b) = (
+            self.st.v.q(d),
+            self.st.v.q(isa::rn(word)),
+            self.st.v.q(isa::rm(word)),
+        );
+        let env = fp::env(self.st.sys.fpcr, prec);
+        let e = size;
+        let neg = |x: u64| fp::neg(prec, x);
+        let mut out = 0u128;
+        let mut flags = Flags::NONE;
+        for pair in 0..lanes / 2 {
+            let (re, im) = (2 * pair, 2 * pair + 1);
+            let (lo, hi) = if op == Op::FcaddVec {
+                let (x1, x3) = if isa::bit(word, 12) {
+                    (simd::elem(b, e, im), neg(simd::elem(b, e, re)))
+                } else {
+                    (neg(simd::elem(b, e, im)), simd::elem(b, e, re))
+                };
+                let (r0, f0) = fp::add(prec, simd::elem(a, e, re), x1, env);
+                let (r1, f1) = fp::add(prec, simd::elem(a, e, im), x3, env);
+                flags |= f0 | f1;
+                (r0, r1)
+            } else {
+                // The `Vm` pair: this lane's, or the one by-element pair.
+                let (mre, mim) = match index {
+                    Some(i) => (2 * i, 2 * i + 1),
+                    None => (re, im),
+                };
+                let (bre, bim) = (simd::elem(b, e, mre), simd::elem(b, e, mim));
+                let (are, aim) = (simd::elem(a, e, re), simd::elem(a, e, im));
+                // (element1, element2, element3, element4) of the pseudocode.
+                let (e1, e2, e3, e4) = match rot {
+                    0 => (bre, are, bim, are),
+                    1 => (neg(bim), aim, bre, aim),
+                    2 => (neg(bre), are, neg(bim), are),
+                    _ => (bim, aim, neg(bre), aim),
+                };
+                let (r0, f0) = fp::mul_add(prec, simd::elem(acc, e, re), e2, e1, env);
+                let (r1, f1) = fp::mul_add(prec, simd::elem(acc, e, im), e4, e3, env);
+                flags |= f0 | f1;
+                (r0, r1)
+            };
+            out = simd::set_elem(out, e, re, lo);
+            out = simd::set_elem(out, e, im, hi);
+        }
+        self.set_fp_flags(flags);
+        self.st
+            .v
+            .set_q(d, if q { out } else { out & u128::from(u64::MAX) });
         Ok(())
     }
 

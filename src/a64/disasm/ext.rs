@@ -9,6 +9,7 @@ use alloc::format;
 use alloc::string::String;
 
 use super::super::isa::{self, Fmt, Insn, Op};
+use super::super::simd;
 
 /// The register and arrangement a fixed-shape crypto operand prints as.
 fn fixed(index: u32, arr: &str) -> String {
@@ -53,6 +54,26 @@ pub(super) fn text(insn: &Insn, word: u32) -> String {
             Fmt::CryptoHashS => format!("q{d}, s{n}, {}", fixed(m, "4s")),
             Fmt::CryptoHashQ => format!("q{d}, q{n}, {}", fixed(m, crypto_arr(op))),
             Fmt::CryptoScalarTwo => format!("s{d}, s{n}"),
+            Fmt::VecFcmla | Fmt::VecFcadd | Fmt::VecFcmlaElem => {
+                let arr = simd::Arrangement::from_size(isa::simd_size(word), q)
+                    .map_or("?", simd::Arrangement::name);
+                let rot = match insn.fmt {
+                    Fmt::VecFcadd => 90 + 180 * isa::field(word, 12, 12),
+                    Fmt::VecFcmlaElem => 90 * isa::field(word, 14, 13),
+                    _ => 90 * isa::field(word, 12, 11),
+                };
+                let third = if insn.fmt == Fmt::VecFcmlaElem {
+                    let (h, l) = (u32::from(isa::bit(word, 11)), u32::from(isa::bit(word, 21)));
+                    if isa::simd_size(word) == 1 {
+                        format!("v{m}.h[{}]", (h << 1) | l)
+                    } else {
+                        format!("v{m}.s[{h}]")
+                    }
+                } else {
+                    format!("v{m}.{arr}")
+                };
+                format!("v{d}.{arr}, v{n}.{arr}, {third}, #{rot}")
+            }
             Fmt::ExtFjcvtzs => format!("w{d}, d{n}"),
             Fmt::SysDc => format!("cvap, x{d}"),
             Fmt::FlagRmif => format!(

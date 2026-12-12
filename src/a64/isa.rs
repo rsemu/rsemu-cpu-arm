@@ -376,6 +376,11 @@ pub enum Feat {
     /// and vector: round to an integral value that fits a 32- or 64-bit integer.
     /// Reported in `ID_AA64ISAR1_EL1.FRINTTS`.
     FrintTs,
+    /// `FEAT_FCMA` — `FCMLA` (vector and by element) and `FCADD`, the complex
+    /// multiply-accumulate and add with rotation, reported in
+    /// `ID_AA64ISAR1_EL1.FCMA`. Their half-precision forms also need
+    /// `FEAT_FP16`.
+    Fcma,
 }
 
 impl Feat {
@@ -405,6 +410,7 @@ impl Feat {
             Feat::Dpb => "dpb",
             Feat::Jscvt => "jscvt",
             Feat::FrintTs => "frintts",
+            Feat::Fcma => "fcma",
         }
     }
 
@@ -527,6 +533,8 @@ pub struct Features {
     pub jscvt: bool,
     /// `FEAT_FRINTTS`, the `FRINT32*`/`FRINT64*` roundings.
     pub frintts: bool,
+    /// `FEAT_FCMA`, `FCMLA` and `FCADD`.
+    pub fcma: bool,
 }
 
 impl Features {
@@ -553,6 +561,7 @@ impl Features {
         dpb: false,
         jscvt: false,
         frintts: false,
+        fcma: false,
     };
 
     /// Everything this core implements.
@@ -578,6 +587,7 @@ impl Features {
         dpb: true,
         jscvt: true,
         frintts: true,
+        fcma: true,
     };
 
     /// One bit per flag, for [`decode`]'s memo to key on. At most
@@ -606,6 +616,7 @@ impl Features {
             | ((self.dpb as u64) << 18)
             | ((self.jscvt as u64) << 19)
             | ((self.frintts as u64) << 20)
+            | ((self.fcma as u64) << 21)
     }
 
     /// Whether an encoding requiring `feat` may decode here.
@@ -635,6 +646,7 @@ impl Features {
             Feat::Dpb => self.dpb,
             Feat::Jscvt => self.jscvt,
             Feat::FrintTs => self.frintts,
+            Feat::Fcma => self.fcma,
         }
     }
 }
@@ -707,6 +719,7 @@ impl Features {
     ///   [ 7: 4] APA   = 0b0101  QARMA5, FEAT_PAuth2, FEAT_FPAC, FEAT_FPACCOMBINE
     ///   [ 3: 0] DPB   = 0b0001  FEAT_DPB
     ///   [15:12] JSCVT = 0b0001  FEAT_JSCVT
+    ///   [19:16] FCMA  = 0b0001  FEAT_FCMA
     ///   [35:32] FRINTTS = 0b0001  FEAT_FRINTTS
     ///   [39:36] SB    = 0b0001  FEAT_SB
     /// ```
@@ -720,6 +733,9 @@ impl Features {
         }
         if self.jscvt {
             value |= 1 << 12;
+        }
+        if self.fcma {
+            value |= 1 << 16;
         }
         if self.frintts {
             value |= 1 << 32;
@@ -1159,6 +1175,14 @@ pub enum Fmt {
     SysDc,
     /// `Wd, Dn` — `FJCVTZS`.
     ExtFjcvtzs,
+    /// `Vd.<T>, Vn.<T>, Vm.<T>, #rot` — `FCMLA`, the rotation 0, 90, 180 or
+    /// 270 from bits 12:11.
+    VecFcmla,
+    /// `Vd.<T>, Vn.<T>, Vm.<T>, #rot` — `FCADD`, the rotation 90 or 270 from
+    /// bit 12.
+    VecFcadd,
+    /// `Vd.<T>, Vn.<T>, Vm.<Ts>[index], #rot` — `FCMLA` by one complex pair.
+    VecFcmlaElem,
 }
 
 impl Fmt {
@@ -1359,6 +1383,9 @@ impl Fmt {
                 | Fmt::FlagSetf
                 | Fmt::SysDc
                 | Fmt::ExtFjcvtzs
+                | Fmt::VecFcmla
+                | Fmt::VecFcadd
+                | Fmt::VecFcmlaElem
         )
     }
 }
@@ -2608,6 +2635,17 @@ a64! {
     0xbfbffc00 0x2e21e800 Frint32xVec "frint32x" VecTwoMiscFp FrintTs "round lanes to integral values in the int32 range";
     0xbfbffc00 0x0e21f800 Frint64zVec "frint64z" VecTwoMiscFp FrintTs "round lanes toward zero to integral values in the int64 range";
     0xbfbffc00 0x2e21f800 Frint64xVec "frint64x" VecTwoMiscFp FrintTs "round lanes to integral values in the int64 range";
+
+    // -- FEAT_FCMA ---------------------------------------------------------------
+    //
+    // DDI 0487 C4.1.69 "Advanced SIMD three same (extra)" `opcode` 0b110xx
+    // (`FCMLA`) and 0b111x0 (`FCADD`), and C4.1.70's `U == 1`, `opcode`
+    // 0b0xx1 (`FCMLA` by element). `size` is left free and checked by
+    // `exec::ext`: 0b00 is reserved, 0b01 needs FEAT_FP16, and a doubleword
+    // needs `Q`.
+    0xbf20e400 0x2e00c400 FcmlaVec  "fcmla" VecFcmla     Fcma "complex multiply-accumulate with rotation";
+    0xbf20ec00 0x2e00e400 FcaddVec  "fcadd" VecFcadd     Fcma "complex add with rotation";
+    0xbf009400 0x2f001000 FcmlaElem "fcmla" VecFcmlaElem Fcma "complex multiply-accumulate by one element, with rotation";
 }
 
 // ---------------------------------------------------------------------------

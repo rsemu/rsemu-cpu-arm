@@ -209,6 +209,7 @@
 //! | `FEAT_DPB` | `DC CVAP` | `ID_AA64ISAR1_EL1.DPB` = 1 |
 //! | `FEAT_JSCVT` | `FJCVTZS` | `ID_AA64ISAR1_EL1.JSCVT` = 1 |
 //! | `FEAT_FRINTTS` | `FRINT32Z`, `FRINT32X`, `FRINT64Z`, `FRINT64X` | `ID_AA64ISAR1_EL1.FRINTTS` = 1 |
+//! | `FEAT_FCMA` | `FCMLA` (vector, by element), `FCADD` | `ID_AA64ISAR1_EL1.FCMA` = 1 |
 //!
 //! The private `crypto` module has the arithmetic and the standards it is checked
 //! against.

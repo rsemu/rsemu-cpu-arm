@@ -406,6 +406,7 @@ fn run_at(h: &Harness, pc: u64, code: &[u32]) {
     h.steps(code.len());
 }
 
+mod fcma;
 mod flagm;
 mod frintts;
 mod jscvt;
@@ -574,6 +575,12 @@ const LLVM: &[(u32, &str)] = &[
     (0x6e61_e907, "frint32x\tv7.2d, v8.2d"),
     (0x4e21_f928, "frint64z\tv8.4s, v9.4s"),
     (0x2e21_f800, "frint64x\tv0.2s, v0.2s"),
+    (0x6ec0_c420, "fcmla\tv0.2d, v1.2d, v0.2d, #0"),
+    (0x2e82_d441, "fcmla\tv1.2s, v2.2s, v2.2s, #180"),
+    (0x6ec3_f462, "fcadd\tv2.2d, v3.2d, v3.2d, #270"),
+    (0x6e85_f4a4, "fcadd\tv4.4s, v5.4s, v5.4s, #270"),
+    (0x6f87_1a00, "fcmla\tv0.4s, v16.4s, v7.s[1], #0"),
+    (0x6f82_50c1, "fcmla\tv1.4s, v6.4s, v2.s[0], #180"),
 ];
 
 #[test]
