@@ -449,6 +449,15 @@ pub fn disassemble(word: u32, pc: u64, features: isa::Features) -> Disassembled 
         };
     };
 
+    if insn.is_extension() {
+        return Disassembled {
+            addr: pc,
+            encoding: word,
+            text: ext::text(insn, word),
+            hole: None,
+        };
+    }
+
     let mut text = String::from(insn.op.mnemonic());
     match insn.fmt.suffix_kind() {
         Suffix::None => {}
@@ -1672,6 +1681,9 @@ pub fn disassemble(word: u32, pc: u64, features: isa::Features) -> Disassembled 
                 }
             }
         }
+        // The extensions' own formats, which `ext::text` printed before this
+        // match was reached.
+        Fmt::CryptoTwo | Fmt::VecPmull => {}
     }
 
     if !ops.is_empty() {
@@ -1711,6 +1723,8 @@ where
     }
     out
 }
+
+mod ext;
 
 #[cfg(test)]
 mod tests;

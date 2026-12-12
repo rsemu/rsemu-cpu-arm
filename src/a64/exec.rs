@@ -1631,6 +1631,9 @@ impl<'a> Exec<'a> {
     fn execute(&mut self) -> Result<(), Trap> {
         let word = self.fetch()?;
         let insn = isa::decode(word, self.cfg.features).ok_or_else(Trap::undefined)?;
+        if insn.is_extension() {
+            return self.ext_execute(word, insn);
+        }
         if insn.feat.is_simd_fp() {
             // One check for the whole family, keyed off the table's own
             // feature column: every SIMD&FP encoding traps here and nothing
@@ -6271,6 +6274,8 @@ fn crc32(acc: u32, value: u64, bytes: u32, castagnoli: bool) -> u32 {
     }
     crc
 }
+
+mod ext;
 
 #[cfg(test)]
 mod tests;

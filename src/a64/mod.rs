@@ -122,10 +122,10 @@
 //!
 //! # What is deliberately absent
 //!
-//! The reciprocal-estimate family, polynomial multiply, the pairwise long
+//! The reciprocal-estimate family, `PMUL` (the vector polynomial multiply;
+//! `PMULL` is here, below), the pairwise long
 //! adds, the absolute-difference-long group, `FCVTXN`, the scalar
-//! floating-point by-element forms (`FMUL S0, S1, V2.S[1]`), `FMULX`, and
-//! the Armv8.1+ by-element forms (`SQRDMLAH`, the dot products).
+//! floating-point by-element forms (`FMUL S0, S1, V2.S[1]`), and `FMULX`.
 //! `FEAT_FP16` arithmetic (half precision exists
 //! here only as a conversion format, which is Armv8.0-A), EL2 and EL3 (so
 //! `HVC` and `SMC` are `UNDEFINED`, and so `CNTVOFF_EL2` does not exist and
@@ -182,6 +182,22 @@
 //! `FEAT_EPAC` (superseded by `FEAT_PAuth2`), `FEAT_PAuth_LR`,
 //! `FEAT_CONSTPACFIELD`, and the implicit `BTI` a `PACIASP` carries, because
 //! `FEAT_BTI` is not implemented.
+//!
+//! # The Armv8.x optional extensions
+//!
+//! Each is a flag in [`isa::Features`], a field in the ID register a guest
+//! probes, and rows of the one table, executed by the interpreter's `ext`
+//! module and never lifted (see `lift`'s module documentation for the
+//! cost). [`Config::max`] has all of them; the named parts have what their
+//! Technical Reference Manuals say they have.
+//!
+//! | Feature | Instructions | ID field |
+//! | --- | --- | --- |
+//! | `FEAT_AES` | `AESE`, `AESD`, `AESMC`, `AESIMC` | `ID_AA64ISAR0_EL1.AES` ≥ 1 |
+//! | `FEAT_PMULL` | `PMULL`/`PMULL2` on doublewords | `ID_AA64ISAR0_EL1.AES` = 2 |
+//!
+//! The private `crypto` module has the arithmetic and the standards it is checked
+//! against.
 //!
 //! # Accuracy
 //!
@@ -316,6 +332,7 @@
 //! particular no emulator source of any licence was opened for any part of
 //! this core (`ROADMAP.md` §1).
 
+mod crypto;
 pub mod disasm;
 mod exec;
 pub mod fp;
@@ -621,7 +638,8 @@ impl Config {
 
     /// Every optional feature this core implements — today that adds
     /// pointer authentication (`FEAT_PAuth` with `FEAT_PAuth2`, `FEAT_FPAC`
-    /// and `FEAT_FPACCOMBINE`, QARMA5) to what [`Config::neoverse_n1`] has.
+    /// and `FEAT_FPACCOMBINE`, QARMA5) and the Armv8.x extensions the module
+    /// documentation lists to what [`Config::neoverse_n1`] has.
     ///
     /// Not a real part, so it reports implementer `0x00` like
     /// [`Config::armv8_0`]: claiming a real `MIDR_EL1` would be a lie a guest
@@ -703,16 +721,7 @@ impl Config {
     /// disagreeing.
     #[must_use]
     pub const fn id_aa64isar0(&self) -> u64 {
-        let mut value = 0u64;
-        if self.features.crc32 {
-            // CRC32 field, bits 19:16.
-            value |= 1 << 16;
-        }
-        if self.features.lse {
-            // Atomic field, bits 23:20: 0b0010 is FEAT_LSE.
-            value |= 2 << 20;
-        }
-        value
+        self.features.id_aa64isar0()
     }
 
     /// `ID_AA64ISAR1_EL1`, built from [`Config::features`]: zero, or the
@@ -732,11 +741,7 @@ impl Config {
     /// [`pac`] says why the four features travel together.
     #[must_use]
     pub const fn id_aa64isar1(&self) -> u64 {
-        if self.features.pauth {
-            (0b0001 << 24) | (0b0101 << 4)
-        } else {
-            0
-        }
+        self.features.id_aa64isar1()
     }
 
     /// `ID_AA64PFR0_EL1`: EL0 and EL1 implemented in AArch64 only, no EL2, no

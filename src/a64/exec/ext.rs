@@ -1,0 +1,87 @@
+//! The Armv8.x optional extensions: every row [`isa::Insn::is_extension`]
+//! names, executed here rather than among the base instructions.
+//!
+//! A module of its own so that the extensions stay out of the paths the base
+//! instruction set runs through, and so that the lifter's rule — these are
+//! the interpreter's, every one — has one place to point at. Each operation
+//! cites the DDI 0487 instruction page its pseudocode comes from; the
+//! arithmetic lives in `crypto` and in [`simd`] where it is shared.
+//!
+//! Nothing here is reached on a part without the feature: [`isa::decode`]
+//! filters the row out first and the word is `UNDEFINED`, which is how a
+//! guest probes for it.
+
+use super::super::crypto;
+use super::super::isa::{self, Insn, Op};
+use super::super::simd;
+use super::{Exec, Trap};
+
+impl Exec<'_> {
+    /// Execute one extension row.
+    ///
+    /// The `CPACR_EL1.FPEN` trap comes first for every row whose feature
+    /// uses the SIMD&FP register file, for the reason `Exec::execute` gives:
+    /// the trap is on the register file, whatever instruction reaches it.
+    pub(super) fn ext_execute(&mut self, word: u32, insn: &Insn) -> Result<(), Trap> {
+        if insn.feat.is_simd_fp() && self.st.sys.fp_access_trapped() {
+            return Err(self.fp_trap());
+        }
+        let op = insn.op;
+        match op {
+            Op::Aese | Op::Aesd | Op::Aesmc | Op::Aesimc => {
+                self.ext_aes(word, op);
+                Ok(())
+            }
+            Op::Pmull8 | Op::Pmull64 => {
+                self.ext_pmull(word, op);
+                Ok(())
+            }
+            // A row added to the table without a case here is a gap, and an
+            // `UNDEFINED` is what a guest can see of a gap.
+            _ => Err(Trap::undefined()),
+        }
+    }
+
+    /// `AESE`, `AESD`, `AESMC`, `AESIMC` (DDI 0487 C7.2 "AESE" and its
+    /// neighbours).
+    ///
+    /// `AESE` and `AESD` read their destination as the first operand: the
+    /// state is `Vd` and the round key `Vn`, and the order of AddRoundKey
+    /// before the (inverse) ShiftRows and SubBytes is the instruction's, not
+    /// FIPS 197's round — which is why a round is `AESE` then `AESMC`.
+    fn ext_aes(&mut self, word: u32, op: Op) {
+        let d = isa::rd(word);
+        let n = self.st.v.q(isa::rn(word));
+        let result = match op {
+            Op::Aese => crypto::aes_sub_bytes(crypto::aes_shift_rows(self.st.v.q(d) ^ n)),
+            Op::Aesd => crypto::aes_inv_sub_bytes(crypto::aes_inv_shift_rows(self.st.v.q(d) ^ n)),
+            Op::Aesmc => crypto::aes_mix_columns(n),
+            _ => crypto::aes_inv_mix_columns(n),
+        };
+        self.st.v.set_q(d, result);
+    }
+
+    /// `PMULL`/`PMULL2` (DDI 0487 C7.2 "PMULL, PMULL2").
+    ///
+    /// `Q` picks the upper half of both sources. The 8-bit form multiplies
+    /// eight byte pairs into eight halfwords; the 64-bit form one doubleword
+    /// pair into the whole quadword. The table fixes `size` to one of the
+    /// two, so there is no reserved width left to refuse here.
+    fn ext_pmull(&mut self, word: u32, op: Op) {
+        let half = u32::from(isa::q(word));
+        let a = simd::elem(self.st.v.q(isa::rn(word)), 3, half);
+        let b = simd::elem(self.st.v.q(isa::rm(word)), 3, half);
+        let result = if op == Op::Pmull64 {
+            crypto::clmul(a, b)
+        } else {
+            let mut out = 0u128;
+            for lane in 0..8 {
+                let x = simd::elem(u128::from(a), 0, lane);
+                let y = simd::elem(u128::from(b), 0, lane);
+                out = simd::set_elem(out, 1, lane, crypto::clmul(x, y) as u64);
+            }
+            out
+        };
+        self.st.v.set_q(isa::rd(word), result);
+    }
+}

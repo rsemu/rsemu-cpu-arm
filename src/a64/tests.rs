@@ -7035,5 +7035,6 @@ fn a_load_and_a_fetch_after_a_remap_come_from_where_the_space_now_says() {
 }
 
 mod by_elem;
+mod ext;
 mod pauth;
 mod sp_tbi;

@@ -393,6 +393,37 @@ fn a_pointer_authentication_hint_ends_the_block_only_where_it_is_one() {
     );
 }
 
+/// The Armv8.x extensions are not in the lifted subset either: every row
+/// ends the block in front of itself, on a part with the feature (where the
+/// interpreter executes it) and on one without (where it is `UNDEFINED`).
+#[test]
+fn every_extension_row_is_left_to_the_interpreter() {
+    use super::super::isa::TABLE;
+    let rows: Vec<_> = TABLE.iter().filter(|r| r.is_extension()).collect();
+    assert!(!rows.is_empty());
+    for row in rows {
+        for cfg in [Config::max(), Config::cortex_a53()] {
+            let case = Case::seeded(vec![row.bits, SVC]).with_config(cfg);
+            assert_eq!(
+                compare(&case).expect("no divergence"),
+                Verdict::Nothing,
+                "{:?}",
+                row.op
+            );
+        }
+        // And in the middle of a block, the prefix before it is lifted and
+        // agrees.
+        let case = Case::new(vec![MOVZ, 0x9100_04a5, row.bits, 0x9100_04a5, SVC])
+            .with_config(Config::max());
+        assert_eq!(
+            compare(&case).expect("agreement"),
+            Verdict::Agreed { insns: 2, ticks: 2 },
+            "{:?}",
+            row.op
+        );
+    }
+}
+
 #[cfg(feature = "jit")]
 mod cached {
     use super::*;

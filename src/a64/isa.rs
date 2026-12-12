@@ -316,6 +316,19 @@ pub enum Feat {
     /// fall through to the catch-all [`Op::Hint`] row and retire as `NOP`,
     /// which is DDI 0487's `EndOfDecode(Decode_NOP)` for those encodings.
     PAuth,
+    /// `FEAT_AES` — the AES round instructions `AESE`, `AESD`, `AESMC` and
+    /// `AESIMC` (DDI 0487 C7.2 "AESD" and its neighbours).
+    /// OPTIONAL from Armv8.0-A, and reported in `ID_AA64ISAR0_EL1.AES`.
+    Aes,
+    /// `FEAT_PMULL` — `PMULL`/`PMULL2` on 64-bit elements, a 64-by-64
+    /// carry-less multiply into 128 bits (DDI 0487 C7.2 "PMULL, PMULL2").
+    ///
+    /// The 8-bit form is Armv8.0 Advanced SIMD and needs only
+    /// [`Feat::AdvSimd`]. `ID_AA64ISAR0_EL1.AES` has one value meaning AES
+    /// *and* this, and none meaning this without AES, so a set with `pmull` and
+    /// not `aes` decodes the instruction and reports neither — see
+    /// [`Features::id_aa64isar0`].
+    Pmull,
 }
 
 impl Feat {
@@ -329,19 +342,37 @@ impl Feat {
             Feat::Fp => "fp",
             Feat::AdvSimd => "advsimd",
             Feat::PAuth => "pauth",
+            Feat::Aes => "aes",
+            Feat::Pmull => "pmull",
         }
     }
 
-    /// Whether this feature is one of the two the `CPACR_EL1.FPEN` trap
-    /// covers.
+    /// Whether this feature's encodings are ones the `CPACR_EL1.FPEN` trap
+    /// covers: scalar floating point, Advanced SIMD, and every extension
+    /// whose instructions read or write the SIMD&FP register file (the
+    /// cryptographic ones among them).
     ///
-    /// The trap is on the *register file*, which both features use, so the
+    /// The trap is on the *register file*, which all of these use, so the
     /// interpreter asks the table's own feature column rather than keeping a
     /// second list of which encodings touch `V0`–`V31`.
     #[inline]
     #[must_use]
     pub const fn is_simd_fp(self) -> bool {
-        matches!(self, Feat::Fp | Feat::AdvSimd)
+        matches!(self, Feat::Fp | Feat::AdvSimd | Feat::Pmull | Feat::Aes)
+    }
+
+    /// Whether this is one of the Armv8.x optional extensions the
+    /// interpreter keeps in `exec::ext`, beside the base instruction set.
+    ///
+    /// Those rows are executed by their own module and never lifted: see
+    /// [`Insn::is_extension`].
+    #[inline]
+    #[must_use]
+    pub const fn is_extension(self) -> bool {
+        !matches!(
+            self,
+            Feat::Base | Feat::Lse | Feat::Crc32 | Feat::Fp | Feat::AdvSimd | Feat::PAuth
+        )
     }
 }
 
@@ -395,6 +426,12 @@ pub struct Features {
     /// `FEAT_PAuth`, with `FEAT_PAuth2`, `FEAT_FPAC` and `FEAT_FPACCOMBINE`
     /// (see [`Feat::PAuth`]).
     pub pauth: bool,
+    /// `FEAT_AES`, the AES round instructions.
+    pub aes: bool,
+    /// `FEAT_PMULL`, the 64-bit polynomial multiply. Reported only together
+    /// with [`Features::aes`], because the ID field has no encoding for it
+    /// alone.
+    pub pmull: bool,
 }
 
 impl Features {
@@ -405,6 +442,8 @@ impl Features {
         fp: false,
         advsimd: false,
         pauth: false,
+        aes: false,
+        pmull: false,
     };
 
     /// Everything this core implements.
@@ -414,9 +453,13 @@ impl Features {
         fp: true,
         advsimd: true,
         pauth: true,
+        aes: true,
+        pmull: true,
     };
 
-    /// The five flags as five bits, for [`decode`]'s memo to key on.
+    /// One bit per flag, for [`decode`]'s memo to key on. At most
+    /// [`MEMO_FEATURE_BITS`] of them; a const assertion beside the memo
+    /// holds that.
     #[inline]
     const fn bits(self) -> u64 {
         (self.lse as u64)
@@ -424,6 +467,8 @@ impl Features {
             | ((self.fp as u64) << 2)
             | ((self.advsimd as u64) << 3)
             | ((self.pauth as u64) << 4)
+            | ((self.aes as u64) << 5)
+            | ((self.pmull as u64) << 6)
     }
 
     /// Whether an encoding requiring `feat` may decode here.
@@ -437,7 +482,62 @@ impl Features {
             Feat::Fp => self.fp,
             Feat::AdvSimd => self.advsimd,
             Feat::PAuth => self.pauth,
+            Feat::Aes => self.aes,
+            Feat::Pmull => self.pmull,
         }
+    }
+}
+
+/// The identification registers, built from the flags.
+///
+/// Here rather than on `Config` so the interpreter's `MRS` and the lifter's
+/// constant are one function of one value: two copies of a register a guest
+/// probes before every optional instruction would be two chances to tell it
+/// something [`decode`] then refuses.
+impl Features {
+    /// `ID_AA64ISAR0_EL1`.
+    ///
+    /// DDI 0487 D19.2 "ID_AA64ISAR0_EL1", one four-bit field per feature
+    /// group:
+    ///
+    /// ```text
+    ///   [ 7: 4] AES     0b0001 FEAT_AES, 0b0010 FEAT_AES + FEAT_PMULL
+    ///   [19:16] CRC32   0b0001
+    ///   [23:20] Atomic  0b0010 FEAT_LSE
+    /// ```
+    ///
+    /// A field whose encodings nest (`AES` above) can only report the
+    /// combinations it has values for: `pmull` without `aes` reports `0`.
+    #[must_use]
+    pub const fn id_aa64isar0(self) -> u64 {
+        let mut value = 0u64;
+        if self.aes {
+            value |= if self.pmull { 2 } else { 1 } << 4;
+        }
+        if self.crc32 {
+            value |= 1 << 16;
+        }
+        if self.lse {
+            value |= 2 << 20;
+        }
+        value
+    }
+
+    /// `ID_AA64ISAR1_EL1`.
+    ///
+    /// ```text
+    ///   [27:24] GPA = 0b0001  generic authentication with QARMA5 (PACGA)
+    ///   [ 7: 4] APA = 0b0101  QARMA5, FEAT_PAuth2, FEAT_FPAC, FEAT_FPACCOMBINE
+    /// ```
+    ///
+    /// `Config::id_aa64isar1` has the pointer-authentication argument.
+    #[must_use]
+    pub const fn id_aa64isar1(self) -> u64 {
+        let mut value = 0u64;
+        if self.pauth {
+            value |= (0b0001 << 24) | (0b0101 << 4);
+        }
+        value
     }
 }
 
@@ -817,6 +917,20 @@ pub enum Fmt {
     LdStStructSingle,
     /// The same, post-indexed.
     LdStStructSinglePost,
+
+    // -- The Armv8.x optional extensions ---------------------------------
+    //
+    // The formats only these rows use. Their operands are printed by
+    // `disasm::ext` and executed by `exec::ext`, both keyed off
+    // [`Insn::is_extension`]; where an extension's operands have a shape a
+    // base format already describes (`SQRDMLAH` is a three-same), its rows
+    // use that format.
+    /// `Vd.<T>, Vn.<T>` where `<T>` is fixed by the operation — `AESE`
+    /// (`16B`), `SHA1SU1` (`4S`), `SHA512SU0` (`2D`).
+    CryptoTwo,
+    /// `Vd.<Ta>, Vn.<Tb>, Vm.<Tb>` — `PMULL`/`PMULL2`, whose 64-bit form has
+    /// a `1Q` destination no other instruction names.
+    VecPmull,
 }
 
 impl Fmt {
@@ -910,7 +1024,8 @@ impl Fmt {
             | Fmt::VecThreeDiff
             | Fmt::VecThreeWide
             | Fmt::VecThreeNarrow
-            | Fmt::VecByElemLong => Suffix::Wide,
+            | Fmt::VecByElemLong
+            | Fmt::VecPmull => Suffix::Wide,
             _ => Suffix::None,
         }
     }
@@ -990,6 +1105,20 @@ pub struct Insn {
     pub fmt: Fmt,
     /// The architectural feature it needs.
     pub feat: Feat,
+}
+
+impl Insn {
+    /// Whether this row belongs to an Armv8.x optional extension, and so is
+    /// executed by `exec::ext`, printed by `disasm::ext` and never lifted.
+    ///
+    /// The feature column says so for every such row but one: the 8-bit
+    /// `PMULL` is Armv8.0 Advanced SIMD and shares its format with the
+    /// 64-bit one, which `FEAT_PMULL` adds.
+    #[inline]
+    #[must_use]
+    pub const fn is_extension(&self) -> bool {
+        self.feat.is_extension() || matches!(self.fmt, Fmt::VecPmull)
+    }
 }
 
 /// Declare the operation enum, its mnemonics, its summaries and the decode
@@ -2070,6 +2199,25 @@ a64! {
     0xbfe0a000 0x0de02000 Ld4SingleBPost "ld4" LdStStructSinglePost AdvSimd "load one 8- or 16-bit element of four vectors, post-indexed";
     0xbfe0e000 0x0de0a000 Ld4SingleWPost "ld4" LdStStructSinglePost AdvSimd "load one 32- or 64-bit element of four vectors, post-indexed";
     0xbfe0f000 0x0de0e000 Ld4rPost "ld4r" LdStStructSinglePost AdvSimd "load one element of four vectors into every lane, post-indexed";
+
+    // =======================================================================
+    // The Armv8.x optional extensions. Everything below is executed by
+    // `exec::ext` and printed by `disasm::ext`; none of it is lifted.
+    // =======================================================================
+
+    // -- FEAT_AES and FEAT_PMULL -------------------------------------------
+    //
+    // DDI 0487 C4.1.95 "Cryptographic AES": `size` (23:22) is fixed at zero
+    // and `opcode` (16:12) picks the operation; every other value is
+    // unallocated. `PMULL` is the three-different `opcode == 0b1110` with
+    // `size` naming the source element: `0b00` is Armv8.0 Advanced SIMD and
+    // `0b11` is FEAT_PMULL; `0b01` and `0b10` are reserved.
+    0xfffffc00 0x4e284800 Aese   "aese"   CryptoTwo Aes "one AES encryption round: AddRoundKey, ShiftRows, SubBytes";
+    0xfffffc00 0x4e285800 Aesd   "aesd"   CryptoTwo Aes "one AES decryption round: AddRoundKey, InvShiftRows, InvSubBytes";
+    0xfffffc00 0x4e286800 Aesmc  "aesmc"  CryptoTwo Aes "AES MixColumns";
+    0xfffffc00 0x4e287800 Aesimc "aesimc" CryptoTwo Aes "AES InvMixColumns";
+    0xbfe0fc00 0x0e20e000 Pmull8  "pmull" VecPmull AdvSimd "polynomial multiply bytes into halfwords";
+    0xbfe0fc00 0x0ee0e000 Pmull64 "pmull" VecPmull Pmull "polynomial multiply a doubleword into a quadword";
 }
 
 // ---------------------------------------------------------------------------
@@ -2175,7 +2323,7 @@ const fn build_index(table: &[Insn]) -> [Bucket; 1 << INDEX_BITS] {
 #[inline]
 #[must_use]
 pub fn decode(word: u32, features: Features) -> Option<&'static Insn> {
-    let key = u64::from(word) | (features.bits() << MEMO_FEATURES);
+    let key = memo_key(word, features);
     let entry = MEMO[memo_index(word)].load(Ordering::Relaxed);
     let row = entry >> MEMO_ROW;
     // The one case worth being inline for: a word this feature set has decoded
@@ -2235,11 +2383,30 @@ fn scan(word: u32, features: Features) -> Option<usize> {
 /// table fits in a first-level data cache beside the guest's own state.
 const MEMO_BITS: u32 = 12;
 
-/// Where an entry keeps the feature set it was decoded under: above the word.
-const MEMO_FEATURES: u32 = 32;
+/// How many bits of the hashed word an entry keeps: the ones [`memo_index`]
+/// does not already say.
+///
+/// The hash is a multiplication by an odd constant, which is a bijection on
+/// `u32`, so the top [`MEMO_BITS`] of the product (the slot) and the bottom
+/// twenty (kept here) *are* the word — an entry that matches both was
+/// decoded from exactly this word. Keeping the product rather than the word
+/// is what leaves room for one bit per optional feature.
+const MEMO_WORD_BITS: u32 = 32 - MEMO_BITS;
 
-/// Where an entry keeps its answer: above the five feature bits.
-const MEMO_ROW: u32 = 37;
+/// Where an entry keeps the feature set it was decoded under: above the word.
+const MEMO_FEATURES: u32 = MEMO_WORD_BITS;
+
+/// How many feature flags an entry has room for.
+const MEMO_FEATURE_BITS: u32 = 32;
+
+/// Where an entry keeps its answer: above the feature bits.
+const MEMO_ROW: u32 = MEMO_FEATURES + MEMO_FEATURE_BITS;
+
+// The row field must hold every row of the table plus the two sentinels,
+// and the feature field every flag: a table or a `Features` that outgrew
+// the entry would alias two answers, so it is a build break instead.
+const _: () = assert!(TABLE.len() as u64 + MEMO_FIRST_ROW <= 1 << (64 - MEMO_ROW));
+const _: () = assert!(Features::ALL.bits() < 1 << MEMO_FEATURE_BITS);
 
 /// The word and the feature set — everything that must match for a hit.
 const MEMO_KEY: u64 = (1 << MEMO_ROW) - 1;
@@ -2269,7 +2436,21 @@ static MEMO: [AtomicU64; 1 << MEMO_BITS] = [const { AtomicU64::new(0) }; 1 << ME
 /// put a loop's worth of instructions in a handful of slots.
 #[inline]
 const fn memo_index(word: u32) -> usize {
-    (word.wrapping_mul(0x9e37_79b1) >> (32 - MEMO_BITS)) as usize
+    (memo_hash(word) >> MEMO_WORD_BITS) as usize
+}
+
+/// The multiplicative hash both halves of an entry's address come from.
+#[inline]
+const fn memo_hash(word: u32) -> u32 {
+    word.wrapping_mul(0x9e37_79b1)
+}
+
+/// Everything that must match for a hit: the low bits of the hashed word
+/// (the slot holds the rest of it — see [`MEMO_WORD_BITS`]) and the feature
+/// set.
+#[inline]
+const fn memo_key(word: u32, features: Features) -> u64 {
+    (memo_hash(word) & ((1 << MEMO_WORD_BITS) - 1)) as u64 | (features.bits() << MEMO_FEATURES)
 }
 
 // ---------------------------------------------------------------------------

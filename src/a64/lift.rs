@@ -80,6 +80,15 @@
 //!   cost is a block end at every signed function's prologue and epilogue,
 //!   which `every_engine_agrees_with_the_interpreter_on_authenticated_code`
 //!   holds exact; lifting them is the obvious next step if a profile asks.
+//! * **The Armv8.x optional extensions** — every row
+//!   [`isa::Insn::is_extension`] names: the AES, SHA and polynomial-multiply
+//!   instructions and the rest of what `exec::ext` executes. Each ends the
+//!   block in front of itself, as pointer authentication does. The cost is
+//!   real for the cryptographic ones: an AES or SHA loop is a block end per
+//!   round instruction, so a block of `AESE`/`AESMC` pairs runs entirely in
+//!   the interpreter with a dispatcher round trip between every two. Lifting
+//!   them needs a 128-bit helper call the IR does not have, and is the
+//!   obvious next step if a profile of such a loop asks.
 //! * `SVC`, `BRK`, `HVC`, `SMC`, `HLT`, `ERET`, `WFI`, `CLREX`, `MSR`,
 //!   `SYSL`, every `SYS` that is not cache maintenance at EL1 (the `TLBI`s
 //!   above all), the `CRC32` family, every `MRS` not named below, and every
@@ -1721,18 +1730,19 @@ const DCZID: u64 = 0x10;
 /// `ID_AA64ISAR0_EL1` for a feature set: `Config::id_aa64isar0`, which takes
 /// a whole `Config` this frontend is never given.
 ///
-/// A second copy of two fields, and `the_lifted_isar0_is_the_configs` is
-/// what stops it being a second opinion: it holds this against that method
-/// for every combination of features.
+/// Both are [`Features::id_aa64isar0`], so they cannot disagree;
+/// `the_lifted_isar0_is_the_configs` holds them together anyway, because a
+/// lifted constant that drifted from the interpreter's register would be a
+/// feature probe answered two ways.
+///
+/// The block key ([`key`]) carries only the flags the base instruction set
+/// reads, so a block cache shared between two parts that differ only in an
+/// extension would hand one the other's constant. That is the same
+/// assumption the pointer-authentication hints already make (they lift as
+/// `NOP`s on one part and end the block on another): a cache serves one
+/// configuration.
 const fn id_aa64isar0(features: Features) -> u64 {
-    let mut value = 0u64;
-    if features.crc32 {
-        value |= 1 << 16;
-    }
-    if features.lse {
-        value |= 2 << 20;
-    }
-    value
+    features.id_aa64isar0()
 }
 
 /// Decide what a load or store encoding means, from its format.
@@ -2361,6 +2371,11 @@ impl<'a> Lifter<'a> {
         // table's own feature column rather than a list of formats — the same
         // question `Exec::execute` asks to decide whether `CPACR_EL1` traps.
         if row.feat.is_simd_fp() {
+            return Flow::Rejected;
+        }
+        // The Armv8.x extensions are the interpreter's, every one: see the
+        // module documentation.
+        if row.is_extension() {
             return Flow::Rejected;
         }
         let Some(plan) = classify(self.world, row.op, row.fmt, word, pc) else {
