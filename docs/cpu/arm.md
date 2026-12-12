@@ -226,8 +226,20 @@ secondary reference for the exception model.
   (a flat `op0:op1:CRn:CRm:op2` rather than CP15), the exception model
   (`ELR_EL1`/`SPSR_EL1`/`ESR_EL1` and sixteen vector slots rather than banked
   modes and eight vector *instructions*), nor the MMU. The lattice still applies
-  *within* it: `FEAT_LSE` and `FEAT_CRC32` are per-instance flags a named part
-  selects, and an absent one does not decode.
+  *within* it: `FEAT_LSE`, `FEAT_CRC32` and `FEAT_PAuth` are per-instance flags
+  a named part selects, and an absent one does not decode.
+- **Pointer authentication** (`FEAT_PAuth`, with `FEAT_PAuth2`, `FEAT_FPAC`
+  and `FEAT_FPACCOMBINE`, QARMA5) is implemented in `cpu/arm/a64/pac.rs` and
+  reported as `ID_AA64ISAR1_EL1.APA == 0b0101`, `GPA == 0b0001` on the `max`
+  part. The sources are DDI 0487's shared pseudocode (`aarch64/functions/pac`:
+  `InsertPAC`, `Authenticate`, `Strip`, `ComputePACQARMA` and its cell and
+  tweak permutations, `CalculateBottomPACBit`; `EffectiveTBI`), the
+  `ID_AA64ISAR1_EL1`, `SCTLR_EL1`, `TCR_EL1`, `AP*Key*_EL1` and `ESR_EL1`
+  register descriptions, and the QARMA paper's test vector (Avanzi, ToSC
+  2017(1), appendix A.1), which pins `ComputePAC` bit for bit. Two traps:
+  `ComputePAC`'s `key0` is the key's **high** half, and the PAC Fail exception
+  is `EC 0x1C` — `0x09` is the *trap* of a PAuth instruction to EL2/EL3, a
+  different thing.
 - **The `SP`/`XZR` distinction is a property of the encoding, not of the
   register number**, and it is the single easiest thing to get wrong: register
   31 is the stack pointer in the base register of every load and store and in

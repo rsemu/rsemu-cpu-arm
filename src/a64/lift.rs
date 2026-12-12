@@ -58,6 +58,18 @@
 //!   per instruction and [`MemOp`] has nowhere to carry it. A kernel's
 //!   `copy_to_user` is built out of these, so this is a real gap and it is
 //!   named rather than approximated.
+//! * **Pointer authentication** — every `PAC*`, `AUT*` and `XPAC*`, `PACGA`,
+//!   the authenticating branches and `LDRAA`/`LDRAB`. Each one ends the block
+//!   in front of itself and the interpreter executes it. A signature is a
+//!   QARMA5 encryption — five forward rounds, a keyed reflector, five back,
+//!   each a sixteen-cell shuffle, S-box and mix — which is hundreds of IR
+//!   operations or a helper call the IR does not yet have; and an `AUT*`
+//!   reads the `SCTLR_EL1` enables and `TCR_EL1`, neither of which a block's
+//!   key holds. The hint forms are only `NOP`s on a part without
+//!   `FEAT_PAuth`, where they decode as [`Op::Hint`] and lift as one. The
+//!   cost is a block end at every signed function's prologue and epilogue,
+//!   which `every_engine_agrees_with_the_interpreter_on_authenticated_code`
+//!   holds exact; lifting them is the obvious next step if a profile asks.
 //! * `SVC`, `BRK`, `HVC`, `SMC`, `HLT`, `ERET`, `WFI`, `CLREX`, `MSR`,
 //!   `SYSL`, every `SYS` that is not cache maintenance at EL1 (the `TLBI`s
 //!   above all), the `CRC32` family, every `MRS` not named below, and every
