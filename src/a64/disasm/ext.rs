@@ -53,6 +53,12 @@ pub(super) fn text(insn: &Insn, word: u32) -> String {
             Fmt::CryptoHashS => format!("q{d}, s{n}, {}", fixed(m, "4s")),
             Fmt::CryptoHashQ => format!("q{d}, q{n}, {}", fixed(m, crypto_arr(op))),
             Fmt::CryptoScalarTwo => format!("s{d}, s{n}"),
+            Fmt::FlagRmif => format!(
+                "x{n}, #{}, #{}",
+                isa::field(word, 20, 15),
+                isa::field(word, 3, 0)
+            ),
+            Fmt::FlagSetf => format!("w{n}"),
             Fmt::ExtScalarByElem => {
                 // `size` 0b01 is a halfword, indexed by H:L:M with a four-bit
                 // `Vm`; 0b10 a word, indexed by H:L.

@@ -12,7 +12,7 @@
 //! guest probes for it.
 
 use super::super::crypto;
-use super::super::isa::{self, Insn, LsAccess, Op};
+use super::super::isa::{self, Insn, LsAccess, Nzcv, Op};
 use super::super::mmu::Access;
 use super::super::simd;
 use super::{Exec, Trap};
@@ -126,6 +126,10 @@ impl Exec<'_> {
             | Op::Ldapursw
             | Op::StlurX
             | Op::LdapurX => self.ext_rcpc_unscaled(word),
+            Op::Cfinv | Op::Rmif | Op::Setf8 | Op::Setf16 | Op::Xaflag | Op::Axflag => {
+                self.ext_flags(word, op);
+                Ok(())
+            }
             // A row added to the table without a case here is a gap, and an
             // `UNDEFINED` is what a guest can see of a gap.
             _ => Err(Trap::undefined()),
@@ -320,6 +324,38 @@ impl Exec<'_> {
             LsAccess::Prefetch => return Err(Trap::undefined()),
         }
         Ok(())
+    }
+
+    /// The flag-manipulation instructions (DDI 0487 C6.2 "CFINV", "RMIF",
+    /// "SETF8, SETF16", "AXFLAG", "XAFLAG"), each its pseudocode on
+    /// `PSTATE.NZCV`.
+    fn ext_flags(&mut self, word: u32, op: Op) {
+        let f = self.st.sys.nzcv;
+        let (n, z, c, v) = (f.n(), f.z(), f.c(), f.v());
+        self.st.sys.nzcv = match op {
+            Op::Cfinv => Nzcv::new(n, z, !c, v),
+            Op::Rmif => {
+                // `(Xn:Xn)<lsb+3:lsb>` is a rotate right by `lsb`, and `mask`
+                // says which of the four flags take their bit.
+                let bits = (self
+                    .read_reg(isa::rn(word), 64, false)
+                    .rotate_right(isa::field(word, 20, 15))
+                    & 0xf) as u32;
+                let mask = isa::field(word, 3, 0);
+                Nzcv((f.0 & !(mask << 28)) | ((bits & mask) << 28))
+            }
+            Op::Setf8 | Op::Setf16 => {
+                let msb = if op == Op::Setf16 { 15 } else { 7 };
+                let x = self.read_reg(isa::rn(word), 32, false);
+                let top = (x >> msb) & 1 != 0;
+                let low = x & ((1u64 << (msb + 1)) - 1);
+                // `C` is unchanged; `V` is the two top bits disagreeing.
+                Nzcv::new(top, low == 0, c, top != ((x >> (msb + 1)) & 1 != 0))
+            }
+            Op::Axflag => Nzcv::new(false, z || v, c && !v, false),
+            // XAFLAG
+            _ => Nzcv::new(!c && !z, z && c, c || z, !c && z),
+        };
     }
 
     /// `AESE`, `AESD`, `AESMC`, `AESIMC` (DDI 0487 C7.2 "AESE" and its

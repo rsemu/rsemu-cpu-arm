@@ -406,6 +406,7 @@ fn run_at(h: &Harness, pc: u64, code: &[u32]) {
     h.steps(code.len());
 }
 
+mod flagm;
 mod rcpc;
 mod rdm_dot;
 mod sha512_sha3;
@@ -553,6 +554,12 @@ const LLVM: &[(u32, &str)] = &[
     (0x9980_0149, "ldapursw\tx9, [x10]"),
     (0xd900_716a, "stlur\tx10, [x11, #7]"),
     (0xd940_018b, "ldapur\tx11, [x12]"),
+    (0xd500_401f, "cfinv"),
+    (0xd500_403f, "xaflag"),
+    (0xd500_405f, "axflag"),
+    (0xba1f_8425, "rmif\tx1, #63, #5"),
+    (0x3a00_092d, "setf8\tw9"),
+    (0x3a00_494d, "setf16\tw10"),
 ];
 
 #[test]

@@ -1693,7 +1693,9 @@ pub fn disassemble(word: u32, pc: u64, features: isa::Features) -> Disassembled 
         | Fmt::CryptoXar
         | Fmt::ExtScalarByElem
         | Fmt::VecDot
-        | Fmt::VecDotElem => {}
+        | Fmt::VecDotElem
+        | Fmt::FlagRmif
+        | Fmt::FlagSetf => {}
     }
 
     if !ops.is_empty() {

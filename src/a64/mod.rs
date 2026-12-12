@@ -203,6 +203,8 @@
 //! | `FEAT_DotProd` | `SDOT`, `UDOT`: vector, by element | `ID_AA64ISAR0_EL1.DP` = 1 |
 //! | `FEAT_LRCPC` | `LDAPR`, `LDAPRB`, `LDAPRH` | `ID_AA64ISAR1_EL1.LRCPC` ≥ 1 |
 //! | `FEAT_LRCPC2` | `LDAPUR*`, `STLUR*` | `ID_AA64ISAR1_EL1.LRCPC` = 2 |
+//! | `FEAT_FlagM` | `CFINV`, `RMIF`, `SETF8`, `SETF16` | `ID_AA64ISAR0_EL1.TS` ≥ 1 |
+//! | `FEAT_FlagM2` | `AXFLAG`, `XAFLAG` | `ID_AA64ISAR0_EL1.TS` = 2 |
 //!
 //! The private `crypto` module has the arithmetic and the standards it is checked
 //! against.

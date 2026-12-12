@@ -356,6 +356,13 @@ pub enum Feat {
     /// unscaled immediate offset, reported as `ID_AA64ISAR1_EL1.LRCPC == 0b0010`,
     /// which also means [`Feat::Lrcpc`].
     Lrcpc2,
+    /// `FEAT_FlagM` — `CFINV`, `RMIF`, `SETF8` and `SETF16`, reported as
+    /// `ID_AA64ISAR0_EL1.TS == 0b0001`.
+    FlagM,
+    /// `FEAT_FlagM2` — `AXFLAG` and `XAFLAG`, converting between the Arm and an
+    /// external floating-point comparison format. Reported as
+    /// `ID_AA64ISAR0_EL1.TS == 0b0010`, which also means [`Feat::FlagM`].
+    FlagM2,
 }
 
 impl Feat {
@@ -379,6 +386,8 @@ impl Feat {
             Feat::DotProd => "dotprod",
             Feat::Lrcpc => "lrcpc",
             Feat::Lrcpc2 => "lrcpc2",
+            Feat::FlagM => "flagm",
+            Feat::FlagM2 => "flagm2",
         }
     }
 
@@ -488,6 +497,11 @@ pub struct Features {
     /// `FEAT_LRCPC2`, `LDAPUR` and `STLUR`. Reported only together with
     /// [`Features::lrcpc`]: the field's `0b0010` means both.
     pub lrcpc2: bool,
+    /// `FEAT_FlagM`, the condition-flag manipulation instructions.
+    pub flagm: bool,
+    /// `FEAT_FlagM2`, `AXFLAG` and `XAFLAG`. Reported only together with
+    /// [`Features::flagm`].
+    pub flagm2: bool,
 }
 
 impl Features {
@@ -508,6 +522,8 @@ impl Features {
         dotprod: false,
         lrcpc: false,
         lrcpc2: false,
+        flagm: false,
+        flagm2: false,
     };
 
     /// Everything this core implements.
@@ -527,6 +543,8 @@ impl Features {
         dotprod: true,
         lrcpc: true,
         lrcpc2: true,
+        flagm: true,
+        flagm2: true,
     };
 
     /// One bit per flag, for [`decode`]'s memo to key on. At most
@@ -549,6 +567,8 @@ impl Features {
             | ((self.dotprod as u64) << 12)
             | ((self.lrcpc as u64) << 13)
             | ((self.lrcpc2 as u64) << 14)
+            | ((self.flagm as u64) << 15)
+            | ((self.flagm2 as u64) << 16)
     }
 
     /// Whether an encoding requiring `feat` may decode here.
@@ -572,6 +592,8 @@ impl Features {
             Feat::DotProd => self.dotprod,
             Feat::Lrcpc => self.lrcpc,
             Feat::Lrcpc2 => self.lrcpc2,
+            Feat::FlagM => self.flagm,
+            Feat::FlagM2 => self.flagm2,
         }
     }
 }
@@ -597,6 +619,7 @@ impl Features {
     ///   [31:28] RDM     0b0001 FEAT_RDM
     ///   [35:32] SHA3    0b0001 FEAT_SHA3
     ///   [47:44] DP      0b0001 FEAT_DotProd
+    ///   [55:52] TS      0b0001 FEAT_FlagM, 0b0010 FEAT_FlagM + FEAT_FlagM2
     /// ```
     ///
     /// A field whose encodings nest (`AES` and `SHA2` above) can only report
@@ -622,6 +645,9 @@ impl Features {
         }
         if self.dotprod {
             value |= 1 << 44;
+        }
+        if self.flagm {
+            value |= if self.flagm2 { 2 } else { 1 } << 52;
         }
         if self.crc32 {
             value |= 1 << 16;
@@ -1068,6 +1094,10 @@ pub enum Fmt {
     /// `Vd.<Ta>, Vn.<Tb>, Vm.4B[index]` — `SDOT`/`UDOT` by one group of four
     /// bytes.
     VecDotElem,
+    /// `Xn, #lsb, #mask` — `RMIF`.
+    FlagRmif,
+    /// `Wn` — `SETF8`, `SETF16`.
+    FlagSetf,
 }
 
 impl Fmt {
@@ -1264,6 +1294,8 @@ impl Fmt {
                 | Fmt::ExtScalarByElem
                 | Fmt::VecDot
                 | Fmt::VecDotElem
+                | Fmt::FlagRmif
+                | Fmt::FlagSetf
         )
     }
 }
@@ -2464,6 +2496,20 @@ a64! {
     0xffe00c00 0x99800000 Ldapursw "ldapursw" LdStUnscaled  Lrcpc2 "load a word sign-extended to 64 bits with RCpc acquire, unscaled offset";
     0xffe00c00 0xd9000000 StlurX   "stlur"    LdStUnscaled  Lrcpc2 "store a doubleword with release, unscaled offset";
     0xffe00c00 0xd9400000 LdapurX  "ldapur"   LdStUnscaled  Lrcpc2 "load a doubleword with RCpc acquire, unscaled offset";
+
+    // -- FEAT_FlagM and FEAT_FlagM2 -----------------------------------------
+    //
+    // DDI 0487 C4.1's "Rotate right into flags" and "Evaluate into flags"
+    // groups (data processing, register, beside `ADCS` and told apart from
+    // it by bits 15:10), and the `MSR (immediate)` encodings with `op1 == 0`, `CRn ==
+    // 4` that the base table does not allocate: `op2` 0b000 `CFINV`, 0b001
+    // `XAFLAG`, 0b010 `AXFLAG`.
+    0xffffffff 0xd500401f Cfinv  "cfinv"  NoOperands FlagM  "invert the carry flag";
+    0xffe07c10 0xba000400 Rmif   "rmif"   FlagRmif   FlagM  "rotate a register right and insert bits of it into the flags";
+    0xfffffc1f 0x3a00080d Setf8  "setf8"  FlagSetf   FlagM  "set the flags from an 8-bit value";
+    0xfffffc1f 0x3a00480d Setf16 "setf16" FlagSetf   FlagM  "set the flags from a 16-bit value";
+    0xffffffff 0xd500403f Xaflag "xaflag" NoOperands FlagM2 "convert the flags from the external comparison format";
+    0xffffffff 0xd500405f Axflag "axflag" NoOperands FlagM2 "convert the flags to the external comparison format";
 }
 
 // ---------------------------------------------------------------------------
