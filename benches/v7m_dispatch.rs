@@ -8,8 +8,9 @@
 //! The rows that need a board or a peripheral — a whole `stm32wb55` with its
 //! scheduler and device models in the loop, and the core behind an STM32
 //! firewall's bus filter — belong to `rsemu-dev-stm32`, which depends on this
-//! crate and so cannot be one of its dependencies. They stayed behind when
-//! this benchmark moved here from rsemu.
+//! crate and so cannot be one of its dependencies. They are its
+//! `v7m_board_dispatch`, which keeps a copy of these guests beside them; a
+//! change to a guest here belongs there too.
 //!
 //! `--engine` picks the execution engine: `interp` (the default), and in a
 //! build with `cpu-arm-v7m-lift` and `jit`, `jit` (Thumb-2 lifted into the IR

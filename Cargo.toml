@@ -369,7 +369,7 @@ required-features = ["cpu-arm-aprofile"]
 # How fast the M-profile interpreter runs -- the core behind every STM32 board
 # -- in guest instructions and guest cycles per wall second, through both of its
 # doors (`ArmV7m::step` and the scheduler's `run_budget`). The board table and
-# the firewall bus need `rsemu-dev-stm32` and stayed out of this crate. There
+# the firewall bus need `rsemu-dev-stm32`: its `v7m_board_dispatch`. There
 # is no mechanism ladder because there is no IR frontend for this core; the
 # line it is measured against is real time for a 60-70 MHz part, 70 M guest
 # cycles a second. `harness = false` for the reason `a64_dispatch` gives.
