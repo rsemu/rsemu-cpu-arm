@@ -503,6 +503,121 @@ fn a_resumed_run_continues_the_program() {
     assert_eq!(peek(&ram, 0x8000), 0x77, "the guest saw the result");
 }
 
+/// An MMU whose one data page the host moves, as an embedder rewriting a
+/// descriptor in the guest's tables would — without moving the regime's
+/// generation, which is what a descriptor write does not do either.
+#[derive(Debug)]
+struct MovablePage(crate::core::sync::AtomicU32);
+
+/// The virtual page [`MovablePage`] maps wherever it was last told to.
+const MOVABLE: u32 = 0x9000;
+
+impl super::cp::Mmu for MovablePage {
+    fn regime(&self) -> super::cp::Regime {
+        super::cp::Regime {
+            translating: true,
+            ..super::cp::Regime::FLAT
+        }
+    }
+
+    fn translate(
+        &self,
+        _mem: &dyn super::cp::PhysMem,
+        va: super::cp::Va,
+        _kind: super::cp::AccessKind,
+        _privileged: bool,
+    ) -> ::core::result::Result<super::cp::Pa, super::cp::Fault> {
+        if va.0 & !0xfff == MOVABLE {
+            let page = self.0.load(crate::core::sync::Ordering::Relaxed);
+            return Ok(super::cp::Pa(page | (va.0 & 0xfff)));
+        }
+        Ok(super::cp::Pa(va.0))
+    }
+}
+
+#[test]
+fn flush_tlb_drops_a_translation_the_host_changed() {
+    let (cpu, ram) = user(&[ldr(1, 2), svc(0)]);
+    let mmu = Arc::new(MovablePage(crate::core::sync::AtomicU32::new(0x5000)));
+    cpu.attach_mmu(mmu.clone());
+    cpu.set_exit_mask(ExitMask::USER);
+    poke(&ram, 0x5000, 0x1111);
+    poke(&ram, 0x6000, 0x2222);
+    cpu.set_reg(2, MOVABLE);
+    run(&cpu);
+    assert_eq!(cpu.reg(1), 0x1111);
+
+    mmu.0.store(0x6000, crate::core::sync::Ordering::Relaxed);
+    cpu.set_pc(CODE);
+    run(&cpu);
+    assert_eq!(
+        cpu.reg(1),
+        0x1111,
+        "the TLB still holds the old page: nothing told it otherwise"
+    );
+
+    cpu.flush_tlb();
+    cpu.set_pc(CODE);
+    run(&cpu);
+    assert_eq!(cpu.reg(1), 0x2222, "after the flush the new page is read");
+}
+
+/// The one `unsafe` in this crate's tests: calling `RamStore::from_host`,
+/// the RAM host-pointer fast path's constructor (`CLAUDE.md`'s first
+/// sanctioned subsystem), which is the only way to give a core memory the
+/// caller owns.
+#[cfg(feature = "ram-host")]
+#[allow(unsafe_code)]
+#[test]
+fn a_core_stores_into_memory_the_host_owns() {
+    // The embedder's pool: a vector the test keeps, mapped as RAM. The
+    // program is copied in through the space; the store the guest makes is
+    // read back out of the vector itself.
+    let mut pool = alloc::vec![0u8; RAM as usize];
+    // SAFETY: `pool` outlives `store`, `space` and `cpu`, all dropped at the
+    // end of the block below before `pool` is read, and nothing forms a
+    // reference to its bytes while they are alive: the only accesses are
+    // the store's own.
+    let store = Arc::new(unsafe { RamStore::from_host(pool.as_mut_ptr(), RAM) });
+    {
+        let space = AddressSpace::new("cpu", 32);
+        space
+            .topology()
+            .map(Region::ram("pool", Arc::clone(&store)), 0)
+            .expect("the pool maps");
+        let space = Arc::new(space);
+        for (i, word) in [mov(0, 0x5a), str(0, 1), svc(0)].iter().enumerate() {
+            space
+                .write(
+                    u64::from(CODE) + 4 * i as u64,
+                    crate::core::value::Width::U32,
+                    u64::from(*word),
+                    crate::core::space::MemAttrs::DEFAULT,
+                )
+                .expect("the program lands");
+        }
+        let cpu = Arc::new(Arm::new(Config::CORTEX_A9));
+        cpu.attach_space(Arc::clone(&space));
+        cpu.enter_user_mode();
+        cpu.set_pc(CODE);
+        cpu.set_reg(1, 0x8000);
+        cpu.set_exit_mask(ExitMask::USER);
+        assert_eq!(run(&cpu).reason, ExitReason::SYSCALL);
+        assert_eq!(store.dirty_page_count(), 0, "no dirty tracking");
+        drop(store);
+    }
+    assert_eq!(
+        pool[0x8000..0x8004],
+        [0x5a, 0, 0, 0],
+        "the guest's store is in the host's memory"
+    );
+    assert_eq!(
+        pool[CODE as usize..CODE as usize + 4],
+        mov(0, 0x5a).to_le_bytes(),
+        "and so is the program"
+    );
+}
+
 #[test]
 fn rewinding_to_the_exit_pc_re_executes_the_call() {
     let (cpu, _ram) = user(&[mov(7, 3), svc(0)]);

@@ -1566,6 +1566,19 @@ impl Arm {
         self.session.lock().tlb.stats()
     }
 
+    /// Forget every translation the core's TLB holds, as a `TLBIALL` would.
+    ///
+    /// For a host that edits the guest's translation tables itself — a
+    /// user-mode embedder playing the kernel — and so has no guest
+    /// instruction to do it with. The core already notices a change of
+    /// address-space topology and of the MMU's regime on its own; what it
+    /// cannot see is a descriptor rewritten in RAM, which on hardware is
+    /// exactly what the TLB maintenance operations are for (DDI 0406C B3.10).
+    /// The hit and miss counts ([`tlb_stats`](Arm::tlb_stats)) start again.
+    pub fn flush_tlb(&self) {
+        self.session.lock().tlb.flush();
+    }
+
     /// Install a coprocessor at number `cp` (`0..=15`).
     ///
     /// Numbers above fifteen are impossible in the encoding, so this takes the

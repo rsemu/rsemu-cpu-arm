@@ -331,6 +331,10 @@ std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std"]
 # holds only when guest RAM has a wide host atomic, and names it.
 ram-wide = ["rsemu-core/ram-wide"]
 
+# `core`'s `ram-host`, forwarded: the A-profile tests run a core on RAM in
+# memory the test owns (`RamStore::from_host`), and name it.
+ram-host = ["rsemu-core/ram-host"]
+
 # `core`'s `test-support`, forwarded: the code here names it.
 test-support = ["rsemu-core/test-support"]
 
