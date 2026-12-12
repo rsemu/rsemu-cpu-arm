@@ -556,3 +556,123 @@ fn eret_and_the_exception_vector_strip_the_tag_too() {
     h.steps(1);
     assert_eq!(h.cpu.pc(), 0x4200);
 }
+
+// ---------------------------------------------------------------------------
+// Decode-time UNDEFINED comes before CheckSPAlignment()
+// ---------------------------------------------------------------------------
+
+/// What one instruction at zero raised, as `ESR_EL1.EC`, with `SP` at `sp`
+/// and `SCTLR_EL1.SA` set; `None` if it took no exception.
+fn ec_raised(h: &Harness, word: u32, sp: u64) -> Option<u64> {
+    h.write_program(0, &[word]);
+    let mut regs = h.cpu.sysregs();
+    regs.el = El::El1;
+    regs.spsel = true;
+    regs.sctlr |= sctlr::SA;
+    regs.vbar_el1 = 0x4000;
+    regs.cpacr = 3 << 20;
+    regs.esr_el1 = 0;
+    h.cpu.set_sysregs(regs);
+    h.cpu.set_pc(0);
+    h.cpu.set_sp(sp);
+    h.steps(1);
+    (h.cpu.pc() == 0x4200).then(|| ec_of(h))
+}
+
+#[test]
+fn every_unallocated_load_store_is_undefined_before_its_sp_check() {
+    // DDI 0487: each load/store's decode pseudocode runs before its
+    // operation, and `CheckSPAlignment()` is operation. So an encoding
+    // the decode rejects is `UNDEFINED` whatever `SP` holds.
+    //
+    // Every row whose format owes the check, with its free bits filled at
+    // random and `Rn` forced to `SP`: misaligned, the reserved ones raise
+    // `UNDEFINED` and the rest the SP alignment fault (or nothing, for a
+    // prefetch); aligned, `UNDEFINED` comes out exactly where
+    // `isa::ldst_unallocated` says — so the handlers' own checks and the
+    // early one cannot drift apart.
+    use crate::cpu::arm::a64::isa::{Op, TABLE, decode, ldst_unallocated};
+    let h = Harness::new(Config::max(), &[NOP]);
+    h.write32(0x4200, 0x1400_0000); // b .
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    let (mut reserved_seen, mut checked) = (0, 0);
+    for row in TABLE {
+        if !row.fmt.checks_sp_alignment() {
+            continue;
+        }
+        for _ in 0..48 {
+            // xorshift64: deterministic, and enough to reach every free field.
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let word = (row.bits | (seed as u32 & !row.mask)) | (31 << 5);
+            let Some(insn) = decode(word, Config::max().features) else {
+                continue;
+            };
+            if !insn.fmt.checks_sp_alignment() {
+                continue;
+            }
+            let reserved = ldst_unallocated(word, insn.fmt);
+            let prefetch = matches!(insn.op, Op::PrfmImm | Op::Prfum | Op::PrfmReg);
+            let misaligned = ec_raised(&h, word, 0x8008);
+            let want = if reserved {
+                Some(ec::UNKNOWN)
+            } else if prefetch {
+                None
+            } else {
+                Some(SP_ALIGN)
+            };
+            assert_eq!(misaligned, want, "{word:#010x} ({:?})", insn.op);
+            let aligned = ec_raised(&h, word, 0x8000);
+            assert_eq!(
+                aligned == Some(ec::UNKNOWN),
+                reserved,
+                "{word:#010x} ({:?}) raised {aligned:?} with SP aligned",
+                insn.op
+            );
+            reserved_seen += usize::from(reserved);
+            checked += 1;
+        }
+    }
+    assert!(checked > 2000, "only {checked} encodings were tried");
+    assert!(
+        reserved_seen > 50,
+        "only {reserved_seen} reserved encodings"
+    );
+}
+
+#[test]
+fn the_named_reserved_encodings_are_undefined_with_a_misaligned_sp() {
+    // One of each kind, spelled out, so a failure names the case.
+    let h = Harness::new(Config::max(), &[NOP]);
+    h.write32(0x4200, 0x1400_0000); // b .
+    for (word, what) in [
+        // `ldr x0, [sp, x1, lsl #3]` with `option` 0b011 changed to 0b001.
+        (
+            0xf861_7be0_u32 & !(1 << 14),
+            "LDR (register), option<1> clear",
+        ),
+        // `ldr q0, [sp]`'s `size` set: `size:opc == 0b0111`, reserved.
+        (0x7dc0_03e0, "LDR (immediate, SIMD&FP), size 01 with opc<1>"),
+        // `ldp q0, q1, [sp]` with `opc == 0b11`.
+        (0xed40_07e0, "LDP (SIMD&FP), opc 11"),
+        // `ld2 {v0.1d, v1.1d}, [sp]`: `size:Q == 0b110` with two elements.
+        (0x0c40_8fe0, "LD2 (multiple structures), 1D"),
+        // `ld3 {v0.s, ..}[0], [sp]` with `size == 0b10`: reserved.
+        (0x0d40_abe0, "LD3 (single structure), size 10"),
+    ] {
+        assert_eq!(ec_raised(&h, word, 0x8008), Some(ec::UNKNOWN), "{what}");
+    }
+}
+
+#[test]
+fn an_rcpc_access_based_on_a_misaligned_sp_faults() {
+    let h = Harness::new(Config::max(), &[NOP]);
+    h.write32(0x4200, 0x1400_0000); // b .
+    // `ldapr x0, [sp]` and `ldapur x0, [sp]`: FEAT_LRCPC and FEAT_LRCPC2 go
+    // through the extension dispatch, which skipped the check.
+    for word in [0xf8bf_c3e0_u32, 0xd940_03e0] {
+        assert_eq!(ec_raised(&h, word, 0x8008), Some(SP_ALIGN), "{word:#x}");
+        assert_eq!(ec_raised(&h, word, 0x8000), None, "{word:#x}");
+    }
+}

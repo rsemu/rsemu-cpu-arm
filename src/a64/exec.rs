@@ -1654,7 +1654,19 @@ impl<'a> Exec<'a> {
     fn execute(&mut self) -> Result<(), Trap> {
         let word = self.fetch()?;
         let insn = isa::decode(word, self.cfg.features).ok_or_else(Trap::undefined)?;
+        // An encoding its decode pseudocode rejects is `UNDEFINED` before its
+        // operation runs a line: ahead of the SIMD&FP access trap and of
+        // `CheckSPAlignment()`, both of which are operation (DDI 0487, each
+        // load/store's "Decode" before its "Operation"). Without this, a
+        // reserved encoding with a misaligned `SP` reported an SP alignment
+        // fault.
+        if insn.fmt.checks_sp_alignment() && isa::ldst_unallocated(word, insn.fmt) {
+            return Err(Trap::undefined());
+        }
         if insn.is_extension() {
+            // `LDAPR` and `LDAPUR`/`STLUR` address memory through `Xn|SP`
+            // and owe the same check as the base loads and stores.
+            self.check_sp_alignment(word, insn)?;
             return self.ext_execute(word, insn);
         }
         if insn.feat.is_simd_fp() {

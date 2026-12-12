@@ -3375,6 +3375,57 @@ pub const fn fp_opc_scale(word: u32) -> Option<u32> {
     }
 }
 
+/// Whether a load or store encoding that a row of `fmt` matches is
+/// nevertheless `UNDEFINED` by its own *decode* pseudocode.
+///
+/// The rows are masks, and several leave a field free whose reserved values
+/// the instruction's decode rejects: the register-offset forms' `option<1>`
+/// (DDI 0487 C6.2 "LDR (register)": `if option<1> == '0' then UNDEFINED`),
+/// a SIMD&FP single register's `size`:`opc` beyond `Q` and its pair's
+/// `opc == 0b11` (C7.2 "LDR (immediate, SIMD&FP)", "LDP (SIMD&FP)"), and the
+/// structure accesses' reserved shapes (C7.2 "LD1 (multiple structures)":
+/// `if size:Q == '110' && selem != 1 then UNDEFINED`; "LD1 (single
+/// structure)": the `size`/`S` combinations its `case scale` rejects).
+///
+/// Decode runs before execute, so these are `UNDEFINED` ahead of everything
+/// the operation does — `CheckFPAdvSIMDEnabled64()` and `CheckSPAlignment()`
+/// included. `Exec::execute` asks this before either; the handlers keep their
+/// own checks, built from the same helpers, and
+/// `every_unallocated_load_store_is_undefined_before_its_sp_check` holds the
+/// two together.
+#[must_use]
+pub const fn ldst_unallocated(word: u32, fmt: Fmt) -> bool {
+    match fmt {
+        Fmt::LdStUImm | Fmt::LdStUnscaled | Fmt::LdStPost | Fmt::LdStPre | Fmt::LdStUnpriv => {
+            ls_access(ls_size(word), ls_opc(word)).is_none()
+        }
+        Fmt::LdStRegOff => {
+            ls_access(ls_size(word), ls_opc(word)).is_none() || extend_option(word) & 2 == 0
+        }
+        Fmt::LdStPairOff | Fmt::LdStPairPost | Fmt::LdStPairPre => {
+            let opc = field(word, 31, 30);
+            opc == 0b11 || (opc == 0b01 && !bit(word, 22))
+        }
+        Fmt::LdStFpUImm | Fmt::LdStFpUnscaled | Fmt::LdStFpPost | Fmt::LdStFpPre => {
+            fp_ls_scale(word).is_none()
+        }
+        Fmt::LdStFpRegOff => fp_ls_scale(word).is_none() || extend_option(word) & 2 == 0,
+        Fmt::LdStFpPairOff | Fmt::LdStFpPairPost | Fmt::LdStFpPairPre => {
+            fp_opc_scale(word).is_none()
+        }
+        Fmt::LdStStruct | Fmt::LdStStructPost => match struct_shape(field(word, 15, 12)) {
+            None => true,
+            Some((_, selem)) => field(word, 11, 10) == 3 && !q(word) && selem != 1,
+        },
+        // The replicating loads' rows fix `L` and `S`, so only the
+        // lane-indexed forms have a reserved shape.
+        Fmt::LdStStructSingle | Fmt::LdStStructSinglePost => {
+            field(word, 15, 14) != 0b11 && struct_single_shape(word).is_none()
+        }
+        _ => false,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Shared pseudocode
 // ---------------------------------------------------------------------------
