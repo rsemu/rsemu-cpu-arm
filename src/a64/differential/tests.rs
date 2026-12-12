@@ -271,6 +271,44 @@ fn the_generator_only_ever_produces_words_in_the_subset_or_rejected_ones() {
     );
 }
 
+/// Pointer authentication is not in the lifted subset: every row of it ends
+/// the block in front of itself, so as a first instruction there is nothing
+/// to compare — and none of them makes the harness itself fail.
+#[test]
+fn every_pointer_authentication_row_is_left_to_the_interpreter() {
+    use super::super::isa::{Feat, TABLE};
+    let rows: Vec<_> = TABLE.iter().filter(|r| r.feat == Feat::PAuth).collect();
+    assert_eq!(rows.len(), 46, "every PAuth row is asked about");
+    for row in rows {
+        let case = Case::seeded(vec![row.bits, SVC]).with_config(Config::max());
+        assert_eq!(
+            compare(&case).expect("no divergence"),
+            Verdict::Nothing,
+            "{:?}",
+            row.op
+        );
+    }
+}
+
+/// In the middle of a block, the prefix before it is lifted and compared —
+/// and on a part *without* the feature the `HINT`-space forms are the `NOP`s
+/// the interpreter retires them as, and lift as such.
+#[test]
+fn a_pointer_authentication_hint_ends_the_block_only_where_it_is_one() {
+    const PACIASP: u32 = 0xd503_233f;
+    let program = vec![MOVZ, 0x9100_04a5, PACIASP, 0x9100_04a5, SVC];
+    let with = Case::new(program.clone()).with_config(Config::max());
+    assert_eq!(
+        compare(&with).expect("agreement"),
+        Verdict::Agreed { insns: 2, ticks: 2 }
+    );
+    let without = Case::new(program).with_config(Config::cortex_a53());
+    assert_eq!(
+        compare(&without).expect("agreement"),
+        Verdict::Agreed { insns: 4, ticks: 4 }
+    );
+}
+
 #[cfg(feature = "jit")]
 mod cached {
     use super::*;
