@@ -1,4 +1,4 @@
-//! Printing the `FEAT_FP16` rows: every format
+//! Printing the `FEAT_FP16` and `FEAT_FHM` rows: every format
 //! `isa::Fmt` lists under that heading.
 //!
 //! The spellings are `llvm-mc`'s, with one exception that predates these
@@ -42,6 +42,14 @@ pub(super) fn operands(insn: &Insn, word: u32) -> String {
         Fmt::Fp16Imm => {
             let imm8 = (isa::field(word, 18, 16) << 5) | isa::field(word, 9, 5);
             format!("v{d}.{h}, #0x{:x}", fp::expand_imm(imm8, Prec::Half))
+        }
+        Fmt::FhmVec => {
+            let (wide, narrow) = if q { ("4s", "4h") } else { ("2s", "2h") };
+            format!("v{d}.{wide}, v{n}.{narrow}, v{m}.{narrow}")
+        }
+        Fmt::FhmElem => {
+            let (wide, narrow) = if q { ("4s", "4h") } else { ("2s", "2h") };
+            format!("v{d}.{wide}, v{n}.{narrow}, v{m4}.h[{hlm}]")
         }
         _ => String::from("?"),
     }

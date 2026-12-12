@@ -1722,7 +1722,9 @@ pub fn disassemble(word: u32, pc: u64, features: isa::Features) -> Disassembled 
         | Fmt::Fp16Across
         | Fmt::Fp16Elem
         | Fmt::Fp16ScalarElem
-        | Fmt::Fp16Imm => {}
+        | Fmt::Fp16Imm
+        | Fmt::FhmVec
+        | Fmt::FhmElem => {}
     }
 
     if !ops.is_empty() {

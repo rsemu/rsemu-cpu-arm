@@ -110,6 +110,7 @@ fn fcma_in_double_and_the_reserved_shapes() {
     // part is.
     let mut fcma_only = Config::max();
     fcma_only.features.fp16 = false;
+    fcma_only.features.fhm = false;
     for word in [
         fcmla(false, 3, 0, 2, 0, 1),
         fcmla(true, 0, 0, 2, 0, 1),

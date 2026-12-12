@@ -1,14 +1,15 @@
-//! `FEAT_FP16`: the encodings only half precision has.
+//! `FEAT_FP16` and `FEAT_FHM`: the encodings only half precision has.
 //!
 //! The scalar half-precision instructions that share their encodings with
 //! single and double precision (`FADD Hd, Hn, Hm` is `FADD`'s `ftype ==
 //! 0b11`) are the base interpreter's, which asks `FEAT_FP16` when it meets
-//! that `ftype`. What is here is every row whose feature is `Fp16`: the
-//! Advanced SIMD "FP16" groups and the half-precision by-element forms.
+//! that `ftype`. What is here is every row whose feature is `Fp16` or
+//! `Fhm`: the Advanced SIMD "FP16" groups, the half-precision by-element
+//! forms, and the widening multiply-accumulates.
 //! The arithmetic is [`crate::float`] through [`fp`], as everywhere else, plus
 //! the handful of Arm functions that are not an IEEE operation — `FPMulX`,
 //! `FPRecipStepFused`, `FPRSqrtStepFused`, `FPRecipEstimate`,
-//! `FPRSqrtEstimate` and `FPRecpX` — each written from its DDI 0487 shared pseudocode and
+//! `FPRSqrtEstimate`, `FPRecpX` and `FPMulAddH` — each written from its DDI 0487 shared pseudocode and
 //! cited where it is.
 //!
 //! Nothing here is reached on a part without the feature: [`isa::decode`]
@@ -26,7 +27,7 @@ use super::{Exec, Trap};
 const H: Prec = Prec::Half;
 
 impl Exec<'_> {
-    /// Execute one `FEAT_FP16` row. The caller,
+    /// Execute one `FEAT_FP16` or `FEAT_FHM` row. The caller,
     /// `Exec::ext_execute`, has taken the `CPACR_EL1` trap already.
     pub(super) fn fp16_execute(&mut self, word: u32, insn: &Insn) -> Result<(), Trap> {
         let op = insn.op;
@@ -51,6 +52,10 @@ impl Exec<'_> {
                     out = simd::set_elem(out, 1, lane, imm);
                 }
                 self.vset(isa::rd(word), arr, out);
+                Ok(())
+            }
+            Fmt::FhmVec | Fmt::FhmElem => {
+                self.fhm(word, op);
                 Ok(())
             }
             _ => Err(Trap::undefined()),
@@ -211,6 +216,53 @@ impl Exec<'_> {
         self.set_fp_flags(flags);
         self.h_write(word, scalar, out);
         Ok(())
+    }
+
+    /// `FMLAL`, `FMLAL2`, `FMLSL`, `FMLSL2`, vector and by element (DDI 0487
+    /// C7.2): each single-precision lane of `Vd` accumulates the product of
+    /// the half-precision lanes beneath it, from the bottom half of the
+    /// sources (`Vpart[n, 0]`) or, for the `2` forms, the top half
+    /// (`Vpart[n, 1]`), fused (`FPMulAddH`). The subtracting forms negate
+    /// the `Vn` element first. By element, `Vm` is four bits and the index
+    /// `H:L:M`.
+    fn fhm(&mut self, word: u32, op: Op) {
+        let q = isa::q(word);
+        let lanes: u32 = if q { 4 } else { 2 };
+        let part = u32::from(matches!(
+            op,
+            Op::Fmlal2Vec | Op::Fmlsl2Vec | Op::Fmlal2Elem | Op::Fmlsl2Elem
+        ));
+        let sub = matches!(
+            op,
+            Op::FmlslVec | Op::Fmlsl2Vec | Op::FmlslElem | Op::Fmlsl2Elem
+        );
+        let by_elem = matches!(
+            op,
+            Op::FmlalElem | Op::FmlslElem | Op::Fmlal2Elem | Op::Fmlsl2Elem
+        );
+        let d = isa::rd(word);
+        let a = self.st.v.q(isa::rn(word));
+        let acc = self.st.v.q(d);
+        let (b, fixed) = if by_elem {
+            let m = self.st.v.q(isa::field(word, 19, 16));
+            (0, Some(simd::elem(m, 1, elem_index_hlm(word))))
+        } else {
+            (self.st.v.q(isa::rm(word)), None)
+        };
+        let fpcr = self.st.sys.fpcr;
+        let mut flags = Flags::NONE;
+        let mut out = 0u128;
+        for e in 0..lanes {
+            let x = simd::elem(a, 1, e + part * lanes);
+            let x = if sub { fp::neg(H, x) } else { x };
+            let y = fixed.unwrap_or_else(|| simd::elem(b, 1, e + part * lanes));
+            let (value, f) = mul_add_h(simd::elem(acc, 2, e), x, y, fpcr);
+            flags |= f;
+            out = simd::set_elem(out, 2, e, value);
+        }
+        self.set_fp_flags(flags);
+        let arr = Arrangement { esize: 2, lanes };
+        self.vset(d, arr, out);
     }
 }
 
@@ -703,6 +755,66 @@ fn recpx(x: u64, env: Env) -> (u64, Flags) {
     let exp = (x >> 10) & 0x1f;
     let out = if exp == 0 { 0x1e } else { !exp & 0x1f };
     (sign | (out << 10), Flags::NONE)
+}
+
+/// `FPMulAddH` (DDI 0487 shared pseudocode): `addend + op1·op2` with a
+/// single-precision addend and result and half-precision factors, fused.
+///
+/// The operands are unpacked each under its own format — the addend under
+/// `FZ` (reporting `IDC`), the halves under `FZ16` (silently) — and the NaN
+/// order is `FPProcessNaNs3H`'s: a signaling NaN in the addend, then either
+/// factor, then a quiet one in the same order, a half one converted to
+/// single by `FPConvertNaN`. A quiet-NaN addend with `0 × ∞` gives the
+/// default NaN and Invalid Operation, as `FPMulAdd`'s does. Otherwise the
+/// factors are widened to single — exact: every half, subnormals included,
+/// is a normal single — and the multiply-add is binary32's, which rounds once
+/// under `FPCR`.
+fn mul_add_h(addend: u64, x: u64, y: u64, fpcr: u64) -> (u64, Flags) {
+    let env_s = fp::env(fpcr, Prec::Single);
+    let env_h = fp::env(fpcr, H);
+    let (a, ia) = flush(Prec::Single, addend, env_s);
+    let (x, _) = flush(H, x, env_h);
+    let (y, _) = flush(H, y, env_h);
+    let snan = |p: Prec, v: u64| fp::classify(p, v) == Category::SignalingNan;
+    let any_snan = snan(Prec::Single, a) || snan(H, x) || snan(H, y);
+    // `FPConvertNaN{32, 16}` of a processed half NaN: its sign, the quiet
+    // single exponent and top fraction bit, and its low nine fraction bits.
+    let widen_nan = |h: u64| {
+        let (q, _) = process_nan(H, h, env_s);
+        ((q & 0x8000) << 16) | 0x7fc0_0000 | ((q & 0x1ff) << 13)
+    };
+    let nan = if snan(Prec::Single, a) {
+        Some(process_nan(Prec::Single, a, env_s).0)
+    } else if snan(H, x) {
+        Some(widen_nan(x))
+    } else if snan(H, y) {
+        Some(widen_nan(y))
+    } else if is_nan(Prec::Single, a) {
+        Some(process_nan(Prec::Single, a, env_s).0)
+    } else if is_nan(H, x) {
+        Some(widen_nan(x))
+    } else if is_nan(H, y) {
+        Some(widen_nan(y))
+    } else {
+        None
+    };
+    let invalid = if any_snan {
+        Flags::INVALID
+    } else {
+        Flags::NONE
+    };
+    let zero_inf = (is_inf(H, x) && is_zero(H, y)) || (is_zero(H, x) && is_inf(H, y));
+    if fp::classify(Prec::Single, a) == Category::QuietNan && zero_inf {
+        return (default_nan(Prec::Single, env_s), Flags::INVALID | ia);
+    }
+    if let Some(r) = nan {
+        // With `DN`, `FPProcessNaN` already gave the default NaN — of half
+        // precision for a factor, which widens to the single default NaN.
+        return (r, invalid | ia);
+    }
+    let widen = |h: u64| float::convert::<B16, B32>(h, Env::ARM).0;
+    let (r, f) = fp::mul_add(Prec::Single, a, widen(x), widen(y), env_s);
+    (r, f | ia)
 }
 
 /// `FixedToFP` and `FPToFixed` on a half, for the fixed-point conversions

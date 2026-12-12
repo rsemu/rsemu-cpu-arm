@@ -1,9 +1,9 @@
-//! `FEAT_FP16`, and `FPCR.AHP`/`FZ16`.
+//! `FEAT_FP16` and `FEAT_FHM`, and `FPCR.AHP`/`FZ16`.
 //!
 //! Every expected value is worked by hand from DDI 0487's shared pseudocode
 //! (`FPRoundBase`, `FPUnpackBase`, `FPConvert`, `FPRecipEstimate`,
 //! `FPRSqrtEstimate`, `FPRecpX`, `FPMulX`, `FPRecipStepFused`,
-//! `FPRSqrtStepFused`)
+//! `FPRSqrtStepFused`, `FPMulAddH`)
 //! and IEEE 754-2008's binary16 (§3.6: bias 15, ten fraction bits) — the
 //! comment beside each case says how. Half-precision values are written as
 //! encodings because there is no host binary16 type to write them with.
@@ -568,10 +568,115 @@ fn half_precision_complex_arithmetic() {
     assert_eq!(h.cpu.v(3) & 0xffff_ffff, 0x4500_c200);
 }
 
+// -- FEAT_FHM ---------------------------------------------------------------------
+
+/// Four single-precision lanes.
+fn s4(v: [f32; 4]) -> u128 {
+    v.iter()
+        .enumerate()
+        .fold(0, |acc, (i, x)| acc | (u128::from(x.to_bits()) << (32 * i)))
+}
+
+#[test]
+fn fmlal_accumulates_half_products_into_singles() {
+    // `FMLAL V0.4S, V1.4H, V2.4H`, `FMLSL2 V3.2S, V4.2H, V5.2H`,
+    // `FMLAL2 V6.4S, V7.4H, V15.H[7]`.
+    let h = run(
+        Config::max(),
+        &[0x4e22_ec20, 0x2ea5_cc83, 0x6fbf_88e6],
+        0,
+        |h| {
+            h.cpu.set_v(0, s4([1.0, -1.0, 0.0, 100.0]));
+            // Low four halves of V1/V2, and a top half that must be ignored.
+            h.cpu
+                .set_v(1, lanes8([0x3c01, TWO, 0x0001, 0x4200, INF, INF, INF, INF]));
+            h.cpu.set_v(
+                2,
+                lanes8([0x3c01, HALF, 0x0001, 0xc000, INF, INF, INF, INF]),
+            );
+            h.cpu.set_v(3, s4([5.0, 5.0, 9.0, 9.0]));
+            // FMLSL2 on a 2S vector reads halves 2 and 3 of V4/V5.
+            h.cpu.set_v(4, lanes8([INF, INF, TWO, 0x4200, 0, 0, 0, 0]));
+            h.cpu.set_v(5, lanes8([INF, INF, TWO, ONE, 0, 0, 0, 0]));
+            h.cpu.set_v(6, s4([0.0, 1.0, 2.0, 3.0]));
+            h.cpu
+                .set_v(7, lanes8([0, 0, 0, 0, ONE, TWO, 0x4200, 0x4400]));
+            h.cpu.set_v(15, lanes8([0, 0, 0, 0, 0, 0, 0, HALF]));
+        },
+    );
+    // (1 + 2^-10)^2 = 1 + 2^-9 + 2^-20, exact in single, plus 1. The
+    // subnormal product 2^-48 is exact in single. 3 x -2 + 100 = 94.
+    assert_eq!(
+        h.cpu.v(0),
+        s4([
+            2.0 + 2.0f32.powi(-9) + 2.0f32.powi(-20),
+            0.0,
+            2.0f32.powi(-48),
+            94.0
+        ])
+    );
+    // 5 - 2x2 = 1, 5 - 3x1 = 2; the top half of V3 cleared.
+    assert_eq!(h.cpu.v(3), s4([1.0, 2.0, 0.0, 0.0]));
+    // The top halves of V7 times 0.5, added.
+    assert_eq!(h.cpu.v(6), s4([0.5, 2.0, 3.5, 5.0]));
+    assert_eq!(fpsr(&h), 0);
+}
+
+#[test]
+fn fmlal_unpacks_each_operand_under_its_own_flush_bit() {
+    // `FMLAL V0.4S, V1.4H, V2.4H` with a subnormal half factor and a
+    // subnormal single addend.
+    let run_with = |fpcr: u64| {
+        let h = run(Config::max(), &[0x4e22_ec20], fpcr, |h| {
+            h.cpu.set_v(0, u128::from(1u32));
+            h.cpu.set_v(1, lanes8([0x0001, 0, 0, 0, 0, 0, 0, 0]));
+            h.cpu.set_v(2, lanes8([ONE, 0, 0, 0, 0, 0, 0, 0]));
+        });
+        (h.cpu.v(0) as u32, fpsr(&h))
+    };
+    // Neither flushed: 2^-24 + 2^-149.
+    assert_eq!(run_with(0), (0x3380_0000, IXC));
+    // `FZ16` takes the factor (silently), `FZ` the addend (with IDC).
+    assert_eq!(run_with(FZ16), (1, 0));
+    assert_eq!(run_with(FZ), (0x3380_0000, IDC));
+}
+
+#[test]
+fn fmlal_converts_a_half_nan_to_single() {
+    // `FPProcessNaNs3H`: the addend's signaling NaN first, then the
+    // factors', a half one widened by `FPConvertNaN` — sign, quiet bit and
+    // the low nine fraction bits, shifted up by thirteen.
+    let one = |addend: u32, x: u64, fpcr: u64| {
+        let h = run(Config::max(), &[0x4e22_ec20], fpcr, |h| {
+            h.cpu.set_v(0, u128::from(addend));
+            h.cpu.set_v(1, u128::from(x));
+            h.cpu.set_v(2, u128::from(ONE));
+        });
+        (h.cpu.v(0) as u32, fpsr(&h))
+    };
+    assert_eq!(one(0, 0x7d23, 0), (0x7fe4_6000, IOC));
+    assert_eq!(one(0, 0xfe01, 0), (0xffc0_2000, 0));
+    assert_eq!(one(0x7f80_0001, 0x7d23, 0), (0x7fc0_0001, IOC));
+    assert_eq!(one(0, 0x7d23, DN), (0x7fc0_0000, IOC));
+}
+
+#[test]
+fn fhm_needs_its_feature_and_is_reported() {
+    for word in [0x4e22_ec20u32, 0x2ea5_cc83, 0x6fbf_88e6, 0x0faa_4128] {
+        assert!(
+            undefs_on(Config::neoverse_n1(), word),
+            "{word:08x} on an N1"
+        );
+        assert!(!undefs_on(Config::max(), word), "{word:08x} on max");
+    }
+    assert_eq!((Config::max().id_aa64isar0() >> 48) & 0xf, 1);
+    assert_eq!((Config::neoverse_n1().id_aa64isar0() >> 48) & 0xf, 0);
+}
+
 /// The new rows take the `CPACR_EL1.FPEN` trap: they use the register file.
 #[test]
 fn the_new_rows_take_the_fp_access_trap() {
-    for word in [0x4e42_1420u32, fp2_h(2, 0, 1, 2)] {
+    for word in [0x4e42_1420u32, 0x4e22_ec20, fp2_h(2, 0, 1, 2)] {
         let h = Harness::new(Config::max(), &[word]);
         h.steps(1);
         assert_eq!(h.cpu.sysregs().esr_el1 >> 26, ec::FP_ACCESS, "{word:08x}");
@@ -584,7 +689,10 @@ fn the_new_rows_take_the_fp_access_trap() {
 #[test]
 fn no_new_row_is_shadowed() {
     use isa::Feat;
-    for row in isa::TABLE.iter().filter(|r| matches!(r.feat, Feat::Fp16)) {
+    for row in isa::TABLE
+        .iter()
+        .filter(|r| matches!(r.feat, Feat::Fp16 | Feat::Fhm))
+    {
         let got = isa::decode(row.bits, Features::ALL).map(|r| r.op);
         assert_eq!(got, Some(row.op), "{:08x}", row.bits);
     }
@@ -602,7 +710,7 @@ fn every_engine_agrees_with_the_interpreter_on_half_precision_code() {
         0x4e42_1421,    // fadd v1.8h, v1.8h, v2.8h
         0x1ee6_0003,    // fmov w3, h0
         0x8b03_0084,    // add x4, x4, x3
-        0x0e42_1c25,    // fmulx v5.4h, v1.4h, v2.4h
+        0x4e22_ec25,    // fmlal v5.4s, v1.4h, v2.4h
         0x4e42_3c26,    // frecps v6.8h, v1.8h, v2.8h
         0x5e42_3c07,    // frecps h7, h0, h2
         0x1ee2_40e8,    // fcvt s8, h7
@@ -768,6 +876,10 @@ pub(super) const LLVM_HALF: &[(u32, &str)] = &[
     (0x5f1b_9149, "fmul\th9, h10, v11.h[1]"),
     (0x4f04_fc81, "fmov\tv1.8h, #0xc100"),
     (0x0f03_fe02, "fmov\tv2.4h, #0x3c00"),
+    (0x4e22_ec20, "fmlal\tv0.4s, v1.4h, v2.4h"),
+    (0x2ea5_cc83, "fmlsl2\tv3.2s, v4.2h, v5.2h"),
+    (0x6fbf_88e6, "fmlal2\tv6.4s, v7.4h, v15.h[7]"),
+    (0x0faa_4128, "fmlsl\tv8.2s, v9.2h, v10.h[2]"),
     // And every new row's own word, `Rd` 2, `Rn` 1, `Rm` 3 where it has one.
     (0x0e43_0422, "fmaxnm\tv2.4h, v1.4h, v3.4h"),
     (0x0e43_0c22, "fmla\tv2.4h, v1.4h, v3.4h"),
@@ -869,6 +981,14 @@ pub(super) const LLVM_HALF: &[(u32, &str)] = &[
     (0x5f03_9022, "fmul\th2, h1, v3.h[0]"),
     (0x7f03_9022, "fmulx\th2, h1, v3.h[0]"),
     (0x0f00_fc22, "fmov\tv2.4h, #0x4040"),
+    (0x0e23_ec22, "fmlal\tv2.2s, v1.2h, v3.2h"),
+    (0x0ea3_ec22, "fmlsl\tv2.2s, v1.2h, v3.2h"),
+    (0x2e23_cc22, "fmlal2\tv2.2s, v1.2h, v3.2h"),
+    (0x2ea3_cc22, "fmlsl2\tv2.2s, v1.2h, v3.2h"),
+    (0x0f83_0022, "fmlal\tv2.2s, v1.2h, v3.h[0]"),
+    (0x0f83_4022, "fmlsl\tv2.2s, v1.2h, v3.h[0]"),
+    (0x2f83_8022, "fmlal2\tv2.2s, v1.2h, v3.h[0]"),
+    (0x2f83_c022, "fmlsl2\tv2.2s, v1.2h, v3.h[0]"),
 ];
 
 #[test]

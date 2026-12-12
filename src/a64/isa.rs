@@ -395,6 +395,11 @@ pub enum Feat {
     /// "FP16" groups, the half-precision by-element forms and `FMOV
     /// Vd.<T>, #imm` on halfwords.
     Fp16,
+    /// `FEAT_FHM` — `FMLAL`, `FMLAL2`, `FMLSL`, `FMLSL2`: half-precision
+    /// products accumulated into single precision. Reported in
+    /// `ID_AA64ISAR0_EL1.FHM`; the architecture allows it only beside
+    /// [`Feat::Fp16`].
+    Fhm,
 }
 
 impl Feat {
@@ -427,6 +432,7 @@ impl Feat {
             Feat::Fcma => "fcma",
             Feat::I8mm => "i8mm",
             Feat::Fp16 => "fp16",
+            Feat::Fhm => "fhm",
         }
     }
 
@@ -450,6 +456,7 @@ impl Feat {
                 | Feat::Pmull
                 | Feat::Aes
                 | Feat::Fp16
+                | Feat::Fhm
         )
     }
 
@@ -562,6 +569,9 @@ pub struct Features {
     pub i8mm: bool,
     /// `FEAT_FP16`, half-precision arithmetic.
     pub fp16: bool,
+    /// `FEAT_FHM`, the widening half-precision multiply-accumulates. Needs
+    /// [`Features::fp16`] beside it, as the architecture does.
+    pub fhm: bool,
 }
 
 impl Features {
@@ -591,6 +601,7 @@ impl Features {
         fcma: false,
         i8mm: false,
         fp16: false,
+        fhm: false,
     };
 
     /// Everything this core implements.
@@ -619,6 +630,7 @@ impl Features {
         fcma: true,
         i8mm: true,
         fp16: true,
+        fhm: true,
     };
 
     /// One bit per flag, for [`decode`]'s memo and the lifter's block key
@@ -654,6 +666,7 @@ impl Features {
             | ((self.fcma as u64) << 21)
             | ((self.i8mm as u64) << 22)
             | ((self.fp16 as u64) << 23)
+            | ((self.fhm as u64) << 24)
     }
 
     /// Whether an encoding requiring `feat` may decode here.
@@ -686,6 +699,7 @@ impl Features {
             Feat::Fcma => self.fcma,
             Feat::I8mm => self.i8mm,
             Feat::Fp16 => self.fp16,
+            Feat::Fhm => self.fhm,
         }
     }
 }
@@ -711,6 +725,7 @@ impl Features {
     ///   [31:28] RDM     0b0001 FEAT_RDM
     ///   [35:32] SHA3    0b0001 FEAT_SHA3
     ///   [47:44] DP      0b0001 FEAT_DotProd
+    ///   [51:48] FHM     0b0001 FEAT_FHM
     ///   [55:52] TS      0b0001 FEAT_FlagM, 0b0010 FEAT_FlagM + FEAT_FlagM2
     /// ```
     ///
@@ -737,6 +752,9 @@ impl Features {
         }
         if self.dotprod {
             value |= 1 << 44;
+        }
+        if self.fhm {
+            value |= 1 << 48;
         }
         if self.flagm {
             value |= if self.flagm2 { 2 } else { 1 } << 52;
@@ -1229,7 +1247,7 @@ pub enum Fmt {
     /// `Vd.<T>, Vn.<T>, Vm.<Ts>[index], #rot` — `FCMLA` by one complex pair.
     VecFcmlaElem,
 
-    // -- FEAT_FP16 -------------------------------------------------------
+    // -- FEAT_FP16 and FEAT_FHM ------------------------------------------
     //
     // Printed by `disasm::fp16` and executed by `exec::fp16`.
     /// `Vd.<T>, Vn.<T>, Vm.<T>` on halfwords, `4H` or `8H` by `Q` — the
@@ -1253,6 +1271,11 @@ pub enum Fmt {
     Fp16ScalarElem,
     /// `Vd.<T>, #imm` — `FMOV` of an expanded immediate into halfword lanes.
     Fp16Imm,
+    /// `Vd.<Ta>, Vn.<Tb>, Vm.<Tb>` — `FMLAL` and its three siblings: `2S`
+    /// from `2H`, or `4S` from `4H`.
+    FhmVec,
+    /// `Vd.<Ta>, Vn.<Tb>, Vm.H[index]` — the same by one halfword.
+    FhmElem,
 }
 
 impl Fmt {
@@ -1464,6 +1487,8 @@ impl Fmt {
                 | Fmt::Fp16Elem
                 | Fmt::Fp16ScalarElem
                 | Fmt::Fp16Imm
+                | Fmt::FhmVec
+                | Fmt::FhmElem
         )
     }
 }
@@ -2873,6 +2898,21 @@ a64! {
     0xffc0f400 0x5f005000 FmlsElemHs  "fmls"  Fp16ScalarElem Fp16 "scalar half-precision fused multiply-subtract by one element";
     0xffc0f400 0x5f009000 FmulElemHs  "fmul"  Fp16ScalarElem Fp16 "scalar half-precision multiply by one element";
     0xffc0f400 0x7f009000 FmulxElemHs "fmulx" Fp16ScalarElem Fp16 "scalar half-precision multiply extended by one element";
+
+    // -- FEAT_FHM ------------------------------------------------------------------
+    //
+    // DDI 0487 C4.1 "Advanced SIMD three same" `opcode` 0b11101 (`U` clear)
+    // and 0b11001 (`U` set) with `size<0>` clear, `size<1>` picking the
+    // subtract; and "Advanced SIMD vector x indexed element" `size` 0b10,
+    // `opcode` 0b0000/0b0100 (`U` clear) and 0b1000/0b1100 (`U` set).
+    0xbfe0fc00 0x0e20ec00 FmlalVec   "fmlal"  FhmVec  Fhm "widening half-precision multiply-add, low halves";
+    0xbfe0fc00 0x0ea0ec00 FmlslVec   "fmlsl"  FhmVec  Fhm "widening half-precision multiply-subtract, low halves";
+    0xbfe0fc00 0x2e20cc00 Fmlal2Vec  "fmlal2" FhmVec  Fhm "widening half-precision multiply-add, high halves";
+    0xbfe0fc00 0x2ea0cc00 Fmlsl2Vec  "fmlsl2" FhmVec  Fhm "widening half-precision multiply-subtract, high halves";
+    0xbfc0f400 0x0f800000 FmlalElem  "fmlal"  FhmElem Fhm "widening half-precision multiply-add by one element, low halves";
+    0xbfc0f400 0x0f804000 FmlslElem  "fmlsl"  FhmElem Fhm "widening half-precision multiply-subtract by one element, low halves";
+    0xbfc0f400 0x2f808000 Fmlal2Elem "fmlal2" FhmElem Fhm "widening half-precision multiply-add by one element, high halves";
+    0xbfc0f400 0x2f80c000 Fmlsl2Elem "fmlsl2" FhmElem Fhm "widening half-precision multiply-subtract by one element, high halves";
 }
 
 // ---------------------------------------------------------------------------

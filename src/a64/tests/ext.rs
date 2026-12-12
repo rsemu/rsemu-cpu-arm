@@ -492,6 +492,7 @@ fn no_named_part_has_a_feature_its_id_registers_cannot_report() {
         assert!(!f.sha256 || f.sha1, "{name}: SHA-256 without SHA-1");
         assert!(!f.lrcpc2 || f.lrcpc, "{name}: LRCPC2 without LRCPC");
         assert!(!f.flagm2 || f.flagm, "{name}: FlagM2 without FlagM");
+        assert!(!f.fhm || f.fp16, "{name}: FHM without FP16");
         let simd_ext = f.aes || f.sha1 || f.rdm || f.dotprod || f.fcma || f.i8mm || f.fp16;
         assert!(
             !simd_ext || f.advsimd,

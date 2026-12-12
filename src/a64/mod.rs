@@ -215,6 +215,7 @@
 //! | `FEAT_FCMA` | `FCMLA` (vector, by element), `FCADD` | `ID_AA64ISAR1_EL1.FCMA` = 1 |
 //! | `FEAT_I8MM` | `SMMLA`, `UMMLA`, `USMMLA`, `USDOT`, `SUDOT` | `ID_AA64ISAR1_EL1.I8MM` = 1 |
 //! | `FEAT_FP16` | half-precision arithmetic: every scalar `F*` at `ftype` 0b11, the Advanced SIMD FP16 groups, by element, `FCMLA`/`FCADD` on halves | `ID_AA64PFR0_EL1.FP` = `.AdvSIMD` = 1 |
+//! | `FEAT_FHM` | `FMLAL`, `FMLAL2`, `FMLSL`, `FMLSL2`: vector, by element | `ID_AA64ISAR0_EL1.FHM` = 1 |
 //!
 //! The private `crypto` module has the arithmetic and the standards it is checked
 //! against.
@@ -223,14 +224,14 @@
 //! conversion into or out of half precision on any part with floating
 //! point; `FPCR.FZ16` exists with `FEAT_FP16`. [`fp`] has the rules, and
 //! the private `exec::fp16` module the half-precision functions that are
-//! not one IEEE operation (`FPMulX`, the reciprocal steps and estimates).
+//! not one IEEE operation (`FPMulX`, the reciprocal steps and estimates,
+//! `FPMulAddH`).
 //!
 //! Not here yet: the single- and double-precision reciprocal estimates
 //! and steps (`FRECPE`, `FRSQRTE`, `FRECPS`, `FRSQRTS`, `FRECPX` and
 //! `FMULX` exist here at half precision only), the scalar fixed-point
 //! conversions in the Advanced SIMD shift-by-immediate encoding at every
-//! precision, `FEAT_FHM` (`FMLAL`/`FMLSL`), `FEAT_BF16`, the SM3/SM4
-//! instructions, and `FEAT_LRCPC3`.
+//! precision, `FEAT_BF16`, the SM3/SM4 instructions, and `FEAT_LRCPC3`.
 //!
 //! Where an ID field's encodings nest —
 //! `AES` and `PMULL`, `SHA2` and SHA-512, `LRCPC` and `LRCPC2`, `TS` and
