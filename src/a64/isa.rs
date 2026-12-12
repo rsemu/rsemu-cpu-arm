@@ -385,6 +385,16 @@ pub enum Feat {
     /// multiply-accumulates, and the mixed-sign dot products `USDOT` and
     /// `SUDOT`. Reported in `ID_AA64ISAR1_EL1.I8MM`.
     I8mm,
+    /// `FEAT_FP16` — half-precision floating-point *arithmetic*, scalar and
+    /// vector, reported as `ID_AA64PFR0_EL1.FP` and `.AdvSIMD` `0b0001`.
+    ///
+    /// The scalar forms share their encodings with single and double
+    /// precision (`ftype == 0b11`), so they stay [`Feat::Fp`] rows and the
+    /// interpreter asks this feature when it meets the half `ftype`. This
+    /// variant tags the encodings only half precision has: the Advanced SIMD
+    /// "FP16" groups, the half-precision by-element forms and `FMOV
+    /// Vd.<T>, #imm` on halfwords.
+    Fp16,
 }
 
 impl Feat {
@@ -416,6 +426,7 @@ impl Feat {
             Feat::FrintTs => "frintts",
             Feat::Fcma => "fcma",
             Feat::I8mm => "i8mm",
+            Feat::Fp16 => "fp16",
         }
     }
 
@@ -432,7 +443,13 @@ impl Feat {
     pub const fn is_simd_fp(self) -> bool {
         matches!(
             self,
-            Feat::Fp | Feat::AdvSimd | Feat::Sha256 | Feat::Sha1 | Feat::Pmull | Feat::Aes
+            Feat::Fp
+                | Feat::AdvSimd
+                | Feat::Sha256
+                | Feat::Sha1
+                | Feat::Pmull
+                | Feat::Aes
+                | Feat::Fp16
         )
     }
 
@@ -543,6 +560,8 @@ pub struct Features {
     /// `FEAT_I8MM`, the 8-bit integer matrix multiplies and mixed-sign dot
     /// products.
     pub i8mm: bool,
+    /// `FEAT_FP16`, half-precision arithmetic.
+    pub fp16: bool,
 }
 
 impl Features {
@@ -571,6 +590,7 @@ impl Features {
         frintts: false,
         fcma: false,
         i8mm: false,
+        fp16: false,
     };
 
     /// Everything this core implements.
@@ -598,6 +618,7 @@ impl Features {
         frintts: true,
         fcma: true,
         i8mm: true,
+        fp16: true,
     };
 
     /// One bit per flag, for [`decode`]'s memo and the lifter's block key
@@ -632,6 +653,7 @@ impl Features {
             | ((self.frintts as u64) << 20)
             | ((self.fcma as u64) << 21)
             | ((self.i8mm as u64) << 22)
+            | ((self.fp16 as u64) << 23)
     }
 
     /// Whether an encoding requiring `feat` may decode here.
@@ -663,6 +685,7 @@ impl Features {
             Feat::FrintTs => self.frintts,
             Feat::Fcma => self.fcma,
             Feat::I8mm => self.i8mm,
+            Feat::Fp16 => self.fp16,
         }
     }
 }
@@ -1205,6 +1228,31 @@ pub enum Fmt {
     VecFcadd,
     /// `Vd.<T>, Vn.<T>, Vm.<Ts>[index], #rot` — `FCMLA` by one complex pair.
     VecFcmlaElem,
+
+    // -- FEAT_FP16 -------------------------------------------------------
+    //
+    // Printed by `disasm::fp16` and executed by `exec::fp16`.
+    /// `Vd.<T>, Vn.<T>, Vm.<T>` on halfwords, `4H` or `8H` by `Q` — the
+    /// "Advanced SIMD three same (FP16)" group.
+    Fp16Same,
+    /// `Vd.<T>, Vn.<T>{, #0.0}` on halfwords — "two-register miscellaneous
+    /// (FP16)", the compares against zero with their `#0.0`.
+    Fp16Misc,
+    /// `Hd, Hn, Hm` — the scalar three-same (FP16) group.
+    Fp16ScalarSame,
+    /// `Hd, Hn{, #0.0}` — the scalar two-register miscellaneous (FP16) group.
+    Fp16ScalarMisc,
+    /// `Hd, Vn.2H` — the scalar pairwise reductions on halfwords.
+    Fp16Pair,
+    /// `Hd, Vn.<T>` — the reductions across the lanes on halfwords.
+    Fp16Across,
+    /// `Vd.<T>, Vn.<T>, Vm.H[index]` — the half-precision by-element group,
+    /// `Vm` four bits and the index `H:L:M`.
+    Fp16Elem,
+    /// `Hd, Hn, Vm.H[index]` — its scalar form.
+    Fp16ScalarElem,
+    /// `Vd.<T>, #imm` — `FMOV` of an expanded immediate into halfword lanes.
+    Fp16Imm,
 }
 
 impl Fmt {
@@ -1407,6 +1455,15 @@ impl Fmt {
                 | Fmt::VecFcmla
                 | Fmt::VecFcadd
                 | Fmt::VecFcmlaElem
+                | Fmt::Fp16Same
+                | Fmt::Fp16Misc
+                | Fmt::Fp16ScalarSame
+                | Fmt::Fp16ScalarMisc
+                | Fmt::Fp16Pair
+                | Fmt::Fp16Across
+                | Fmt::Fp16Elem
+                | Fmt::Fp16ScalarElem
+                | Fmt::Fp16Imm
         )
     }
 }
@@ -2052,6 +2109,10 @@ a64! {
     0xbff8ec00 0x0f00c400 MoviMsl "movi" VecModImm AdvSimd "move an 8-bit immediate into each 32-bit lane, shifting ones in";
     0xbff8fc00 0x0f00e400 MoviByte "movi" VecModImm AdvSimd "move an 8-bit immediate into every byte";
     0xbff8fc00 0x0f00f400 FmovVecS "fmov" VecModImm AdvSimd "move an expanded 8-bit immediate into each single-precision lane";
+    // FEAT_FP16's halfword form (`o2` set), here rather than with the other
+    // FP16 rows because the shift-by-immediate rows below leave `immh` free
+    // and would otherwise shadow it, as they would every modified immediate.
+    0xbff8fc00 0x0f00fc00 FmovVecH "fmov" Fp16Imm Fp16 "move an expanded 8-bit immediate into each half-precision lane";
     0xbff89c00 0x0f001400 OrrVecImm "orr" VecModImm AdvSimd "bitwise OR a shifted 8-bit immediate into each 32-bit lane";
     0xbff8dc00 0x0f009400 OrrVecImmH "orr" VecModImm AdvSimd "bitwise OR a shifted 8-bit immediate into each 16-bit lane";
     0xbff89c00 0x2f000400 MvniShift "mvni" VecModImm AdvSimd "move the inverse of a shifted 8-bit immediate into each 32-bit lane";
@@ -2698,6 +2759,120 @@ a64! {
     0xbfe0fc00 0x0e809c00 UsdotVec  "usdot"  VecDot     I8mm "dot product of unsigned by signed byte quadruples into words";
     0xbfc0f400 0x0f80f000 UsdotElem "usdot"  VecDotElem I8mm "dot product of unsigned bytes with one signed quadruple";
     0xbfc0f400 0x0f00f000 SudotElem "sudot"  VecDotElem I8mm "dot product of signed bytes with one unsigned quadruple";
+
+    // -- FEAT_FP16 ---------------------------------------------------------------
+    //
+    // DDI 0487 C4.1's "Advanced SIMD three same (FP16)" (`a` at bit 23,
+    // `opcode` 13:11), "two-register miscellaneous (FP16)" (`a`, `opcode`
+    // 16:12), their scalar twins, the half-precision forms of the pairwise
+    // and across-lanes reductions (`U` clear where single precision has it
+    // set), the by-element group with `size` 0b00, and the modified
+    // immediate with `o2` set. The scalar instructions that share `ftype`
+    // with single and double precision are base rows; see `Feat::Fp16`.
+    0xbfe0fc00 0x0e400400 FmaxnmH   "fmaxnm"  Fp16Same Fp16 "lanewise half-precision maximum, preferring a number";
+    0xbfe0fc00 0x0e400c00 FmlaH     "fmla"    Fp16Same Fp16 "lanewise half-precision fused multiply-add";
+    0xbfe0fc00 0x0e401400 FaddH     "fadd"    Fp16Same Fp16 "lanewise half-precision add";
+    0xbfe0fc00 0x0e401c00 FmulxH    "fmulx"   Fp16Same Fp16 "lanewise half-precision multiply extended";
+    0xbfe0fc00 0x0e402400 FcmeqH    "fcmeq"   Fp16Same Fp16 "lanewise half-precision compare for equality";
+    0xbfe0fc00 0x0e403400 FmaxH     "fmax"    Fp16Same Fp16 "lanewise half-precision maximum, propagating a NaN";
+    0xbfe0fc00 0x0e403c00 FrecpsH   "frecps"  Fp16Same Fp16 "lanewise half-precision reciprocal step";
+    0xbfe0fc00 0x0ec00400 FminnmH   "fminnm"  Fp16Same Fp16 "lanewise half-precision minimum, preferring a number";
+    0xbfe0fc00 0x0ec00c00 FmlsH     "fmls"    Fp16Same Fp16 "lanewise half-precision fused multiply-subtract";
+    0xbfe0fc00 0x0ec01400 FsubH     "fsub"    Fp16Same Fp16 "lanewise half-precision subtract";
+    0xbfe0fc00 0x0ec03400 FminH     "fmin"    Fp16Same Fp16 "lanewise half-precision minimum, propagating a NaN";
+    0xbfe0fc00 0x0ec03c00 FrsqrtsH  "frsqrts" Fp16Same Fp16 "lanewise half-precision reciprocal square root step";
+    0xbfe0fc00 0x2e400400 FmaxnmpH  "fmaxnmp" Fp16Same Fp16 "pairwise half-precision maximum, preferring a number";
+    0xbfe0fc00 0x2e401400 FaddpH    "faddp"   Fp16Same Fp16 "pairwise half-precision add";
+    0xbfe0fc00 0x2e401c00 FmulH     "fmul"    Fp16Same Fp16 "lanewise half-precision multiply";
+    0xbfe0fc00 0x2e402400 FcmgeH    "fcmge"   Fp16Same Fp16 "lanewise half-precision compare greater than or equal";
+    0xbfe0fc00 0x2e402c00 FacgeH    "facge"   Fp16Same Fp16 "lanewise half-precision absolute compare greater than or equal";
+    0xbfe0fc00 0x2e403400 FmaxpH    "fmaxp"   Fp16Same Fp16 "pairwise half-precision maximum, propagating a NaN";
+    0xbfe0fc00 0x2e403c00 FdivH     "fdiv"    Fp16Same Fp16 "lanewise half-precision divide";
+    0xbfe0fc00 0x2ec00400 FminnmpH  "fminnmp" Fp16Same Fp16 "pairwise half-precision minimum, preferring a number";
+    0xbfe0fc00 0x2ec01400 FabdH     "fabd"    Fp16Same Fp16 "lanewise half-precision absolute difference";
+    0xbfe0fc00 0x2ec02400 FcmgtH    "fcmgt"   Fp16Same Fp16 "lanewise half-precision compare greater than";
+    0xbfe0fc00 0x2ec02c00 FacgtH    "facgt"   Fp16Same Fp16 "lanewise half-precision absolute compare greater than";
+    0xbfe0fc00 0x2ec03400 FminpH    "fminp"   Fp16Same Fp16 "pairwise half-precision minimum, propagating a NaN";
+
+    0xffe0fc00 0x5e401c00 FmulxHs   "fmulx"   Fp16ScalarSame Fp16 "half-precision multiply extended";
+    0xffe0fc00 0x5e402400 FcmeqHs   "fcmeq"   Fp16ScalarSame Fp16 "half-precision compare for equality";
+    0xffe0fc00 0x5e403c00 FrecpsHs  "frecps"  Fp16ScalarSame Fp16 "half-precision reciprocal step";
+    0xffe0fc00 0x5ec03c00 FrsqrtsHs "frsqrts" Fp16ScalarSame Fp16 "half-precision reciprocal square root step";
+    0xffe0fc00 0x7e402400 FcmgeHs   "fcmge"   Fp16ScalarSame Fp16 "half-precision compare greater than or equal";
+    0xffe0fc00 0x7e402c00 FacgeHs   "facge"   Fp16ScalarSame Fp16 "half-precision absolute compare greater than or equal";
+    0xffe0fc00 0x7ec01400 FabdHs    "fabd"    Fp16ScalarSame Fp16 "half-precision absolute difference";
+    0xffe0fc00 0x7ec02400 FcmgtHs   "fcmgt"   Fp16ScalarSame Fp16 "half-precision compare greater than";
+    0xffe0fc00 0x7ec02c00 FacgtHs   "facgt"   Fp16ScalarSame Fp16 "half-precision absolute compare greater than";
+
+    0xbffffc00 0x0e798800 FrintnH   "frintn"  Fp16Misc Fp16 "round half-precision lanes, ties to even";
+    0xbffffc00 0x0e799800 FrintmH   "frintm"  Fp16Misc Fp16 "round half-precision lanes toward -infinity";
+    0xbffffc00 0x0e79a800 FcvtnsH   "fcvtns"  Fp16Misc Fp16 "convert half-precision lanes to signed integers, ties to even";
+    0xbffffc00 0x0e79b800 FcvtmsH   "fcvtms"  Fp16Misc Fp16 "convert half-precision lanes to signed integers, toward -infinity";
+    0xbffffc00 0x0e79c800 FcvtasH   "fcvtas"  Fp16Misc Fp16 "convert half-precision lanes to signed integers, ties away";
+    0xbffffc00 0x0e79d800 ScvtfH    "scvtf"   Fp16Misc Fp16 "convert signed halfword lanes to half precision";
+    0xbffffc00 0x0ef8c800 FcmgtZeroH "fcmgt"  Fp16Misc Fp16 "compare half-precision lanes greater than zero";
+    0xbffffc00 0x0ef8d800 FcmeqZeroH "fcmeq"  Fp16Misc Fp16 "compare half-precision lanes equal to zero";
+    0xbffffc00 0x0ef8e800 FcmltZeroH "fcmlt"  Fp16Misc Fp16 "compare half-precision lanes less than zero";
+    0xbffffc00 0x0ef8f800 FabsH     "fabs"    Fp16Misc Fp16 "half-precision absolute value lanewise";
+    0xbffffc00 0x0ef98800 FrintpH   "frintp"  Fp16Misc Fp16 "round half-precision lanes toward +infinity";
+    0xbffffc00 0x0ef99800 FrintzH   "frintz"  Fp16Misc Fp16 "round half-precision lanes toward zero";
+    0xbffffc00 0x0ef9a800 FcvtpsH   "fcvtps"  Fp16Misc Fp16 "convert half-precision lanes to signed integers, toward +infinity";
+    0xbffffc00 0x0ef9b800 FcvtzsH   "fcvtzs"  Fp16Misc Fp16 "convert half-precision lanes to signed integers, toward zero";
+    0xbffffc00 0x0ef9d800 FrecpeH   "frecpe"  Fp16Misc Fp16 "half-precision reciprocal estimate lanewise";
+    0xbffffc00 0x2e798800 FrintaH   "frinta"  Fp16Misc Fp16 "round half-precision lanes, ties away from zero";
+    0xbffffc00 0x2e799800 FrintxH   "frintx"  Fp16Misc Fp16 "round half-precision lanes in the current mode, signalling inexact";
+    0xbffffc00 0x2e79a800 FcvtnuH   "fcvtnu"  Fp16Misc Fp16 "convert half-precision lanes to unsigned integers, ties to even";
+    0xbffffc00 0x2e79b800 FcvtmuH   "fcvtmu"  Fp16Misc Fp16 "convert half-precision lanes to unsigned integers, toward -infinity";
+    0xbffffc00 0x2e79c800 FcvtauH   "fcvtau"  Fp16Misc Fp16 "convert half-precision lanes to unsigned integers, ties away";
+    0xbffffc00 0x2e79d800 UcvtfH    "ucvtf"   Fp16Misc Fp16 "convert unsigned halfword lanes to half precision";
+    0xbffffc00 0x2ef8c800 FcmgeZeroH "fcmge"  Fp16Misc Fp16 "compare half-precision lanes greater than or equal to zero";
+    0xbffffc00 0x2ef8d800 FcmleZeroH "fcmle"  Fp16Misc Fp16 "compare half-precision lanes less than or equal to zero";
+    0xbffffc00 0x2ef8f800 FnegH     "fneg"    Fp16Misc Fp16 "half-precision negate lanewise";
+    0xbffffc00 0x2ef99800 FrintiH   "frinti"  Fp16Misc Fp16 "round half-precision lanes in the current mode";
+    0xbffffc00 0x2ef9a800 FcvtpuH   "fcvtpu"  Fp16Misc Fp16 "convert half-precision lanes to unsigned integers, toward +infinity";
+    0xbffffc00 0x2ef9b800 FcvtzuH   "fcvtzu"  Fp16Misc Fp16 "convert half-precision lanes to unsigned integers, toward zero";
+    0xbffffc00 0x2ef9d800 FrsqrteH  "frsqrte" Fp16Misc Fp16 "half-precision reciprocal square root estimate lanewise";
+    0xbffffc00 0x2ef9f800 FsqrtH    "fsqrt"   Fp16Misc Fp16 "half-precision square root lanewise";
+
+    0xfffffc00 0x5e79a800 FcvtnsHs  "fcvtns"  Fp16ScalarMisc Fp16 "convert a half-precision scalar to a signed integer, ties to even";
+    0xfffffc00 0x5e79b800 FcvtmsHs  "fcvtms"  Fp16ScalarMisc Fp16 "convert a half-precision scalar to a signed integer, toward -infinity";
+    0xfffffc00 0x5e79c800 FcvtasHs  "fcvtas"  Fp16ScalarMisc Fp16 "convert a half-precision scalar to a signed integer, ties away";
+    0xfffffc00 0x5e79d800 ScvtfHs   "scvtf"   Fp16ScalarMisc Fp16 "convert a signed halfword scalar to half precision";
+    0xfffffc00 0x5ef8c800 FcmgtZeroHs "fcmgt" Fp16ScalarMisc Fp16 "compare a half-precision scalar greater than zero";
+    0xfffffc00 0x5ef8d800 FcmeqZeroHs "fcmeq" Fp16ScalarMisc Fp16 "compare a half-precision scalar equal to zero";
+    0xfffffc00 0x5ef8e800 FcmltZeroHs "fcmlt" Fp16ScalarMisc Fp16 "compare a half-precision scalar less than zero";
+    0xfffffc00 0x5ef9a800 FcvtpsHs  "fcvtps"  Fp16ScalarMisc Fp16 "convert a half-precision scalar to a signed integer, toward +infinity";
+    0xfffffc00 0x5ef9b800 FcvtzsHs  "fcvtzs"  Fp16ScalarMisc Fp16 "convert a half-precision scalar to a signed integer, toward zero";
+    0xfffffc00 0x5ef9d800 FrecpeHs  "frecpe"  Fp16ScalarMisc Fp16 "half-precision reciprocal estimate";
+    0xfffffc00 0x5ef9f800 FrecpxHs  "frecpx"  Fp16ScalarMisc Fp16 "half-precision reciprocal exponent";
+    0xfffffc00 0x7e79a800 FcvtnuHs  "fcvtnu"  Fp16ScalarMisc Fp16 "convert a half-precision scalar to an unsigned integer, ties to even";
+    0xfffffc00 0x7e79b800 FcvtmuHs  "fcvtmu"  Fp16ScalarMisc Fp16 "convert a half-precision scalar to an unsigned integer, toward -infinity";
+    0xfffffc00 0x7e79c800 FcvtauHs  "fcvtau"  Fp16ScalarMisc Fp16 "convert a half-precision scalar to an unsigned integer, ties away";
+    0xfffffc00 0x7e79d800 UcvtfHs   "ucvtf"   Fp16ScalarMisc Fp16 "convert an unsigned halfword scalar to half precision";
+    0xfffffc00 0x7ef8c800 FcmgeZeroHs "fcmge" Fp16ScalarMisc Fp16 "compare a half-precision scalar greater than or equal to zero";
+    0xfffffc00 0x7ef8d800 FcmleZeroHs "fcmle" Fp16ScalarMisc Fp16 "compare a half-precision scalar less than or equal to zero";
+    0xfffffc00 0x7ef9a800 FcvtpuHs  "fcvtpu"  Fp16ScalarMisc Fp16 "convert a half-precision scalar to an unsigned integer, toward +infinity";
+    0xfffffc00 0x7ef9b800 FcvtzuHs  "fcvtzu"  Fp16ScalarMisc Fp16 "convert a half-precision scalar to an unsigned integer, toward zero";
+    0xfffffc00 0x7ef9d800 FrsqrteHs "frsqrte" Fp16ScalarMisc Fp16 "half-precision reciprocal square root estimate";
+
+    0xfffffc00 0x5e30c800 FmaxnmpHs "fmaxnmp" Fp16Pair   Fp16 "maximum of the two half-precision lanes, preferring a number";
+    0xfffffc00 0x5e30d800 FaddpHs   "faddp"   Fp16Pair   Fp16 "add the two half-precision lanes";
+    0xfffffc00 0x5e30f800 FmaxpHs   "fmaxp"   Fp16Pair   Fp16 "maximum of the two half-precision lanes, propagating a NaN";
+    0xfffffc00 0x5eb0c800 FminnmpHs "fminnmp" Fp16Pair   Fp16 "minimum of the two half-precision lanes, preferring a number";
+    0xfffffc00 0x5eb0f800 FminpHs   "fminp"   Fp16Pair   Fp16 "minimum of the two half-precision lanes, propagating a NaN";
+    0xbffffc00 0x0e30c800 FmaxnmvH  "fmaxnmv" Fp16Across Fp16 "half-precision maximum across the lanes, preferring a number";
+    0xbffffc00 0x0e30f800 FmaxvH    "fmaxv"   Fp16Across Fp16 "half-precision maximum across the lanes, propagating a NaN";
+    0xbffffc00 0x0eb0c800 FminnmvH  "fminnmv" Fp16Across Fp16 "half-precision minimum across the lanes, preferring a number";
+    0xbffffc00 0x0eb0f800 FminvH    "fminv"   Fp16Across Fp16 "half-precision minimum across the lanes, propagating a NaN";
+
+    0xbfc0f400 0x0f001000 FmlaElemH  "fmla"  Fp16Elem       Fp16 "half-precision fused multiply-add by one element";
+    0xbfc0f400 0x0f005000 FmlsElemH  "fmls"  Fp16Elem       Fp16 "half-precision fused multiply-subtract by one element";
+    0xbfc0f400 0x0f009000 FmulElemH  "fmul"  Fp16Elem       Fp16 "half-precision multiply by one element";
+    0xbfc0f400 0x2f009000 FmulxElemH "fmulx" Fp16Elem       Fp16 "half-precision multiply extended by one element";
+    0xffc0f400 0x5f001000 FmlaElemHs  "fmla"  Fp16ScalarElem Fp16 "scalar half-precision fused multiply-add by one element";
+    0xffc0f400 0x5f005000 FmlsElemHs  "fmls"  Fp16ScalarElem Fp16 "scalar half-precision fused multiply-subtract by one element";
+    0xffc0f400 0x5f009000 FmulElemHs  "fmul"  Fp16ScalarElem Fp16 "scalar half-precision multiply by one element";
+    0xffc0f400 0x7f009000 FmulxElemHs "fmulx" Fp16ScalarElem Fp16 "scalar half-precision multiply extended by one element";
 }
 
 // ---------------------------------------------------------------------------
@@ -2713,7 +2888,7 @@ a64! {
 /// floating-point rows took the busiest bucket from 46 to 90, and the
 /// Advanced SIMD rows would have taken it past 160 had the index not gained a
 /// bit at the same time (see [`INDEX_BITS`]).
-const BUCKET_CAP: usize = 224;
+const BUCKET_CAP: usize = 288;
 
 /// How many buckets [`INDEX`] has, and therefore how many bits of the encoding
 /// the first cut reads.

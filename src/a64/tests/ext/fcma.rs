@@ -106,7 +106,10 @@ fn fcma_in_double_and_the_reserved_shapes() {
     h.steps(2);
     assert_eq!(h.cpu.v(2), pair(-5.0, 10.0));
     // A 64-bit vector of doublewords, byte elements, and half precision
-    // without FEAT_FP16.
+    // without FEAT_FP16 — a part with FCMA and nothing else, as no named
+    // part is.
+    let mut fcma_only = Config::max();
+    fcma_only.features.fp16 = false;
     for word in [
         fcmla(false, 3, 0, 2, 0, 1),
         fcmla(true, 0, 0, 2, 0, 1),
@@ -116,7 +119,7 @@ fn fcma_in_double_and_the_reserved_shapes() {
         fcmla_elem_s(0, 2, 0, 1, 0) | (1 << 21),
         fcmla_elem_s(0, 2, 0, 1, 0) & !(1 << 30),
     ] {
-        assert!(undefs_on(Config::max(), word), "{word:08x}");
+        assert!(undefs_on(fcma_only, word), "{word:08x}");
     }
     assert!(undefs_on(Config::neoverse_n1(), fcmla(true, 2, 0, 2, 0, 1)));
     assert_eq!((Config::max().id_aa64isar1() >> 16) & 0xf, 1);

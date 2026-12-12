@@ -2258,7 +2258,9 @@ fn fpcr_selects_the_rounding_and_fpsr_accumulates() {
 }
 
 /// The bits of `FPCR` this core does not implement are RES0: a guest that
-/// writes `AHP` or an exception-enable bit reads back zero and can tell.
+/// writes an exception-enable bit reads back zero and can tell. `AHP` is
+/// implemented on every part with floating point, and `FZ16` only with
+/// `FEAT_FP16`, which a Cortex-A53 does not have.
 #[test]
 fn the_unimplemented_fpcr_bits_read_back_as_zero() {
     let h = Harness::a53(&[
@@ -2272,8 +2274,8 @@ fn the_unimplemented_fpcr_bits_read_back_as_zero() {
     h.steps(5);
     assert_eq!(h.cpu.x(1), super::fp::fpcr::WRITABLE);
     assert_eq!(h.cpu.x(2), super::fp::fpsr::WRITABLE);
-    // `AHP` is bit 26 and is one of the ones that must not stick.
-    assert_eq!(h.cpu.x(1) & (1 << 26), 0);
+    assert_eq!(h.cpu.x(1) & (1 << 26), 1 << 26, "AHP sticks");
+    assert_eq!(h.cpu.x(1) & (1 << 19), 0, "FZ16 does not");
 }
 
 /// A conversion out of range saturates and a NaN converts to zero, both with

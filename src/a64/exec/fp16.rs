@@ -1,0 +1,735 @@
+//! `FEAT_FP16`: the encodings only half precision has.
+//!
+//! The scalar half-precision instructions that share their encodings with
+//! single and double precision (`FADD Hd, Hn, Hm` is `FADD`'s `ftype ==
+//! 0b11`) are the base interpreter's, which asks `FEAT_FP16` when it meets
+//! that `ftype`. What is here is every row whose feature is `Fp16`: the
+//! Advanced SIMD "FP16" groups and the half-precision by-element forms.
+//! The arithmetic is [`crate::float`] through [`fp`], as everywhere else, plus
+//! the handful of Arm functions that are not an IEEE operation — `FPMulX`,
+//! `FPRecipStepFused`, `FPRSqrtStepFused`, `FPRecipEstimate`,
+//! `FPRSqrtEstimate` and `FPRecpX` — each written from its DDI 0487 shared pseudocode and
+//! cited where it is.
+//!
+//! Nothing here is reached on a part without the feature: [`isa::decode`]
+//! filters the row out first.
+
+use crate::float::{self, B16, B32, B64, Category, Env, Flags, Format, Round};
+
+use super::super::fp::{self, Prec};
+use super::super::isa::{self, Fmt, Insn, Op};
+use super::super::simd::{self, Arrangement, FpCmp};
+use super::{Exec, Trap};
+
+/// Half precision, which every operation in the `FEAT_FP16` half of this
+/// module is at.
+const H: Prec = Prec::Half;
+
+impl Exec<'_> {
+    /// Execute one `FEAT_FP16` row. The caller,
+    /// `Exec::ext_execute`, has taken the `CPACR_EL1` trap already.
+    pub(super) fn fp16_execute(&mut self, word: u32, insn: &Insn) -> Result<(), Trap> {
+        let op = insn.op;
+        match insn.fmt {
+            Fmt::Fp16Same => self.h_same(word, op, false),
+            Fmt::Fp16ScalarSame => self.h_same(word, op, true),
+            Fmt::Fp16Misc => self.h_misc(word, op, false),
+            Fmt::Fp16ScalarMisc => self.h_misc(word, op, true),
+            Fmt::Fp16Pair => self.h_pair(word, op),
+            Fmt::Fp16Across => self.h_across(word, op),
+            Fmt::Fp16Elem => self.h_elem(word, op, false),
+            Fmt::Fp16ScalarElem => self.h_elem(word, op, true),
+            Fmt::Fp16Imm => {
+                // DDI 0487 C7.2 "FMOV (vector, immediate)", half-precision:
+                // `imm16 = imm8<7>:NOT(imm8<6>):Replicate(imm8<6>,2):
+                // imm8<5:0>:Zeros(6)`, which is `VFPExpandImm` at N = 16.
+                let imm8 = (isa::field(word, 18, 16) << 5) | isa::field(word, 9, 5);
+                let imm = fp::expand_imm(imm8, H);
+                let arr = half_arr(word);
+                let mut out = 0u128;
+                for lane in 0..arr.lanes {
+                    out = simd::set_elem(out, 1, lane, imm);
+                }
+                self.vset(isa::rd(word), arr, out);
+                Ok(())
+            }
+            _ => Err(Trap::undefined()),
+        }
+    }
+
+    /// Write `out` as a scalar half (one lane, the rest zero) or as a vector
+    /// of the arrangement `Q` names.
+    fn h_write(&mut self, word: u32, scalar: bool, out: u128) {
+        let d = isa::rd(word);
+        if scalar {
+            self.st.v.write(d, 2, simd::elem(out, 1, 0));
+        } else {
+            self.vset(d, half_arr(word), out);
+        }
+    }
+
+    /// The three-same groups, vector and scalar (DDI 0487 C4.1 "Advanced
+    /// SIMD three same (FP16)" and "scalar three same FP16").
+    fn h_same(&mut self, word: u32, op: Op, scalar: bool) -> Result<(), Trap> {
+        let lanes = if scalar { 1 } else { half_arr(word).lanes };
+        let d = isa::rd(word);
+        let a = self.st.v.q(isa::rn(word));
+        let b = self.st.v.q(isa::rm(word));
+        let acc = self.st.v.q(d);
+        let env = fp::env(self.st.sys.fpcr, H);
+        let kind = same_kind(op).ok_or_else(Trap::undefined)?;
+        let pairwise = matches!(
+            op,
+            Op::FaddpH | Op::FmaxpH | Op::FminpH | Op::FmaxnmpH | Op::FminnmpH
+        );
+        let mut flags = Flags::NONE;
+        let mut out = 0u128;
+        for lane in 0..lanes {
+            // A pairwise operation reads the concatenation `Vm:Vn` in
+            // adjacent pairs, the low half of the result from `Vn`.
+            let (x, y) = if pairwise {
+                let half = lanes / 2;
+                let (src, k) = if lane < half {
+                    (a, lane)
+                } else {
+                    (b, lane - half)
+                };
+                (simd::elem(src, 1, 2 * k), simd::elem(src, 1, 2 * k + 1))
+            } else {
+                (simd::elem(a, 1, lane), simd::elem(b, 1, lane))
+            };
+            let (value, f) = binary(kind, x, y, simd::elem(acc, 1, lane), env);
+            flags |= f;
+            out = simd::set_elem(out, 1, lane, value);
+        }
+        self.set_fp_flags(flags);
+        self.h_write(word, scalar, out);
+        Ok(())
+    }
+
+    /// The two-register miscellaneous groups, vector and scalar.
+    fn h_misc(&mut self, word: u32, op: Op, scalar: bool) -> Result<(), Trap> {
+        let lanes = if scalar { 1 } else { half_arr(word).lanes };
+        let a = self.st.v.q(isa::rn(word));
+        let fpcr = self.st.sys.fpcr;
+        let op = vector_op(op);
+        let mut flags = Flags::NONE;
+        let mut out = 0u128;
+        for lane in 0..lanes {
+            let (value, f) = unary(op, simd::elem(a, 1, lane), fpcr)?;
+            flags |= f;
+            out = simd::set_elem(out, 1, lane, value);
+        }
+        self.set_fp_flags(flags);
+        self.h_write(word, scalar, out);
+        Ok(())
+    }
+
+    /// `FADDP`/`FMAXP`/`FMINP`/`FMAXNMP`/`FMINNMP Hd, Vn.2H`: the operation
+    /// on the two bottom lanes.
+    fn h_pair(&mut self, word: u32, op: Op) -> Result<(), Trap> {
+        let a = self.st.v.q(isa::rn(word));
+        let env = fp::env(self.st.sys.fpcr, H);
+        let kind = match op {
+            Op::FaddpHs => Kind::Add,
+            Op::FmaxpHs => Kind::Max,
+            Op::FminpHs => Kind::Min,
+            Op::FmaxnmpHs => Kind::MaxNum,
+            Op::FminnmpHs => Kind::MinNum,
+            _ => return Err(Trap::undefined()),
+        };
+        let (value, flags) = binary(kind, simd::elem(a, 1, 0), simd::elem(a, 1, 1), 0, env);
+        self.set_fp_flags(flags);
+        self.st.v.write(isa::rd(word), 2, value);
+        Ok(())
+    }
+
+    /// `FMAXV`/`FMINV`/`FMAXNMV`/`FMINNMV Hd, Vn.<T>` (DDI 0487 shared
+    /// pseudocode `FPReduce`): a balanced tree, `op(lo, hi)` at every level,
+    /// which is not a left fold for `FPMax`'s choice between equal zeros.
+    fn h_across(&mut self, word: u32, op: Op) -> Result<(), Trap> {
+        let a = self.st.v.q(isa::rn(word));
+        let env = fp::env(self.st.sys.fpcr, H);
+        let kind = match op {
+            Op::FmaxvH => Kind::Max,
+            Op::FminvH => Kind::Min,
+            Op::FmaxnmvH => Kind::MaxNum,
+            Op::FminnmvH => Kind::MinNum,
+            _ => return Err(Trap::undefined()),
+        };
+        let lanes = half_arr(word).lanes;
+        let mut level: [u64; 8] = [0; 8];
+        for (lane, slot) in level.iter_mut().enumerate().take(lanes as usize) {
+            *slot = simd::elem(a, 1, lane as u32);
+        }
+        let mut width = lanes as usize;
+        let mut flags = Flags::NONE;
+        while width > 1 {
+            for i in 0..width / 2 {
+                let (value, f) = binary(kind, level[2 * i], level[2 * i + 1], 0, env);
+                flags |= f;
+                level[i] = value;
+            }
+            width /= 2;
+        }
+        self.set_fp_flags(flags);
+        self.st.v.write(isa::rd(word), 2, level[0]);
+        Ok(())
+    }
+
+    /// `FMLA`/`FMLS`/`FMUL`/`FMULX` by one halfword, vector and scalar
+    /// (DDI 0487 C7.2, the `_RH_H` encodings): `Vm` is four bits and the
+    /// index is `H:L:M`.
+    fn h_elem(&mut self, word: u32, op: Op, scalar: bool) -> Result<(), Trap> {
+        let lanes = if scalar { 1 } else { half_arr(word).lanes };
+        let index = elem_index_hlm(word);
+        let fixed = simd::elem(self.st.v.q(isa::field(word, 19, 16)), 1, index);
+        let d = isa::rd(word);
+        let a = self.st.v.q(isa::rn(word));
+        let acc = self.st.v.q(d);
+        let env = fp::env(self.st.sys.fpcr, H);
+        let kind = match op {
+            Op::FmlaElemH | Op::FmlaElemHs => Kind::Mla,
+            Op::FmlsElemH | Op::FmlsElemHs => Kind::Mls,
+            Op::FmulElemH | Op::FmulElemHs => Kind::Mul,
+            Op::FmulxElemH | Op::FmulxElemHs => Kind::Mulx,
+            _ => return Err(Trap::undefined()),
+        };
+        let mut flags = Flags::NONE;
+        let mut out = 0u128;
+        for lane in 0..lanes {
+            let (value, f) = binary(
+                kind,
+                simd::elem(a, 1, lane),
+                fixed,
+                simd::elem(acc, 1, lane),
+                env,
+            );
+            flags |= f;
+            out = simd::set_elem(out, 1, lane, value);
+        }
+        self.set_fp_flags(flags);
+        self.h_write(word, scalar, out);
+        Ok(())
+    }
+}
+
+/// The arrangement of a half-precision vector: `4H`, or `8H` with `Q`.
+fn half_arr(word: u32) -> Arrangement {
+    Arrangement {
+        esize: 1,
+        lanes: if isa::q(word) { 8 } else { 4 },
+    }
+}
+
+/// `H:L:M`, the halfword index of every by-element form whose `Vm` is four
+/// bits wide.
+fn elem_index_hlm(word: u32) -> u32 {
+    (u32::from(isa::bit(word, 11)) << 2)
+        | (u32::from(isa::bit(word, 21)) << 1)
+        | u32::from(isa::bit(word, 20))
+}
+
+/// The two-operand half-precision operations, named once for every encoding
+/// that reaches them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mulx,
+    Max,
+    Min,
+    MaxNum,
+    MinNum,
+    Abd,
+    Recps,
+    Rsqrts,
+    Cmp(FpCmp),
+    Mla,
+    Mls,
+}
+
+/// Which operation a three-same row is.
+fn same_kind(op: Op) -> Option<Kind> {
+    Some(match op {
+        Op::FaddH | Op::FaddpH => Kind::Add,
+        Op::FsubH => Kind::Sub,
+        Op::FmulH => Kind::Mul,
+        Op::FdivH => Kind::Div,
+        Op::FmulxH | Op::FmulxHs => Kind::Mulx,
+        Op::FmaxH | Op::FmaxpH => Kind::Max,
+        Op::FminH | Op::FminpH => Kind::Min,
+        Op::FmaxnmH | Op::FmaxnmpH => Kind::MaxNum,
+        Op::FminnmH | Op::FminnmpH => Kind::MinNum,
+        Op::FabdH | Op::FabdHs => Kind::Abd,
+        Op::FrecpsH | Op::FrecpsHs => Kind::Recps,
+        Op::FrsqrtsH | Op::FrsqrtsHs => Kind::Rsqrts,
+        Op::FcmeqH | Op::FcmeqHs => Kind::Cmp(FpCmp::Eq),
+        Op::FcmgeH | Op::FcmgeHs => Kind::Cmp(FpCmp::Ge),
+        Op::FcmgtH | Op::FcmgtHs => Kind::Cmp(FpCmp::Gt),
+        Op::FacgeH | Op::FacgeHs => Kind::Cmp(FpCmp::AbsGe),
+        Op::FacgtH | Op::FacgtHs => Kind::Cmp(FpCmp::AbsGt),
+        Op::FmlaH => Kind::Mla,
+        Op::FmlsH => Kind::Mls,
+        _ => return None,
+    })
+}
+
+/// One lane of a two-operand operation; `acc` is the destination's lane,
+/// which only the multiply-accumulates read.
+fn binary(kind: Kind, x: u64, y: u64, acc: u64, env: Env) -> (u64, Flags) {
+    match kind {
+        Kind::Add => fp::add(H, x, y, env),
+        Kind::Sub => fp::sub(H, x, y, env),
+        Kind::Mul => fp::mul(H, x, y, env),
+        Kind::Div => fp::div(H, x, y, env),
+        Kind::Mulx => mulx(H, x, y, env),
+        Kind::Max => fp::max_min(H, x, y, false, env),
+        Kind::Min => fp::max_min(H, x, y, true, env),
+        Kind::MaxNum => fp::max_min_num(H, x, y, false, env),
+        Kind::MinNum => fp::max_min_num(H, x, y, true, env),
+        Kind::Abd => simd::fabd(H, x, y, env),
+        Kind::Recps => step_fused(x, y, false, env),
+        Kind::Rsqrts => step_fused(x, y, true, env),
+        Kind::Cmp(c) => {
+            let (held, f) = simd::fcompare(H, x, y, c, env);
+            (simd::mask_of(held, 1), f)
+        }
+        Kind::Mla => fp::mul_add(H, acc, x, y, env),
+        Kind::Mls => fp::mul_add(H, acc, fp::neg(H, x), y, env),
+    }
+}
+
+/// The vector operation a scalar two-register row is the one-lane form of,
+/// so that [`unary`] names each operation once.
+fn vector_op(op: Op) -> Op {
+    match op {
+        Op::FcvtnsHs => Op::FcvtnsH,
+        Op::FcvtmsHs => Op::FcvtmsH,
+        Op::FcvtasHs => Op::FcvtasH,
+        Op::ScvtfHs => Op::ScvtfH,
+        Op::FcmgtZeroHs => Op::FcmgtZeroH,
+        Op::FcmeqZeroHs => Op::FcmeqZeroH,
+        Op::FcmltZeroHs => Op::FcmltZeroH,
+        Op::FcvtpsHs => Op::FcvtpsH,
+        Op::FcvtzsHs => Op::FcvtzsH,
+        Op::FrecpeHs => Op::FrecpeH,
+        Op::FcvtnuHs => Op::FcvtnuH,
+        Op::FcvtmuHs => Op::FcvtmuH,
+        Op::FcvtauHs => Op::FcvtauH,
+        Op::UcvtfHs => Op::UcvtfH,
+        Op::FcmgeZeroHs => Op::FcmgeZeroH,
+        Op::FcmleZeroHs => Op::FcmleZeroH,
+        Op::FcvtpuHs => Op::FcvtpuH,
+        Op::FcvtzuHs => Op::FcvtzuH,
+        Op::FrsqrteHs => Op::FrsqrteH,
+        other => other,
+    }
+}
+
+/// One lane of a two-register operation on a half.
+fn unary(op: Op, x: u64, fpcr: u64) -> Result<(u64, Flags), Trap> {
+    let env = fp::env(fpcr, H);
+    let rint = |mode: Option<Round>, exact: bool| {
+        fp::round_int(H, x, mode.map_or(env, |r| env.round(r)), exact)
+    };
+    // The integer is a halfword: `FCVTZS Vd.8H` gives eight 16-bit lanes.
+    let to_int = |mode: Round, signed: bool| fp::to_int(H, x, 16, signed, env.round(mode));
+    let cmp = |a: u64, b: u64, c: FpCmp| {
+        let (held, f) = simd::fcompare(H, a, b, c, env);
+        (simd::mask_of(held, 1), f)
+    };
+    Ok(match op {
+        Op::FrintnH => rint(Some(Round::TiesEven), false),
+        Op::FrintmH => rint(Some(Round::TowardNegative), false),
+        Op::FrintpH => rint(Some(Round::TowardPositive), false),
+        Op::FrintzH => rint(Some(Round::TowardZero), false),
+        Op::FrintaH => rint(Some(Round::TiesAway), false),
+        Op::FrintxH => rint(None, true),
+        Op::FrintiH => rint(None, false),
+        Op::FcvtnsH => to_int(Round::TiesEven, true),
+        Op::FcvtnuH => to_int(Round::TiesEven, false),
+        Op::FcvtmsH => to_int(Round::TowardNegative, true),
+        Op::FcvtmuH => to_int(Round::TowardNegative, false),
+        Op::FcvtpsH => to_int(Round::TowardPositive, true),
+        Op::FcvtpuH => to_int(Round::TowardPositive, false),
+        Op::FcvtzsH => to_int(Round::TowardZero, true),
+        Op::FcvtzuH => to_int(Round::TowardZero, false),
+        Op::FcvtasH => to_int(Round::TiesAway, true),
+        Op::FcvtauH => to_int(Round::TiesAway, false),
+        Op::ScvtfH => fp::from_int(H, x, 16, true, env),
+        Op::UcvtfH => fp::from_int(H, x, 16, false, env),
+        Op::FcmeqZeroH => cmp(x, 0, FpCmp::Eq),
+        Op::FcmgeZeroH => cmp(x, 0, FpCmp::Ge),
+        Op::FcmgtZeroH => cmp(x, 0, FpCmp::Gt),
+        // `FCMLT #0` and `FCMLE #0` are `0 > x` and `0 >= x`, which is not
+        // the negation of `x >= 0` once a NaN is involved.
+        Op::FcmltZeroH => cmp(0, x, FpCmp::Gt),
+        Op::FcmleZeroH => cmp(0, x, FpCmp::Ge),
+        Op::FabsH => (fp::abs(H, x), Flags::NONE),
+        Op::FnegH => (fp::neg(H, x), Flags::NONE),
+        Op::FsqrtH => fp::sqrt(H, x, env),
+        Op::FrecpeH => recip_estimate(x, fpcr),
+        Op::FrsqrteH => rsqrt_estimate(x, env),
+        Op::FrecpxHs => recpx(x, env),
+        _ => return Err(Trap::undefined()),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// The Arm functions that are not one IEEE operation
+// ---------------------------------------------------------------------------
+
+/// `FPUnpack`'s flush of a subnormal operand, as a bit operation: a zero of
+/// the same sign under the environment's rule, reported where it says so
+/// (never, for half precision under `FZ16`).
+fn flush(prec: Prec, value: u64, env: Env) -> (u64, Flags) {
+    let subnormal = matches!(
+        fp::classify(prec, value),
+        Category::NegativeSubnormal | Category::PositiveSubnormal
+    );
+    if !subnormal || !env.subnormal_inputs.flushes() {
+        return (value, Flags::NONE);
+    }
+    let flags = if env.subnormal_inputs.reports() {
+        Flags::DENORMAL
+    } else {
+        Flags::NONE
+    };
+    (value & fp::sign_bit(prec), flags)
+}
+
+fn is_nan(prec: Prec, v: u64) -> bool {
+    matches!(
+        fp::classify(prec, v),
+        Category::SignalingNan | Category::QuietNan
+    )
+}
+
+fn is_inf(prec: Prec, v: u64) -> bool {
+    matches!(
+        fp::classify(prec, v),
+        Category::PositiveInfinity | Category::NegativeInfinity
+    )
+}
+
+fn is_zero(prec: Prec, v: u64) -> bool {
+    matches!(
+        fp::classify(prec, v),
+        Category::PositiveZero | Category::NegativeZero
+    )
+}
+
+/// The default NaN of an environment at a precision.
+fn default_nan(prec: Prec, env: Env) -> u64 {
+    let quiet = match prec {
+        Prec::Half => B16::QUIET_NAN,
+        Prec::Single => B32::QUIET_NAN,
+        Prec::Double => B64::QUIET_NAN,
+    };
+    if env.nan.default_sign {
+        quiet | fp::sign_bit(prec)
+    } else {
+        quiet
+    }
+}
+
+/// The quiet bit of a NaN at a precision.
+const fn quiet_bit(prec: Prec) -> u64 {
+    match prec {
+        Prec::Half => 1 << 9,
+        Prec::Single => 1 << 22,
+        Prec::Double => 1 << 51,
+    }
+}
+
+/// `FPProcessNaN`: the operand quietened, or the default NaN under `DN`,
+/// raising Invalid Operation for a signaling one.
+fn process_nan(prec: Prec, v: u64, env: Env) -> (u64, Flags) {
+    let flags = if fp::classify(prec, v) == Category::SignalingNan {
+        Flags::INVALID
+    } else {
+        Flags::NONE
+    };
+    if env.nan.propagate == float::Propagate::Default {
+        (default_nan(prec, env), flags)
+    } else {
+        (v | quiet_bit(prec), flags)
+    }
+}
+
+/// `FPProcessNaNs`: a signaling NaN in operand order, then a quiet one.
+/// `None` when neither operand is a NaN.
+fn process_nans(prec: Prec, a: u64, b: u64, env: Env) -> Option<(u64, Flags)> {
+    let snan = |v: u64| fp::classify(prec, v) == Category::SignalingNan;
+    let pick = if snan(a) {
+        a
+    } else if snan(b) {
+        b
+    } else if is_nan(prec, a) {
+        a
+    } else if is_nan(prec, b) {
+        b
+    } else {
+        return None;
+    };
+    let (r, _) = process_nan(prec, pick, env);
+    let flags = if snan(a) || snan(b) {
+        Flags::INVALID
+    } else {
+        Flags::NONE
+    };
+    Some((r, flags))
+}
+
+/// `FPTwo`, `FPOnePointFive` and friends: a constant at a precision with a
+/// sign.
+fn signed(prec: Prec, magnitude: u64, negative: bool) -> u64 {
+    if negative {
+        magnitude | fp::sign_bit(prec)
+    } else {
+        magnitude
+    }
+}
+
+/// `FPMulX` (DDI 0487 shared pseudocode): a multiply whose `0 × ∞` is `±2.0`
+/// rather than the default NaN, with no exception — which is what makes
+/// `FMULX` the step a reciprocal (square root) iteration can use on a zero
+/// or infinite input. The operands are flushed first, so a subnormal times
+/// infinity is `±2.0` under `FZ16` too.
+fn mulx(prec: Prec, x: u64, y: u64, env: Env) -> (u64, Flags) {
+    let (fx, ix) = flush(prec, x, env);
+    let (fy, iy) = flush(prec, y, env);
+    if !is_nan(prec, fx) && !is_nan(prec, fy) {
+        let zero_inf =
+            (is_inf(prec, fx) && is_zero(prec, fy)) || (is_zero(prec, fx) && is_inf(prec, fy));
+        if zero_inf {
+            let negative = (x ^ y) & fp::sign_bit(prec) != 0;
+            let two = fp::expand_imm(0x00, prec);
+            return (signed(prec, two, negative), ix | iy);
+        }
+    }
+    fp::mul(prec, x, y, env)
+}
+
+/// `FPRecipStepFused` (`FRECPS`, `2 - x·y`) and `FPRSqrtStepFused`
+/// (`FRSQRTS`, `(3 - x·y) / 2`), at half precision.
+///
+/// `op1` is negated *before* anything else, `FPNeg` being a bit operation,
+/// so a NaN in it comes back with its sign flipped. `0 × ∞` is `+2.0` and
+/// `+1.5` respectively with no exception; an infinite product is an
+/// infinity; everything else is "fully fused" — computed exactly and
+/// rounded once. Here that is done in binary64, where it *is* exact: both
+/// operands are binary16, so the product has at most 22 significant bits
+/// and lies between 2^-48 and 2^32, and adding 2 or 3 to it spans at most
+/// 50 bits; halving is exact too. The one rounding is the conversion back
+/// to half, which carries the flags, `FZ16` and the rounding mode — and the
+/// sign of an exact zero, `+0` but `-0` toward minus infinity, is IEEE's
+/// rule for the binary64 sum, which `FPRecipStepFused` states the same way.
+fn step_fused(x: u64, y: u64, rsqrt: bool, env: Env) -> (u64, Flags) {
+    let x = fp::neg(H, x);
+    let (fx, _) = flush(H, x, env);
+    let (fy, _) = flush(H, y, env);
+    if let Some(nan) = process_nans(H, fx, fy, env) {
+        return nan;
+    }
+    let (inf_x, inf_y) = (is_inf(H, fx), is_inf(H, fy));
+    if (inf_x && is_zero(H, fy)) || (is_zero(H, fx) && inf_y) {
+        // `FPTwo('0')` and `FPOnePointFive('0')`.
+        return (if rsqrt { 0x3e00 } else { 0x4000 }, Flags::NONE);
+    }
+    if inf_x || inf_y {
+        return (fp::inf(H, (fx ^ fy) & 0x8000 != 0), Flags::NONE);
+    }
+    let exact = Env::ARM.round(env.round);
+    let wide = |v: u64| float::convert::<B16, B64>(v, exact).0;
+    let constant = if rsqrt {
+        0x4008_0000_0000_0000
+    } else {
+        0x4000_0000_0000_0000
+    };
+    let (mut r, _) = float::fma::<B64>(wide(fx), wide(fy), constant, exact);
+    if rsqrt {
+        r = float::mul::<B64>(r, 0x3fe0_0000_0000_0000, exact).0;
+    }
+    float::convert::<B64, B16>(r, env)
+}
+
+/// The exponent field and the 52-bit fraction register the estimate
+/// pseudocode works on, from a half.
+fn estimate_parts(x: u64) -> (i32, u64) {
+    (((x >> 10) & 0x1f) as i32, (x & 0x3ff) << 42)
+}
+
+/// `RecipEstimate` (DDI 0487 shared pseudocode), the 8-bit form: the
+/// reciprocal of a 9-bit fixed-point `a` in [0.5, 1), to 9 bits, rounded to
+/// nearest — integer arithmetic only.
+fn recip_estimate_int(a: u64) -> u64 {
+    let a = a * 2 + 1;
+    let b = (1u64 << 19) / a;
+    // `(b + 1) DIVRM 2`, which for a non-negative `b` is its ceiling half.
+    b.div_ceil(2)
+}
+
+/// `RecipSqrtEstimate`, the 8-bit form: the reciprocal square root of a
+/// fixed-point `a` in [0.25, 1), as the pseudocode's search for the largest
+/// `b` with `a·(b+1)² < 2^28`.
+fn rsqrt_estimate_int(a: u64) -> u64 {
+    let a = if a < 256 {
+        // [0.25, 0.5): promote to the 9-bit range in units of 1/512.
+        a * 2 + 1
+    } else {
+        // [0.5, 1): drop the bottom bit, round up to the nearest 1/256.
+        (((a >> 1) << 1) + 1) * 2
+    };
+    let mut b: u64 = 512;
+    while a * (b + 1) * (b + 1) < (1 << 28) {
+        b += 1;
+    }
+    b.div_ceil(2)
+}
+
+/// `FPRecipEstimate` at N = 16 (`FRECPE`).
+fn recip_estimate(x: u64, fpcr: u64) -> (u64, Flags) {
+    let env = fp::env(fpcr, H);
+    let (v, _) = flush(H, x, env);
+    let negative = v & 0x8000 != 0;
+    match fp::classify(H, v) {
+        Category::SignalingNan | Category::QuietNan => return process_nan(H, v, env),
+        Category::PositiveInfinity | Category::NegativeInfinity => {
+            return (signed(H, 0, negative), Flags::NONE);
+        }
+        Category::PositiveZero | Category::NegativeZero => {
+            return (fp::inf(H, negative), Flags::DIV_BY_ZERO);
+        }
+        _ => {}
+    }
+    let magnitude = v & 0x7fff;
+    // `Abs(value) < 2.0^-16`: a subnormal below 256 × 2^-24. Its reciprocal
+    // overflows, to infinity or the largest normal as the rounding mode
+    // says, with Overflow and Inexact.
+    if magnitude < 0x0100 {
+        let to_inf = match env.round {
+            Round::TiesEven | Round::TiesAway => true,
+            Round::TowardPositive => !negative,
+            Round::TowardNegative => negative,
+            Round::TowardZero => false,
+        };
+        let r = if to_inf {
+            fp::inf(H, negative)
+        } else {
+            signed(H, B16::MAX_FINITE, negative)
+        };
+        return (r, Flags::OVERFLOW | Flags::INEXACT);
+    }
+    // `FZ16` and `Abs(value) >= 2.0^14`: the result would be subnormal, and
+    // is flushed to a zero with `UFC` alone.
+    if fpcr & fp::fpcr::FZ16 != 0 && magnitude >= 0x7400 {
+        return (signed(H, 0, negative), Flags::UNDERFLOW);
+    }
+    let (mut exp, mut fraction) = estimate_parts(v);
+    if exp == 0 {
+        if fraction >> 51 == 0 {
+            exp = -1;
+            fraction = (fraction << 2) & ((1 << 52) - 1);
+        } else {
+            fraction = (fraction << 1) & ((1 << 52) - 1);
+        }
+    }
+    let scaled = (1 << 8) | (fraction >> 44);
+    let mut result_exp = 29 - exp;
+    let estimate = recip_estimate_int(scaled);
+    let mut fraction = (estimate & 0xff) << 44;
+    if result_exp == 0 {
+        fraction = (1 << 51) | (fraction >> 1);
+    } else if result_exp == -1 {
+        fraction = (1 << 50) | (fraction >> 2);
+        result_exp = 0;
+    }
+    let sign = if negative { 0x8000 } else { 0 };
+    (
+        sign | ((result_exp as u64 & 0x1f) << 10) | (fraction >> 42),
+        Flags::NONE,
+    )
+}
+
+/// `FPRSqrtEstimate` at N = 16 (`FRSQRTE`).
+fn rsqrt_estimate(x: u64, env: Env) -> (u64, Flags) {
+    let (v, _) = flush(H, x, env);
+    let negative = v & 0x8000 != 0;
+    match fp::classify(H, v) {
+        Category::SignalingNan | Category::QuietNan => return process_nan(H, v, env),
+        Category::PositiveZero | Category::NegativeZero => {
+            return (fp::inf(H, negative), Flags::DIV_BY_ZERO);
+        }
+        _ if negative => return (default_nan(H, env), Flags::INVALID),
+        Category::PositiveInfinity => return (0, Flags::NONE),
+        _ => {}
+    }
+    let (mut exp, mut fraction) = estimate_parts(v);
+    if exp == 0 {
+        while fraction >> 51 == 0 {
+            fraction = (fraction << 1) & ((1 << 52) - 1);
+            exp -= 1;
+        }
+        fraction = (fraction << 1) & ((1 << 52) - 1);
+    }
+    let scaled = if exp & 1 == 0 {
+        (1 << 8) | (fraction >> 44)
+    } else {
+        (1 << 7) | (fraction >> 45)
+    };
+    // `(44 - exp) DIVRM 2`: `exp` is at least -9 here, so the dividend is
+    // positive and rounding down is plain division.
+    let result_exp = ((44 - exp) / 2) as u64;
+    let estimate = rsqrt_estimate_int(scaled);
+    (
+        (result_exp & 0x1f) << 10 | (estimate & 0xff) << 2,
+        Flags::NONE,
+    )
+}
+
+/// `FPRecpX` at N = 16 (`FRECPX`): the sign, the exponent field inverted
+/// (or the largest normal exponent for a zero or subnormal), and a zero
+/// fraction — an exact power of two near the reciprocal, for scaling.
+fn recpx(x: u64, env: Env) -> (u64, Flags) {
+    let (v, _) = flush(H, x, env);
+    if is_nan(H, v) {
+        return process_nan(H, v, env);
+    }
+    let sign = x & 0x8000;
+    let exp = (x >> 10) & 0x1f;
+    let out = if exp == 0 { 0x1e } else { !exp & 0x1f };
+    (sign | (out << 10), Flags::NONE)
+}
+
+/// `FixedToFP` and `FPToFixed` on a half, for the fixed-point conversions
+/// the base interpreter reaches with `ftype == 0b11` or halfword lanes:
+/// `float`'s fixed-point conversions, which scale on the exponent and round
+/// once.
+pub(super) fn fixed(
+    to_float: bool,
+    signed: bool,
+    value: u64,
+    int_bits: u32,
+    fbits: u32,
+    env: Env,
+) -> (u64, Flags) {
+    if to_float {
+        if signed {
+            float::from_signed_fixed::<B16>(value as i64, int_bits, fbits, env)
+        } else {
+            float::from_unsigned_fixed::<B16>(value, int_bits, fbits, env)
+        }
+    } else {
+        let env = env.round(Round::TowardZero);
+        if signed {
+            let (v, f) = float::to_signed_fixed::<B16>(value, int_bits, fbits, env);
+            (v as u64, f)
+        } else {
+            float::to_unsigned_fixed::<B16>(value, int_bits, fbits, env)
+        }
+    }
+}

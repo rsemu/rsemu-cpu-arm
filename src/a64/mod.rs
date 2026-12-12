@@ -126,8 +126,8 @@
 //! `PMULL` is here, below), the pairwise long
 //! adds, the absolute-difference-long group, `FCVTXN`, the scalar
 //! floating-point by-element forms (`FMUL S0, S1, V2.S[1]`), and `FMULX`.
-//! `FEAT_FP16` arithmetic (half precision exists
-//! here only as a conversion format, which is Armv8.0-A), EL2 and EL3 (so
+//! `FEAT_FP16` arithmetic on a part without it (half precision is
+//! then only a conversion format, which is Armv8.0-A), EL2 and EL3 (so
 //! `HVC` and `SMC` are `UNDEFINED`, and so `CNTVOFF_EL2` does not exist and
 //! the virtual count equals the physical one), AArch32 at any level, MTE,
 //! SVE,
@@ -214,14 +214,25 @@
 //! | `FEAT_FRINTTS` | `FRINT32Z`, `FRINT32X`, `FRINT64Z`, `FRINT64X` | `ID_AA64ISAR1_EL1.FRINTTS` = 1 |
 //! | `FEAT_FCMA` | `FCMLA` (vector, by element), `FCADD` | `ID_AA64ISAR1_EL1.FCMA` = 1 |
 //! | `FEAT_I8MM` | `SMMLA`, `UMMLA`, `USMMLA`, `USDOT`, `SUDOT` | `ID_AA64ISAR1_EL1.I8MM` = 1 |
+//! | `FEAT_FP16` | half-precision arithmetic: every scalar `F*` at `ftype` 0b11, the Advanced SIMD FP16 groups, by element, `FCMLA`/`FCADD` on halves | `ID_AA64PFR0_EL1.FP` = `.AdvSIMD` = 1 |
 //!
 //! The private `crypto` module has the arithmetic and the standards it is checked
 //! against.
 //!
-//! Not here yet: `FEAT_FP16` (half-precision arithmetic, so also the
-//! half-precision `FCMLA`/`FCADD`), `FEAT_FHM` (`FMLAL`/`FMLSL`, which the
-//! architecture only allows beside FP16), `FEAT_BF16`, the SM3/SM4
-//! instructions, and `FEAT_LRCPC3`. Where an ID field's encodings nest —
+//! `FPCR.AHP`, the alternative half-precision format, applies to every
+//! conversion into or out of half precision on any part with floating
+//! point; `FPCR.FZ16` exists with `FEAT_FP16`. [`fp`] has the rules, and
+//! the private `exec::fp16` module the half-precision functions that are
+//! not one IEEE operation (`FPMulX`, the reciprocal steps and estimates).
+//!
+//! Not here yet: the single- and double-precision reciprocal estimates
+//! and steps (`FRECPE`, `FRSQRTE`, `FRECPS`, `FRSQRTS`, `FRECPX` and
+//! `FMULX` exist here at half precision only), the scalar fixed-point
+//! conversions in the Advanced SIMD shift-by-immediate encoding at every
+//! precision, `FEAT_FHM` (`FMLAL`/`FMLSL`), `FEAT_BF16`, the SM3/SM4
+//! instructions, and `FEAT_LRCPC3`.
+//!
+//! Where an ID field's encodings nest —
 //! `AES` and `PMULL`, `SHA2` and SHA-512, `LRCPC` and `LRCPC2`, `TS` and
 //! FlagM2 — a [`isa::Features`] set naming the inner feature without the
 //! outer one decodes its rows but cannot report them, and no named part is
@@ -655,8 +666,10 @@ impl Config {
     /// `ID_AA64ISAR1_EL1.LRCPC` and `.DPB` all `0b0001`). Its cryptographic
     /// unit is a build option of the part, so this configuration leaves the
     /// AES and SHA instructions out, as the A53's does. It also has
-    /// `FEAT_FP16`, which this core does not implement: `ID_AA64PFR0_EL1`
-    /// says so here rather than claiming instructions that would `UNDEF`.
+    /// `FEAT_FP16`, the Armv8.2 half-precision extension its Technical
+    /// Reference Manual lists, so `ID_AA64PFR0_EL1.FP` and `.AdvSIMD` are
+    /// `0b0001` here; but not `FEAT_FHM` (`ID_AA64ISAR0_EL1.FHM` is zero in
+    /// the TRM value `neoverse_n1_reports_its_trm_isar_values` checks).
     #[must_use]
     pub const fn neoverse_n1() -> Config {
         Config {
@@ -671,6 +684,7 @@ impl Config {
                 dotprod: true,
                 lrcpc: true,
                 dpb: true,
+                fp16: true,
                 ..Features::NONE
             },
             midr: 0x410f_d0c0,
@@ -807,13 +821,19 @@ impl Config {
     pub const fn id_aa64pfr0(&self) -> u64 {
         // EL0 = 0b0001, EL1 = 0b0001, both AArch64 only.
         let mut value = 0x0000_0000_0000_0011;
-        // 0b1111 is "not implemented" in both fields, and 0b0000 is the
-        // Armv8.0 baseline — no `FEAT_FP16`, which this core does not have.
+        // 0b1111 is "not implemented" in both fields, 0b0000 the Armv8.0
+        // baseline, and 0b0001 the baseline with half-precision arithmetic
+        // (`FEAT_FP16`), which the architecture grants to both fields
+        // together.
         if !self.features.fp {
             value |= 0xf << 16;
+        } else if self.features.fp16 {
+            value |= 1 << 16;
         }
         if !self.features.advsimd {
             value |= 0xf << 20;
+        } else if self.features.fp16 {
+            value |= 1 << 20;
         }
         value
     }

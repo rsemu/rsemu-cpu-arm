@@ -36,21 +36,31 @@
 //!
 //! # Deviations, stated rather than hidden
 //!
-//! * **`FPCR.AHP` is RES0 here.** The alternative half-precision format (no
-//!   infinities, no NaNs, one more exponent value) is a second encoding of
-//!   binary16 that only `FCVT` and the SIMD widening/narrowing pair can reach.
-//!   This core does not implement it, so the bit reads back as zero after a
-//!   write and a guest that wanted it can tell — which is the honest failure.
-//!   Silently ignoring a set `AHP` would make every half conversion quietly
-//!   wrong instead.
 //! * **The exception-enable bits (`FPCR.IDE`, `IXE`, `UFE`, `OFE`, `DZE`,
 //!   `IOE`) are RES0.** Trapped floating-point exceptions are OPTIONAL in
 //!   Armv8-A (DDI 0487 D1: "if trapped exceptions are not implemented, these
 //!   bits are RES0"), and a core that has none must read them as zero. The
 //!   cumulative bits in `FPSR` are what a guest actually uses.
-//! * **`FPCR.FZ16` is RES0**, because half-precision *arithmetic*
-//!   (`FEAT_FP16`) is not implemented; half exists here only as a conversion
-//!   target, and Armv8.0-A has that unconditionally.
+//!
+//! # Half precision
+//!
+//! `FPCR.AHP` selects the **alternative half-precision format** for the
+//! conversions — `FCVT`, `FCVTL`, `FCVTN` — and for nothing else: `FPUnpack`
+//! clears `AHP` before it looks, so half-precision *arithmetic* is always
+//! IEEE (DDI 0487 shared pseudocode, `FPUnpack`, `FPUnpackCV`). The format
+//! has no infinities and no NaNs; the all-ones exponent is one more binade of
+//! normal numbers, so the largest magnitude is 131 008. [`convert`] has the
+//! rules, from `FPConvert` and `FPRoundBase`.
+//!
+//! `FPCR.FZ16` is flush-to-zero for half-precision *arithmetic* and exists
+//! only with `FEAT_FP16`; on a part without it the bit is RES0, and the
+//! interpreter masks it on the way in. It differs from `FZ` in one
+//! guest-visible way: a half-precision operand it flushes does **not** set
+//! `FPSR.IDC` — `FPUnpackBase`'s `N == 16` branch returns `FPType_Zero` with
+//! no `FPProcessException(FPExc_InputDenorm)`, where the single and double
+//! branches raise it. A flushed *result* sets `UFC` alike for all three
+//! (`FPRoundBase`). Neither reaches a conversion: `FPUnpackCV` and
+//! `FPRoundCV` both clear `FZ16`.
 //!
 //! `FPSR.QC` used to be on that list, described as storage because nothing
 //! saturated. It is not any more: the Advanced SIMD saturating arithmetic sets
@@ -261,11 +271,17 @@ pub mod fpcr {
     pub const FZ: u64 = 1 << 24;
     /// Default NaN: every propagated NaN is replaced by the default one.
     pub const DN: u64 = 1 << 25;
+    /// Alternative half-precision format for the conversions.
+    pub const AHP: u64 = 1 << 26;
+    /// Flush-to-zero for half-precision arithmetic. `FEAT_FP16` only: on a
+    /// part without it the interpreter leaves it out of what a write keeps.
+    pub const FZ16: u64 = 1 << 19;
 
-    /// Every bit a write may set. Everything else is RES0 — see the module
-    /// documentation for which, and why each is not implemented rather than
-    /// forgotten.
-    pub const WRITABLE: u64 = RMODE | FZ | DN;
+    /// Every bit a write may set on any part with floating point. Everything
+    /// else is RES0 — see the module documentation for which, and why each
+    /// is not implemented rather than forgotten — except [`FZ16`], which a
+    /// part with `FEAT_FP16` adds.
+    pub const WRITABLE: u64 = RMODE | FZ | DN | AHP;
 }
 
 /// The `FPSR` bits this core acts on (DDI 0487 D17.2.x, `FPSR`).
@@ -306,22 +322,41 @@ pub const fn rounding(fpcr: u64) -> Round {
     }
 }
 
-/// The floating-point environment `FPCR` describes, for an operation at
-/// `prec`.
+/// The floating-point environment `FPCR` describes, for an *arithmetic*
+/// operation at `prec`.
 ///
 /// `FPCR.FZ` deliberately does **not** apply at half precision: flushing there
-/// is `FPCR.FZ16`, which needs `FEAT_FP16` and is RES0 on this core. A guest
-/// that sets `FZ` and then converts a subnormal half must still see the exact
-/// value, and folding the two bits together is how that stops being true.
+/// is `FPCR.FZ16`, which is RES0 without `FEAT_FP16`. A guest that sets `FZ`
+/// and then converts a subnormal half must still see the exact value, and
+/// folding the two bits together is how that stops being true. `FZ16` also
+/// flushes differently — it does not report the operands it flushed (see the
+/// module documentation) — which is [`float::InputSubnormal::Flushed`]
+/// rather than `FlushedFlagged`.
+///
+/// A conversion between precisions does not use this directly: see
+/// [`convert`].
 #[must_use]
 pub fn env(fpcr: u64, prec: Prec) -> Env {
+    let base = base_env(fpcr);
+    match prec {
+        Prec::Half if fpcr & fpcr::FZ16 != 0 => Env {
+            subnormal_inputs: float::InputSubnormal::Flushed,
+            flush_outputs: true,
+            ..base
+        },
+        Prec::Half => base,
+        _ => base.flush(fpcr & fpcr::FZ != 0),
+    }
+}
+
+/// `FPCR`'s rounding mode and NaN rule, with nothing flushed.
+fn base_env(fpcr: u64) -> Env {
     let base = if fpcr & fpcr::DN != 0 {
         Env::ARM_DEFAULT_NAN
     } else {
         Env::ARM
     };
-    let flush = fpcr & fpcr::FZ != 0 && prec != Prec::Half;
-    base.round(rounding(fpcr)).flush(flush)
+    base.round(rounding(fpcr))
 }
 
 /// Fold a set of exceptions into `FPSR`'s cumulative bits.
@@ -644,33 +679,149 @@ fn flush_operand(prec: Prec, value: u64, env: Env) -> (u64, Flags) {
 // Conversion
 // ---------------------------------------------------------------------------
 
-/// `FCVT`: convert between two floating-point precisions.
+/// `FCVT`, `FCVTL` and `FCVTN`: convert between two floating-point
+/// precisions (DDI 0487 shared pseudocode, `FPConvert`).
 ///
-/// The environment is asked for twice on purpose: flushing is a property of
-/// the *format* being flushed, and `FPCR.FZ` does not reach half precision
-/// (see [`env()`]). A narrowing conversion into half must therefore not flush
-/// its result, and a widening one out of half must not flush its operand.
+/// Flushing is a property of the *format* being flushed, and the two ends are
+/// asked separately: `FPUnpackCV` flushes a single or double operand under
+/// `FPCR.FZ` (reporting `IDC`) and never a half one, and `FPRoundCV` flushes
+/// a single or double result under `FZ` and never a half one — `FZ16` is
+/// cleared for conversions at both ends. A narrowing into half from a
+/// subnormal single under `FZ` is therefore a zero with `IDC`, not the
+/// underflow the unflushed operand would round to.
+///
+/// With `FPCR.AHP` set, a half-precision end is the alternative format: see
+/// [`to_alt_half`] and [`from_alt_half`].
 #[must_use]
 pub fn convert(from: Prec, to: Prec, value: u64, fpcr: u64) -> (u64, Flags) {
-    // The operand is unpacked under the source format's rules and the result
-    // is rounded under the destination's; when either end is half, neither
-    // flushes, which is what taking the stricter of the two gives.
-    let env = if from == Prec::Half || to == Prec::Half {
-        env(fpcr, Prec::Half)
-    } else {
-        env(fpcr, from)
-    };
-    match (from, to) {
-        (Prec::Half, Prec::Single) => float::convert::<B16, B32>(value, env),
-        (Prec::Half, Prec::Double) => float::convert::<B16, B64>(value, env),
-        (Prec::Single, Prec::Half) => float::convert::<B32, B16>(value, env),
-        (Prec::Single, Prec::Double) => float::convert::<B32, B64>(value, env),
-        (Prec::Double, Prec::Half) => float::convert::<B64, B16>(value, env),
-        (Prec::Double, Prec::Single) => float::convert::<B64, B32>(value, env),
+    if from == to {
         // Same-format `FCVT` is unallocated and never decodes; answering the
         // operand back is the only harmless thing to do if it ever did.
-        _ => (value, Flags::NONE),
+        return (value, Flags::NONE);
     }
+    let fz = fpcr & fpcr::FZ != 0;
+    let base = base_env(fpcr);
+    let ahp = fpcr & fpcr::AHP != 0;
+    if from == Prec::Half && ahp {
+        return from_alt_half(to, value);
+    }
+    // The operand, under its own format's rule.
+    let (value, input) = if from == Prec::Half {
+        (value, Flags::NONE)
+    } else {
+        flush_operand(from, value, base.flush(fz))
+    };
+    if to == Prec::Half && ahp {
+        let (r, f) = to_alt_half(from, value, base);
+        return (r, f | input);
+    }
+    // The result, under its own: `FZ` for single and double, nothing for half.
+    let out = Env {
+        flush_outputs: fz && to != Prec::Half,
+        ..base
+    };
+    let (r, f) = match (from, to) {
+        (Prec::Half, Prec::Single) => float::convert::<B16, B32>(value, out),
+        (Prec::Half, Prec::Double) => float::convert::<B16, B64>(value, out),
+        (Prec::Single, Prec::Half) => float::convert::<B32, B16>(value, out),
+        (Prec::Single, Prec::Double) => float::convert::<B32, B64>(value, out),
+        (Prec::Double, Prec::Half) => float::convert::<B64, B16>(value, out),
+        _ => float::convert::<B64, B32>(value, out),
+    };
+    (r, f | input)
+}
+
+/// Narrow a single or double into Arm's **alternative half-precision**
+/// format (`FPCR.AHP`), from `FPConvert` and `FPRoundBase`.
+///
+/// The format is IEEE binary16's layout with the all-ones exponent taken as
+/// one more binade of normal numbers, so it has no infinity and no NaN:
+///
+/// * a NaN of either kind converts to a **zero** of its sign and raises
+///   Invalid Operation (`if alt_hp then result = FPZero(sign)`, and the
+///   exception "`if fptype == FPType_SNaN || alt_hp`");
+/// * an infinity converts to the largest magnitude, `sign:Ones(15)`, and
+///   raises Invalid Operation;
+/// * a finite value that rounds to `2^17` or beyond does the same, with
+///   neither Overflow nor Inexact (`if biased_exp >= 2^E then result = sign
+///   :: Ones(N-1); FPProcessException(FPExc_InvalidOp); error = 0.0`) — in
+///   every rounding mode, because the check is on the rounded exponent and
+///   not on `overflow_to_inf`.
+///
+/// Everything below `2^15` rounds exactly as IEEE binary16 does, subnormals
+/// and underflow included, so it is that conversion. At and above `2^15` a
+/// value is normal in both formats and only the top binade differs, so it is
+/// rounded at half its magnitude — exact, a power-of-two scale in a format
+/// with exponent range to spare — and the result's exponent field moved up
+/// one. An IEEE overflow of the halved value is exactly a value that rounds
+/// to `2^17`.
+///
+/// `value` must already be flushed under `FPCR.FZ` (`FPUnpackCV`).
+#[must_use]
+pub fn to_alt_half(from: Prec, value: u64, env: Env) -> (u64, Flags) {
+    let sign = if value & sign_bit(from) != 0 {
+        0x8000
+    } else {
+        0
+    };
+    let (exp_bits, frac_bits) = match from {
+        Prec::Single => (8u32, 23u32),
+        _ => (11, 52),
+    };
+    let field = (value >> frac_bits) & ((1 << exp_bits) - 1);
+    let bias = (1u64 << (exp_bits - 1)) - 1;
+    match classify(from, value) {
+        Category::SignalingNan | Category::QuietNan => return (sign, Flags::INVALID),
+        Category::PositiveInfinity | Category::NegativeInfinity => {
+            return (sign | 0x7fff, Flags::INVALID);
+        }
+        _ => {}
+    }
+    let narrow = |v: u64| match from {
+        Prec::Single => float::convert::<B32, B16>(v, env),
+        _ => float::convert::<B64, B16>(v, env),
+    };
+    if field < bias + 15 {
+        return narrow(value);
+    }
+    // Halve by moving the exponent: `field >= bias + 15` is far from the
+    // bottom of single or double, so this is exact.
+    let (r, f) = narrow(value - (1u64 << frac_bits));
+    if f.contains(Flags::OVERFLOW) {
+        return (sign | 0x7fff, Flags::INVALID);
+    }
+    // `r` is a normal half at least 2^14, so its exponent field is at most
+    // 30 and the increment lands in the format's extra binade at worst.
+    (r + (1 << 10), f)
+}
+
+/// Widen a value in Arm's alternative half-precision format (`FPCR.AHP`)
+/// to single or double precision. Always exact and never raises anything:
+/// the format has no NaN to quiet and no infinity, and every value it holds
+/// is a normal or subnormal of the wider formats. `FPUnpackCV` ignores
+/// `FZ16`, so a subnormal is converted exactly too.
+#[must_use]
+pub fn from_alt_half(to: Prec, value: u64) -> (u64, Flags) {
+    let value = value & 0xffff;
+    if (value >> 10) & 0x1f != 0x1f {
+        // An ordinary binary16 encoding: the IEEE conversion, which cannot
+        // raise anything for a finite operand widening.
+        let env = Env::ARM;
+        return match to {
+            Prec::Single => float::convert::<B16, B32>(value, env),
+            _ => float::convert::<B16, B64>(value, env),
+        };
+    }
+    // The extra binade: 2^16 x 1.frac.
+    let negative = value & 0x8000 != 0;
+    let frac = value & 0x3ff;
+    let (bias, frac_bits) = match to {
+        Prec::Single => (127u64, 23u32),
+        _ => (1023, 52),
+    };
+    let bits = ((16 + bias) << frac_bits) | (frac << (frac_bits - 10));
+    let sign = if negative { sign_bit(to) } else { 0 };
+    (bits | sign, Flags::NONE)
 }
 
 /// `FCVTZS`/`FCVTNS`/… and their unsigned halves: float to integer.
@@ -813,6 +964,8 @@ mod tests {
             ("lift.rs", include_str!("lift.rs")),
             ("engine.rs", include_str!("engine.rs")),
             ("differential.rs", include_str!("differential.rs")),
+            ("exec/ext.rs", include_str!("exec/ext.rs")),
+            ("exec/fp16.rs", include_str!("exec/fp16.rs")),
         ];
         for (name, src) in sources {
             // Everything from the test module down is exempt.
@@ -823,8 +976,23 @@ mod tests {
                     None => line,
                 };
                 for needle in ["f16", "f32", "f64", "f128", "sqrtf", "libm"] {
+                    // As a word, so that `bf16` and `fp16` — names of
+                    // formats and features, not of host types — pass.
+                    let as_word = code.match_indices(needle).any(|(i, _)| {
+                        let before = code[..i].chars().next_back();
+                        let after = code[i + needle.len()..].chars().next();
+                        // A digit before is a literal's suffix (`1.0f32`)
+                        // and still counts.
+                        let letter = |c: Option<char>| {
+                            c.is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                        };
+                        let ident = |c: Option<char>| {
+                            c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+                        };
+                        !letter(before) && !ident(after)
+                    });
                     assert!(
-                        !code.contains(needle),
+                        !as_word,
                         "{name}:{}: `{needle}` on the guest path — guest \
                          floating point must go through `crate::float`",
                         n + 1
@@ -902,6 +1070,14 @@ mod tests {
         let fz = fpcr::FZ;
         assert!(env(fz, Prec::Single).flush_outputs);
         assert!(!env(fz, Prec::Half).flush_outputs);
+        // ... and `FZ16` reaches nothing else.
+        assert!(!env(fpcr::FZ16, Prec::Single).flush_outputs);
+        assert!(env(fpcr::FZ16, Prec::Half).flush_outputs);
+        assert_eq!(
+            env(fpcr::FZ16, Prec::Half).subnormal_inputs,
+            float::InputSubnormal::Flushed,
+            "FZ16 flushes an operand without reporting it"
+        );
         assert!(env(0, Prec::Single).nan.propagate == float::Propagate::SignalingFirst);
         assert!(env(fpcr::DN, Prec::Single).nan.propagate == float::Propagate::Default);
     }

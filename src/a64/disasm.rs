@@ -1345,9 +1345,10 @@ pub fn disassemble(word: u32, pc: u64, features: isa::Features) -> Disassembled 
         }
         Fmt::VecShiftImm => {
             let (esize, immhb) = shift_of(word);
-            // The fixed-point conversions exist only at the two widths that
-            // are floating-point formats; `immh` naming a byte or a halfword
-            // is reserved there even though it is a shift everywhere else.
+            // The fixed-point conversions exist only at the widths that are
+            // floating-point formats — a halfword only with `FEAT_FP16` —
+            // and `immh` naming another is reserved there even though it is
+            // a shift everywhere else.
             let fixed = matches!(
                 insn.op,
                 isa::Op::ScvtfFixVec
@@ -1355,7 +1356,8 @@ pub fn disassemble(word: u32, pc: u64, features: isa::Features) -> Disassembled 
                     | isa::Op::FcvtzsFixVec
                     | isa::Op::FcvtzuFixVec
             );
-            let arr = if fixed && esize < 2 {
+            let float_lanes = esize >= 2 || (esize == 1 && features.fp16);
+            let arr = if fixed && !float_lanes {
                 None
             } else {
                 simd::Arrangement::from_size(esize, isa::q(word))
@@ -1711,7 +1713,16 @@ pub fn disassemble(word: u32, pc: u64, features: isa::Features) -> Disassembled 
         | Fmt::ExtFjcvtzs
         | Fmt::VecFcmla
         | Fmt::VecFcadd
-        | Fmt::VecFcmlaElem => {}
+        | Fmt::VecFcmlaElem
+        | Fmt::Fp16Same
+        | Fmt::Fp16Misc
+        | Fmt::Fp16ScalarSame
+        | Fmt::Fp16ScalarMisc
+        | Fmt::Fp16Pair
+        | Fmt::Fp16Across
+        | Fmt::Fp16Elem
+        | Fmt::Fp16ScalarElem
+        | Fmt::Fp16Imm => {}
     }
 
     if !ops.is_empty() {
@@ -1753,6 +1764,7 @@ where
 }
 
 mod ext;
+mod fp16;
 
 #[cfg(test)]
 mod tests;

@@ -408,6 +408,7 @@ fn run_at(h: &Harness, pc: u64, code: &[u32]) {
 
 mod fcma;
 mod flagm;
+mod fp16;
 mod frintts;
 mod i8mm;
 mod jscvt;
@@ -491,7 +492,7 @@ fn no_named_part_has_a_feature_its_id_registers_cannot_report() {
         assert!(!f.sha256 || f.sha1, "{name}: SHA-256 without SHA-1");
         assert!(!f.lrcpc2 || f.lrcpc, "{name}: LRCPC2 without LRCPC");
         assert!(!f.flagm2 || f.flagm, "{name}: FlagM2 without FlagM");
-        let simd_ext = f.aes || f.sha1 || f.rdm || f.dotprod || f.fcma || f.i8mm;
+        let simd_ext = f.aes || f.sha1 || f.rdm || f.dotprod || f.fcma || f.i8mm || f.fp16;
         assert!(
             !simd_ext || f.advsimd,
             "{name}: a SIMD extension without SIMD"
@@ -701,6 +702,7 @@ fn every_extension_row_disassembles_as_llvm_does() {
     for row in isa::TABLE.iter().filter(|r| r.is_extension()) {
         assert!(
             LLVM.iter()
+                .chain(fp16::LLVM_HALF)
                 .any(|(w, _)| isa::decode(*w, Features::ALL).is_some_and(|r| r.op == row.op)),
             "{:?} has no disassembly case",
             row.op

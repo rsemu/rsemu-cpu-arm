@@ -15,7 +15,7 @@ use crate::float::{Category, Flags, Round};
 
 use super::super::crypto;
 use super::super::fp;
-use super::super::isa::{self, Insn, LsAccess, Nzcv, Op};
+use super::super::isa::{self, Feat, Insn, LsAccess, Nzcv, Op};
 use super::super::mmu::Access;
 use super::super::simd;
 use super::super::sysreg::sctlr;
@@ -30,6 +30,9 @@ impl Exec<'_> {
     pub(super) fn ext_execute(&mut self, word: u32, insn: &Insn) -> Result<(), Trap> {
         if insn.feat.is_simd_fp() && self.st.sys.fp_access_trapped() {
             return Err(self.fp_trap());
+        }
+        if matches!(insn.feat, Feat::Fp16) {
+            return self.fp16_execute(word, insn);
         }
         let op = insn.op;
         match op {
@@ -592,8 +595,13 @@ impl Exec<'_> {
         let size = isa::simd_size(word);
         let q = isa::q(word);
         let prec = match size {
-            // Half precision needs FEAT_FP16 as well, which this core does
-            // not implement, so `size` 0b01 is UNDEFINED with 0b00.
+            // Half precision needs FEAT_FP16 as well, so on a part without
+            // it `size` 0b01 is UNDEFINED with 0b00. (DDI 0487's 2025-12
+            // XML for "FCMLA (by element)" writes that test against
+            // `size == '10'`, the single-precision form; read beside the
+            // vector form's `size == '01'` and the `esize = 8 << size` it
+            // decodes to, that is a slip for the half-precision one.)
+            1 if self.cfg.features.fp16 => fp::Prec::Half,
             2 => fp::Prec::Single,
             3 if q && op != Op::FcmlaElem => fp::Prec::Double,
             _ => return Err(Trap::undefined()),

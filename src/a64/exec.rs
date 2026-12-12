@@ -2850,7 +2850,14 @@ impl<'a> Exec<'a> {
             // storage: a guest that sets `FPCR.AHP` or an exception-enable bit
             // reads back zero and can tell it did not get what it asked for.
             // `fp::fpcr`'s documentation lists which, and why each is absent.
-            SysReg::Fpcr => s.fpcr = value & fp::fpcr::WRITABLE,
+            SysReg::Fpcr => {
+                let fz16 = if self.cfg.features.fp16 {
+                    fp::fpcr::FZ16
+                } else {
+                    0
+                };
+                s.fpcr = value & (fp::fpcr::WRITABLE | fz16);
+            }
             SysReg::Fpsr => s.fpsr = value & fp::fpsr::WRITABLE,
             SysReg::Cntfrq => s.cntfrq = value & 0xffff_ffff,
             SysReg::Cntkctl => s.cntkctl = value,
@@ -3719,13 +3726,14 @@ impl<'a> Exec<'a> {
     ///
     /// Two rejections, and they are different in kind. `0b10` is unallocated
     /// in every arithmetic encoding, so it is `UNDEFINED` by the architecture.
-    /// `0b11` is half precision, which is allocated but needs `FEAT_FP16` —
-    /// this core does not have it, so half is `UNDEFINED` here too and
-    /// `ID_AA64PFR0_EL1.FP` says so. Half is still reachable through `FCVT`
-    /// and through a load or store, because Armv8.0-A has the *format*
-    /// without having arithmetic in it.
+    /// `0b11` is half precision, which is allocated but needs `FEAT_FP16` — a
+    /// part without it raises `UNDEFINED` and `ID_AA64PFR0_EL1.FP` says so.
+    /// Half is still reachable there through `FCVT` and through a load or
+    /// store, because Armv8.0-A has the *format* without having arithmetic in
+    /// it.
     fn arith_prec(&self, word: u32) -> Result<fp::Prec, Trap> {
         match fp::Prec::from_ptype(isa::ptype(word)) {
+            Some(fp::Prec::Half) if self.cfg.features.fp16 => Ok(fp::Prec::Half),
             Some(fp::Prec::Half) | None => Err(Trap::undefined()),
             Some(prec) => Ok(prec),
         }
@@ -3987,12 +3995,14 @@ impl<'a> Exec<'a> {
             // `FMOV` between the files moves bits and rounds nothing, so the
             // two widths must agree exactly: `W`↔`S` and `X`↔`D`. `X`↔`S`
             // would be a conversion, and the architecture does not allocate
-            // it.
+            // it. A half (`FEAT_FP16`, which `arith_prec` asked for) moves
+            // to and from either, zero-extended one way and the low sixteen
+            // bits the other.
             0b110 | 0b111 => {
                 let matched = match prec {
                     fp::Prec::Single => !sixty_four,
                     fp::Prec::Double => sixty_four,
-                    fp::Prec::Half => false,
+                    fp::Prec::Half => true,
                 };
                 if rmode != 0 || !matched {
                     return Err(Trap::undefined());
@@ -4073,6 +4083,33 @@ impl<'a> Exec<'a> {
         }
         let fbits = isa::fbits(word);
         let env = fp::env(self.st.sys.fpcr, prec);
+        if prec == fp::Prec::Half {
+            // The range argument above is binary32's and binary64's, not
+            // binary16's: 2^-64 is far below half precision's subnormals,
+            // so the chain of halvings would round more than once. Half
+            // goes through `float`'s fixed-point conversions, which scale
+            // on the exponent and round once.
+            let opcode = isa::cvt_opcode(word);
+            if opcode > 0b011 {
+                return Err(Trap::undefined());
+            }
+            // `SCVTF` 0b010, `UCVTF` 0b011, `FCVTZS` 0b000, `FCVTZU` 0b001.
+            let to_float = opcode & 0b010 != 0;
+            let signed = opcode & 1 == 0;
+            let value = if to_float {
+                self.read_reg(n, int_bits, false)
+            } else {
+                self.st.v.read(n, bytes)
+            };
+            let (result, flags) = fp16::fixed(to_float, signed, value, int_bits, fbits, env);
+            self.set_fp_flags(flags);
+            if to_float {
+                self.st.v.write(d, bytes, result);
+            } else {
+                self.write_reg(d, int_bits, false, result);
+            }
+            return Ok(());
+        }
         match isa::cvt_opcode(word) {
             0b010 | 0b011 => {
                 let signed = isa::cvt_opcode(word) == 0b010;
@@ -5092,9 +5129,13 @@ impl<'a> Exec<'a> {
         let d = isa::rd(word);
         let a = self.st.v.q(isa::rn(word));
         let current = self.st.v.q(d);
-        let env = arr
-            .prec()
-            .map(|prec| (prec, fp::env(self.st.sys.fpcr, prec)));
+        // Halfword lanes are a floating-point format only with `FEAT_FP16`,
+        // and only the fixed-point conversions below ask.
+        let lane_prec = match arr.prec() {
+            None if e == 1 && self.cfg.features.fp16 => Some(fp::Prec::Half),
+            prec => prec,
+        };
+        let env = lane_prec.map(|prec| (prec, fp::env(self.st.sys.fpcr, prec)));
         let mut flags = Flags::NONE;
         let mut saturated = false;
         let mut out = 0u128;
@@ -5942,9 +5983,10 @@ fn simd_permute(op: Op, arr: Arrangement, a: u128, b: u128) -> Option<u128> {
 
 /// The floating-point format an element width names.
 ///
-/// A byte is not one, and a halfword is one only as a conversion target — the
-/// arithmetic on it needs `FEAT_FP16`, which this core does not have, so the
-/// callers that could reach half precision are exactly the two conversions.
+/// A byte is not one, and a halfword is one here only as a conversion target:
+/// the callers that reach half precision are exactly the two conversions,
+/// which Armv8.0-A has without `FEAT_FP16`. Half-precision vector arithmetic
+/// has encodings of its own, executed by `exec::fp16`.
 fn prec_of(esize: u32) -> Result<fp::Prec, Trap> {
     match esize {
         1 => Ok(fp::Prec::Half),
@@ -6280,6 +6322,15 @@ fn fixed_convert(
     fbits: u32,
     env: Env,
 ) -> Result<(u64, Flags), Trap> {
+    if prec == fp::Prec::Half {
+        // Exactly, for the reason `Exec::fp_fixed_convert` gives.
+        let to_float = matches!(op, Op::ScvtfFixVec | Op::UcvtfFixVec);
+        let signed = matches!(op, Op::ScvtfFixVec | Op::FcvtzsFixVec);
+        if !to_float && !matches!(op, Op::FcvtzsFixVec | Op::FcvtzuFixVec) {
+            return Err(Trap::undefined());
+        }
+        return Ok(fp16::fixed(to_float, signed, value, bits, fbits, env));
+    }
     match op {
         Op::ScvtfFixVec | Op::UcvtfFixVec => {
             let (converted, mut flags) =
@@ -6323,6 +6374,7 @@ fn crc32(acc: u32, value: u64, bytes: u32, castagnoli: bool) -> u32 {
 }
 
 mod ext;
+mod fp16;
 mod fp_elem;
 
 #[cfg(test)]
