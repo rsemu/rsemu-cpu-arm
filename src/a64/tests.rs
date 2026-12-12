@@ -1509,6 +1509,86 @@ fn tlbi_makes_a_rewritten_descriptor_visible() {
     assert_eq!(h.cpu.x(2), 2);
 }
 
+/// `Cpu::flush_tlb` is the host's `TLBI`: a descriptor rewritten in RAM is
+/// invisible until it, and visible after it, for the code page and the data
+/// page alike, on every engine — the compiled ones fetch through a block
+/// cache and load through a shadow TLB, and both have to let go.
+#[test]
+fn flush_tlb_makes_a_descriptor_the_host_rewrote_visible() {
+    // Virtual 0x20_0000 is code and 0x20_1000 data; each is first mapped to
+    // one physical page and then to another with different contents.
+    const L3: u64 = 0x1_2000;
+    let leaf = |pa: u64| pa | desc::VALID | desc::TABLE | desc::AF;
+    let code = |imm: u32| {
+        [
+            movz(1, 1, imm, 0), // movz x1, #imm
+            0xf940_0062,        // ldr x2, [x3]
+            0x9100_04a5,        // add x5, x5, #1
+            0x17ff_fffd,        // b 0x20_0000
+        ]
+    };
+    let build = |engine: &str| {
+        let props = Props::new()
+            .with("cpu", "cortex-a53")
+            .with("engine", engine);
+        let cpu = Cpu::from_props(&props).expect("a part");
+        let ram = Arc::new(RamStore::new(RAM));
+        let space = AddressSpace::new("mem", 64);
+        space
+            .topology()
+            .map(Region::ram("ram", Arc::clone(&ram)), 0)
+            .expect("the map fits");
+        cpu.attach_space(Arc::new(space));
+        let put = move |at: u64, value: u64, bytes: usize| {
+            for (b, byte) in value.to_le_bytes().iter().take(bytes).enumerate() {
+                ram.write_u8(at + b as u64, *byte).expect("in range");
+            }
+        };
+        for (page, imm) in [(0x8000, 1), (0x9000, 2)] {
+            for (i, word) in code(imm).iter().enumerate() {
+                put(page + 4 * i as u64, u64::from(*word), 4);
+            }
+        }
+        put(0xa000, 0x1111, 8);
+        put(0xb000, 0x2222, 8);
+        put(0x1_0000, 0x1_1000 | desc::VALID | desc::TABLE, 8);
+        put(0x1_1000, desc::VALID | desc::AF, 8);
+        put(0x1_1008, L3 | desc::VALID | desc::TABLE, 8);
+        put(L3, leaf(0x8000), 8);
+        put(L3 + 8, leaf(0xa000), 8);
+        let mut regs = cpu.sysregs();
+        regs.ttbr0 = 0x1_0000;
+        regs.tcr = 25 | (25 << 16) | (0b10 << 30);
+        regs.vbar_el1 = 0x4000;
+        regs.sctlr |= sctlr::M;
+        cpu.set_sysregs(regs);
+        cpu.set_pc(0x20_0000);
+        cpu.set_x(3, 0x20_1000);
+        (cpu, put)
+    };
+    for engine in engines() {
+        let (cpu, put) = build(engine);
+        drive_by_run(&cpu, 600, 600);
+        assert_eq!((cpu.x(1), cpu.x(2)), (1, 0x1111), "{engine}");
+        // Repoint both leaves. Without maintenance the old translations are
+        // still the ones in use.
+        put(L3, leaf(0x9000), 8);
+        put(L3 + 8, leaf(0xb000), 8);
+        drive_by_run(&cpu, 600, 600);
+        assert_eq!((cpu.x(1), cpu.x(2)), (1, 0x1111), "{engine}: no flush yet");
+        let rounds = cpu.x(5);
+        cpu.flush_tlb();
+        drive_by_run(&cpu, 600, 600);
+        assert_eq!(
+            (cpu.x(1), cpu.x(2)),
+            (2, 0x2222),
+            "{engine}: after the flush"
+        );
+        assert!(cpu.x(5) > rounds + 20, "{engine}: the loop kept going");
+        assert_eq!(cpu.pc() >> 12, 0x200, "{engine}: and never faulted");
+    }
+}
+
 /// The debug seam: permission-free, side-effect free, and the identity when
 /// the MMU is off.
 #[test]

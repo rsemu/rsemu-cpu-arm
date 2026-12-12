@@ -1754,6 +1754,27 @@ impl Cpu {
         self.session.lock().tlb.stats()
     }
 
+    /// Forget every translation the core holds, as a `TLBI VMALLE1` would.
+    ///
+    /// For a host that edits the guest's translation tables itself — a
+    /// user-mode embedder playing the kernel — and so has no guest instruction
+    /// to do it with. The core notices a write to `TTBR0_EL1`, `TCR_EL1` or
+    /// `SCTLR_EL1` on its own; what it cannot see is a descriptor rewritten in
+    /// RAM, which on hardware is exactly what TLB maintenance is for (DDI 0487
+    /// chapter D8, the TLB maintenance requirements).
+    ///
+    /// It does what a guest `TLBI` does — bumps `SysRegs::translation_gen`,
+    /// which every TLB entry, the compiled path's shadow TLB and a translated
+    /// engine's chained-entry check are stamped with — and drops the TLB and
+    /// its shadow outright as well, so nothing derived from the old tables
+    /// outlives the call.
+    pub fn flush_tlb(&self) {
+        let mut session = self.session.lock();
+        let sys = &mut session.state.sys;
+        sys.translation_gen = sys.translation_gen.wrapping_add(1);
+        session.tlb.flush();
+    }
+
     /// Drive one of the interrupt inputs directly.
     ///
     /// `mask` is [`Lines::IRQ`] or [`Lines::FIQ`]. This is the method a test
