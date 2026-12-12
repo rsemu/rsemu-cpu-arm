@@ -10,6 +10,41 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.3.0](https://github.com/rsemu/rsemu-cpu-arm/compare/v0.2.2...v0.3.0) - 2026-12-12
+
+### Added
+
+- *(cpu-arm)* FEAT_I8MM in the A64 core
+- *(cpu-arm)* give Neoverse N1 its Armv8.2 extensions
+- *(cpu-arm)* FEAT_FCMA in the A64 core
+- *(cpu-arm)* FEAT_FRINTTS in the A64 core
+- *(cpu-arm)* FEAT_JSCVT in the A64 core
+- *(cpu-arm)* FEAT_SB and FEAT_DPB in the A64 core
+- *(cpu-arm)* FEAT_FlagM and FEAT_FlagM2 in the A64 core
+- *(cpu-arm)* FEAT_LRCPC and FEAT_LRCPC2 in the A64 core
+- *(cpu-arm)* FEAT_RDM and FEAT_DotProd in the A64 core
+- *(cpu-arm)* FEAT_SHA512 and FEAT_SHA3 in the A64 core
+- *(cpu-arm)* FEAT_SHA1 and FEAT_SHA256 in the A64 core
+- *(cpu-arm)* FEAT_AES and FEAT_PMULL in the A64 core
+- *(cpu-arm)* make the A64 Features and Feat non-exhaustive
+- *(cpu-arm)* let the host flush the A-profile core's TLB
+- *(cpu-arm)* SP alignment checking and top-byte ignore in translation
+- *(cpu-arm)* the long and saturating multiplies by element
+- *(cpu-arm)* pointer authentication in the A64 core
+
+### Fixed
+
+- *(cpu-arm)* make the A-profile exclusive pair atomic across host threads
+- *(cpu-arm)* report a prefetch abort that charged no cycles
+
+### Other
+
+- *(cpu-arm)* print the scalar SQRDMLAH by element through the base format
+- *(cpu-arm)* every engine agrees on extension code, and parts report what they decode
+- *(cpu-arm)* say pointer authentication is implemented and why it is not lifted
+- *(cpu-arm)* pointer authentication on the core, the engines and the differential harness
+- run a64_lse_atomicity on wasm32-wasip1-threads
+- point links that left with the split at their homes
 ## [0.2.2](https://github.com/rsemu/rsemu-cpu-arm/compare/v0.2.1...v0.2.2) - 2026-12-12
 
 ### Other
