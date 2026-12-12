@@ -12,7 +12,8 @@
 //! guest probes for it.
 
 use super::super::crypto;
-use super::super::isa::{self, Insn, Op};
+use super::super::isa::{self, Insn, LsAccess, Op};
+use super::super::mmu::Access;
 use super::super::simd;
 use super::{Exec, Trap};
 
@@ -111,6 +112,20 @@ impl Exec<'_> {
                 self.ext_dot(word, op);
                 Ok(())
             }
+            Op::Ldaprb | Op::Ldaprh | Op::LdaprW | Op::LdaprX => self.ext_ldapr(word),
+            Op::Stlurb
+            | Op::Ldapurb
+            | Op::LdapursbX
+            | Op::LdapursbW
+            | Op::Stlurh
+            | Op::Ldapurh
+            | Op::LdapurshX
+            | Op::LdapurshW
+            | Op::StlurW
+            | Op::LdapurW
+            | Op::Ldapursw
+            | Op::StlurX
+            | Op::LdapurX => self.ext_rcpc_unscaled(word),
             // A row added to the table without a case here is a gap, and an
             // `UNDEFINED` is what a guest can see of a gap.
             _ => Err(Trap::undefined()),
@@ -245,6 +260,66 @@ impl Exec<'_> {
             out = simd::set_elem(out, 2, e, u64::from(sum));
         }
         self.st.v.set_q(d, out);
+    }
+
+    /// `LDAPR`/`LDAPRB`/`LDAPRH` (DDI 0487 C6.2 "LDAPR").
+    ///
+    /// RCpc acquire is weaker than `LDAR`'s RCsc: it need not be ordered
+    /// after an earlier `STLR` to a different address. Implementing it as
+    /// `LDAR` is — the load, then the fence that keeps every later access
+    /// after it — gives strictly more ordering than asked, which the
+    /// architecture allows; there is no weaker host primitive worth having
+    /// for the difference. The access is an ordered one, so it must be
+    /// aligned whatever `SCTLR_EL1.A` says (no `FEAT_LSE2` here).
+    fn ext_ldapr(&mut self, word: u32) -> Result<(), Trap> {
+        let bytes = 1u64 << isa::ls_size(word);
+        let addr = self.read_reg(isa::rn(word), 64, true);
+        self.check_align(addr, bytes, Access::Load, true)?;
+        let value = self.load(addr, bytes)?;
+        self.host_fence();
+        self.write_reg(
+            isa::rd(word),
+            if bytes == 8 { 64 } else { 32 },
+            false,
+            value,
+        );
+        Ok(())
+    }
+
+    /// `LDAPUR*`/`STLUR*` (DDI 0487 C6.2 "LDAPUR", "STLUR"): the RCpc
+    /// load-acquire and the store-release at `[Xn|SP, #simm9]`, with the
+    /// `size`:`opc` meaning of `LDUR` and the ordering and alignment of
+    /// `LDAPR` and `STLR`.
+    fn ext_rcpc_unscaled(&mut self, word: u32) -> Result<(), Trap> {
+        let size = isa::ls_size(word);
+        let access = isa::ls_access(size, isa::ls_opc(word)).ok_or_else(Trap::undefined)?;
+        let t = isa::rd(word);
+        let addr = self
+            .read_reg(isa::rn(word), 64, true)
+            .wrapping_add(isa::imm9(word) as u64);
+        let bytes = 1u64 << size;
+        match access {
+            LsAccess::Store { bytes } => {
+                self.check_align(addr, bytes, Access::Store, true)?;
+                let value = self.read_reg(t, 64, false);
+                // Fenced on both sides, as `STLR` is: see `Exec::host_fence`.
+                self.host_fence();
+                self.store(addr, bytes, value)?;
+                self.host_fence();
+            }
+            LsAccess::Load { wide, .. } | LsAccess::LoadSigned { wide, .. } => {
+                self.check_align(addr, bytes, Access::Load, true)?;
+                let mut value = self.load(addr, bytes)?;
+                self.host_fence();
+                if matches!(access, LsAccess::LoadSigned { .. }) {
+                    value = isa::sext(value, (bytes * 8) as u32) as u64;
+                }
+                self.write_reg(t, if wide { 64 } else { 32 }, false, value);
+            }
+            // The table has no row with the prefetch encoding.
+            LsAccess::Prefetch => return Err(Trap::undefined()),
+        }
+        Ok(())
     }
 
     /// `AESE`, `AESD`, `AESMC`, `AESIMC` (DDI 0487 C7.2 "AESE" and its

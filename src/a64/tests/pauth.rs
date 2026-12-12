@@ -220,7 +220,9 @@ fn a_part_without_pauth_refuses_the_integer_forms_and_retires_the_hints() {
     );
     assert_eq!(read(Config::cortex_a53(), SysReg::IdAa64Isar1), (4, 0));
     // GPA = 0b0001 at [27:24], APA = 0b0101 at [7:4]; API and GPI zero.
-    assert_eq!(read(Config::max(), SysReg::IdAa64Isar1), (4, 0x0100_0050));
+    // The other fields are the other extensions' (`tests::ext`).
+    let (pc, isar1) = read(Config::max(), SysReg::IdAa64Isar1);
+    assert_eq!((pc, isar1 & 0xff00_0ff0), (4, 0x0100_0050));
 }
 
 /// Sign, then authenticate, for every key, through the instructions; then

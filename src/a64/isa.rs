@@ -349,6 +349,13 @@ pub enum Feat {
     /// `FEAT_DotProd` — `SDOT` and `UDOT`, vector and by element, reported in
     /// `ID_AA64ISAR0_EL1.DP`.
     DotProd,
+    /// `FEAT_LRCPC` — `LDAPR`, `LDAPRB`, `LDAPRH`: load-acquire with the weaker
+    /// RCpc ordering, reported as `ID_AA64ISAR1_EL1.LRCPC == 0b0001`.
+    Lrcpc,
+    /// `FEAT_LRCPC2` — `LDAPUR*` and `STLUR*`, the RCpc accesses with an
+    /// unscaled immediate offset, reported as `ID_AA64ISAR1_EL1.LRCPC == 0b0010`,
+    /// which also means [`Feat::Lrcpc`].
+    Lrcpc2,
 }
 
 impl Feat {
@@ -370,6 +377,8 @@ impl Feat {
             Feat::Sha3 => "sha3",
             Feat::Rdm => "rdm",
             Feat::DotProd => "dotprod",
+            Feat::Lrcpc => "lrcpc",
+            Feat::Lrcpc2 => "lrcpc2",
         }
     }
 
@@ -474,6 +483,11 @@ pub struct Features {
     pub rdm: bool,
     /// `FEAT_DotProd`, the 8-bit dot products.
     pub dotprod: bool,
+    /// `FEAT_LRCPC`, the RCpc load-acquire `LDAPR`.
+    pub lrcpc: bool,
+    /// `FEAT_LRCPC2`, `LDAPUR` and `STLUR`. Reported only together with
+    /// [`Features::lrcpc`]: the field's `0b0010` means both.
+    pub lrcpc2: bool,
 }
 
 impl Features {
@@ -492,6 +506,8 @@ impl Features {
         sha3: false,
         rdm: false,
         dotprod: false,
+        lrcpc: false,
+        lrcpc2: false,
     };
 
     /// Everything this core implements.
@@ -509,6 +525,8 @@ impl Features {
         sha3: true,
         rdm: true,
         dotprod: true,
+        lrcpc: true,
+        lrcpc2: true,
     };
 
     /// One bit per flag, for [`decode`]'s memo to key on. At most
@@ -529,6 +547,8 @@ impl Features {
             | ((self.sha3 as u64) << 10)
             | ((self.rdm as u64) << 11)
             | ((self.dotprod as u64) << 12)
+            | ((self.lrcpc as u64) << 13)
+            | ((self.lrcpc2 as u64) << 14)
     }
 
     /// Whether an encoding requiring `feat` may decode here.
@@ -550,6 +570,8 @@ impl Features {
             Feat::Sha3 => self.sha3,
             Feat::Rdm => self.rdm,
             Feat::DotProd => self.dotprod,
+            Feat::Lrcpc => self.lrcpc,
+            Feat::Lrcpc2 => self.lrcpc2,
         }
     }
 }
@@ -613,8 +635,9 @@ impl Features {
     /// `ID_AA64ISAR1_EL1`.
     ///
     /// ```text
-    ///   [27:24] GPA = 0b0001  generic authentication with QARMA5 (PACGA)
-    ///   [ 7: 4] APA = 0b0101  QARMA5, FEAT_PAuth2, FEAT_FPAC, FEAT_FPACCOMBINE
+    ///   [27:24] GPA   = 0b0001  generic authentication with QARMA5 (PACGA)
+    ///   [23:20] LRCPC = 0b0001  FEAT_LRCPC, 0b0010 FEAT_LRCPC + FEAT_LRCPC2
+    ///   [ 7: 4] APA   = 0b0101  QARMA5, FEAT_PAuth2, FEAT_FPAC, FEAT_FPACCOMBINE
     /// ```
     ///
     /// `Config::id_aa64isar1` has the pointer-authentication argument.
@@ -623,6 +646,9 @@ impl Features {
         let mut value = 0u64;
         if self.pauth {
             value |= (0b0001 << 24) | (0b0101 << 4);
+        }
+        if self.lrcpc {
+            value |= if self.lrcpc2 { 2 } else { 1 } << 20;
         }
         value
     }
@@ -2411,6 +2437,33 @@ a64! {
     0xbfe0fc00 0x2e809400 UdotVec  "udot" VecDot     DotProd "unsigned dot product of byte quadruples into words";
     0xbfc0f400 0x0f80e000 SdotElem "sdot" VecDotElem DotProd "signed dot product with one byte quadruple";
     0xbfc0f400 0x2f80e000 UdotElem "udot" VecDotElem DotProd "unsigned dot product with one byte quadruple";
+
+    // -- FEAT_LRCPC and FEAT_LRCPC2 -----------------------------------------
+    //
+    // `LDAPR` is the atomic-memory-operation encoding with `o3:opc` 0b1100,
+    // `A` set, `R` clear and `Rs` all ones (DDI 0487 C4.1.66, "Atomic
+    // memory operations"); the LSE rows above leave `Rs` free but fix
+    // `opc`, so they do not overlap. `LDAPUR`/`STLUR` are C4.1.67 "LDAPR/
+    // STLR (unscaled immediate)", whose `size`:`opc` read the way `LDUR`'s
+    // do; `size` 0b10 with `opc` 0b11 and `size` 0b11 with `opc` 0b1x are
+    // unallocated and have no row.
+    0xfffffc00 0x38bfc000 Ldaprb   "ldaprb"   LdStExclusive Lrcpc  "load a byte with RCpc acquire";
+    0xfffffc00 0x78bfc000 Ldaprh   "ldaprh"   LdStExclusive Lrcpc  "load a halfword with RCpc acquire";
+    0xfffffc00 0xb8bfc000 LdaprW   "ldapr"    LdStExclusive Lrcpc  "load a word with RCpc acquire";
+    0xfffffc00 0xf8bfc000 LdaprX   "ldapr"    LdStExclusive Lrcpc  "load a doubleword with RCpc acquire";
+    0xffe00c00 0x19000000 Stlurb   "stlurb"   LdStUnscaled  Lrcpc2 "store a byte with release, unscaled offset";
+    0xffe00c00 0x19400000 Ldapurb  "ldapurb"  LdStUnscaled  Lrcpc2 "load a byte with RCpc acquire, unscaled offset";
+    0xffe00c00 0x19800000 LdapursbX "ldapursb" LdStUnscaled Lrcpc2 "load a byte sign-extended to 64 bits with RCpc acquire, unscaled offset";
+    0xffe00c00 0x19c00000 LdapursbW "ldapursb" LdStUnscaled Lrcpc2 "load a byte sign-extended to 32 bits with RCpc acquire, unscaled offset";
+    0xffe00c00 0x59000000 Stlurh   "stlurh"   LdStUnscaled  Lrcpc2 "store a halfword with release, unscaled offset";
+    0xffe00c00 0x59400000 Ldapurh  "ldapurh"  LdStUnscaled  Lrcpc2 "load a halfword with RCpc acquire, unscaled offset";
+    0xffe00c00 0x59800000 LdapurshX "ldapursh" LdStUnscaled Lrcpc2 "load a halfword sign-extended to 64 bits with RCpc acquire, unscaled offset";
+    0xffe00c00 0x59c00000 LdapurshW "ldapursh" LdStUnscaled Lrcpc2 "load a halfword sign-extended to 32 bits with RCpc acquire, unscaled offset";
+    0xffe00c00 0x99000000 StlurW   "stlur"    LdStUnscaled  Lrcpc2 "store a word with release, unscaled offset";
+    0xffe00c00 0x99400000 LdapurW  "ldapur"   LdStUnscaled  Lrcpc2 "load a word with RCpc acquire, unscaled offset";
+    0xffe00c00 0x99800000 Ldapursw "ldapursw" LdStUnscaled  Lrcpc2 "load a word sign-extended to 64 bits with RCpc acquire, unscaled offset";
+    0xffe00c00 0xd9000000 StlurX   "stlur"    LdStUnscaled  Lrcpc2 "store a doubleword with release, unscaled offset";
+    0xffe00c00 0xd9400000 LdapurX  "ldapur"   LdStUnscaled  Lrcpc2 "load a doubleword with RCpc acquire, unscaled offset";
 }
 
 // ---------------------------------------------------------------------------

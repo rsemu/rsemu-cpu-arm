@@ -201,6 +201,8 @@
 //! | `FEAT_SHA3` | `EOR3`, `RAX1`, `XAR`, `BCAX` | `ID_AA64ISAR0_EL1.SHA3` = 1 |
 //! | `FEAT_RDM` | `SQRDMLAH`, `SQRDMLSH`: vector, scalar, by element | `ID_AA64ISAR0_EL1.RDM` = 1 |
 //! | `FEAT_DotProd` | `SDOT`, `UDOT`: vector, by element | `ID_AA64ISAR0_EL1.DP` = 1 |
+//! | `FEAT_LRCPC` | `LDAPR`, `LDAPRB`, `LDAPRH` | `ID_AA64ISAR1_EL1.LRCPC` ≥ 1 |
+//! | `FEAT_LRCPC2` | `LDAPUR*`, `STLUR*` | `ID_AA64ISAR1_EL1.LRCPC` = 2 |
 //!
 //! The private `crypto` module has the arithmetic and the standards it is checked
 //! against.

@@ -406,6 +406,7 @@ fn run_at(h: &Harness, pc: u64, code: &[u32]) {
     h.steps(code.len());
 }
 
+mod rcpc;
 mod rdm_dot;
 mod sha512_sha3;
 
@@ -489,6 +490,11 @@ fn id_aa64isar0_reports_aes_and_pmull() {
 
 /// Every extension row's text, against what `llvm-mc -disassemble` prints
 /// for the same word (LLVM 22, `-mattr=+v8.5a,+crypto,...`).
+///
+/// The offsets are below ten on purpose: the base disassembler prints an
+/// immediate of ten or more in hex (`#0xf`) where `llvm-mc` prints decimal,
+/// for every load and store alike, and the extension rows in base formats
+/// inherit that.
 const LLVM: &[(u32, &str)] = &[
     (0x4e28_4820, "aese\tv0.16b, v1.16b"),
     (0x4e28_5862, "aesd\tv2.16b, v3.16b"),
@@ -530,6 +536,23 @@ const LLVM: &[(u32, &str)] = &[
     (0x0f82_e020, "sdot\tv0.2s, v1.8b, v2.4b[0]"),
     (0x4fa2_e820, "sdot\tv0.4s, v1.16b, v2.4b[3]"),
     (0x6f92_e020, "udot\tv0.4s, v1.16b, v18.4b[0]"),
+    (0x38bf_c020, "ldaprb\tw0, [x1]"),
+    (0x78bf_c3e1, "ldaprh\tw1, [sp]"),
+    (0xb8bf_c062, "ldapr\tw2, [x3]"),
+    (0xf8bf_c083, "ldapr\tx3, [x4]"),
+    (0x1900_7020, "stlurb\tw0, [x1, #7]"),
+    (0x195f_f3e1, "ldapurb\tw1, [sp, #-1]"),
+    (0x1980_0062, "ldapursb\tx2, [x3]"),
+    (0x19c0_0083, "ldapursb\tw3, [x4]"),
+    (0x591f_d0a4, "stlurh\tw4, [x5, #-3]"),
+    (0x5940_0000, "ldapurh\tw0, [x0]"),
+    (0x5980_00c5, "ldapursh\tx5, [x6]"),
+    (0x59c0_00e6, "ldapursh\tw6, [x7]"),
+    (0x9900_7107, "stlur\tw7, [x8, #7]"),
+    (0x9940_0128, "ldapur\tw8, [x9]"),
+    (0x9980_0149, "ldapursw\tx9, [x10]"),
+    (0xd900_716a, "stlur\tx10, [x11, #7]"),
+    (0xd940_018b, "ldapur\tx11, [x12]"),
 ];
 
 #[test]
