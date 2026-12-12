@@ -372,6 +372,10 @@ pub enum Feat {
     /// `FEAT_JSCVT` — `FJCVTZS`, the JavaScript double-to-int32 conversion,
     /// reported in `ID_AA64ISAR1_EL1.JSCVT`.
     Jscvt,
+    /// `FEAT_FRINTTS` — `FRINT32Z`, `FRINT32X`, `FRINT64Z`, `FRINT64X`, scalar
+    /// and vector: round to an integral value that fits a 32- or 64-bit integer.
+    /// Reported in `ID_AA64ISAR1_EL1.FRINTTS`.
+    FrintTs,
 }
 
 impl Feat {
@@ -400,6 +404,7 @@ impl Feat {
             Feat::Sb => "sb",
             Feat::Dpb => "dpb",
             Feat::Jscvt => "jscvt",
+            Feat::FrintTs => "frintts",
         }
     }
 
@@ -520,6 +525,8 @@ pub struct Features {
     pub dpb: bool,
     /// `FEAT_JSCVT`, `FJCVTZS`.
     pub jscvt: bool,
+    /// `FEAT_FRINTTS`, the `FRINT32*`/`FRINT64*` roundings.
+    pub frintts: bool,
 }
 
 impl Features {
@@ -545,6 +552,7 @@ impl Features {
         sb: false,
         dpb: false,
         jscvt: false,
+        frintts: false,
     };
 
     /// Everything this core implements.
@@ -569,6 +577,7 @@ impl Features {
         sb: true,
         dpb: true,
         jscvt: true,
+        frintts: true,
     };
 
     /// One bit per flag, for [`decode`]'s memo to key on. At most
@@ -596,6 +605,7 @@ impl Features {
             | ((self.sb as u64) << 17)
             | ((self.dpb as u64) << 18)
             | ((self.jscvt as u64) << 19)
+            | ((self.frintts as u64) << 20)
     }
 
     /// Whether an encoding requiring `feat` may decode here.
@@ -624,6 +634,7 @@ impl Features {
             Feat::Sb => self.sb,
             Feat::Dpb => self.dpb,
             Feat::Jscvt => self.jscvt,
+            Feat::FrintTs => self.frintts,
         }
     }
 }
@@ -696,6 +707,7 @@ impl Features {
     ///   [ 7: 4] APA   = 0b0101  QARMA5, FEAT_PAuth2, FEAT_FPAC, FEAT_FPACCOMBINE
     ///   [ 3: 0] DPB   = 0b0001  FEAT_DPB
     ///   [15:12] JSCVT = 0b0001  FEAT_JSCVT
+    ///   [35:32] FRINTTS = 0b0001  FEAT_FRINTTS
     ///   [39:36] SB    = 0b0001  FEAT_SB
     /// ```
     ///
@@ -708,6 +720,9 @@ impl Features {
         }
         if self.jscvt {
             value |= 1 << 12;
+        }
+        if self.frintts {
+            value |= 1 << 32;
         }
         if self.sb {
             value |= 1 << 36;
@@ -2577,6 +2592,22 @@ a64! {
     // `sf` 0, `ftype` 0b01, `rmode` 0b11 and `opcode` 0b110: an encoding
     // the base rows leave unallocated.
     0xfffffc00 0x1e7e0000 Fjcvtzs "fjcvtzs" ExtFjcvtzs Jscvt "convert a double to a signed word the way JavaScript does";
+
+    // -- FEAT_FRINTTS -----------------------------------------------------------
+    //
+    // DDI 0487 C4.1 "Floating-point data-processing (1 source)" `opcode`
+    // 0b0100xx with `ftype` 0b0x (bit 23 fixed, so half precision has no
+    // row), and "Advanced SIMD two-register miscellaneous" `opcode` 0b1111x
+    // with `size<1>` clear. `op<0>`/`U` picks the FPCR rounding over
+    // toward-zero, `op<1>`/bit 12 the 64-bit range.
+    0xffbffc00 0x1e284000 Frint32z    "frint32z" FpOneSrc     FrintTs "round toward zero to an integral value in the int32 range";
+    0xffbffc00 0x1e28c000 Frint32x    "frint32x" FpOneSrc     FrintTs "round to an integral value in the int32 range";
+    0xffbffc00 0x1e294000 Frint64z    "frint64z" FpOneSrc     FrintTs "round toward zero to an integral value in the int64 range";
+    0xffbffc00 0x1e29c000 Frint64x    "frint64x" FpOneSrc     FrintTs "round to an integral value in the int64 range";
+    0xbfbffc00 0x0e21e800 Frint32zVec "frint32z" VecTwoMiscFp FrintTs "round lanes toward zero to integral values in the int32 range";
+    0xbfbffc00 0x2e21e800 Frint32xVec "frint32x" VecTwoMiscFp FrintTs "round lanes to integral values in the int32 range";
+    0xbfbffc00 0x0e21f800 Frint64zVec "frint64z" VecTwoMiscFp FrintTs "round lanes toward zero to integral values in the int64 range";
+    0xbfbffc00 0x2e21f800 Frint64xVec "frint64x" VecTwoMiscFp FrintTs "round lanes to integral values in the int64 range";
 }
 
 // ---------------------------------------------------------------------------

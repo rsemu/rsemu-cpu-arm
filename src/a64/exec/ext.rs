@@ -11,7 +11,7 @@
 //! filters the row out first and the word is `UNDEFINED`, which is how a
 //! guest probes for it.
 
-use crate::float::Flags;
+use crate::float::{Category, Flags, Round};
 
 use super::super::crypto;
 use super::super::fp;
@@ -147,6 +147,14 @@ impl Exec<'_> {
                 self.ext_fjcvtzs(word);
                 Ok(())
             }
+            Op::Frint32z
+            | Op::Frint32x
+            | Op::Frint64z
+            | Op::Frint64x
+            | Op::Frint32zVec
+            | Op::Frint32xVec
+            | Op::Frint64zVec
+            | Op::Frint64xVec => self.ext_frintts(word, op),
             // A row added to the table without a case here is a gap, and an
             // `UNDEFINED` is what a guest can see of a gap.
             _ => Err(Trap::undefined()),
@@ -440,6 +448,91 @@ impl Exec<'_> {
         self.set_fp_flags(flags);
         self.write_reg(isa::rd(word), 32, false, u64::from(result));
         self.st.sys.nzcv = Nzcv::new(false, z, false, false);
+    }
+
+    /// `FRINT32Z`/`FRINT32X`/`FRINT64Z`/`FRINT64X`, scalar and vector (DDI
+    /// 0487 C7.2, and the shared `FPRoundIntN`).
+    ///
+    /// Rounds as `FRINTZ` or `FRINTX` does — always signalling Inexact —
+    /// and then, if the integral value does not fit the 32- or 64-bit
+    /// signed range, or the input was a NaN or an infinity, returns that
+    /// range's most negative value instead and raises Invalid Operation
+    /// alone. That is what lets a compiler implement a saturating
+    /// float-to-int conversion as `FRINT32Z` then `FCVTZS` with no compare.
+    fn ext_frintts(&mut self, word: u32, op: Op) -> Result<(), Trap> {
+        let toward_zero = matches!(
+            op,
+            Op::Frint32z | Op::Frint64z | Op::Frint32zVec | Op::Frint64zVec
+        );
+        let intsize: u64 = if matches!(
+            op,
+            Op::Frint32z | Op::Frint32x | Op::Frint32zVec | Op::Frint32xVec
+        ) {
+            32
+        } else {
+            64
+        };
+        let fpcr = self.st.sys.fpcr;
+        let round = |prec: fp::Prec, a: u64| -> (u64, Flags) {
+            let mut env = fp::env(fpcr, prec);
+            if toward_zero {
+                env = env.round(Round::TowardZero);
+            }
+            // The most negative value of the integer range, as a float.
+            let floor = match prec {
+                fp::Prec::Single => (1u64 << 31) | ((126 + intsize) << 23),
+                _ => (1u64 << 63) | ((1022 + intsize) << 52),
+            };
+            if matches!(
+                fp::classify(prec, a),
+                Category::SignalingNan
+                    | Category::QuietNan
+                    | Category::PositiveInfinity
+                    | Category::NegativeInfinity
+            ) {
+                return (floor, Flags::INVALID);
+            }
+            let (r, flags) = fp::round_int(prec, a, env, true);
+            // An integral value converts exactly, so the conversion's only
+            // possible complaint is that it does not fit.
+            let (_, range) = fp::to_int(prec, r, intsize as u32, true, env);
+            if range.contains(Flags::INVALID) {
+                (floor, Flags::INVALID)
+            } else {
+                (r, flags)
+            }
+        };
+        let d = isa::rd(word);
+        let n = isa::rn(word);
+        if matches!(
+            op,
+            Op::Frint32z | Op::Frint32x | Op::Frint64z | Op::Frint64x
+        ) {
+            // `ftype` 0b00 single, 0b01 double; the row fixes bit 23.
+            let prec = if isa::bit(word, 22) {
+                fp::Prec::Double
+            } else {
+                fp::Prec::Single
+            };
+            let bytes = prec.bytes();
+            let (r, flags) = round(prec, self.st.v.read(n, bytes));
+            self.set_fp_flags(flags);
+            self.st.v.write(d, bytes, r);
+            return Ok(());
+        }
+        let arr = self.arr_sz(word)?;
+        let prec = arr.prec().ok_or_else(Trap::undefined)?;
+        let src = self.st.v.q(n);
+        let mut out = 0u128;
+        let mut all = Flags::NONE;
+        for lane in 0..arr.lanes {
+            let (r, flags) = round(prec, simd::elem(src, arr.esize, lane));
+            all |= flags;
+            out = simd::set_elem(out, arr.esize, lane, r);
+        }
+        self.set_fp_flags(all);
+        self.vset(d, arr, out);
+        Ok(())
     }
 
     /// `AESE`, `AESD`, `AESMC`, `AESIMC` (DDI 0487 C7.2 "AESE" and its

@@ -407,6 +407,7 @@ fn run_at(h: &Harness, pc: u64, code: &[u32]) {
 }
 
 mod flagm;
+mod frintts;
 mod jscvt;
 mod rcpc;
 mod rdm_dot;
@@ -565,6 +566,14 @@ const LLVM: &[(u32, &str)] = &[
     (0xd503_30ff, "sb"),
     (0xd50b_7c20, "dc\tcvap, x0"),
     (0x1e7e_0041, "fjcvtzs\tw1, d2"),
+    (0x1e28_4062, "frint32z\ts2, s3"),
+    (0x1e68_c083, "frint32x\td3, d4"),
+    (0x1e29_40a4, "frint64z\ts4, s5"),
+    (0x1e69_c0c5, "frint64x\td5, d6"),
+    (0x0e21_e8e6, "frint32z\tv6.2s, v7.2s"),
+    (0x6e61_e907, "frint32x\tv7.2d, v8.2d"),
+    (0x4e21_f928, "frint64z\tv8.4s, v9.4s"),
+    (0x2e21_f800, "frint64x\tv0.2s, v0.2s"),
 ];
 
 #[test]
