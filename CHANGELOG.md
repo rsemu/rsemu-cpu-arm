@@ -10,6 +10,17 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.4.4](https://github.com/rsemu/rsemu-cpu-arm/compare/v0.4.3...v0.4.4) - 2026-12-13
+
+### Fixed
+
+- *(cpu-arm)* route native A64 accesses through guarded shared RAM
+- *(arm)* guard exclusive commits and validate both STXP elements
+
+### Other
+
+- *(cpu-arm)* avoid copying pending bits in the Cortex-M loop
+- *(cpu-arm)* reuse unchanged Cortex-M exception arbitration
 ## [0.4.3](https://github.com/rsemu/rsemu-cpu-arm/compare/v0.4.2...v0.4.3) - 2026-12-13
 
 ### Other
