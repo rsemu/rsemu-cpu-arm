@@ -8,7 +8,7 @@
 //! > arithmetic applied lanewise and needs nothing new from either.
 //!
 //! It held. Every floating-point lane here goes through `fp`, which goes
-//! through [`crate::float`], and this module adds three things `fp` does not
+//! through [`rsemu_float`], and this module adds three things `fp` does not
 //! have:
 //!
 //! 1. **Arrangements.** A vector operand is a register *and* a shape —
@@ -128,7 +128,7 @@
 //! `Reduce` and `Replicate`. No emulator source of any licence was consulted
 //! (`ROADMAP.md` §1).
 
-use crate::float::{Env, Flags};
+use rsemu_float::{Env, Flags};
 
 use super::fp::{self, Prec};
 

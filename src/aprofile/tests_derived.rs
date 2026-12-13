@@ -21,11 +21,11 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::core::space::{
+use rsemu_core::space::{
     AddressSpace, MemAttrs, MemOps, MemResult, Perms, RamStore, Region, UnassignedPolicy,
 };
-use crate::core::sync::{self, LockRank};
-use crate::core::value::{Endian, Width};
+use rsemu_core::sync::{self, LockRank};
+use rsemu_core::value::{Endian, Width};
 
 use super::*;
 
@@ -545,8 +545,8 @@ fn memory_mapped_without_execute_refuses_a_fetch_and_still_answers_a_load() {
 
 #[test]
 fn a_reset_and_a_snapshot_restore_leave_nothing_stale() {
-    use crate::core::device::{Device, ResetKind};
-    use crate::core::state::{MachineShape, Migrations, StateReader, StateWriter};
+    use rsemu_core::device::{Device, ResetKind};
+    use rsemu_core::state::{MachineShape, Migrations, StateReader, StateWriter};
     let class = Device::class(&Arm::new(Config::ARM926EJS_MMU));
 
     // Run with the MMU on so the TLB and both read caches are warm, snapshot,
@@ -844,7 +844,7 @@ struct Split {
     cpu: Arm,
     space: Arc<AddressSpace>,
     data: Arc<RamStore>,
-    mapping: crate::core::space::MappingId,
+    mapping: rsemu_core::space::MappingId,
 }
 
 impl Split {
@@ -936,7 +936,7 @@ fn a_cached_store_marks_dirty_exactly_the_pages_the_space_would() {
 
 #[test]
 fn a_cached_store_breaks_a_reservation_in_the_spaces_exclusive_monitor() {
-    use crate::core::space::MonitorSlot;
+    use rsemu_core::space::MonitorSlot;
 
     // Another master of the same space holds a reservation in the space's
     // own monitor. `AddressSpace::write` breaks it on a store to the granule;
@@ -962,7 +962,7 @@ fn a_cached_store_breaks_a_reservation_in_the_spaces_exclusive_monitor() {
 #[test]
 fn a_cached_store_is_still_reported_to_the_global_monitor() {
     use super::monitor::SharedMonitor;
-    use crate::core::space::RequesterId;
+    use rsemu_core::space::RequesterId;
 
     // Two Cortex-A9s on one RAM. The second marks a word with `LDREX`; the
     // first stores to it with a plain `STR`, on the cached path; the second's
@@ -1248,7 +1248,7 @@ fn a_big_endian_core_stores_the_same_bytes_to_plain_ram_as_to_a_device() {
 #[test]
 fn every_write_that_changes_a_regime_moves_its_stamp() {
     use super::cp::{Coprocessor, CpOp, Mmu};
-    use crate::core::sync::Ordering;
+    use rsemu_core::sync::Ordering;
 
     /// Every `MCR p15` there is, with values that reach every field of the
     /// regime, and a reset between them: whenever what `regime` returns

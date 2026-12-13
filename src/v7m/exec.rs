@@ -46,16 +46,16 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::core::exec::{Access as ExitAccess, Exit, ExitMask, ExitReason};
-use crate::core::idle;
-use crate::core::sched::{Stops, TickCursor};
-use crate::core::space::{
+use rsemu_core::exec::{Access as ExitAccess, Exit, ExitMask, ExitReason};
+use rsemu_core::idle;
+use rsemu_core::sched::{Stops, TickCursor};
+use rsemu_core::space::{
     AccessCache, AccessPurpose, AddressSpace, DirectSpan, MemAttrs, MemResult, Perms, ReadCache,
     RequesterId,
 };
-use crate::core::spin::Watch;
-use crate::core::trace::Exceptions;
-use crate::core::value::{Endian, Width};
+use rsemu_core::spin::Watch;
+use rsemu_core::trace::Exceptions;
+use rsemu_core::value::{Endian, Width};
 
 use super::cache::{self, CacheMode, DCache};
 use super::coproc::{COPROCESSORS, Coprocessor, CpAccess, CpInsn, CpKind, CpResult};
@@ -643,7 +643,7 @@ pub(super) fn sevonpend_event(sys: &Sys, before: &Pends) -> bool {
 }
 
 /// The register state an idle loop must leave as it found it
-/// ([`core::idle`](crate::core::idle)): everything an instruction can read,
+/// ([`core::idle`](rsemu_core::idle)): everything an instruction can read,
 /// less the cycle counter and the System Control Space (which a loop can only
 /// change through the PPB, and which disqualifies it).
 #[derive(Debug, Clone, PartialEq)]
@@ -2839,7 +2839,7 @@ impl<'a> Exec<'a> {
     /// an `LDR`/`STR` pair and its read side effects happen exactly once.
     /// What it must *not* see is another master's access landing between
     /// them — the architecture makes a bit-band write indivisible — so the
-    /// pair is taken under the space's [`BusLock`](crate::core::space::BusLock),
+    /// pair is taken under the space's [`BusLock`](rsemu_core::space::BusLock),
     /// the same primitive an x86 `LOCK` prefix and a RISC-V AMO use, which
     /// carries the barrier at each end as well as the exclusion.
     ///
@@ -5896,7 +5896,7 @@ impl Exec<'_> {
 ///
 /// Kept in its own `impl` so the whole extension is one `#[cfg]` rather than
 /// twenty. The *arithmetic* is [`super::fp`]'s and, under it,
-/// [`crate::float`]'s; what is here is the register plumbing, the memory
+/// [`rsemu_float`]'s; what is here is the register plumbing, the memory
 /// accesses and the lazy-stacking protocol.
 ///
 /// Cycle counts are the Cortex-M4 TRM's floating-point instruction timings:

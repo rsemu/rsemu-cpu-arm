@@ -28,12 +28,12 @@
 
 use alloc::sync::Arc;
 
-use crate::core::exec::{Access as ExitAccess, Exit, ExitMask, ExitReason};
-use crate::core::sched::{Stops, TickCursor};
-use crate::core::space::{AccessPurpose, AddressSpace, BusLockGuard, MemAttrs, MonitorSlot};
-use crate::core::sync;
-use crate::core::value::Width;
-use crate::float::{Env, Flags, Round};
+use rsemu_core::exec::{Access as ExitAccess, Exit, ExitMask, ExitReason};
+use rsemu_core::sched::{Stops, TickCursor};
+use rsemu_core::space::{AccessPurpose, AddressSpace, BusLockGuard, MemAttrs, MonitorSlot};
+use rsemu_core::sync;
+use rsemu_core::value::Width;
+use rsemu_float::{Env, Flags, Round};
 
 use super::fp;
 use super::isa::{self, Fmt, LsAccess, Nzcv, Op, ShiftKind};
@@ -146,7 +146,7 @@ pub(super) struct State {
     ///
     /// DDI 0487 B2.9 gives a PE two monitors, not one: this is the local one,
     /// and the other is this core's slot in the space's
-    /// [`ExclusiveMonitor`](crate::core::space::ExclusiveMonitor), which
+    /// [`ExclusiveMonitor`](rsemu_core::space::ExclusiveMonitor), which
     /// carries the same reservation keyed by its *physical* granule so that a
     /// store by another observer can clear it. A `STXR` has to pass both.
     ///
@@ -608,7 +608,7 @@ impl<'a> Exec<'a> {
     ///
     /// Every addition here is unconditional, so `ticks` of them is one of them
     /// scaled, and the loop this replaces in
-    /// [`IrHost::charge`](crate::ir::IrHost::charge) had a **trip count of
+    /// [`IrHost::charge`](rsemu_ir::IrHost::charge) had a **trip count of
     /// one**: `lift::FETCH_TICKS` is the whole static column on this core, so
     /// the scaffolding was the cost and the body was two increments.
     /// `cpu::x86::engine`'s `charge` already had the scaled form and says the
@@ -1101,8 +1101,8 @@ impl<'a> Exec<'a> {
     #[cfg(all(feature = "cpu-arm-a64-lift", feature = "jit"))]
     fn refresh_shadow(&mut self, kind: Access, va: u64, phys: u64, el: El, translating: bool) {
         let set = match kind {
-            Access::Load => crate::ir::AccessKind::Load,
-            Access::Store => crate::ir::AccessKind::Store,
+            Access::Load => rsemu_ir::AccessKind::Load,
+            Access::Store => rsemu_ir::AccessKind::Store,
             // A fetch is never inlined, so a fetch entry would be a fill
             // nothing reads.
             Access::Fetch => return,
@@ -1115,12 +1115,12 @@ impl<'a> Exec<'a> {
         // paths that never enter the dispatcher — `Cpu::step`, a monitor, a
         // debugger — and a fill into a table that is stale in either counter
         // would promise a hit that is not one.
-        let epoch = crate::jit::Epoch {
+        let epoch = rsemu_jit::Epoch {
             topology: shadow.topology_generation(),
             translation: generation,
         };
         shadow.sync(epoch);
-        let ctx = crate::jit::Context {
+        let ctx = rsemu_jit::Context {
             level: el.bits() as u8,
             translating,
         };
@@ -1136,7 +1136,7 @@ impl<'a> Exec<'a> {
     /// which is also where the shadow is resynchronised — so the tag a block
     /// compares against is the one the table is currently filling with.
     ///
-    /// [`FastMem`]: crate::jit::FastMem
+    /// [`FastMem`]: rsemu_jit::FastMem
     ///
     /// The exception level is the **current** one rather than the effective
     /// one [`Exec::unpriv`] selects: `LDTR`/`STTR` are outside the lifted
@@ -1144,19 +1144,19 @@ impl<'a> Exec<'a> {
     /// entry filled by an interpreted `LDTR` carries EL0's context and is
     /// invisible to a block running at EL1.
     #[cfg(all(feature = "cpu-arm-a64-lift", feature = "jit"))]
-    pub(super) fn mem_plan(&mut self, kind: Access) -> Option<crate::jit::MemPlan> {
+    pub(super) fn mem_plan(&mut self, kind: Access) -> Option<rsemu_jit::MemPlan> {
         let set = match kind {
-            Access::Load => crate::ir::AccessKind::Load,
-            Access::Store => crate::ir::AccessKind::Store,
-            Access::Fetch => crate::ir::AccessKind::Fetch,
+            Access::Load => rsemu_ir::AccessKind::Load,
+            Access::Store => rsemu_ir::AccessKind::Store,
+            Access::Fetch => rsemu_ir::AccessKind::Fetch,
         };
-        let ctx = crate::jit::Context {
+        let ctx = rsemu_jit::Context {
             level: self.st.sys.el.bits() as u8,
             translating: self.st.sys.mmu_enabled(),
         };
         let generation = self.st.sys.translation_gen;
         let shadow = self.tlb.shadow_mut()?;
-        let epoch = crate::jit::Epoch {
+        let epoch = rsemu_jit::Epoch {
             topology: shadow.topology_generation(),
             translation: generation,
         };
@@ -1169,14 +1169,14 @@ impl<'a> Exec<'a> {
     /// getting: the context and the epoch are the same for both, so the
     /// second `sync` was always the no-op.
     #[cfg(all(feature = "cpu-arm-a64-lift", feature = "jit"))]
-    pub(super) fn mem_plans(&mut self) -> Option<(crate::jit::MemPlan, crate::jit::MemPlan)> {
-        let ctx = crate::jit::Context {
+    pub(super) fn mem_plans(&mut self) -> Option<(rsemu_jit::MemPlan, rsemu_jit::MemPlan)> {
+        let ctx = rsemu_jit::Context {
             level: self.st.sys.el.bits() as u8,
             translating: self.st.sys.mmu_enabled(),
         };
         let generation = self.st.sys.translation_gen;
         let shadow = self.tlb.shadow_mut()?;
-        let epoch = crate::jit::Epoch {
+        let epoch = rsemu_jit::Epoch {
             topology: shadow.topology_generation(),
             translation: generation,
         };
@@ -3414,9 +3414,9 @@ impl<'a> Exec<'a> {
     ///
     /// # Why the bus lock and not the monitor
     ///
-    /// The choice is the one [`BusLock`](crate::core::space::BusLock) opens
+    /// The choice is the one [`BusLock`](rsemu_core::space::BusLock) opens
     /// with, and `FEAT_LSE` lands on x86's side of it. The
-    /// [`ExclusiveMonitor`](crate::core::space::ExclusiveMonitor) is
+    /// [`ExclusiveMonitor`](rsemu_core::space::ExclusiveMonitor) is
     /// *optimistic*: it is licensed to fail spuriously, and that licence is
     /// paid for by the guest's own retry loop. An LSE atomic has no status
     /// register and no retry loop — `LDADD` must simply return the right
@@ -3431,10 +3431,10 @@ impl<'a> Exec<'a> {
     /// Taken before the instruction issues any access and released when it
     /// ends, which is what `cpu::x86::exec`'s `instruction` does for a `LOCK`
     /// prefix and for the same two reasons: both halves have to be inside the
-    /// window, and [`BusLock`](crate::core::space::BusLock) fences at each end,
+    /// window, and [`BusLock`](rsemu_core::space::BusLock) fences at each end,
     /// so the guard has to open before the first access and close after the
     /// last one or the barrier lands inside the instruction it brackets. It is
-    /// also the invariant [`LockRank::BUS_LOCK`](crate::core::sync::LockRank)
+    /// also the invariant [`LockRank::BUS_LOCK`](rsemu_core::sync::LockRank)
     /// rests on — a master waiting for the bus holds no finer-ranked lock —
     /// and it is why every path out of a locked instruction, a trap included,
     /// gives the bus back before anything else happens.
@@ -3502,7 +3502,7 @@ impl<'a> Exec<'a> {
     ///   for: `AtomicU128::compare_exchange` on an Armv8.0 part is an
     ///   `LDAXP`/`STLXP` loop and nothing else.
     /// * **Against a plain store — open**, and it is
-    ///   [`BusLock`](crate::core::space::BusLock)'s documented residual rather
+    ///   [`BusLock`](rsemu_core::space::BusLock)'s documented residual rather
     ///   than something new here. Note there is no plain 16-byte store to race
     ///   with: `STP` of two `X` registers is *not* single-copy atomic across
     ///   its sixteen bytes (DDI 0487 B2.2.1 gives it per-register atomicity

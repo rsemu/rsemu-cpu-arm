@@ -7,8 +7,8 @@
 //! the interpreter: [`fp`](super::fp)'s `data`, `unary`, `cvt_*`, `compare`
 //! and [`dsp`](super::dsp)'s `simd`, `saturating`, `half_multiply` and the
 //! rest. So a block does not compute them; it calls the interpreter's own
-//! function through an [`Opcode::CALL_HELPER`](crate::ir::Opcode::CALL_HELPER)
-//! marked [`HELPER_PURE`](crate::ir::HELPER_PURE), and the result is the
+//! function through an [`Opcode::CALL_HELPER`](rsemu_ir::Opcode::CALL_HELPER)
+//! marked [`HELPER_PURE`](rsemu_ir::HELPER_PURE), and the result is the
 //! interpreter's to the bit, flags included, on every host — the software
 //! IEEE-754 underneath is the one `ROADMAP.md` §9.1 requires, and no host
 //! float is involved anywhere.
@@ -382,7 +382,7 @@ pub(super) fn eval(id: u32, args: &[u128]) -> Option<(u64, u64)> {
 
 /// A result and `FPSCR` with the exceptions it raised folded in.
 #[cfg(all(feature = "cpu-arm-v7m-fp", feature = "jit"))]
-fn fp_result(value: u32, fpscr: u32, flags: crate::float::Flags) -> (u64, u64) {
+fn fp_result(value: u32, fpscr: u32, flags: rsemu_float::Flags) -> (u64, u64) {
     let mut out = fpscr;
     fp::accumulate(&mut out, flags);
     (u64::from(value), u64::from(out))

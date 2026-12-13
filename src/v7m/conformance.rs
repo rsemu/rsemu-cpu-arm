@@ -66,8 +66,8 @@ use alloc::vec::Vec;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::core::device::{Device, ResetKind};
-use crate::core::space::{AddressSpace, RamStore, Region, UnassignedPolicy};
+use rsemu_core::device::{Device, ResetKind};
+use rsemu_core::space::{AddressSpace, RamStore, Region, UnassignedPolicy};
 
 use super::elf::Object;
 use super::sys::Exception;

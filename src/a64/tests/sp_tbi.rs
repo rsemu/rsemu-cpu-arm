@@ -6,8 +6,8 @@
 //! is `llvm-mc -triple=aarch64`'s encoding of the assembly beside it.
 
 use super::*;
-use crate::core::exec::{ExitMask, ExitReason, ExitingCore};
 use alloc::format;
+use rsemu_core::exec::{ExitMask, ExitReason, ExitingCore};
 
 /// `ldr x0, [sp]`.
 const LDR_X0_SP: u32 = 0xf940_03e0;
@@ -591,7 +591,7 @@ fn every_unallocated_load_store_is_undefined_before_its_sp_check() {
     // prefetch); aligned, `UNDEFINED` comes out exactly where
     // `isa::ldst_unallocated` says — so the handlers' own checks and the
     // early one cannot drift apart.
-    use crate::cpu::arm::a64::isa::{Op, TABLE, decode, ldst_unallocated};
+    use crate::a64::isa::{Op, TABLE, decode, ldst_unallocated};
     let h = Harness::new(Config::max(), &[NOP]);
     h.write32(0x4200, 0x1400_0000); // b .
     let mut seed = 0x9e37_79b9_7f4a_7c15_u64;

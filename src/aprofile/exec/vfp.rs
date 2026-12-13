@@ -53,8 +53,8 @@
 //! tens of cycles — is not modelled, which is a stated simplification in the
 //! same spirit as the cache model the integer core does not have.
 
-use crate::core::value::{Endian, Width};
-use crate::float::Round;
+use rsemu_core::value::{Endian, Width};
+use rsemu_float::Round;
 
 use super::super::cp::{AccessKind, Fault};
 use super::super::psr;
@@ -169,9 +169,9 @@ impl Exec<'_> {
             VfpInsn::Unary { op, dp, d, m } => {
                 let a = self.state.vfp.get(dp, m);
                 let (value, flags) = match op {
-                    UnaryOp::Mov => (a, crate::float::Flags::NONE),
-                    UnaryOp::Abs => (vfp::abs(dp, a), crate::float::Flags::NONE),
-                    UnaryOp::Neg => (vfp::neg(dp, a), crate::float::Flags::NONE),
+                    UnaryOp::Mov => (a, rsemu_float::Flags::NONE),
+                    UnaryOp::Abs => (vfp::abs(dp, a), rsemu_float::Flags::NONE),
+                    UnaryOp::Neg => (vfp::neg(dp, a), rsemu_float::Flags::NONE),
                     UnaryOp::Sqrt => vfp::sqrt(dp, a, env),
                 };
                 self.vfp_finish(dp, d, value, flags);
@@ -393,7 +393,7 @@ impl Exec<'_> {
     }
 
     /// Write a result and fold its exceptions into `FPSCR`.
-    fn vfp_finish(&mut self, dp: bool, d: u8, value: u64, flags: crate::float::Flags) {
+    fn vfp_finish(&mut self, dp: bool, d: u8, value: u64, flags: rsemu_float::Flags) {
         let r = &mut self.state.vfp;
         r.set(dp, d, value);
         r.accumulate(flags);

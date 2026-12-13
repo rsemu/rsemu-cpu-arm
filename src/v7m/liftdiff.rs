@@ -67,9 +67,9 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::core::device::{Device, ResetKind};
-use crate::core::space::{AddressSpace, RamStore, Region, UnassignedPolicy};
-use crate::core::state::{ChunkWriter, MachineShape, StateWriter};
+use rsemu_core::device::{Device, ResetKind};
+use rsemu_core::space::{AddressSpace, RamStore, Region, UnassignedPolicy};
+use rsemu_core::state::{ChunkWriter, MachineShape, StateWriter};
 
 use super::isa::{Insn, decode, is_32bit};
 use super::{ArmV7m, Config, Engine};

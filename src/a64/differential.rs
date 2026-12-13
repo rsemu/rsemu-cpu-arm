@@ -3,7 +3,7 @@
 //!
 //! CLAUDE.md's "CPU cores" rule makes the interpreter the oracle and the IR
 //! frontend differentially tested against it. This is that harness. One guest
-//! program is executed twice — once as a lifted [`Block`](crate::ir::Block) on
+//! program is executed twice — once as a lifted [`Block`](rsemu_ir::Block) on
 //! [`Interp`], once instruction by instruction on
 //! [`Cpu`] — and everything a guest, a snapshot or a state hash
 //! can see is compared:
@@ -62,11 +62,11 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::core::error::BusError;
-use crate::core::exec::{ExitMask, ExitReason, ExitingCore};
-use crate::core::space::{AddressSpace, MemAttrs, MemResult, RamStore, Region, UnassignedPolicy};
-use crate::core::value::Width;
-use crate::ir::{Align, InsnStart, Interp, IrHost, MemOp, Outcome, RegSlot, verify};
+use rsemu_core::error::BusError;
+use rsemu_core::exec::{ExitMask, ExitReason, ExitingCore};
+use rsemu_core::space::{AddressSpace, MemAttrs, MemResult, RamStore, Region, UnassignedPolicy};
+use rsemu_core::value::Width;
+use rsemu_ir::{Align, InsnStart, Interp, IrHost, MemOp, Outcome, RegSlot, verify};
 
 use super::isa::{self, Nzcv};
 use super::lift::{self, Mode, Origin, PC, SP, Shape, Smc, World, x_slot};
@@ -75,7 +75,7 @@ use super::sysreg::{SysRegs, sctlr};
 use super::{Config, Cpu};
 
 #[cfg(feature = "jit")]
-use crate::jit::{
+use rsemu_jit::{
     BlockCache, DirtyPages, Dispatcher, Epoch, FastMem, Frontend, PAGE_MASK, Stop, StoreLog,
     Translation,
 };
@@ -913,7 +913,7 @@ impl<H: ?Sized> Frontend<H> for Lifter<'_> {
         PC
     }
 
-    fn translate(&mut self, pc: u64) -> crate::core::error::Result<Translation> {
+    fn translate(&mut self, pc: u64) -> rsemu_core::error::Result<Translation> {
         let space = Arc::clone(&self.space);
         let attrs = self.attrs;
         // Read the *bytes in guest memory*, not the case's program, so a store
@@ -951,7 +951,7 @@ fn dispatcher(compiled: bool) -> Dispatcher {
             target_arch = "aarch64"
         )
     ))]
-    if compiled && let Some(engine) = crate::jit::host::Engine::new() {
+    if compiled && let Some(engine) = rsemu_jit::host::Engine::new() {
         return disp.with_backend(engine);
     }
     let _ = compiled;

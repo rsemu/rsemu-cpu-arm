@@ -16,12 +16,12 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::core::device::{Device, ResetKind};
-use crate::core::error::Result;
-use crate::core::props::Props;
-use crate::core::space::{AddressSpace, RamStore, Region};
-use crate::core::state::{MachineShape, Migrations, StateReader, StateWriter};
-use crate::core::value::Width;
+use rsemu_core::device::{Device, ResetKind};
+use rsemu_core::error::Result;
+use rsemu_core::props::Props;
+use rsemu_core::space::{AddressSpace, RamStore, Region};
+use rsemu_core::state::{MachineShape, Migrations, StateReader, StateWriter};
+use rsemu_core::value::Width;
 
 use super::isa::{Cond, Features, Nzcv};
 use super::mmu::desc;
@@ -780,9 +780,9 @@ fn a_store_to_the_upper_half_of_a_pair_breaks_its_reservation() {
     space
         .write(
             0x8008,
-            crate::core::value::Width::U64,
+            rsemu_core::value::Width::U64,
             0x5555,
-            crate::core::space::MemAttrs::DEFAULT,
+            rsemu_core::space::MemAttrs::DEFAULT,
         )
         .expect("the write lands");
     h.steps(2);
@@ -850,9 +850,9 @@ fn the_reservation_is_watched_by_physical_address() {
     space
         .write(
             TARGET,
-            crate::core::value::Width::U64,
+            rsemu_core::value::Width::U64,
             7,
-            crate::core::space::MemAttrs::DEFAULT,
+            rsemu_core::space::MemAttrs::DEFAULT,
         )
         .expect("the write lands");
     h.steps(1);
@@ -1593,7 +1593,7 @@ fn flush_tlb_makes_a_descriptor_the_host_rewrote_visible() {
 /// the MMU is off.
 #[test]
 fn debug_translation_joins_the_shared_seam() {
-    use crate::core::device::DebugTranslation;
+    use rsemu_core::device::DebugTranslation;
 
     let h = Harness::a53(&[NOP]);
     assert_eq!(
@@ -1770,7 +1770,7 @@ fn cycles_count_bus_accesses() {
 
 #[test]
 fn the_sysreg_and_instruction_tables_are_reachable_from_the_registry() -> Result<()> {
-    let mut reg = crate::core::registry::Registry::new();
+    let mut reg = rsemu_core::registry::Registry::new();
     super::register(&mut reg)?;
     assert!(reg.get(CLASS.name).is_some());
     // The schema exists and names the same class.
@@ -1811,7 +1811,7 @@ fn wfi_stalls_until_an_interrupt_arrives() {
 /// of vectoring, and the resume address is past the instruction.
 #[test]
 fn an_armed_svc_exits_instead_of_vectoring() {
-    use crate::core::exec::{ExitMask, ExitReason, ExitingCore};
+    use rsemu_core::exec::{ExitMask, ExitReason, ExitingCore};
 
     let h = Harness::a53(&[svc(42), movz(1, 0, 1, 0)]);
     h.cpu.set_exit_mask(ExitMask::USER);
@@ -1828,7 +1828,7 @@ fn an_armed_svc_exits_instead_of_vectoring() {
 /// page — the step the A-profile core once lost.
 #[test]
 fn run_to_exit_ticks_reports_an_exit_on_the_first_step() {
-    use crate::core::exec::{ExitMask, ExitReason, ExitingCore};
+    use rsemu_core::exec::{ExitMask, ExitReason, ExitingCore};
 
     let h = Harness::a53(&[0xd400_0001]); // svc #0
     h.cpu.set_exit_mask(ExitMask::USER);
@@ -1852,8 +1852,8 @@ fn run_to_exit_ticks_reports_an_exit_on_the_first_step() {
 /// A reset is not a reason to forget them: the counters are wiring.
 #[test]
 fn every_exception_taken_is_counted_once_for_the_exc_channel() {
-    use crate::core::exec::{ExitMask, ExitingCore};
-    let _exc = crate::core::trace::counting_exceptions();
+    use rsemu_core::exec::{ExitMask, ExitingCore};
+    let _exc = rsemu_core::trace::counting_exceptions();
     let h = Harness::a53(&[svc(1), brk(2), msr(key(SysReg::Vbar), 0), NOP, svc(3)]);
     let mut regs = h.cpu.sysregs();
     regs.vbar_el1 = 0x4000;
@@ -1948,7 +1948,7 @@ fn every_named_part_constructs_and_names_itself() {
 fn a_memory_read_with_debug_attributes_does_not_charge_the_core() {
     let h = Harness::a53(&[NOP]);
     let space = h.cpu.space().expect("attached");
-    let attrs = crate::core::space::MemAttrs::DEBUG;
+    let attrs = rsemu_core::space::MemAttrs::DEBUG;
     assert!(space.read(0, Width::U32, attrs).is_ok());
     assert_eq!(h.cpu.cycles(), 0);
 }
@@ -3275,7 +3275,7 @@ fn the_widening_forms_read_the_half_q_selects() {
     assert_eq!(h.cpu.v(0), 0x0100_0100_0100_0100_0100_0100_0100_0100);
 }
 
-/// Floating point lanewise, through the same `crate::float` the scalar
+/// Floating point lanewise, through the same `rsemu_float` the scalar
 /// instructions use — and one set of `FPSR` flags for the whole vector, not
 /// one per lane.
 #[test]
@@ -5318,7 +5318,7 @@ fn cluster_pair(program: &[u32]) -> (Cpu, Cpu, Arc<RamStore>) {
 /// engine reaches only the second. A mutation that removed it from `advance`
 /// survived every interpreter test there is, which is what this exists for.
 fn cluster_pair_on(engine: &str, program: &[u32]) -> (Cpu, Cpu, Arc<RamStore>) {
-    let hosts = Arc::new(crate::core::hosts::HostObjects::new());
+    let hosts = Arc::new(rsemu_core::hosts::HostObjects::new());
     let make = |mpidr: u64, start: bool| {
         let props = Props::new()
             .with("psci", "smc")
@@ -5503,7 +5503,7 @@ fn the_power_state_survives_a_snapshot() -> Result<()> {
     let bytes = w.to_vec()?;
 
     let restored = {
-        let hosts = Arc::new(crate::core::hosts::HostObjects::new());
+        let hosts = Arc::new(rsemu_core::hosts::HostObjects::new());
         let props = Props::new()
             .with("psci", "smc")
             .with("cpus", 2u64)
@@ -5529,7 +5529,7 @@ fn the_power_state_survives_a_snapshot() -> Result<()> {
 /// Two processors with one `MPIDR_EL1` is a board that cannot mean anything.
 #[test]
 fn a_cluster_refuses_two_processors_with_one_affinity() {
-    let hosts = Arc::new(crate::core::hosts::HostObjects::new());
+    let hosts = Arc::new(rsemu_core::hosts::HostObjects::new());
     let props = || {
         Props::new()
             .with("mpidr", 0x8000_0001u64)
@@ -5972,7 +5972,7 @@ fn cached_and_uncached(program: &[u32], data: &[(u64, u64)]) -> (Cpu, Cpu) {
             }
         }
         let space = AddressSpace::new("mem", 64);
-        let region: crate::core::space::RegionRef = Region::ram("ram", ram).into();
+        let region: rsemu_core::space::RegionRef = Region::ram("ram", ram).into();
         if direct {
             space.topology().map(region, 0).unwrap();
         } else {
@@ -6085,7 +6085,7 @@ fn a_fetch_and_a_load_of_one_page_are_each_the_read_the_space_makes() {
 
 #[test]
 fn memory_mapped_without_execute_answers_a_load_and_refuses_a_fetch() {
-    use crate::core::space::Perms;
+    use rsemu_core::space::Perms;
 
     // One page, read first as data and then branched to. The load is what
     // the page's mapping permits and the fetch is not, so the answer
@@ -6165,7 +6165,7 @@ fn store_pair(cfg: Config, program: &[u32], data: &[(u64, u64)]) -> [Stored; 2] 
         }
         ram.clear_dirty();
         let space = AddressSpace::new("mem", 64);
-        let region: crate::core::space::RegionRef = Region::ram("ram", Arc::clone(&ram)).into();
+        let region: rsemu_core::space::RegionRef = Region::ram("ram", Arc::clone(&ram)).into();
         if direct {
             space.topology().map(region, 0).unwrap();
         } else {
@@ -6246,7 +6246,7 @@ fn a_store_made_through_the_cache_is_the_store_the_space_makes() {
 
 #[test]
 fn a_cached_store_breaks_a_reservation_held_in_the_spaces_monitor() {
-    use crate::core::space::MonitorSlot;
+    use rsemu_core::space::MonitorSlot;
 
     // Another master's reservation on the granule a plain store hits must be
     // gone afterwards, and one on a granule it does not hit must stand — on
@@ -6316,15 +6316,15 @@ fn a_store_a_walk_refuses_aborts_the_same_and_stores_nothing() {
 
 /// Memory as a device, for the one test that needs a store to be a call.
 #[derive(Debug)]
-struct StoreLog(crate::core::sync::Mutex<Vec<(u64, Vec<u8>)>>);
+struct StoreLog(rsemu_core::sync::Mutex<Vec<(u64, Vec<u8>)>>);
 
-impl crate::core::space::MemOps for StoreLog {
+impl rsemu_core::space::MemOps for StoreLog {
     fn read(
         &self,
         _offset: u64,
         dst: &mut [u8],
-        _attrs: crate::core::space::MemAttrs,
-    ) -> crate::core::space::MemResult {
+        _attrs: rsemu_core::space::MemAttrs,
+    ) -> rsemu_core::space::MemResult {
         dst.fill(0);
         Ok(())
     }
@@ -6333,8 +6333,8 @@ impl crate::core::space::MemOps for StoreLog {
         &self,
         offset: u64,
         src: &[u8],
-        _attrs: crate::core::space::MemAttrs,
-    ) -> crate::core::space::MemResult {
+        _attrs: rsemu_core::space::MemAttrs,
+    ) -> rsemu_core::space::MemResult {
         self.0.lock().push((offset, src.to_vec()));
         Ok(())
     }
@@ -6342,7 +6342,7 @@ impl crate::core::space::MemOps for StoreLog {
 
 #[test]
 fn a_store_after_a_remap_lands_where_the_space_now_says() {
-    use crate::core::space::Perms;
+    use rsemu_core::space::Perms;
 
     // A region of its own above the harness's RAM, replaced between stores.
     // The address stays and what is behind it does not, so a store that kept
@@ -6411,7 +6411,7 @@ fn a_store_after_a_remap_lands_where_the_space_now_says() {
     assert_eq!(word(&second), 0);
 
     // A device: the store is a call to it.
-    let device = Arc::new(StoreLog(crate::core::sync::Mutex::new(Vec::new())));
+    let device = Arc::new(StoreLog(rsemu_core::sync::Mutex::new(Vec::new())));
     {
         let mut topology = space.topology();
         topology.unmap(mapped).unwrap();
@@ -6703,18 +6703,18 @@ fn engines() -> &'static [&'static str] {
 /// A sink that records where the core stood each time a wire moved, and can
 /// ask for a reset when it does.
 struct EdgeLog {
-    cpu: crate::core::sync::Mutex<alloc::sync::Weak<Cpu>>,
+    cpu: rsemu_core::sync::Mutex<alloc::sync::Weak<Cpu>>,
     /// `(pc, cycles, high)` at each delivered edge.
-    seen: crate::core::sync::Mutex<Vec<(u64, u64, bool)>>,
+    seen: rsemu_core::sync::Mutex<Vec<(u64, u64, bool)>>,
     reset_on_high: bool,
 }
 
-impl crate::core::wire::WireSink for EdgeLog {
+impl rsemu_core::wire::WireSink for EdgeLog {
     fn set_level(
         &self,
-        _src: crate::core::wire::WireId,
+        _src: rsemu_core::wire::WireId,
         _line: u32,
-        level: crate::core::wire::Level,
+        level: rsemu_core::wire::Level,
     ) {
         // Reaching back into the core from a wire callback is exactly what the
         // re-entrancy contract permits and what a board's reset controller
@@ -6724,7 +6724,7 @@ impl crate::core::wire::WireSink for EdgeLog {
         let Some(cpu) = cpu else {
             return;
         };
-        let high = level == crate::core::wire::Level::High;
+        let high = level == rsemu_core::wire::Level::High;
         // Read before the log is locked: the core's lock ranks below it.
         let edge = (cpu.pc(), cpu.cycles(), high);
         self.seen.lock().push(edge);
@@ -6736,10 +6736,10 @@ impl crate::core::wire::WireSink for EdgeLog {
 
 /// Take `port` of `cpu` out onto a wire with an [`EdgeLog`] on the end of it.
 fn watch(cpu: &Arc<Cpu>, port: &str, reset_on_high: bool) -> Arc<EdgeLog> {
-    use crate::core::wire::{Wire, WireId, WireSink, WireSource};
+    use rsemu_core::wire::{Wire, WireId, WireSink, WireSource};
     let log = Arc::new(EdgeLog {
-        cpu: crate::core::sync::Mutex::new(Arc::downgrade(cpu)),
-        seen: crate::core::sync::Mutex::new(Vec::new()),
+        cpu: rsemu_core::sync::Mutex::new(Arc::downgrade(cpu)),
+        seen: rsemu_core::sync::Mutex::new(Vec::new()),
         reset_on_high,
     });
     let id = WireId(1);
@@ -6973,7 +6973,7 @@ fn a_run_stops_at_the_instruction_that_switched_the_core_off() {
 #[test]
 fn a_raised_exit_flag_stops_an_interpreted_run_after_one_instruction() {
     let h = Harness::a53(&[add_imm(1, 5, 5, 1), b(-4)]);
-    let cursor = crate::core::sched::TickCursor::new();
+    let cursor = rsemu_core::sched::TickCursor::new();
     h.cpu.attach_cursor(&cursor);
     cursor.exit_flag().raise();
     assert_eq!(h.cpu.run_budget(1000), 1, "one instruction, then out");
@@ -6990,20 +6990,19 @@ fn a_raised_exit_flag_stops_an_interpreted_run_after_one_instruction() {
 /// that need a load or a fetch to be a call.
 #[derive(Debug)]
 struct ReadLog {
-    bytes: crate::core::sync::Mutex<Vec<u8>>,
-    reads: crate::core::sync::AtomicU64,
+    bytes: rsemu_core::sync::Mutex<Vec<u8>>,
+    reads: rsemu_core::sync::AtomicU64,
 }
 
-impl crate::core::space::MemOps for ReadLog {
+impl rsemu_core::space::MemOps for ReadLog {
     fn read(
         &self,
         offset: u64,
         dst: &mut [u8],
-        attrs: crate::core::space::MemAttrs,
-    ) -> crate::core::space::MemResult {
+        attrs: rsemu_core::space::MemAttrs,
+    ) -> rsemu_core::space::MemResult {
         if !attrs.debug {
-            self.reads
-                .fetch_add(1, crate::core::sync::Ordering::Relaxed);
+            self.reads.fetch_add(1, rsemu_core::sync::Ordering::Relaxed);
         }
         let bytes = self.bytes.lock();
         let at = offset as usize;
@@ -7015,15 +7014,15 @@ impl crate::core::space::MemOps for ReadLog {
         &self,
         _offset: u64,
         _src: &[u8],
-        _attrs: crate::core::space::MemAttrs,
-    ) -> crate::core::space::MemResult {
+        _attrs: rsemu_core::space::MemAttrs,
+    ) -> rsemu_core::space::MemResult {
         Ok(())
     }
 }
 
 #[test]
 fn a_load_and_a_fetch_after_a_remap_come_from_where_the_space_now_says() {
-    use crate::core::space::Perms;
+    use rsemu_core::space::Perms;
 
     // The reads' twin of the store test above. A region of its own above the
     // harness's RAM holds one instruction, which the program loads as data
@@ -7113,8 +7112,8 @@ fn a_load_and_a_fetch_after_a_remap_come_from_where_the_space_now_says() {
 
     // A device: the load and the fetch are each a call to it, every time.
     let device = Arc::new(ReadLog {
-        bytes: crate::core::sync::Mutex::new(code(4)),
-        reads: crate::core::sync::AtomicU64::new(0),
+        bytes: rsemu_core::sync::Mutex::new(code(4)),
+        reads: rsemu_core::sync::AtomicU64::new(0),
     });
     {
         let mut topology = space.topology();
@@ -7126,7 +7125,7 @@ fn a_load_and_a_fetch_after_a_remap_come_from_where_the_space_now_says() {
     for pass in 1..=3 {
         assert_eq!(again(), (low(4), 4));
         assert_eq!(
-            device.reads.load(crate::core::sync::Ordering::Relaxed),
+            device.reads.load(rsemu_core::sync::Ordering::Relaxed),
             2 * pass,
             "one load and one fetch a pass"
         );

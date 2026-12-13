@@ -152,10 +152,10 @@ use alloc::vec::Vec;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use crate::core::space::{
+use rsemu_core::space::{
     AccessConstraints, AddressSpace, MemAttrs, MemOps, MemResult, Region, UnassignedPolicy,
 };
-use crate::core::sync::{self, LockRank};
+use rsemu_core::sync::{self, LockRank};
 
 use super::{Arm, Config, Mode, Regs, psr};
 

@@ -19,7 +19,7 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::core::space::{AddressSpace, RamStore, Region, UnassignedPolicy};
+use rsemu_core::space::{AddressSpace, RamStore, Region, UnassignedPolicy};
 
 use super::exec::MpuSpans;
 use super::sys::{Access, CPUID_CORTEX_M4, Exception, Sys};
@@ -627,8 +627,8 @@ fn outcome(cpu: &ArmV7m) -> Vec<u32> {
         let word = space
             .read(
                 u64::from(at),
-                crate::core::value::Width::U32,
-                crate::core::space::MemAttrs::DEBUG,
+                rsemu_core::value::Width::U32,
+                rsemu_core::space::MemAttrs::DEBUG,
             )
             .unwrap();
         out.push(word as u32);

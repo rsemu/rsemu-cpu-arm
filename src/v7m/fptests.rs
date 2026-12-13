@@ -13,7 +13,7 @@
 //!    VFP to be an oracle.
 //! 3. **A differential against the A64 core's floating-point wrapper**, where
 //!    that feature is compiled in. Both wrappers sit on the same
-//!    [`crate::float`], but they were written separately from two different
+//!    [`rsemu_float`], but they were written separately from two different
 //!    manuals, and the Arm-specific rules — `FPProcessNaNs3`'s order,
 //!    `FPMulAdd`'s `∞ × 0` override, `FPMaxNum`'s substitution, the four-way
 //!    compare — are exactly where two transcriptions of the same pseudocode
@@ -25,10 +25,10 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::core::device::Device;
-use crate::core::space::{AddressSpace, RamStore, Region, UnassignedPolicy};
-use crate::core::state::{MachineShape, Migrations, StateReader, StateWriter};
-use crate::float::{Env, Flags, Round};
+use rsemu_core::device::Device;
+use rsemu_core::space::{AddressSpace, RamStore, Region, UnassignedPolicy};
+use rsemu_core::state::{MachineShape, Migrations, StateReader, StateWriter};
+use rsemu_float::{Env, Flags, Round};
 
 use super::fp::{self, fpscr};
 use super::fpisa;
@@ -1647,7 +1647,7 @@ const CORPUS: &[u32] = &[
 #[test]
 #[cfg(feature = "cpu-arm-a64")]
 fn the_arm_rules_agree_with_the_a64_core_which_transcribed_them_separately() {
-    use crate::cpu::arm::a64::fp as a64;
+    use crate::a64::fp as a64;
 
     // `FPSCR` and `FPCR` put `RMode`, `FZ` and `DN` in the same places, which
     // is not a coincidence: `FPSCR` is the AArch32 view of the same register.
@@ -1738,7 +1738,7 @@ fn the_arm_rules_agree_with_the_a64_core_which_transcribed_them_separately() {
 #[test]
 #[cfg(feature = "cpu-arm-a64")]
 fn the_four_way_compare_agrees_with_the_a64_cores() {
-    use crate::cpu::arm::a64::fp as a64;
+    use crate::a64::fp as a64;
     for &a in CORPUS {
         for &b in CORPUS {
             for signal_all in [false, true] {
@@ -1846,7 +1846,7 @@ fn a_config_without_the_unit_reports_none() {
 
 #[test]
 fn the_part_property_selects_the_unit() {
-    use crate::core::props::{Props, Value};
+    use rsemu_core::props::{Props, Value};
     let props = Props::new().with("part", Value::from("cortex-m4f"));
     let cpu = ArmV7m::from_props(&props).unwrap();
     assert_eq!(cpu.config().ext.fp, FpUnit::V4Sp);
@@ -2182,7 +2182,7 @@ fn the_feature_registers_name_the_double_precision_part() {
 
 #[test]
 fn the_part_property_selects_the_double_precision_unit() {
-    use crate::core::props::{Props, Value};
+    use rsemu_core::props::{Props, Value};
     let props = Props::new().with("part", Value::from("cortex-m7fd"));
     let cpu = ArmV7m::from_props(&props).unwrap();
     assert_eq!(cpu.config().ext.fp, FpUnit::V5Dp);
@@ -2543,7 +2543,7 @@ const CORPUS64: &[u64] = &[
 #[test]
 #[cfg(feature = "cpu-arm-a64")]
 fn the_double_precision_rules_agree_with_the_a64_core() {
-    use crate::cpu::arm::a64::fp as a64;
+    use crate::a64::fp as a64;
     use fpisa::{DataOp, UnaryOp};
     let p = a64::Prec::Double;
     for mode in [0, RP, RM, RZ, fpscr::FZ, fpscr::DN, fpscr::FZ | fpscr::DN] {

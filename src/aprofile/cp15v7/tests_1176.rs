@@ -12,11 +12,11 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use super::*;
-use crate::core::device::{Device, ResetKind};
-use crate::core::space::{AddressSpace, MemAttrs, RamStore, Region};
-use crate::core::state::{MachineShape, Migrations, StateReader, StateWriter};
-use crate::core::value::Width;
-use crate::cpu::arm::aprofile::{Arm, CLASS, Mode};
+use crate::aprofile::{Arm, CLASS, Mode};
+use rsemu_core::device::{Device, ResetKind};
+use rsemu_core::space::{AddressSpace, MemAttrs, RamStore, Region};
+use rsemu_core::state::{MachineShape, Migrations, StateReader, StateWriter};
+use rsemu_core::value::Width;
 
 #[derive(Debug)]
 struct Ram(Vec<u32>);
@@ -630,17 +630,14 @@ fn the_arm1176_round_trips_through_a_snapshot_with_an_identical_hash() {
 #[cfg(feature = "cpu-arm-aprofile-vfp")]
 #[test]
 fn the_cpu_property_names_the_part_and_brings_its_cp15() {
-    use crate::core::props::Props;
-    use crate::cpu::arm::aprofile::System;
+    use crate::aprofile::System;
+    use rsemu_core::props::Props;
 
     let mut props = Props::new();
     props.insert("cpu", "arm1176jzf-s");
     let cpu = Arm::from_props(&props).expect("an ARM1176");
     assert_eq!(cpu.config().system, System::Arm1176);
-    assert_eq!(
-        cpu.config().arch,
-        crate::cpu::arm::aprofile::Arch::ARM1176JZFS
-    );
+    assert_eq!(cpu.config().arch, crate::aprofile::Arch::ARM1176JZFS);
     assert!(cpu.cp15v7().expect("its CP15").is_arm1176());
     for (part, system) in [
         ("arm1176jzf-s", "cortex-a9"),

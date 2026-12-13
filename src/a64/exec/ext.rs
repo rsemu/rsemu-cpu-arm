@@ -11,7 +11,7 @@
 //! filters the row out first and the word is `UNDEFINED`, which is how a
 //! guest probes for it.
 
-use crate::float::{Category, Flags, Round};
+use rsemu_float::{Category, Flags, Round};
 
 use super::super::crypto;
 use super::super::fp;

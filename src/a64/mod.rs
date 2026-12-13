@@ -84,7 +84,7 @@
 //! cannot give bit-identical results across hosts, because no two
 //! architectures agree on NaN payloads or on flush-to-zero and wasm
 //! canonicalises NaNs. So every `F*` instruction here goes through
-//! [`crate::float`], the shared software IEEE-754 subsystem, with `FPCR`
+//! [`rsemu_float`], the shared software IEEE-754 subsystem, with `FPCR`
 //! mapped onto its `Env`. There is no host-float fast path, not even behind a
 //! flag.
 //!
@@ -421,19 +421,19 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::core::device::{
+use rsemu_core::device::{
     DebugTranslation, Device, DeviceClass, Initiator, PropertySpec, RealizeCtx, ResetKind, SinkPin,
 };
-use crate::core::error::{Error, Result};
-use crate::core::exec::{Exit, ExitMask, ExitingCore, Run};
-use crate::core::props::{Props, ValueKind};
-use crate::core::registry::Registry;
-use crate::core::sched::{Budget, Consumed, ExitFlag, Stops, TickCursor};
-use crate::core::space::{AddressSpace, MemAttrs, MonitorSlot, RequesterId};
-use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
-use crate::core::sync::{self, AtomicBool, AtomicU32, AtomicU64, LockRank, Ordering};
-use crate::core::value::Width;
-use crate::core::wire::{FanIn, Level, Resolve, WireId, WireSink, WireSource};
+use rsemu_core::error::{Error, Result};
+use rsemu_core::exec::{Exit, ExitMask, ExitingCore, Run};
+use rsemu_core::props::{Props, ValueKind};
+use rsemu_core::registry::Registry;
+use rsemu_core::sched::{Budget, Consumed, ExitFlag, Stops, TickCursor};
+use rsemu_core::space::{AddressSpace, MemAttrs, MonitorSlot, RequesterId};
+use rsemu_core::state::{ChunkReader, ChunkWriter, Sink, Source};
+use rsemu_core::sync::{self, AtomicBool, AtomicU32, AtomicU64, LockRank, Ordering};
+use rsemu_core::value::Width;
+use rsemu_core::wire::{FanIn, Level, Resolve, WireId, WireSink, WireSource};
 
 use exec::{Exec, State};
 use isa::Features;
@@ -918,7 +918,7 @@ pub struct Lines {
     /// them. Not guest state, like everything else here that is not an
     /// input pin: it survives a reset (warm or cold) and a snapshot restore,
     /// and is in no chunk and not in the state hash.
-    exceptions: crate::core::trace::Exceptions,
+    exceptions: rsemu_core::trace::Exceptions,
 }
 
 /// The row name the `exc` channel gives exception class `ec`.
@@ -992,7 +992,7 @@ impl Default for Lines {
             start_context: AtomicU64::new(0),
             start_pending: AtomicBool::new(false),
             cluster: None,
-            exceptions: crate::core::trace::Exceptions::new(Lines::EXCEPTION_CODES),
+            exceptions: rsemu_core::trace::Exceptions::new(Lines::EXCEPTION_CODES),
         }
     }
 }
@@ -1049,7 +1049,7 @@ impl Lines {
 
     /// Every exception taken so far, named from DDI 0487's exception class
     /// table ([`exception_class_name`]).
-    fn exception_report(&self) -> Vec<crate::core::trace::ExceptionCount> {
+    fn exception_report(&self) -> Vec<rsemu_core::trace::ExceptionCount> {
         self.exceptions.report(|code| match code {
             Lines::EXC_IRQ => (String::from("irq"), true),
             Lines::EXC_FIQ => (String::from("fiq"), true),
@@ -2029,7 +2029,7 @@ impl Cpu {
     ///   one.
     ///
     /// That last one is the only thing skipped, and only where it is provably
-    /// nothing: [`Wire::set`](crate::core::wire::Wire::set) documents a repeat
+    /// nothing: [`Wire::set`](rsemu_core::wire::Wire::set) documents a repeat
     /// of the level a source already drives as delivering nothing, so a step
     /// that left both timer levels where this call last drove them and raised
     /// no power request has nothing to say. The first step of a call always
@@ -2611,7 +2611,7 @@ impl Device for Cpu {
         true
     }
 
-    fn exceptions(&self) -> Option<Vec<crate::core::trace::ExceptionCount>> {
+    fn exceptions(&self) -> Option<Vec<rsemu_core::trace::ExceptionCount>> {
         Some(self.lines.exception_report())
     }
 
@@ -2960,8 +2960,8 @@ impl Initiator for Cpu {
 
 /// The machine layer's half: a core needs an address space, and this is where
 /// the machine gives it one.
-impl crate::machine::Instance for Cpu {
-    fn bind(&self, ctx: &crate::machine::BindCtx<'_>) -> Result<()> {
+impl rsemu_core::machine::Instance for Cpu {
+    fn bind(&self, ctx: &rsemu_core::machine::BindCtx<'_>) -> Result<()> {
         let space = ctx.space().ok_or_else(|| Error::Config {
             at: ctx.path().to_string(),
             message: "an AArch64 core needs an address space to fetch from (`space = mem`)"
@@ -2978,14 +2978,14 @@ impl crate::machine::Instance for Cpu {
 /// # Errors
 ///
 /// If the class name is already bound.
-pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
+pub fn bind(bindings: &mut rsemu_core::machine::Bindings) -> Result<()> {
     bindings.bind(CLASS.name, |props| Ok(Arc::new(Cpu::from_props(props)?)))
 }
 
 /// What the validator should know about `cpu.arm.a64`.
 #[must_use]
-pub fn schema() -> crate::machine::validate::ClassSchema {
-    use crate::machine::validate::{ClassSchema, PortDir, PropSchema};
+pub fn schema() -> rsemu_core::machine::validate::ClassSchema {
+    use rsemu_core::machine::validate::{ClassSchema, PortDir, PropSchema};
     let names: Vec<&'static str> = Config::PARTS.iter().map(|(n, _)| *n).collect();
     ClassSchema::new(CLASS.name)
         .prop(PropSchema::new("cpu", ValueKind::Str).values(&names))

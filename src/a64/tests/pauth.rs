@@ -7,7 +7,7 @@
 //! does the right thing with the answer.
 
 use super::*;
-use crate::core::exec::{ExitMask, ExitReason, ExitingCore};
+use rsemu_core::exec::{ExitMask, ExitReason, ExitingCore};
 
 use super::super::pac::{self, Key, PacKey, PauthEnables, PauthKeys};
 
@@ -605,7 +605,7 @@ fn arm64e_program(discriminator_reg: u32) -> Harness {
 }
 
 /// Step until the core leaves, or give up.
-fn run_to_exit(h: &Harness) -> crate::core::exec::Exit {
+fn run_to_exit(h: &Harness) -> rsemu_core::exec::Exit {
     for _ in 0..64 {
         if let (_, Some(exit)) = h.cpu.step_to_exit() {
             return exit;

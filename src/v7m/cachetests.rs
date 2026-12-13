@@ -6,10 +6,10 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::core::device::Device;
-use crate::core::props::{Props, Value};
-use crate::core::space::{AddressSpace, RamStore, Region, UnassignedPolicy};
-use crate::core::state::{MachineShape, Migrations, StateReader, StateWriter};
+use rsemu_core::device::Device;
+use rsemu_core::props::{Props, Value};
+use rsemu_core::space::{AddressSpace, RamStore, Region, UnassignedPolicy};
+use rsemu_core::state::{MachineShape, Migrations, StateReader, StateWriter};
 
 use super::cache::{self, CacheMode, L1};
 use super::sys::{Exception, in_ppb};

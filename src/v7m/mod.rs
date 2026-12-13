@@ -117,7 +117,7 @@
 //! | [`isa`] | the T32 decoder — both widths — producing one value the interpreter and the disassembler share |
 //! | [`sys`] | exception numbers, priorities, and the register map at `0xE000E000` |
 //! | [`cache`] | the Cortex-M7's caches, their maintenance operations and its TCM registers |
-//! | `fp` | the floating-point register file, `FPSCR`, and the Arm rules over [`crate::float`] |
+//! | `fp` | the floating-point register file, `FPSCR`, and the Arm rules over [`rsemu_float`] |
 //! | `fpisa` | the floating-point encodings, and their disassembly |
 //! | `v8m` | Armv8-M Mainline: PMSAv8, the v8-M register map, `EXC_RETURN`, `TT`, the SAU and IDAU |
 //! | `tz` | the Security Extension with both security states: banking, attribution, what Non-secure state may see |
@@ -160,7 +160,7 @@
 //!   cycle counter and a counter pinned at zero is a silent hang rather than
 //!   a missing feature. `BKPT` is a HardFault with `HFSR.DEBUGEVT`, which is
 //!   what a part with no debugger attached does — unless the host is the
-//!   debugger, and has armed [`ExitReason::BREAKPOINT`](crate::core::exec::ExitReason::BREAKPOINT).
+//!   debugger, and has armed [`ExitReason::BREAKPOINT`](rsemu_core::exec::ExitReason::BREAKPOINT).
 //! - **Imprecise bus faults.** There is no write buffer, so every data abort
 //!   is precise and `BFSR.IMPRECISERR` is never set.
 //! - **The Cortex-M7's instruction cache holds nothing**, in either cache
@@ -279,22 +279,22 @@ use alloc::string::ToString;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::core::device::{
+use rsemu_core::device::{
     Device, DeviceClass, Initiator, PropertySpec, RealizeCtx, ResetKind, SinkPin,
 };
-use crate::core::error::{Error, Result};
-use crate::core::exec::{Exit, ExitMask, ExitingCore, Run};
-use crate::core::idle;
-use crate::core::props::{Props, ValueKind};
-use crate::core::registry::Registry;
-use crate::core::sched::{Budget, Consumed, Peers, Stops, TickCursor};
-use crate::core::space::{AddressSpace, MemAttrs, RequesterId};
-use crate::core::spin;
-use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
-use crate::core::sync::{self, AtomicBool, AtomicU32, LockRank, Ordering};
-use crate::core::value::{Endian, Width};
-use crate::core::wire::{FanIn, Level, Resolve, WireId, WireSink, WireSource};
-use crate::machine::validate::port_index;
+use rsemu_core::error::{Error, Result};
+use rsemu_core::exec::{Exit, ExitMask, ExitingCore, Run};
+use rsemu_core::idle;
+use rsemu_core::machine::validate::port_index;
+use rsemu_core::props::{Props, ValueKind};
+use rsemu_core::registry::Registry;
+use rsemu_core::sched::{Budget, Consumed, Peers, Stops, TickCursor};
+use rsemu_core::space::{AddressSpace, MemAttrs, RequesterId};
+use rsemu_core::spin;
+use rsemu_core::state::{ChunkReader, ChunkWriter, Sink, Source};
+use rsemu_core::sync::{self, AtomicBool, AtomicU32, LockRank, Ordering};
+use rsemu_core::value::{Endian, Width};
+use rsemu_core::wire::{FanIn, Level, Resolve, WireId, WireSink, WireSource};
 
 use exec::{Exec, State, pend_bits, sevonpend_armed, sevonpend_event};
 use sys::{Exception, Sys};
@@ -2009,7 +2009,7 @@ struct Session {
     /// restore restarts it rather than carrying it.
     idle: idle::Tracker<exec::IdleSnap>,
     /// Exceptions taken, for the `exc` trace channel
-    /// ([`core::trace::Exceptions`](crate::core::trace::Exceptions)), indexed
+    /// ([`core::trace::Exceptions`](rsemu_core::trace::Exceptions)), indexed
     /// by exception number.
     ///
     /// Here, beside `spin`, for the reason `spin` is: [`Exec`] already borrows
@@ -2018,7 +2018,7 @@ struct Session {
     /// so the count survives both and is in no snapshot and not in the state
     /// hash. Not in [`Lines`], which is shared with the wire sinks and would
     /// need its `Arc` threaded into [`Exec`] instead.
-    exc: crate::core::trace::Exceptions,
+    exc: rsemu_core::trace::Exceptions,
     /// Where every reset reads the vector table from: [`Config::reset_vtor`]
     /// until [`ArmV7m::set_vtor`] says otherwise. Configuration rather than
     /// architectural state, so beside [`State`] and not in the snapshot.
@@ -2185,7 +2185,7 @@ impl ArmV7m {
                     spin: spin::Watch::new(cfg.requester),
                     caches: exec::Caches::new(),
                     idle: idle::Tracker::new(),
-                    exc: crate::core::trace::Exceptions::new(EXCEPTION_CODES),
+                    exc: rsemu_core::trace::Exceptions::new(EXCEPTION_CODES),
                     reset_vtor: cfg.reset_vtor,
                     cursor: None,
                     live_offset: None,
@@ -3434,7 +3434,7 @@ impl ArmV7m {
         (n, idle, flush)
     }
 
-    /// Turn idle skipping ([`core::idle`](crate::core::idle)) on or off.
+    /// Turn idle skipping ([`core::idle`](rsemu_core::idle)) on or off.
     ///
     /// On, [`run`](ArmV7m::run) and [`run_budget`](ArmV7m::run_budget) —
     /// so a machine's scheduler — skip the iterations of a confirmed idle
@@ -3459,7 +3459,7 @@ impl ArmV7m {
     /// Diagnostics: the load addresses that kept candidate idle loops from
     /// being confirmed, and the heads of candidates that failed, with counts.
     #[must_use]
-    pub fn idle_rejections(&self) -> (crate::core::idle::Counts, crate::core::idle::Counts) {
+    pub fn idle_rejections(&self) -> (rsemu_core::idle::Counts, rsemu_core::idle::Counts) {
         self.session.lock().idle.rejections()
     }
 
@@ -4160,7 +4160,7 @@ impl Device for ArmV7m {
         true
     }
 
-    fn exceptions(&self) -> Option<Vec<crate::core::trace::ExceptionCount>> {
+    fn exceptions(&self) -> Option<Vec<rsemu_core::trace::ExceptionCount>> {
         Some(self.session.lock().exc.report(exception_row))
     }
 
@@ -4790,9 +4790,9 @@ fn load_sys(sys: &mut Sys, r: &mut ChunkReader<'_>) -> Result<()> {
 ///
 /// | Trap | Reason | `pc` afterwards | [`Exit::detail`] |
 /// | --- | --- | --- | --- |
-/// | `SVC` | [`SYSCALL`](crate::core::exec::ExitReason::SYSCALL) | past it | the comment field, `imm8` |
-/// | `BKPT` | [`BREAKPOINT`](crate::core::exec::ExitReason::BREAKPOINT) | on it | the comment field, `imm8` |
-/// | a MemManage, BusFault, UsageFault or HardFault an instruction raised | [`FAULT`](crate::core::exec::ExitReason::FAULT) | on it | exception number `<< 32` \| the `CFSR` bits |
+/// | `SVC` | [`SYSCALL`](rsemu_core::exec::ExitReason::SYSCALL) | past it | the comment field, `imm8` |
+/// | `BKPT` | [`BREAKPOINT`](rsemu_core::exec::ExitReason::BREAKPOINT) | on it | the comment field, `imm8` |
+/// | a MemManage, BusFault, UsageFault or HardFault an instruction raised | [`FAULT`](rsemu_core::exec::ExitReason::FAULT) | on it | exception number `<< 32` \| the `CFSR` bits |
 ///
 /// A fault exits before escalation and writes no fault status register;
 /// [`Exit::address`] is the `MMFAR`/`BFAR` value where the fault has one,
@@ -4842,8 +4842,8 @@ impl Initiator for ArmV7m {
 
 /// The machine layer's half: a core needs an address space, and this is where
 /// the machine gives it one.
-impl crate::machine::Instance for ArmV7m {
-    fn bind(&self, ctx: &crate::machine::BindCtx<'_>) -> Result<()> {
+impl rsemu_core::machine::Instance for ArmV7m {
+    fn bind(&self, ctx: &rsemu_core::machine::BindCtx<'_>) -> Result<()> {
         let space = ctx.space().ok_or_else(|| Error::Config {
             at: ctx.path().to_string(),
             message: "an ARMv7-M core needs an address space to fetch from (`space = mem`)"
@@ -4868,7 +4868,7 @@ impl crate::machine::Instance for ArmV7m {
 /// # Errors
 ///
 /// If the class name is already bound.
-pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
+pub fn bind(bindings: &mut rsemu_core::machine::Bindings) -> Result<()> {
     bindings.bind(CLASS.name, |props| Ok(Arc::new(ArmV7m::from_props(props)?)))
 }
 
@@ -4901,8 +4901,8 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
 /// number, which must publish a [`CoprocessorPort`] — `cp7 = rcp`. See
 /// [`coproc`].
 #[must_use]
-pub fn schema() -> crate::machine::validate::ClassSchema {
-    use crate::machine::validate::{ClassSchema, PortDir, PropSchema};
+pub fn schema() -> rsemu_core::machine::validate::ClassSchema {
+    use rsemu_core::machine::validate::{ClassSchema, PortDir, PropSchema};
     let mut schema = ClassSchema::new(CLASS.name);
     for name in CP_PROPS {
         schema = schema.prop(PropSchema::new(name, ValueKind::Link));
@@ -4958,7 +4958,7 @@ pub fn schema() -> crate::machine::validate::ClassSchema {
 /// cycle §4.3 forbids and that the machine could never drop. It also could not
 /// be built at all from [`Device::sink`], which has only `&self`.
 ///
-/// [`Wire`]: crate::core::wire::Wire
+/// [`Wire`]: rsemu_core::wire::Wire
 #[derive(Debug)]
 pub struct InterruptPin {
     lines: Arc<Lines>,

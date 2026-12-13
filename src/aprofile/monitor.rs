@@ -58,7 +58,7 @@
 
 use ::core::fmt;
 
-use crate::core::space::RequesterId;
+use rsemu_core::space::RequesterId;
 
 /// The Exclusives Reservation Granule, in bytes: 2^`CTR.ERG` words with
 /// Cortex-A9's `ERG` of 3 (Cortex-A9 TRM, "Cache Type Register").
@@ -113,9 +113,9 @@ impl LocalMonitor {
 /// [`SharedMonitor`] is this crate's. Every method but
 /// [`release`](GlobalMonitor::release) is called from inside a core's step
 /// with its execution lock held
-/// ([`LockRank::BUS`](crate::core::sync::LockRank::BUS)) — and, for `mark`
+/// ([`LockRank::BUS`](rsemu_core::sync::LockRank::BUS)) — and, for `mark`
 /// and `store_exclusive`, the space's bus lock too
-/// ([`LockRank::BUS_LOCK`](crate::core::sync::LockRank::BUS_LOCK)) — so a
+/// ([`LockRank::BUS_LOCK`](rsemu_core::sync::LockRank::BUS_LOCK)) — so a
 /// lock an implementation takes of its own has to rank after both, and it
 /// must not call back into any core.
 ///
@@ -171,8 +171,8 @@ pub struct SharedMonitor {
 
 #[derive(Debug)]
 struct Slot {
-    owner: crate::core::sync::AtomicU32,
-    tag: crate::core::sync::AtomicU64,
+    owner: rsemu_core::sync::AtomicU32,
+    tag: rsemu_core::sync::AtomicU64,
 }
 
 /// A slot's tag when nothing is marked.
@@ -185,8 +185,8 @@ impl SharedMonitor {
         SharedMonitor {
             slots: (0..cores)
                 .map(|_| Slot {
-                    owner: crate::core::sync::AtomicU32::new(RequesterId::ANONYMOUS.0),
-                    tag: crate::core::sync::AtomicU64::new(UNMARKED),
+                    owner: rsemu_core::sync::AtomicU32::new(RequesterId::ANONYMOUS.0),
+                    tag: rsemu_core::sync::AtomicU64::new(UNMARKED),
                 })
                 .collect(),
         }
@@ -198,7 +198,7 @@ impl SharedMonitor {
 
     /// `requester`'s slot, claiming a free one the first time.
     fn slot(&self, requester: RequesterId) -> Option<&Slot> {
-        use crate::core::sync::Ordering;
+        use rsemu_core::sync::Ordering;
         if let Some(slot) = self
             .slots
             .iter()
@@ -222,7 +222,7 @@ impl SharedMonitor {
     pub fn clear(&self) {
         for slot in &self.slots {
             slot.tag
-                .store(UNMARKED, crate::core::sync::Ordering::Release);
+                .store(UNMARKED, rsemu_core::sync::Ordering::Release);
         }
     }
 }
@@ -231,7 +231,7 @@ impl GlobalMonitor for SharedMonitor {
     fn mark(&self, requester: RequesterId, pa: u64, _size: u32) {
         if let Some(slot) = self.slot(requester) {
             slot.tag
-                .store(Self::granule(pa), crate::core::sync::Ordering::Release);
+                .store(Self::granule(pa), rsemu_core::sync::Ordering::Release);
         }
     }
 
@@ -241,11 +241,11 @@ impl GlobalMonitor for SharedMonitor {
         let Some(slot) = self.slot(requester) else {
             return true;
         };
-        slot.tag.swap(UNMARKED, crate::core::sync::Ordering::AcqRel) == Self::granule(pa)
+        slot.tag.swap(UNMARKED, rsemu_core::sync::Ordering::AcqRel) == Self::granule(pa)
     }
 
     fn release(&self, requester: RequesterId) {
-        use crate::core::sync::Ordering;
+        use rsemu_core::sync::Ordering;
         // The mark goes first, so the slot is never handed to a new owner
         // still carrying the old one's; then the slot itself. Only a slot
         // this requester owns is touched, so a release racing another core's
@@ -264,7 +264,7 @@ impl GlobalMonitor for SharedMonitor {
     }
 
     fn observe_store(&self, requester: RequesterId, pa: u64, size: u32) {
-        use crate::core::sync::Ordering;
+        use rsemu_core::sync::Ordering;
         let first = Self::granule(pa);
         let last = Self::granule(pa + u64::from(size.max(1)) - 1);
         for slot in &self.slots {

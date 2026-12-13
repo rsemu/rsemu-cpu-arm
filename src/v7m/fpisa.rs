@@ -209,14 +209,14 @@ impl RoundMode {
         }
     }
 
-    /// The [`crate::float::Round`] it names.
+    /// The [`rsemu_float::Round`] it names.
     #[must_use]
-    pub const fn round(self) -> crate::float::Round {
+    pub const fn round(self) -> rsemu_float::Round {
         match self {
-            RoundMode::Away => crate::float::Round::TiesAway,
-            RoundMode::Nearest => crate::float::Round::TiesEven,
-            RoundMode::Plus => crate::float::Round::TowardPositive,
-            RoundMode::Minus => crate::float::Round::TowardNegative,
+            RoundMode::Away => rsemu_float::Round::TiesAway,
+            RoundMode::Nearest => rsemu_float::Round::TiesEven,
+            RoundMode::Plus => rsemu_float::Round::TowardPositive,
+            RoundMode::Minus => rsemu_float::Round::TowardNegative,
         }
     }
 }

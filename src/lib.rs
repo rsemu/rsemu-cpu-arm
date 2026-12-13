@@ -57,6 +57,9 @@
 //! are per-instance flags, and a named part selects them.
 //!
 //! ROADMAP.md §6.1 and §6.1.1 carry the long form.
+//!
+//! [`aprofile`]: https://docs.rs/rsemu-cpu-arm/latest/rsemu_cpu_arm/aprofile/index.html
+//! [`a64`]: https://docs.rs/rsemu-cpu-arm/latest/rsemu_cpu_arm/a64/index.html
 
 #![cfg_attr(not(feature = "std"), no_std)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
@@ -65,36 +68,6 @@ extern crate alloc;
 
 /// Package version of this crate, for recording the build alongside a snapshot.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-
-// Path-preserving imports (rsemu docs/split/design.md §1.1). The code here
-// moved out of the rsemu monolith and still names `crate::core::…`,
-// `crate::dev::…` and so on; these resolve those paths to the crates that
-// hold them now. Transitional: the paths can be rewritten to the direct form
-// at leisure.
-#[allow(unused_imports)]
-use rsemu_core as core;
-#[allow(unused_imports)]
-use rsemu_core::host;
-#[allow(unused_imports)]
-use rsemu_core::machine;
-#[cfg(feature = "rsemu-float")]
-#[allow(unused_imports)]
-use rsemu_float as float;
-#[cfg(feature = "rsemu-ir")]
-#[allow(unused_imports)]
-use rsemu_ir as ir;
-#[cfg(feature = "rsemu-jit")]
-#[allow(unused_imports)]
-use rsemu_jit as jit;
-#[allow(unused_imports)]
-pub(crate) mod cpu {
-    pub(crate) use crate as arm;
-}
-#[allow(unused_imports)]
-pub(crate) mod dev {
-    pub(crate) use rsemu_core::dev::*;
-    pub(crate) use rsemu_core::dt::fdt;
-}
 
 #[cfg(feature = "cpu-arm-a64")]
 #[cfg_attr(docsrs, doc(cfg(feature = "cpu-arm-a64")))]
@@ -124,7 +97,7 @@ pub mod trace;
 pub mod t32;
 
 /// Register every Arm core this build has with a
-/// [`Catalog`](crate::machine::Catalog), under the family key `cpu-arm`: its
+/// [`Catalog`](rsemu_core::machine::Catalog), under the family key `cpu-arm`: its
 /// classes, bindings, schemas and snapshot migrations (`docs/split/design.md`
 /// §2.1). A second call is a no-op.
 ///
@@ -133,7 +106,7 @@ pub mod t32;
 /// If another family already claimed one of the classes or migration steps.
 // Every core is optional, and a build with none still compiles this module.
 #[allow(unused_variables)]
-pub fn register(c: &mut crate::machine::Catalog) -> crate::core::Result<()> {
+pub fn register(c: &mut rsemu_core::machine::Catalog) -> rsemu_core::Result<()> {
     c.versioned_family("cpu-arm", crate::VERSION, |c| {
         #[cfg(feature = "cpu-arm-a64")]
         {

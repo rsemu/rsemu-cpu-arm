@@ -82,10 +82,10 @@
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
-use crate::core::error::Result;
-use crate::core::hosts::{HostKind, HostObjects};
-use crate::core::props::Props;
-use crate::core::sync::{LockRank, Mutex};
+use rsemu_core::error::Result;
+use rsemu_core::hosts::{HostKind, HostObjects};
+use rsemu_core::props::Props;
+use rsemu_core::sync::{LockRank, Mutex};
 
 use super::Lines;
 use super::sysreg::El;
@@ -210,7 +210,7 @@ impl Cluster {
     ///
     /// # Errors
     ///
-    /// [`crate::core::Error::Config`] if another kind of host object already holds
+    /// [`rsemu_core::Error::Config`] if another kind of host object already holds
     /// that name.
     pub fn open(hosts: &HostObjects, name: &str) -> Result<Arc<Cluster>> {
         hosts.open(CLUSTER_KIND, name, Cluster::new)

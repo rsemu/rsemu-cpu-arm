@@ -1,5 +1,5 @@
 use super::*;
-use crate::ir::verify;
+use rsemu_ir::verify;
 
 struct Words<'a> {
     base: u32,
@@ -135,7 +135,7 @@ fn floating_point_is_lifted_only_where_the_unit_owes_nothing() {
         out.block
             .insts()
             .iter()
-            .any(|i| { i.op == Opcode::CALL_HELPER && crate::ir::helper_is_pure(i.aux) })
+            .any(|i| { i.op == Opcode::CALL_HELPER && rsemu_ir::helper_is_pure(i.aux) })
     );
     assert_eq!(out.block.key, key(0, true));
     for (features, ready, why) in [

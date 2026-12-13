@@ -7,7 +7,7 @@
 //! that `ftype`. What is here is every row whose feature is `Fp16`, `Fhm` or
 //! `Bf16`: the Advanced SIMD "FP16" groups, the half-precision by-element
 //! forms, the widening multiply-accumulates, and the BFloat16 instructions.
-//! The arithmetic is [`crate::float`] through [`fp`], as everywhere else, plus
+//! The arithmetic is [`rsemu_float`] through [`fp`], as everywhere else, plus
 //! the handful of Arm functions that are not an IEEE operation — `FPMulX`,
 //! `FPRecipStepFused`, `FPRSqrtStepFused`, `FPRecipEstimate`,
 //! `FPRSqrtEstimate`, `FPRecpX`, `FPMulAddH` and the BFloat16 dot product's
@@ -17,7 +17,7 @@
 //! Nothing here is reached on a part without the feature: [`isa::decode`]
 //! filters the row out first.
 
-use crate::float::{self, B16, B32, B64, Category, Env, Flags, Format, Round};
+use rsemu_float::{B16, B32, B64, Category, Env, Flags, Format, Round};
 
 use super::super::fp::{self, Prec};
 use super::super::isa::{self, Fmt, Insn, Op};
@@ -31,7 +31,7 @@ const H: Prec = Prec::Half;
 /// BFloat16 as an interchange-shaped format: binary32's exponent with seven
 /// stored fraction bits. Only `BFCVT`/`BFCVTN` round to it — `FPRoundBF`
 /// is `FPRoundBase` at `F = 7` with single precision's exponent range — so
-/// `float::convert` into it is that rounding exactly, flags, `FZ` and `DN`
+/// `rsemu_float::convert` into it is that rounding exactly, flags, `FZ` and `DN`
 /// included.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Bf16;
@@ -642,7 +642,7 @@ fn process_nan(prec: Prec, v: u64, env: Env) -> (u64, Flags) {
     } else {
         Flags::NONE
     };
-    if env.nan.propagate == float::Propagate::Default {
+    if env.nan.propagate == rsemu_float::Propagate::Default {
         (default_nan(prec, env), flags)
     } else {
         (v | quiet_bit(prec), flags)
@@ -733,17 +733,17 @@ fn step_fused(x: u64, y: u64, rsqrt: bool, env: Env) -> (u64, Flags) {
         return (fp::inf(H, (fx ^ fy) & 0x8000 != 0), Flags::NONE);
     }
     let exact = Env::ARM.round(env.round);
-    let wide = |v: u64| float::convert::<B16, B64>(v, exact).0;
+    let wide = |v: u64| rsemu_float::convert::<B16, B64>(v, exact).0;
     let constant = if rsqrt {
         0x4008_0000_0000_0000
     } else {
         0x4000_0000_0000_0000
     };
-    let (mut r, _) = float::fma::<B64>(wide(fx), wide(fy), constant, exact);
+    let (mut r, _) = rsemu_float::fma::<B64>(wide(fx), wide(fy), constant, exact);
     if rsqrt {
-        r = float::mul::<B64>(r, 0x3fe0_0000_0000_0000, exact).0;
+        r = rsemu_float::mul::<B64>(r, 0x3fe0_0000_0000_0000, exact).0;
     }
-    float::convert::<B64, B16>(r, env)
+    rsemu_float::convert::<B64, B16>(r, env)
 }
 
 /// The exponent field and the 52-bit fraction register the estimate
@@ -949,7 +949,7 @@ fn mul_add_h(addend: u64, x: u64, y: u64, fpcr: u64) -> (u64, Flags) {
         // precision for a factor, which widens to the single default NaN.
         return (r, invalid | ia);
     }
-    let widen = |h: u64| float::convert::<B16, B32>(h, Env::ARM).0;
+    let widen = |h: u64| rsemu_float::convert::<B16, B32>(h, Env::ARM).0;
     let (r, f) = fp::mul_add(Prec::Single, a, widen(x), widen(y), env_s);
     (r, f | ia)
 }
@@ -963,7 +963,7 @@ fn mul_add_h(addend: u64, x: u64, y: u64, fpcr: u64) -> (u64, Flags) {
 /// in [`bf_round_odd`]. No exception is ever recorded.
 const BF_ENV: Env = Env {
     round: Round::TowardZero,
-    subnormal_inputs: float::InputSubnormal::Flushed,
+    subnormal_inputs: rsemu_float::InputSubnormal::Flushed,
     flush_outputs: true,
     ..Env::ARM_DEFAULT_NAN
 };
@@ -991,11 +991,11 @@ fn bf_round_odd(r: u64, flags: Flags) -> u64 {
 /// BFMulH(a2, b2)))`, each step rounded to odd in single precision.
 fn bf_dot_add(addend: u64, a1: u64, a2: u64, b1: u64, b2: u64) -> u64 {
     let mul = |x: u64, y: u64| {
-        let (r, f) = float::mul::<B32>(x << 16, y << 16, BF_ENV);
+        let (r, f) = rsemu_float::mul::<B32>(x << 16, y << 16, BF_ENV);
         bf_round_odd(r, f)
     };
     let add = |x: u64, y: u64| {
-        let (r, f) = float::add::<B32>(x, y, BF_ENV);
+        let (r, f) = rsemu_float::add::<B32>(x, y, BF_ENV);
         bf_round_odd(r, f)
     };
     let prod = add(mul(a1, b1), mul(a2, b2));
@@ -1008,7 +1008,7 @@ fn bf_dot_add(addend: u64, a1: u64, a2: u64, b1: u64, b2: u64) -> u64 {
 /// `FPRoundBase` at seven fraction bits with single precision's exponent
 /// range, so overflow, underflow, inexact and `FZ`'s flush all apply.
 fn bf16_convert(value: u64, fpcr: u64) -> (u64, Flags) {
-    float::convert::<B32, Bf16>(value, fp::env(fpcr, Prec::Single))
+    rsemu_float::convert::<B32, Bf16>(value, fp::env(fpcr, Prec::Single))
 }
 
 /// `FixedToFP` and `FPToFixed` on a half, for the fixed-point conversions
@@ -1025,17 +1025,17 @@ pub(super) fn fixed(
 ) -> (u64, Flags) {
     if to_float {
         if signed {
-            float::from_signed_fixed::<B16>(value as i64, int_bits, fbits, env)
+            rsemu_float::from_signed_fixed::<B16>(value as i64, int_bits, fbits, env)
         } else {
-            float::from_unsigned_fixed::<B16>(value, int_bits, fbits, env)
+            rsemu_float::from_unsigned_fixed::<B16>(value, int_bits, fbits, env)
         }
     } else {
         let env = env.round(Round::TowardZero);
         if signed {
-            let (v, f) = float::to_signed_fixed::<B16>(value, int_bits, fbits, env);
+            let (v, f) = rsemu_float::to_signed_fixed::<B16>(value, int_bits, fbits, env);
             (v as u64, f)
         } else {
-            float::to_unsigned_fixed::<B16>(value, int_bits, fbits, env)
+            rsemu_float::to_unsigned_fixed::<B16>(value, int_bits, fbits, env)
         }
     }
 }

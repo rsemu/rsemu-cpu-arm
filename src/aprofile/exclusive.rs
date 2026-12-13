@@ -17,13 +17,13 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 
 use super::monitor::SharedMonitor;
-use crate::core::device::{
+use rsemu_core::device::{
     Device, DeviceClass, Export, ExportId, PropertySpec, RealizeCtx, ResetKind,
 };
-use crate::core::error::Result;
-use crate::core::props::{Props, ValueKind};
-use crate::core::state::{ChunkReader, ChunkWriter};
-use crate::machine::realize::Instance;
+use rsemu_core::error::Result;
+use rsemu_core::machine::realize::Instance;
+use rsemu_core::props::{Props, ValueKind};
+use rsemu_core::state::{ChunkReader, ChunkWriter};
 
 /// The class name a machine description writes.
 pub const CLASS_NAME: &str = "arm.exclusive";
@@ -42,7 +42,7 @@ impl Exclusive {
     ///
     /// # Errors
     ///
-    /// [`Error::Property`](crate::core::error::Error::Property) for a bad
+    /// [`Error::Property`](rsemu_core::error::Error::Property) for a bad
     /// count or a property it does not take.
     pub fn new(props: &Props) -> Result<Exclusive> {
         let mut r = props.reader();
@@ -113,7 +113,7 @@ impl Instance for Exclusive {}
 /// # Errors
 ///
 /// If something already claimed the name.
-pub fn register(registry: &mut crate::core::Registry) -> Result<()> {
+pub fn register(registry: &mut rsemu_core::Registry) -> Result<()> {
     registry.add(&CLASS)
 }
 
@@ -122,13 +122,13 @@ pub fn register(registry: &mut crate::core::Registry) -> Result<()> {
 /// # Errors
 ///
 /// If the name is already bound.
-pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
+pub fn bind(bindings: &mut rsemu_core::machine::Bindings) -> Result<()> {
     bindings.bind(CLASS_NAME, |props| Ok(Arc::new(Exclusive::new(props)?)))
 }
 
 /// The validator schema.
 #[must_use]
-pub fn schema() -> crate::machine::validate::ClassSchema {
-    use crate::machine::validate::{ClassSchema, PropSchema};
+pub fn schema() -> rsemu_core::machine::validate::ClassSchema {
+    use rsemu_core::machine::validate::{ClassSchema, PropSchema};
     ClassSchema::new(CLASS_NAME).prop(PropSchema::new("cores", ValueKind::Uint).range(1, 32))
 }

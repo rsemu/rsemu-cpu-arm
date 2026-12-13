@@ -15,9 +15,9 @@ mod image;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::core::device::Device;
-use crate::core::space::{AddressSpace, RamStore, Region, UnassignedPolicy};
-use crate::core::state::{MachineShape, Migrations, StateReader, StateWriter};
+use rsemu_core::device::Device;
+use rsemu_core::space::{AddressSpace, RamStore, Region, UnassignedPolicy};
+use rsemu_core::state::{MachineShape, Migrations, StateReader, StateWriter};
 
 use super::sys::{Exception, control, fsr, shcsr};
 use super::tz::{aircr, sfsr};
@@ -711,8 +711,8 @@ fn both_states_round_trip_through_a_snapshot() {
 #[cfg(feature = "cpu-arm-v7m-fp")]
 mod fp {
     use super::*;
-    use crate::cpu::arm::v7m::sys::fpccr;
-    use crate::cpu::arm::v7m::tz::fpccr_s;
+    use crate::v7m::sys::fpccr;
+    use crate::v7m::tz::fpccr_s;
 
     fn m33f() -> Harness {
         let h = Harness::new(Config::CORTEX_M33F);

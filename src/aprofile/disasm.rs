@@ -32,7 +32,7 @@ use super::arch::Arch;
 use super::isa::{Cond, Decoded, Insn};
 use super::thumb::Thumb;
 use super::thumb2::{self, T32};
-use crate::cpu::arm::t32::ItState;
+use crate::t32::ItState;
 
 /// Why a listing has a hole in it.
 ///

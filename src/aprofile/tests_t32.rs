@@ -18,7 +18,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::core::space::{AddressSpace, RamStore, Region};
+use rsemu_core::space::{AddressSpace, RamStore, Region};
 
 use super::isa::{Cond, Insn};
 use super::thumb::{self, Thumb};

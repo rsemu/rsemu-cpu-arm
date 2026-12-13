@@ -1,5 +1,5 @@
 //! The ARMv7-M frontend: Thumb and Thumb-2 lifted into
-//! [`ir::Block`](crate::ir::Block)s.
+//! [`ir::Block`](rsemu_ir::Block)s.
 //!
 //! The **fifth** frontend for the translation IR, after `cpu::riscv::lift`,
 //! `cpu::x86::lift`, `cpu::arm::a64::lift` and `cpu::m68k::lift`, and the one
@@ -145,8 +145,8 @@
 
 use alloc::vec::Vec;
 
-use crate::core::value::Width;
-use crate::ir::{
+use rsemu_core::value::Width;
+use rsemu_ir::{
     AccessKind, Align, Block, BlockBuilder, Cond as IrCond, Const, Endian, InsnStart, MemOp,
     MemSpace, Opcode, RegSlot, Sign, Temp, Type,
 };
@@ -1210,12 +1210,12 @@ impl Lifter {
     /// or an instruction declined — at `pc`.
     fn finish(mut self, pc: u32) -> Block {
         self.exit_to(pc);
-        crate::ir::hoist_slot_reads(&self.b.finish())
+        rsemu_ir::hoist_slot_reads(&self.b.finish())
     }
 
     /// Close a block whose last instruction ended it.
     fn finish_ended(self) -> Block {
-        crate::ir::hoist_slot_reads(&self.b.finish())
+        rsemu_ir::hoist_slot_reads(&self.b.finish())
     }
 
     // -- memory -----------------------------------------------------------
@@ -1291,7 +1291,7 @@ impl Lifter {
             #[cfg(feature = "cpu-arm-v7m-fp")]
             Insn::Fp(f) => {
                 !matches!(f, FpInsn::Mem { .. } | FpInsn::Multi { .. })
-                    && crate::cpu::arm::v7m::fp::extra_cycles(f) == 0
+                    && crate::v7m::fp::extra_cycles(f) == 0
             }
             _ => false,
         }
@@ -2302,7 +2302,7 @@ impl Lifter {
     /// arms below match it with `..` and are not reached for it.
     fn fp(&mut self, f: FpInsn, pc: u32) -> Flow {
         debug_assert!(!f.needs_dp(), "double precision reached the lifter");
-        let extra = crate::cpu::arm::v7m::fp::extra_cycles(f);
+        let extra = crate::v7m::fp::extra_cycles(f);
         if extra != 0 {
             self.ticks += extra;
             self.b.charge(extra);
@@ -2427,7 +2427,7 @@ impl Lifter {
                 // `FPSCR` only; the rest were refused.
                 if !to_core {
                     let v = self.reg(rt, pc);
-                    let v = self.and_k(v, crate::cpu::arm::v7m::fp::fpscr::WRITABLE);
+                    let v = self.and_k(v, crate::v7m::fp::fpscr::WRITABLE);
                     self.ext.fpscr = Some(v);
                 } else if rt & 0xf == 15 {
                     // `VMRS APSR_nzcv, FPSCR`: `N`, `Z`, `C`, `V` from its

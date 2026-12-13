@@ -1,10 +1,10 @@
 use super::*;
-use crate::core::space::{MonitorSlot, Perms, RamStore, Region};
-use crate::cpu::arm::a64::mmu::desc;
-use crate::cpu::arm::a64::sysreg::El;
-use crate::cpu::arm::a64::{Cpu, Engine};
+use crate::a64::mmu::desc;
+use crate::a64::sysreg::El;
+use crate::a64::{Cpu, Engine};
 use alloc::format;
 use alloc::vec::Vec;
+use rsemu_core::space::{MonitorSlot, Perms, RamStore, Region};
 
 /// How much RAM a test core gets, at address zero.
 const RAM: u64 = 0x4_0000;
@@ -468,8 +468,8 @@ fn a_paged_core_reaches_the_interpreter_for_an_unliftable_pc_without_lifting() {
 /// 66 667 iterations.
 fn patch_across(engine: Engine, restore: bool) -> (Cpu, Cpu) {
     use super::super::CLASS;
-    use crate::core::device::{Device, ResetKind};
-    use crate::core::state::{MachineShape, Migrations, StateReader, StateWriter};
+    use rsemu_core::device::{Device, ResetKind};
+    use rsemu_core::state::{MachineShape, Migrations, StateReader, StateWriter};
     // Named rather than inherited: the test module compiles in a
     // `no_std` build too, where the prelude has no `Vec`.
     use alloc::vec::Vec;
@@ -563,10 +563,10 @@ fn a_reset_throws_the_block_cache_away_too() {
 /// (`wire pwr.reset -> cpu.reset` on `arm64-virt`).
 #[derive(Debug)]
 struct ResetOnWrite {
-    cpu: crate::core::sync::Mutex<alloc::sync::Weak<Cpu>>,
+    cpu: rsemu_core::sync::Mutex<alloc::sync::Weak<Cpu>>,
 }
 
-impl crate::core::space::MemOps for ResetOnWrite {
+impl rsemu_core::space::MemOps for ResetOnWrite {
     fn read(&self, _offset: u64, dst: &mut [u8], _attrs: MemAttrs) -> MemResult {
         dst.fill(0);
         Ok(())
@@ -605,8 +605,8 @@ fn resetting_core(engine: Engine) -> (Arc<Cpu>, Arc<RamStore>) {
     let ram = Arc::new(RamStore::new(RAM));
     write_words(&ram, 0, &RESETTER);
     let dev = Arc::new(ResetOnWrite {
-        cpu: crate::core::sync::Mutex::with_rank(
-            crate::core::sync::LockRank::LEAF,
+        cpu: rsemu_core::sync::Mutex::with_rank(
+            rsemu_core::sync::LockRank::LEAF,
             alloc::sync::Weak::new(),
         ),
     });
@@ -619,7 +619,7 @@ fn resetting_core(engine: Engine) -> (Arc<Cpu>, Arc<RamStore>) {
             Region::io(
                 "resetter",
                 0x1000,
-                Arc::clone(&dev) as Arc<dyn crate::core::space::MemOps>,
+                Arc::clone(&dev) as Arc<dyn rsemu_core::space::MemOps>,
             ),
             RAM,
         )
@@ -1035,7 +1035,7 @@ fn a_chain_into_a_misaligned_pc_aborts_where_the_interpreter_does() {
             }
             assert_eq!(
                 interp.sysregs().esr_el1 >> 26,
-                crate::cpu::arm::a64::sysreg::ec::PC_ALIGN,
+                crate::a64::sysreg::ec::PC_ALIGN,
                 "the interpreter took a PC alignment fault, paged {paged}"
             );
             assert_eq!(interp.sysregs().far_el1, 0x22, "the faulting address");
@@ -1189,8 +1189,8 @@ fn a_compiled_store_to_a_read_only_page_faults() {
 /// `Exec::step` does, and nothing on the translated path counts twice.
 #[test]
 fn a_fault_from_a_block_is_counted_like_an_interpreted_one() {
-    use crate::core::device::Device as _;
-    let _exc = crate::core::trace::counting_exceptions();
+    use rsemu_core::device::Device as _;
+    let _exc = rsemu_core::trace::counting_exceptions();
     let program = [
         0xd2a0_0407, // movz x7, #0x20, lsl #16   ; the read-only page
         0xf940_00e5, // ldr  x5, [x7]
@@ -1858,7 +1858,7 @@ fn both_plans_at_once_are_the_two_plans_asked_one_at_a_time() {
     for shadow in [false, true] {
         for paged in [false, true] {
             for el in [El::El1, El::El0] {
-                for bump in [0u64, 1, 1 << crate::jit::STAMP_BITS] {
+                for bump in [0u64, 1, 1 << rsemu_jit::STAMP_BITS] {
                     let cpu = core(Engine::JitHost, &LOOP);
                     if paged {
                         enable_mmu(&cpu);
@@ -2613,13 +2613,13 @@ fn the_generic_timer_is_taken_at_the_same_instruction_across_a_chained_page() {
 /// closes the window rather than leaning on it.
 #[derive(Debug)]
 struct TableThatRaises {
-    cpu: crate::core::sync::Mutex<alloc::sync::Weak<Cpu>>,
+    cpu: rsemu_core::sync::Mutex<alloc::sync::Weak<Cpu>>,
     /// How many walks have read it, and which one raises.
-    seen: crate::core::sync::AtomicU64,
+    seen: rsemu_core::sync::AtomicU64,
     at: u64,
 }
 
-impl crate::core::space::MemOps for TableThatRaises {
+impl rsemu_core::space::MemOps for TableThatRaises {
     fn read(&self, offset: u64, dst: &mut [u8], attrs: MemAttrs) -> MemResult {
         // Only index 0 is ever asked for: a level-1 entry covers 1 GiB and
         // every virtual address this fixture uses is in the first of them.
@@ -2634,7 +2634,7 @@ impl crate::core::space::MemOps for TableThatRaises {
         if attrs.debug {
             return Ok(());
         }
-        if self.seen.fetch_add(1, crate::core::sync::Ordering::Relaxed) == self.at
+        if self.seen.fetch_add(1, rsemu_core::sync::Ordering::Relaxed) == self.at
             && let Some(cpu) = self.cpu.lock().upgrade()
         {
             cpu.set_interrupt(Lines::IRQ, true);
@@ -2667,11 +2667,11 @@ fn walking_core(engine: Engine, at: u64) -> Arc<Cpu> {
     // Level 2, entry 0: a 2 MiB identity block.
     write_words(&ram, DEVICE_L2, &[(desc::VALID | desc::AF) as u32, 0]);
     let table = Arc::new(TableThatRaises {
-        cpu: crate::core::sync::Mutex::with_rank(
-            crate::core::sync::LockRank::LEAF,
+        cpu: rsemu_core::sync::Mutex::with_rank(
+            rsemu_core::sync::LockRank::LEAF,
             alloc::sync::Weak::new(),
         ),
-        seen: crate::core::sync::AtomicU64::new(0),
+        seen: rsemu_core::sync::AtomicU64::new(0),
         at,
     });
     let space = AddressSpace::new("mem", 64);
@@ -2683,7 +2683,7 @@ fn walking_core(engine: Engine, at: u64) -> Arc<Cpu> {
             Region::io(
                 "table",
                 0x1000,
-                Arc::clone(&table) as Arc<dyn crate::core::space::MemOps>,
+                Arc::clone(&table) as Arc<dyn rsemu_core::space::MemOps>,
             ),
             DEVICE_L1,
         )

@@ -8,10 +8,10 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::core::device::Device;
-use crate::core::exec::{Access, ExitMask, ExitReason, ExitingCore};
-use crate::core::space::{AddressSpace, RamStore, Region};
-use crate::core::state::{MachineShape, Migrations, StateReader, StateWriter};
+use rsemu_core::device::Device;
+use rsemu_core::exec::{Access, ExitMask, ExitReason, ExitingCore};
+use rsemu_core::space::{AddressSpace, RamStore, Region};
+use rsemu_core::state::{MachineShape, Migrations, StateReader, StateWriter};
 
 use super::*;
 
@@ -134,7 +134,7 @@ fn peek(ram: &RamStore, addr: u32) -> u32 {
     u32::from_le_bytes(bytes)
 }
 
-fn run(cpu: &Arm) -> crate::core::exec::Exit {
+fn run(cpu: &Arm) -> rsemu_core::exec::Exit {
     cpu.run_to_exit_ticks(1_000)
         .exit
         .expect("the program reaches an exit")
@@ -507,7 +507,7 @@ fn a_resumed_run_continues_the_program() {
 /// descriptor in the guest's tables would — without moving the regime's
 /// generation, which is what a descriptor write does not do either.
 #[derive(Debug)]
-struct MovablePage(crate::core::sync::AtomicU32);
+struct MovablePage(rsemu_core::sync::AtomicU32);
 
 /// The virtual page [`MovablePage`] maps wherever it was last told to.
 const MOVABLE: u32 = 0x9000;
@@ -528,7 +528,7 @@ impl super::cp::Mmu for MovablePage {
         _privileged: bool,
     ) -> ::core::result::Result<super::cp::Pa, super::cp::Fault> {
         if va.0 & !0xfff == MOVABLE {
-            let page = self.0.load(crate::core::sync::Ordering::Relaxed);
+            let page = self.0.load(rsemu_core::sync::Ordering::Relaxed);
             return Ok(super::cp::Pa(page | (va.0 & 0xfff)));
         }
         Ok(super::cp::Pa(va.0))
@@ -538,7 +538,7 @@ impl super::cp::Mmu for MovablePage {
 #[test]
 fn flush_tlb_drops_a_translation_the_host_changed() {
     let (cpu, ram) = user(&[ldr(1, 2), svc(0)]);
-    let mmu = Arc::new(MovablePage(crate::core::sync::AtomicU32::new(0x5000)));
+    let mmu = Arc::new(MovablePage(rsemu_core::sync::AtomicU32::new(0x5000)));
     cpu.attach_mmu(mmu.clone());
     cpu.set_exit_mask(ExitMask::USER);
     poke(&ram, 0x5000, 0x1111);
@@ -547,7 +547,7 @@ fn flush_tlb_drops_a_translation_the_host_changed() {
     run(&cpu);
     assert_eq!(cpu.reg(1), 0x1111);
 
-    mmu.0.store(0x6000, crate::core::sync::Ordering::Relaxed);
+    mmu.0.store(0x6000, rsemu_core::sync::Ordering::Relaxed);
     cpu.set_pc(CODE);
     run(&cpu);
     assert_eq!(
@@ -590,9 +590,9 @@ fn a_core_stores_into_memory_the_host_owns() {
             space
                 .write(
                     u64::from(CODE) + 4 * i as u64,
-                    crate::core::value::Width::U32,
+                    rsemu_core::value::Width::U32,
                     u64::from(*word),
-                    crate::core::space::MemAttrs::DEFAULT,
+                    rsemu_core::space::MemAttrs::DEFAULT,
                 )
                 .expect("the program lands");
         }

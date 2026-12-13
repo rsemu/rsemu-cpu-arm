@@ -59,10 +59,10 @@
 
 use alloc::fmt;
 
-use crate::core::error::Result;
-use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
-use crate::core::sync::{AtomicU32, AtomicU64, Ordering};
-use crate::core::value::Endian;
+use rsemu_core::error::Result;
+use rsemu_core::state::{ChunkReader, ChunkWriter, Sink, Source};
+use rsemu_core::sync::{AtomicU32, AtomicU64, Ordering};
+use rsemu_core::value::Endian;
 
 use super::Config;
 use super::cp::{

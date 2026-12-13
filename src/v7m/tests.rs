@@ -13,15 +13,15 @@ use alloc::vec::Vec;
 
 use ::core::sync::atomic::{AtomicU32, Ordering};
 
-use crate::core::device::Device;
-use crate::core::props::{Props, Value};
-use crate::core::space::{
+use rsemu_core::device::Device;
+use rsemu_core::props::{Props, Value};
+use rsemu_core::space::{
     AccessConstraints, AddressSpace, MemAttrs, MemOps, MemResult, RamStore, Region,
     UnassignedPolicy,
 };
-use crate::core::spin;
-use crate::core::state::{MachineShape, Migrations, StateReader, StateWriter};
-use crate::core::value::{Endian, Width};
+use rsemu_core::spin;
+use rsemu_core::state::{MachineShape, Migrations, StateReader, StateWriter};
+use rsemu_core::value::{Endian, Width};
 
 use super::isa::{
     Cond, DpOp, Insn, MemOffset, Operand, ShiftType, Size, decode, decode_imm_shift, is_32bit,
@@ -202,7 +202,7 @@ impl Harness {
     }
 
     /// What the detector has found.
-    fn spin_events(&self) -> Vec<crate::core::trace::Event> {
+    fn spin_events(&self) -> Vec<rsemu_core::trace::Event> {
         self.spin.as_ref().map_or_else(Vec::new, |d| d.events())
     }
 
@@ -1113,7 +1113,7 @@ fn big_endian_is_byte_invariant() {
         .topology()
         .map(Region::ram("ram", Arc::clone(&ram)), 0)
         .unwrap();
-    let cpu = ArmV7m::new(Config::CORTEX_M4.with_endian(crate::core::value::Endian::Big));
+    let cpu = ArmV7m::new(Config::CORTEX_M4.with_endian(rsemu_core::value::Endian::Big));
     cpu.attach_space(Arc::new(space));
     cpu.step();
     assert_eq!(cpu.pc(), ENTRY);
@@ -1736,7 +1736,7 @@ fn a_tail_chained_handler_gets_exc_return_in_lr_even_after_the_last_one_clobbere
 /// before them nor the lockup after.
 #[test]
 fn every_exception_taken_is_counted_once_for_the_exc_channel() {
-    let _exc = crate::core::trace::counting_exceptions();
+    let _exc = rsemu_core::trace::counting_exceptions();
     // `SVC #0` ; `NOP` ; `UDF #0`. SVCall and both IRQs return through a
     // `BX lr` at 0x300; HardFault's handler is another `UDF`, which faults at
     // HardFault priority and so locks up.
@@ -1796,7 +1796,7 @@ fn every_exception_taken_is_counted_once_for_the_exc_channel() {
 /// leave them alone, and the saved bytes do not depend on them.
 #[test]
 fn the_exc_counters_survive_restore_and_reset_and_stay_out_of_the_snapshot() {
-    let _exc = crate::core::trace::counting_exceptions();
+    let _exc = rsemu_core::trace::counting_exceptions();
     let save = |cpu: &ArmV7m| {
         let mut shape = MachineShape::new();
         shape.add_device("cpu", CLASS.name).unwrap();
@@ -1834,7 +1834,7 @@ fn the_exc_counters_survive_restore_and_reset_and_stay_out_of_the_snapshot() {
         before,
         "a core that has counted an entry saves the bytes it saved before"
     );
-    Device::reset(h.cpu.as_ref(), crate::core::device::ResetKind::Cold);
+    Device::reset(h.cpu.as_ref(), rsemu_core::device::ResetKind::Cold);
     h.cpu.step(); // the reset sequence, which is not an entry
     let expected = if cfg!(feature = "trace") { 1 } else { 0 };
     assert_eq!(taken(&h.cpu), expected, "restore and reset kept the count");
@@ -1869,7 +1869,7 @@ fn a_level_input_does_not_pend_while_its_handler_is_active() {
 
 #[test]
 fn a_scheduled_budget_publishes_the_cores_position_on_each_data_access() {
-    use crate::core::sched::TickCursor;
+    use rsemu_core::sched::TickCursor;
     // `LDR r1, [r0]` in a loop: every iteration is a data access, and each
     // one tells the cursor where the core has got to. Without it, a lazily
     // advanced peripheral answers a whole quantum's polls as of its first
@@ -2702,13 +2702,13 @@ fn the_device_surface_is_wired_up() {
     assert_eq!(h.cpu.class().name, "cpu.arm.v7m");
     let used = Device::run(
         h.cpu.as_ref(),
-        crate::core::sched::Budget {
-            until: crate::core::clock::GlobalTime::ZERO,
+        rsemu_core::sched::Budget {
+            until: rsemu_core::clock::GlobalTime::ZERO,
             ticks: 1,
         },
     );
     assert!(used.ticks > 0);
-    Device::reset(h.cpu.as_ref(), crate::core::device::ResetKind::Cold);
+    Device::reset(h.cpu.as_ref(), rsemu_core::device::ResetKind::Cold);
     assert!(h.cpu.reset_pending());
     h.cpu.step();
     assert_eq!(h.cpu.pc(), ENTRY);
@@ -2716,8 +2716,8 @@ fn the_device_surface_is_wired_up() {
 
 #[test]
 fn realize_does_nothing_outward_and_bind_is_what_needs_a_space() {
-    use crate::core::device::{Deferred, RealizeCtx};
-    use crate::core::space::RequesterId;
+    use rsemu_core::device::{Deferred, RealizeCtx};
+    use rsemu_core::space::RequesterId;
 
     // Realize runs *before* the machine hands anything out, so a
     // `space.is_none()` check there would refuse every machine. The check
@@ -2725,7 +2725,7 @@ fn realize_does_nothing_outward_and_bind_is_what_needs_a_space() {
     // (`ROADMAP.md` §4.4).
     let cpu = ArmV7m::new(Config::CORTEX_M4);
     let mut deferred = Deferred::new();
-    let hosts = crate::core::HostObjects::new();
+    let hosts = rsemu_core::HostObjects::new();
     let mut ctx = RealizeCtx::new("cpu", RequesterId::ANONYMOUS, &mut deferred, &hosts);
     assert!(Device::realize(&cpu, &mut ctx).is_ok());
     assert!(cpu.space().is_none(), "realize attaches nothing");
@@ -2733,7 +2733,7 @@ fn realize_does_nothing_outward_and_bind_is_what_needs_a_space() {
 
 #[test]
 fn the_interrupt_pins_are_named_by_number() {
-    use crate::core::wire::{Level, WireId};
+    use rsemu_core::wire::{Level, WireId};
 
     let h = Harness::m4(&[0xbf00]);
     let src = WireId::new(1);
@@ -2758,7 +2758,7 @@ fn the_interrupt_pins_are_named_by_number() {
 
 #[test]
 fn a_sink_survives_the_handover_to_the_wire() {
-    use crate::core::wire::{Level, WireId};
+    use rsemu_core::wire::{Level, WireId};
 
     // A net holds its sinks *weakly*, so the device has to keep the strong
     // reference or the wire delivers to a pin that died on handover.
@@ -2774,7 +2774,7 @@ fn a_sink_survives_the_handover_to_the_wire() {
 
 #[test]
 fn the_nmi_pin_is_not_one_of_the_numbered_ones() {
-    use crate::core::wire::{Level, WireId};
+    use rsemu_core::wire::{Level, WireId};
 
     let h = Harness::m4(&[0xbf00, 0xbf00]);
     let src = WireId::new(1);
@@ -2794,7 +2794,7 @@ fn the_nmi_pin_is_not_one_of_the_numbered_ones() {
 
 #[test]
 fn the_reset_pin_is_a_signal_and_not_a_method_call() {
-    use crate::core::wire::{Level, WireId};
+    use rsemu_core::wire::{Level, WireId};
 
     let h = Harness::m4(&[0x2042]);
     let src = WireId::new(1);
@@ -2811,19 +2811,19 @@ fn a_warm_reset_does_not_invent_a_level_for_an_input_pin() {
     let h = Harness::m4(&[0xbf00]);
     h.cpu.set_irq(7, true);
     h.cpu.set_nmi(true);
-    Device::reset(h.cpu.as_ref(), crate::core::device::ResetKind::Warm);
+    Device::reset(h.cpu.as_ref(), rsemu_core::device::ResetKind::Warm);
     assert!(
         h.cpu.irq_asserted(7) && h.cpu.nmi_asserted(),
         "a warm reset has drivers; clearing what they assert would lie"
     );
-    Device::reset(h.cpu.as_ref(), crate::core::device::ResetKind::Cold);
+    Device::reset(h.cpu.as_ref(), rsemu_core::device::ResetKind::Cold);
     assert!(!h.cpu.irq_asserted(7) && !h.cpu.nmi_asserted());
 }
 
 #[test]
 fn a_scheduler_budget_is_never_overrun() {
-    use crate::core::clock::GlobalTime;
-    use crate::core::sched::Budget;
+    use rsemu_core::clock::GlobalTime;
+    use rsemu_core::sched::Budget;
 
     // Nothing here costs one cycle, so a one-tick budget must overshoot — and
     // the overshoot has to be *carried*, not reported, because the scheduler
@@ -2855,8 +2855,8 @@ fn a_scheduler_budget_is_never_overrun() {
 
 #[test]
 fn the_schema_and_the_sinks_agree_about_every_pin() {
-    use crate::core::wire::WireId;
-    use crate::machine::validate::PortDir;
+    use rsemu_core::machine::validate::PortDir;
+    use rsemu_core::wire::WireId;
 
     let h = Harness::m4(&[0xbf00]);
     let schema = super::schema();
@@ -2952,7 +2952,7 @@ fn a_warm_reset_returns_the_scs_to_its_reset_values_but_not_the_debug_logic() {
         assert!(s.write_word(0xe000_edfc, 1 << 24)); // DEMCR.TRCENA
     });
     cpu.set_irq(20, true);
-    Device::reset(cpu.as_ref(), crate::core::device::ResetKind::Warm);
+    Device::reset(cpu.as_ref(), rsemu_core::device::ResetKind::Warm);
     cpu.step();
     cpu.with_sys(|s| {
         assert_eq!(
@@ -2991,7 +2991,7 @@ fn every_reset_puts_vtor_back_to_its_reset_value() {
     assert_eq!(cpu.vtor(), 0x400);
     assert!(cpu.reset_requested());
     cpu.clear_reset_request();
-    Device::reset(cpu.as_ref(), crate::core::device::ResetKind::Warm);
+    Device::reset(cpu.as_ref(), rsemu_core::device::ResetKind::Warm);
     cpu.step();
     assert_eq!(cpu.vtor(), 0x2000);
     assert_eq!(cpu.pc(), 0x2100);
@@ -3005,7 +3005,7 @@ fn every_reset_puts_vtor_back_to_its_reset_value() {
 
     // And a cold one.
     cpu.with_sys(|s| s.vtor = 0x400);
-    Device::reset(cpu.as_ref(), crate::core::device::ResetKind::Cold);
+    Device::reset(cpu.as_ref(), rsemu_core::device::ResetKind::Cold);
     cpu.step();
     assert_eq!(cpu.vtor(), 0x2000);
     assert_eq!(cpu.pc(), 0x2100);
@@ -3084,7 +3084,7 @@ fn a_debug_read_does_not_disturb_the_system_block() {
 
 #[test]
 fn an_interrupt_pin_drives_the_nvic() {
-    use crate::core::wire::{Level, WireId, WireSink};
+    use rsemu_core::wire::{Level, WireId, WireSink};
     let h = Harness::m4(&[0xbf00]);
     let src = WireId::new(1);
     let pin = InterruptPin::new(h.cpu.lines(), 3, &[src]);
@@ -3660,7 +3660,7 @@ fn a_poll_loop_on_a_ram_word_is_reported_with_its_pc_and_address() {
     let events = h.spin_events();
     assert_eq!(events.len(), 1, "one report, not one per iteration");
     let ev = &events[0];
-    assert_eq!(ev.kind, crate::core::trace::EventKind::SPIN);
+    assert_eq!(ev.kind, rsemu_core::trace::EventKind::SPIN);
     assert_eq!(ev.cpu, 0);
     // The address of the `LDR` itself, not `r[15]`, which reads as the
     // instruction plus four while the instruction is executing.
@@ -3965,13 +3965,13 @@ fn a_skipped_loop_sees_a_word_changed_from_outside_on_the_next_run() {
 /// Counts rising edges and remembers the level.
 #[derive(Debug, Default)]
 struct PinProbe {
-    high: crate::core::sync::AtomicBool,
-    rises: crate::core::sync::AtomicU32,
+    high: rsemu_core::sync::AtomicBool,
+    rises: rsemu_core::sync::AtomicU32,
 }
 
-impl crate::core::wire::WireSink for PinProbe {
-    fn set_level(&self, _src: crate::core::wire::WireId, _line: u32, level: Level) {
-        use crate::core::sync::Ordering;
+impl rsemu_core::wire::WireSink for PinProbe {
+    fn set_level(&self, _src: rsemu_core::wire::WireId, _line: u32, level: Level) {
+        use rsemu_core::sync::Ordering;
         if level.is_high() && !self.high.swap(true, Ordering::Relaxed) {
             self.rises.fetch_add(1, Ordering::Relaxed);
         } else if !level.is_high() {
@@ -3982,15 +3982,12 @@ impl crate::core::wire::WireSink for PinProbe {
 
 impl PinProbe {
     fn on(cpu: &ArmV7m, port: &str) -> Arc<PinProbe> {
-        use crate::core::wire::{Wire, WireIdAllocator, WireSource};
+        use rsemu_core::wire::{Wire, WireIdAllocator, WireSource};
         let id = WireIdAllocator::new().alloc();
         let probe = Arc::new(PinProbe::default());
         let wire = Wire::builder()
             .source(id)
-            .sink(
-                Arc::clone(&probe) as Arc<dyn crate::core::wire::WireSink>,
-                0,
-            )
+            .sink(Arc::clone(&probe) as Arc<dyn rsemu_core::wire::WireSink>, 0)
             .build_shared();
         Device::connect(cpu, port, WireSource::new(wire, id)).expect("an output of the core");
         Device::announce(cpu, port);
@@ -3998,11 +3995,11 @@ impl PinProbe {
     }
 
     fn high(&self) -> bool {
-        self.high.load(crate::core::sync::Ordering::Relaxed)
+        self.high.load(rsemu_core::sync::Ordering::Relaxed)
     }
 
     fn rises(&self) -> u32 {
-        self.rises.load(crate::core::sync::Ordering::Relaxed)
+        self.rises.load(rsemu_core::sync::Ordering::Relaxed)
     }
 }
 
@@ -4055,13 +4052,13 @@ fn sleepdeep_follows_a_deep_sleep_and_not_a_plain_one() {
         .with_sys(|s| assert!(s.write_word(0xe000_ed10, 1 << 2)));
     h.cpu.step();
     assert!(probe.high());
-    Device::reset(h.cpu.as_ref(), crate::core::device::ResetKind::Warm);
+    Device::reset(h.cpu.as_ref(), rsemu_core::device::ResetKind::Warm);
     assert!(!probe.high());
 }
 
 #[test]
 fn a_held_core_runs_nothing_and_nothing_wakes_it() {
-    use crate::core::wire::WireIdAllocator;
+    use rsemu_core::wire::WireIdAllocator;
     let h = Harness::m4(&[0xbf00, 0xbf00, 0xbf00, 0xbf00]);
     h.cpu.step();
     let id = WireIdAllocator::new().alloc();
@@ -4077,8 +4074,8 @@ fn a_held_core_runs_nothing_and_nothing_wakes_it() {
     assert_eq!(h.cpu.cycles(), cycles + 1, "time still passes");
     let used = Device::run(
         h.cpu.as_ref(),
-        crate::core::sched::Budget {
-            until: crate::core::clock::GlobalTime::MAX,
+        rsemu_core::sched::Budget {
+            until: rsemu_core::clock::GlobalTime::MAX,
             ticks: 1000,
         },
     );
@@ -4848,14 +4845,14 @@ fn a_load_follows_the_mapping_through_every_change_of_what_is_mapped() {
     // permission the mapping no longer grants.
     s.space
         .topology()
-        .reprotect(mapping, crate::core::space::Perms::WRITE)
+        .reprotect(mapping, rsemu_core::space::Perms::WRITE)
         .unwrap();
     let (faults, _) = s.cpu.bus_faults();
     assert_eq!(s.load(SRAM + 0x1_0010), None);
     assert_eq!(s.cpu.bus_faults(), (faults + 1, SRAM + 0x1_0010));
     s.space
         .topology()
-        .reprotect(mapping, crate::core::space::Perms::RW)
+        .reprotect(mapping, rsemu_core::space::Perms::RW)
         .unwrap();
     assert_eq!(s.load(SRAM + 0x1_0010), Some(0x2222_2222));
 

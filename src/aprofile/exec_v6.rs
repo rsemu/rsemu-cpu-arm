@@ -14,8 +14,8 @@
 //! and the event register; B9.3's `CPS`, `RFE` and `SRS` pages. No emulator source of any licence was
 //! consulted (`ROADMAP.md` §1).
 
-use crate::core::space::MonitorSlot;
-use crate::core::value::{Endian, Width};
+use rsemu_core::space::MonitorSlot;
+use rsemu_core::value::{Endian, Width};
 
 use super::super::cp::{AccessKind, Fault};
 use super::super::isa::{BitfieldOp, Decoded, ExSize, HintOp, Index, Insn};
@@ -476,7 +476,7 @@ impl Exec<'_> {
     ///   store between the read and the mark broke nothing, and the
     ///   store-exclusive wrote a value derived from what that store
     ///   overwrote;
-    /// * the space's [`BusLock`](crate::core::space::BusLock) is held across
+    /// * the space's [`BusLock`](rsemu_core::space::BusLock) is held across
     ///   both, because a sibling's store-exclusive holds it from its check to
     ///   its write: without it this read could fall inside that window and
     ///   return the value the sibling is about to replace.

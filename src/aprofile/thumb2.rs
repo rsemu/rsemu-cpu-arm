@@ -8,7 +8,7 @@
 //! already executes, and the places where the two genuinely differ are few and
 //! named:
 //!
-//! - the modified immediate ([`crate::cpu::arm::t32::thumb_expand_imm`]),
+//! - the modified immediate ([`crate::t32::thumb_expand_imm`]),
 //!   which A32's even-rotation immediate cannot represent and which decodes
 //!   to [`Operand::Const`];
 //! - `ORN`, which A32 lacks ([`DpOp::Orn`]);
@@ -65,9 +65,9 @@ use super::isa::{
     SatOp, Shift, ShiftType, bit, field,
 };
 use super::thumb::{AluOp, ImmOp, Thumb};
-use crate::cpu::arm::t32::{ItState, thumb_expand_imm};
+use crate::t32::{ItState, thumb_expand_imm};
 
-pub use crate::cpu::arm::t32::is_32bit;
+pub use crate::t32::is_32bit;
 
 // ---------------------------------------------------------------------------
 // Decode

@@ -15,9 +15,9 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::core::device::Device;
-use crate::core::space::{AddressSpace, RamStore, Region};
-use crate::core::state::{MachineShape, Migrations, StateReader, StateWriter};
+use rsemu_core::device::Device;
+use rsemu_core::space::{AddressSpace, RamStore, Region};
+use rsemu_core::state::{MachineShape, Migrations, StateReader, StateWriter};
 
 use super::cp::{AccessKind, Fault, FlatMmu, Mmu, Pa, PhysMem, Regime, Va};
 use super::isa::{self, Insn};
@@ -796,20 +796,19 @@ fn a_misaligned_exclusive_faults_whatever_sctlr_a_says() {
 fn a_global_monitor_can_veto_a_store_exclusive() {
     #[derive(Debug, Default)]
     struct Veto {
-        marks: crate::core::sync::AtomicU32,
-        stores: crate::core::sync::AtomicU32,
+        marks: rsemu_core::sync::AtomicU32,
+        stores: rsemu_core::sync::AtomicU32,
     }
     impl GlobalMonitor for Veto {
-        fn mark(&self, _: crate::core::space::RequesterId, _: u64, _: u32) {
-            self.marks
-                .fetch_add(1, crate::core::sync::Ordering::Relaxed);
+        fn mark(&self, _: rsemu_core::space::RequesterId, _: u64, _: u32) {
+            self.marks.fetch_add(1, rsemu_core::sync::Ordering::Relaxed);
         }
-        fn store_exclusive(&self, _: crate::core::space::RequesterId, _: u64, _: u32) -> bool {
+        fn store_exclusive(&self, _: rsemu_core::space::RequesterId, _: u64, _: u32) -> bool {
             false
         }
-        fn observe_store(&self, _: crate::core::space::RequesterId, _: u64, _: u32) {
+        fn observe_store(&self, _: rsemu_core::space::RequesterId, _: u64, _: u32) {
             self.stores
-                .fetch_add(1, crate::core::sync::Ordering::Relaxed);
+                .fetch_add(1, rsemu_core::sync::Ordering::Relaxed);
         }
     }
     let veto = Arc::new(Veto::default());
@@ -820,8 +819,8 @@ fn a_global_monitor_can_veto_a_store_exclusive() {
     m.set(1, 0x4000);
     m.steps(3);
     assert_eq!(m.r(2), 1);
-    assert_eq!(veto.marks.load(crate::core::sync::Ordering::Relaxed), 1);
-    assert_eq!(veto.stores.load(crate::core::sync::Ordering::Relaxed), 1);
+    assert_eq!(veto.marks.load(rsemu_core::sync::Ordering::Relaxed), 1);
+    assert_eq!(veto.stores.load(rsemu_core::sync::Ordering::Relaxed), 1);
 }
 
 #[test]
@@ -839,9 +838,9 @@ fn another_masters_store_through_the_space_fails_the_pair_without_a_shared_monit
     space
         .write(
             0x4004,
-            crate::core::value::Width::U32,
+            rsemu_core::value::Width::U32,
             9,
-            crate::core::space::MemAttrs::DEFAULT,
+            rsemu_core::space::MemAttrs::DEFAULT,
         )
         .expect("the store lands");
     m.steps(1);
@@ -898,20 +897,20 @@ fn a_doubleword_pair_compares_and_stores_both_words() {
 #[test]
 fn a_dropped_core_gives_back_both_monitor_slots() {
     #[derive(Debug)]
-    struct Released(crate::core::sync::Mutex<Vec<crate::core::space::RequesterId>>);
+    struct Released(rsemu_core::sync::Mutex<Vec<rsemu_core::space::RequesterId>>);
     impl GlobalMonitor for Released {
-        fn mark(&self, _: crate::core::space::RequesterId, _: u64, _: u32) {}
-        fn store_exclusive(&self, _: crate::core::space::RequesterId, _: u64, _: u32) -> bool {
+        fn mark(&self, _: rsemu_core::space::RequesterId, _: u64, _: u32) {}
+        fn store_exclusive(&self, _: rsemu_core::space::RequesterId, _: u64, _: u32) -> bool {
             true
         }
-        fn observe_store(&self, _: crate::core::space::RequesterId, _: u64, _: u32) {}
-        fn release(&self, requester: crate::core::space::RequesterId) {
+        fn observe_store(&self, _: rsemu_core::space::RequesterId, _: u64, _: u32) {}
+        fn release(&self, requester: rsemu_core::space::RequesterId) {
             self.0.lock().push(requester);
         }
     }
-    let monitor = Arc::new(Released(crate::core::sync::Mutex::new(Vec::new())));
+    let monitor = Arc::new(Released(rsemu_core::sync::Mutex::new(Vec::new())));
     let m = V7::a9();
-    m.cpu.set_requester(crate::core::space::RequesterId(42));
+    m.cpu.set_requester(rsemu_core::space::RequesterId(42));
     m.cpu.attach_global_monitor(monitor.clone());
     let space = m.cpu.space().expect("a space");
     assert!(
@@ -925,7 +924,7 @@ fn a_dropped_core_gives_back_both_monitor_slots() {
     );
     assert_eq!(
         *monitor.0.lock(),
-        [crate::core::space::RequesterId(42)],
+        [rsemu_core::space::RequesterId(42)],
         "the shared monitor was told the requester is gone"
     );
 }
@@ -1236,8 +1235,8 @@ fn a_v3_snapshot_loads_through_the_shipped_migration() {
         .map(|i| u8::from_str_radix(&V3_FIXTURE[i..i + 2], 16).unwrap())
         .collect();
     let migrations = {
-        let mut m = crate::core::state::Migrations::new();
-        crate::cpu::arm::aprofile::migrations(&mut m).expect("the component's migrations");
+        let mut m = rsemu_core::state::Migrations::new();
+        crate::aprofile::migrations(&mut m).expect("the component's migrations");
         m
     };
     // No VFP: a v3 build had none, so no v3 chunk carries a register file.

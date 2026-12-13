@@ -1,12 +1,12 @@
 //! The SIMD&FP register file, `FPCR`/`FPSR`, and A64's floating-point rules.
 //!
-//! The arithmetic itself is [`crate::float`] and none of it is here: this
+//! The arithmetic itself is [`rsemu_float`] and none of it is here: this
 //! module is the *paperwork* that turns a shared IEEE-754 implementation into
 //! an Arm FPU. Three jobs, and they are separable on purpose:
 //!
 //! 1. **The register file.** Thirty-two 128-bit registers, addressed at five
 //!    widths (`B`, `H`, `S`, `D`, `Q`) by the same number.
-//! 2. **`FPCR` and `FPSR` as a [`float::Env`].** Every guest-specific choice
+//! 2. **`FPCR` and `FPSR` as a [`rsemu_float::Env`].** Every guest-specific choice
 //!    IEEE leaves open — which NaN survives, when tininess is detected,
 //!    whether subnormals are flushed, what an out-of-range conversion gives —
 //!    is a field of `Env`, and `Env::ARM` already spells Arm's answers. This
@@ -65,7 +65,7 @@
 //! `FPSR.QC` used to be on that list, described as storage because nothing
 //! saturated. It is not any more: the Advanced SIMD saturating arithmetic sets
 //! it, [`super::simd`] carries the bit out of every clamped operation, and the
-//! interpreter ORs it in beside these flags. It is *not* a [`float::Flags`],
+//! interpreter ORs it in beside these flags. It is *not* a [`rsemu_float::Flags`],
 //! because it is not an IEEE exception — which is why [`accumulate`] does not
 //! mention it.
 //!
@@ -79,7 +79,7 @@
 //! `VFPExpandImm`. No emulator source of any licence was consulted
 //! (`ROADMAP.md` §1).
 
-use crate::float::{self, B16, B32, B64, Category, Env, Flags, Round};
+use rsemu_float::{B16, B32, B64, Category, Env, Flags, Round};
 
 use super::isa::Nzcv;
 
@@ -245,9 +245,9 @@ impl Prec {
 macro_rules! by_prec {
     ($prec:expr, $f:ident $(, $arg:expr)*) => {
         match $prec {
-            Prec::Half => float::$f::<B16>($($arg),*),
-            Prec::Single => float::$f::<B32>($($arg),*),
-            Prec::Double => float::$f::<B64>($($arg),*),
+            Prec::Half => rsemu_float::$f::<B16>($($arg),*),
+            Prec::Single => rsemu_float::$f::<B32>($($arg),*),
+            Prec::Double => rsemu_float::$f::<B64>($($arg),*),
         }
     };
 }
@@ -260,7 +260,7 @@ macro_rules! by_prec {
 pub mod fpcr {
     /// Rounding mode, bits 23:22.
     ///
-    /// **Not x86's order**, and not the order `float::Round` lists them in:
+    /// **Not x86's order**, and not the order `rsemu_float::Round` lists them in:
     /// `00` nearest-even, `01` toward `+∞`, `10` toward `−∞`, `11` toward
     /// zero. Assuming otherwise gives a core that rounds up where the guest
     /// asked for down, which is a bug no ordinary test finds.
@@ -330,7 +330,7 @@ pub const fn rounding(fpcr: u64) -> Round {
 /// and then converts a subnormal half must still see the exact value, and
 /// folding the two bits together is how that stops being true. `FZ16` also
 /// flushes differently — it does not report the operands it flushed (see the
-/// module documentation) — which is [`float::InputSubnormal::Flushed`]
+/// module documentation) — which is [`rsemu_float::InputSubnormal::Flushed`]
 /// rather than `FlushedFlagged`.
 ///
 /// A conversion between precisions does not use this directly: see
@@ -340,7 +340,7 @@ pub fn env(fpcr: u64, prec: Prec) -> Env {
     let base = base_env(fpcr);
     match prec {
         Prec::Half if fpcr & fpcr::FZ16 != 0 => Env {
-            subnormal_inputs: float::InputSubnormal::Flushed,
+            subnormal_inputs: rsemu_float::InputSubnormal::Flushed,
             flush_outputs: true,
             ..base
         },
@@ -488,11 +488,11 @@ pub const fn inf(prec: Prec, negative: bool) -> u64 {
 /// `FMADD` and its three siblings: `addend + op1 * op2`, rounded once.
 ///
 /// Two things here are Arm's and not IEEE's, and both are why this is not a
-/// call straight through to `float::fma`:
+/// call straight through to `rsemu_float::fma`:
 ///
 /// * **The NaN order is the addend first.** `FPProcessNaNs3(typeA, type1,
 ///   type2, …)` looks for a signaling NaN in the addend, then `op1`, then
-///   `op2`, and only then for a quiet one in the same order. `float::fma`'s
+///   `op2`, and only then for a quiet one in the same order. `rsemu_float::fma`'s
 ///   arguments are `a * b + c`, so passing them straight through would put the
 ///   addend last and return a different NaN payload from real silicon.
 /// * **A quiet-NaN addend loses to `∞ × 0`.** If the addend is a quiet NaN
@@ -555,10 +555,10 @@ pub fn mulx(prec: Prec, a: u64, b: u64, env: Env) -> (u64, Flags) {
 /// `FPProcessNaNs3`: which NaN a three-operand instruction returns.
 ///
 /// Written out here rather than borrowed from `float` because the *order* is
-/// the whole content of the rule and `float::fma`'s argument order is
+/// the whole content of the rule and `rsemu_float::fma`'s argument order is
 /// `a * b + c`, which puts the addend last. Arm searches the addend first, for
 /// a signaling NaN across all three and only then for a quiet one — and
-/// `float::fma` also checks `∞ × 0` before it looks at NaNs at all, which is
+/// `rsemu_float::fma` also checks `∞ × 0` before it looks at NaNs at all, which is
 /// IEEE's order and not Arm's.
 ///
 /// `None` means no operand was a NaN and the caller should do arithmetic.
@@ -574,7 +574,7 @@ fn process_nans(prec: Prec, ops: [u64; 3], env: Env) -> Option<(u64, Flags)> {
         .iter()
         .find(|&&v| class(v) == Category::SignalingNan)
         .or_else(|| ops.iter().find(|&&v| class(v) == Category::QuietNan))?;
-    if env.nan.propagate == float::Propagate::Default {
+    if env.nan.propagate == rsemu_float::Propagate::Default {
         return Some((default_nan(prec, env), flags));
     }
     // A propagated NaN always comes back quiet, sign and payload intact
@@ -721,12 +721,12 @@ pub fn convert(from: Prec, to: Prec, value: u64, fpcr: u64) -> (u64, Flags) {
         ..base
     };
     let (r, f) = match (from, to) {
-        (Prec::Half, Prec::Single) => float::convert::<B16, B32>(value, out),
-        (Prec::Half, Prec::Double) => float::convert::<B16, B64>(value, out),
-        (Prec::Single, Prec::Half) => float::convert::<B32, B16>(value, out),
-        (Prec::Single, Prec::Double) => float::convert::<B32, B64>(value, out),
-        (Prec::Double, Prec::Half) => float::convert::<B64, B16>(value, out),
-        _ => float::convert::<B64, B32>(value, out),
+        (Prec::Half, Prec::Single) => rsemu_float::convert::<B16, B32>(value, out),
+        (Prec::Half, Prec::Double) => rsemu_float::convert::<B16, B64>(value, out),
+        (Prec::Single, Prec::Half) => rsemu_float::convert::<B32, B16>(value, out),
+        (Prec::Single, Prec::Double) => rsemu_float::convert::<B32, B64>(value, out),
+        (Prec::Double, Prec::Half) => rsemu_float::convert::<B64, B16>(value, out),
+        _ => rsemu_float::convert::<B64, B32>(value, out),
     };
     (r, f | input)
 }
@@ -778,8 +778,8 @@ pub fn to_alt_half(from: Prec, value: u64, env: Env) -> (u64, Flags) {
         _ => {}
     }
     let narrow = |v: u64| match from {
-        Prec::Single => float::convert::<B32, B16>(v, env),
-        _ => float::convert::<B64, B16>(v, env),
+        Prec::Single => rsemu_float::convert::<B32, B16>(v, env),
+        _ => rsemu_float::convert::<B64, B16>(v, env),
     };
     if field < bias + 15 {
         return narrow(value);
@@ -808,8 +808,8 @@ pub fn from_alt_half(to: Prec, value: u64) -> (u64, Flags) {
         // raise anything for a finite operand widening.
         let env = Env::ARM;
         return match to {
-            Prec::Single => float::convert::<B16, B32>(value, env),
-            _ => float::convert::<B16, B64>(value, env),
+            Prec::Single => rsemu_float::convert::<B16, B32>(value, env),
+            _ => rsemu_float::convert::<B16, B64>(value, env),
         };
     }
     // The extra binade: 2^16 x 1.frac.
@@ -827,7 +827,7 @@ pub fn from_alt_half(to: Prec, value: u64) -> (u64, Flags) {
 /// `FCVTZS`/`FCVTNS`/… and their unsigned halves: float to integer.
 ///
 /// `bits` is 32 or 64. Out of range saturates and a NaN gives zero, both with
-/// invalid raised — [`float::IntOverflow::SaturateNanZero`], which is what
+/// invalid raised — [`rsemu_float::IntOverflow::SaturateNanZero`], which is what
 /// `Env::ARM` already carries.
 #[must_use]
 pub fn to_int(prec: Prec, value: u64, bits: u32, signed: bool, env: Env) -> (u64, Flags) {
@@ -994,7 +994,7 @@ mod tests {
                     assert!(
                         !as_word,
                         "{name}:{}: `{needle}` on the guest path — guest \
-                         floating point must go through `crate::float`",
+                         floating point must go through `rsemu_float`",
                         n + 1
                     );
                 }
@@ -1075,11 +1075,11 @@ mod tests {
         assert!(env(fpcr::FZ16, Prec::Half).flush_outputs);
         assert_eq!(
             env(fpcr::FZ16, Prec::Half).subnormal_inputs,
-            float::InputSubnormal::Flushed,
+            rsemu_float::InputSubnormal::Flushed,
             "FZ16 flushes an operand without reporting it"
         );
-        assert!(env(0, Prec::Single).nan.propagate == float::Propagate::SignalingFirst);
-        assert!(env(fpcr::DN, Prec::Single).nan.propagate == float::Propagate::Default);
+        assert!(env(0, Prec::Single).nan.propagate == rsemu_float::Propagate::SignalingFirst);
+        assert!(env(fpcr::DN, Prec::Single).nan.propagate == rsemu_float::Propagate::Default);
     }
 
     /// `VFPExpandImm` against the values the manual tabulates.

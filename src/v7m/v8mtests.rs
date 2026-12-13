@@ -9,10 +9,10 @@ use alloc::format;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::core::device::{Device, ResetKind};
-use crate::core::props::{Props, Value};
-use crate::core::space::{AddressSpace, RamStore, Region, UnassignedPolicy};
-use crate::core::state::{MachineShape, Migrations, StateReader, StateWriter};
+use rsemu_core::device::{Device, ResetKind};
+use rsemu_core::props::{Props, Value};
+use rsemu_core::space::{AddressSpace, RamStore, Region, UnassignedPolicy};
+use rsemu_core::state::{MachineShape, Migrations, StateReader, StateWriter};
 
 use super::isa::{decode, is_32bit};
 use super::sys::{Access, Exception, ccr, control, exc_return, fsr, shcsr};
@@ -1506,8 +1506,8 @@ const SEV: u16 = 0xbf40;
 const NOP: u16 = 0xbf00;
 
 /// `from.txev -> to.rxev`.
-fn wire_event(from: &Harness, to: &Harness) -> Arc<crate::core::wire::Wire> {
-    use crate::core::wire::{Wire, WireIdAllocator, WireSource};
+fn wire_event(from: &Harness, to: &Harness) -> Arc<rsemu_core::wire::Wire> {
+    use rsemu_core::wire::{Wire, WireIdAllocator, WireSource};
     let id = WireIdAllocator::new().alloc();
     let pin = Device::sink(to.cpu.as_ref(), "rxev", &[id]).expect("an rxev pin");
     let wire = Wire::builder()
@@ -1594,7 +1594,7 @@ fn an_unwired_core_is_as_it_was() {
 // ---------------------------------------------------------------------------
 
 use super::coproc::{Coprocessor, CpAccess, CpInsn, CpKind, CpResult};
-use crate::core::sync::{LockRank, Mutex};
+use rsemu_core::sync::{LockRank, Mutex};
 
 /// A coprocessor that records what it is asked and answers from a script.
 #[derive(Debug)]

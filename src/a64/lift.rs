@@ -1,5 +1,5 @@
 //! The AArch64 frontend: guest instructions lifted into
-//! [`ir::Block`](crate::ir::Block)s.
+//! [`ir::Block`](rsemu_ir::Block)s.
 //!
 //! `ROADMAP.md` §9's pipeline has two halves that never meet — a frontend that
 //! turns guest bytes into IR and a backend that turns IR into something
@@ -96,7 +96,7 @@
 //!
 //! # Ticks, and where the block has to end
 //!
-//! [`ir`](crate::ir)'s decision 2: a tick count is a hashed *output*, so a
+//! [`ir`](rsemu_ir)'s decision 2: a tick count is a hashed *output*, so a
 //! block that charges 7 where the interpreter charged 8 fails the phase-5
 //! state-hash gate. `exec` charges **one tick per bus access**, at three kinds
 //! of site:
@@ -235,7 +235,7 @@
 //!
 //! # Flags are four temporaries, not a packed word
 //!
-//! [`ir`](crate::ir)'s decision 1, and A64 is the case it was written for.
+//! [`ir`](rsemu_ir)'s decision 1, and A64 is the case it was written for.
 //! `PSTATE.NZCV` is four bits that nearly every arithmetic instruction writes
 //! and that only a condition reads, so each is its own [`RegSlot`] holding
 //! `0` or `1` and each is computed into its own [`Type::I1`] temporary. An
@@ -421,9 +421,9 @@
 
 use alloc::vec::Vec;
 
-use crate::core::error::Result;
-use crate::core::value::Width;
-use crate::ir::{
+use rsemu_core::error::Result;
+use rsemu_core::value::Width;
+use rsemu_ir::{
     AccessKind, Align, Block, BlockBuilder, Cond as IrCond, Const, Endian, InsnStart, MemOp,
     MemSpace, Opcode, RegSlot, Sign, Temp, Type, bitfield_aux,
 };
@@ -768,7 +768,7 @@ pub enum Smc {
     ///
     /// **A store into the running block's own physical page must leave the
     /// block at the next guest instruction boundary.** A backend reaches that
-    /// boundary through [`IrHost::spent`](crate::ir::IrHost::spent); the
+    /// boundary through [`IrHost::spent`](rsemu_ir::IrHost::spent); the
     /// engine answers it by retiring the run's allowance. A caller that lifts
     /// under this policy and does not implement that check gets a block that
     /// executes bytes the guest has already overwritten, which the
@@ -840,7 +840,7 @@ pub const fn sp_align(sys: &SysRegs) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Lifted {
     /// The block. Always ends in a terminator and always passes
-    /// [`verify`](crate::ir::verify).
+    /// [`verify`](rsemu_ir::verify).
     pub block: Block,
     /// Why lifting stopped.
     pub stop: Stop,
@@ -852,7 +852,7 @@ pub struct Lifted {
     /// merges, and leaving through a side exit retires only the instructions
     /// on the path taken. Anything that has to know what retired counts
     /// boundaries instead —
-    /// [`Interp::boundaries`](crate::ir::Interp::boundaries).
+    /// [`Interp::boundaries`](rsemu_ir::Interp::boundaries).
     pub insns: usize,
     /// The world this block was lifted in, as the caller declared it.
     pub world: World,
@@ -885,7 +885,7 @@ pub struct Lifted {
 /// too. A measured boot spent **19.4%** of its guest instructions in that tail
 /// — more than three times everything outside the lifted subset put together.
 ///
-/// [`IrHost::spent`](crate::ir::IrHost::spent) removed the constraint rather
+/// [`IrHost::spent`](rsemu_ir::IrHost::spent) removed the constraint rather
 /// than tuning it: a block now *leaves* at the instruction boundary the
 /// quantum runs out on, so a block longer than a quantum is not a problem to
 /// avoid. Sixty-four stands on the job below and on nothing about the
@@ -2388,7 +2388,7 @@ impl<'a> Lifter<'a> {
         // arithmetic, once per guest instruction, which puts a bookkeeping
         // replay point one instruction after every boundary. `ir::pass`'s
         // `hoist_slot_reads` documents what it costs and what it may not do.
-        crate::ir::hoist_slot_reads(&self.b.finish())
+        rsemu_ir::hoist_slot_reads(&self.b.finish())
     }
 
     /// The misalignment policy a memory op carries.

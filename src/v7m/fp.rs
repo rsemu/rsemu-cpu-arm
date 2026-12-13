@@ -1,8 +1,8 @@
 //! The FPv4-SP / FPv5-SP / FPv5-DP floating-point extension: the register
-//! file, `FPSCR`, and the Arm rules that wrap [`crate::float`].
+//! file, `FPSCR`, and the Arm rules that wrap [`rsemu_float`].
 //!
 //! The arithmetic is not here. Every value this module computes comes out of
-//! [`crate::float`], the crate's one software IEEE-754 implementation, because
+//! [`rsemu_float`], the crate's one software IEEE-754 implementation, because
 //! `ROADMAP.md` §9.1 makes guest floating point bit-reproducible across hosts
 //! and a second implementation of rounding would be a second set of bugs. What
 //! *is* here is the paperwork that turns IEEE-754 into an Arm FPU:
@@ -11,7 +11,7 @@
 //!    which are also `D0`–`D15`: `Dk` is `S(2k+1):S(2k)`. A single-precision
 //!    part still has the doublewords for the *transfer* instructions, and a
 //!    double-precision one computes in them ([`Fpu::pair`]).
-//! 2. **`FPSCR` as a [`float::Env`].** Every choice IEEE leaves open is a
+//! 2. **`FPSCR` as a [`rsemu_float::Env`].** Every choice IEEE leaves open is a
 //!    field of `Env`, and `Env::ARM` already spells Arm's answers; this module
 //!    only decides which profile `FPSCR.DN` and `FPSCR.FZ` select and which
 //!    direction `FPSCR.RMode` names.
@@ -67,7 +67,7 @@
 //! the Cortex-M4 and Cortex-M7 Technical Reference Manuals'. No emulator
 //! source of any licence was consulted (`ROADMAP.md` §1).
 
-use crate::float::{self, B16, B32, B64, Category, Env, Flags, Format, Round};
+use rsemu_float::{B16, B32, B64, Category, Env, Flags, Format, Round};
 
 // ---------------------------------------------------------------------------
 // The register file
@@ -249,14 +249,14 @@ pub fn env(fpscr: u32) -> Env {
 /// The flags are sticky: an operation only ever sets them and nothing but a
 /// `VMSR` clears one (IEEE 754-2019 §7.1). `FPSCR`'s cumulative bits are in
 /// the same order as `FPSR`'s, which is why this is
-/// [`Flags::to_fpsr`](crate::float::Flags::to_fpsr) and not a fourth encoding.
+/// [`Flags::to_fpsr`](rsemu_float::Flags::to_fpsr) and not a fourth encoding.
 #[inline]
 pub fn accumulate(fpscr: &mut u32, flags: Flags) {
     *fpscr |= flags.to_fpsr();
 }
 
 // ---------------------------------------------------------------------------
-// The arithmetic, all of it through `crate::float`
+// The arithmetic, all of it through `rsemu_float`
 // ---------------------------------------------------------------------------
 
 // Every rule below is written once, generic over the `float` format, and
@@ -272,7 +272,7 @@ const SIGN: u32 = 1 << 31;
 /// Whether `v` is an infinity of either sign.
 fn is_inf<F: Format>(v: u64) -> bool {
     matches!(
-        float::classify::<F>(v),
+        rsemu_float::classify::<F>(v),
         Category::NegativeInfinity | Category::PositiveInfinity
     )
 }
@@ -280,7 +280,7 @@ fn is_inf<F: Format>(v: u64) -> bool {
 /// Whether `v` is a zero of either sign.
 fn is_zero<F: Format>(v: u64) -> bool {
     matches!(
-        float::classify::<F>(v),
+        rsemu_float::classify::<F>(v),
         Category::NegativeZero | Category::PositiveZero
     )
 }
@@ -321,14 +321,14 @@ pub const fn abs64(a: u64) -> u64 {
 #[must_use]
 #[inline]
 pub fn classify(a: u32) -> Category {
-    float::classify::<B32>(u64::from(a))
+    rsemu_float::classify::<B32>(u64::from(a))
 }
 
 /// Classify a double.
 #[must_use]
 #[inline]
 pub fn classify64(a: u64) -> Category {
-    float::classify::<B64>(a)
+    rsemu_float::classify::<B64>(a)
 }
 
 /// Narrow a `float` result back to a single.
@@ -340,31 +340,31 @@ fn single((v, f): (u64, Flags)) -> (u32, Flags) {
 /// `a + b`.
 #[must_use]
 pub fn add(a: u32, b: u32, env: Env) -> (u32, Flags) {
-    single(float::add::<B32>(u64::from(a), u64::from(b), env))
+    single(rsemu_float::add::<B32>(u64::from(a), u64::from(b), env))
 }
 
 /// `a - b`.
 #[must_use]
 pub fn sub(a: u32, b: u32, env: Env) -> (u32, Flags) {
-    single(float::sub::<B32>(u64::from(a), u64::from(b), env))
+    single(rsemu_float::sub::<B32>(u64::from(a), u64::from(b), env))
 }
 
 /// `a * b`.
 #[must_use]
 pub fn mul(a: u32, b: u32, env: Env) -> (u32, Flags) {
-    single(float::mul::<B32>(u64::from(a), u64::from(b), env))
+    single(rsemu_float::mul::<B32>(u64::from(a), u64::from(b), env))
 }
 
 /// `a / b`.
 #[must_use]
 pub fn div(a: u32, b: u32, env: Env) -> (u32, Flags) {
-    single(float::div::<B32>(u64::from(a), u64::from(b), env))
+    single(rsemu_float::div::<B32>(u64::from(a), u64::from(b), env))
 }
 
 /// `sqrt(a)`.
 #[must_use]
 pub fn sqrt(a: u32, env: Env) -> (u32, Flags) {
-    single(float::sqrt::<B32>(u64::from(a), env))
+    single(rsemu_float::sqrt::<B32>(u64::from(a), env))
 }
 
 /// `FPRoundInt`: round to an integral value, staying in the format.
@@ -374,7 +374,7 @@ pub fn sqrt(a: u32, env: Env) -> (u32, Flags) {
 /// means they do *not* raise inexact for a value they changed.
 #[must_use]
 pub fn round_int(a: u32, env: Env, signal_inexact: bool) -> (u32, Flags) {
-    single(float::round_to_integral::<B32>(
+    single(rsemu_float::round_to_integral::<B32>(
         u64::from(a),
         env,
         signal_inexact,
@@ -384,7 +384,7 @@ pub fn round_int(a: u32, env: Env, signal_inexact: bool) -> (u32, Flags) {
 /// [`round_int`] for a double.
 #[must_use]
 pub fn round_int64(a: u64, env: Env, signal_inexact: bool) -> (u64, Flags) {
-    float::round_to_integral::<B64>(a, env, signal_inexact)
+    rsemu_float::round_to_integral::<B64>(a, env, signal_inexact)
 }
 
 /// `FPMaxNum`/`FPMinNum`, which is `VMAXNM`/`VMINNM` (FPv5).
@@ -413,7 +413,7 @@ pub fn max_min_num64(a: u64, b: u64, want_min: bool, env: Env) -> (u64, Flags) {
 
 /// `FPMaxNum`/`FPMinNum` at either precision.
 fn max_min_num_g<F: Format>(a: u64, b: u64, want_min: bool, env: Env) -> (u64, Flags) {
-    let quiet = |v: u64| float::classify::<F>(v) == Category::QuietNan;
+    let quiet = |v: u64| rsemu_float::classify::<F>(v) == Category::QuietNan;
     // The identity element: `−∞` for a maximum, `+∞` for a minimum.
     let identity = if want_min { F::INF } else { F::INF | F::SIGN };
     let (a, b) = match (quiet(a), quiet(b)) {
@@ -422,20 +422,20 @@ fn max_min_num_g<F: Format>(a: u64, b: u64, want_min: bool, env: Env) -> (u64, F
         _ => (a, b),
     };
     if want_min {
-        float::min::<F>(a, b, env)
+        rsemu_float::min::<F>(a, b, env)
     } else {
-        float::max::<F>(a, b, env)
+        rsemu_float::max::<F>(a, b, env)
     }
 }
 
 /// `FPMulAdd(addend, op1, op2)`: `addend + op1 × op2`, rounded **once**.
 ///
 /// Two things here are Arm's and not IEEE's, and both are why this is not a
-/// call straight through to `float::fma`:
+/// call straight through to `rsemu_float::fma`:
 ///
 /// * **The NaN order puts the addend first.** `FPProcessNaNs3` looks for a
 ///   signaling NaN in the addend, then `op1`, then `op2`, and only then for a
-///   quiet one in the same order. `float::fma`'s arguments are `a × b + c`,
+///   quiet one in the same order. `rsemu_float::fma`'s arguments are `a × b + c`,
 ///   which would put the addend last and return a different payload from real
 ///   silicon.
 /// * **A quiet-NaN addend loses to `∞ × 0`.** If the addend is a quiet NaN
@@ -459,7 +459,7 @@ pub fn mul_add64(addend: u64, op1: u64, op2: u64, env: Env) -> (u64, Flags) {
 
 /// `FPMulAdd` at either precision.
 fn mul_add_g<F: Format>(addend: u64, op1: u64, op2: u64, env: Env) -> (u64, Flags) {
-    if float::classify::<F>(addend) == Category::QuietNan
+    if rsemu_float::classify::<F>(addend) == Category::QuietNan
         && ((is_inf::<F>(op1) && is_zero::<F>(op2)) || (is_zero::<F>(op1) && is_inf::<F>(op2)))
     {
         return (default_nan::<F>(env), Flags::INVALID);
@@ -467,13 +467,13 @@ fn mul_add_g<F: Format>(addend: u64, op1: u64, op2: u64, env: Env) -> (u64, Flag
     if let Some(result) = process_nans3::<F>([addend, op1, op2], env) {
         return result;
     }
-    float::fma::<F>(op1, op2, addend, env)
+    rsemu_float::fma::<F>(op1, op2, addend, env)
 }
 
 /// `FPProcessNaNs3`: which NaN a three-operand instruction returns, or `None`
 /// when no operand is a NaN and the caller should do arithmetic.
 fn process_nans3<F: Format>(ops: [u64; 3], env: Env) -> Option<(u64, Flags)> {
-    let class = |v: u64| float::classify::<F>(v);
+    let class = |v: u64| rsemu_float::classify::<F>(v);
     let signaling = ops.iter().any(|&v| class(v) == Category::SignalingNan);
     let flags = if signaling {
         Flags::INVALID
@@ -484,7 +484,7 @@ fn process_nans3<F: Format>(ops: [u64; 3], env: Env) -> Option<(u64, Flags)> {
         .iter()
         .find(|&&v| class(v) == Category::SignalingNan)
         .or_else(|| ops.iter().find(|&&v| class(v) == Category::QuietNan))?;
-    if env.nan.propagate == float::Propagate::Default {
+    if env.nan.propagate == rsemu_float::Propagate::Default {
         return Some((default_nan::<F>(env), flags));
     }
     // A propagated NaN always comes back quiet, sign and payload intact
@@ -533,7 +533,7 @@ fn compare_g<F: Format>(a: u64, b: u64, signal_all: bool, env: Env) -> (u32, Fla
     // that read the raw encodings would call the same pair unequal.
     let mut flush = |v: u64| {
         let subnormal = matches!(
-            float::classify::<F>(v),
+            rsemu_float::classify::<F>(v),
             Category::NegativeSubnormal | Category::PositiveSubnormal
         );
         if subnormal && env.subnormal_inputs.flushes() {
@@ -546,13 +546,13 @@ fn compare_g<F: Format>(a: u64, b: u64, signal_all: bool, env: Env) -> (u32, Fla
         }
     };
     let (a, b) = (flush(a), flush(b));
-    let nzcv = match float::compare::<F>(a, b) {
+    let nzcv = match rsemu_float::compare::<F>(a, b) {
         Some(Ordering::Equal) => fpscr::Z | fpscr::C,
         Some(Ordering::Less) => fpscr::N,
         Some(Ordering::Greater) => fpscr::C,
         None => {
-            let snan = float::classify::<F>(a) == Category::SignalingNan
-                || float::classify::<F>(b) == Category::SignalingNan;
+            let snan = rsemu_float::classify::<F>(a) == Category::SignalingNan
+                || rsemu_float::classify::<F>(b) == Category::SignalingNan;
             if snan || signal_all {
                 flags |= Flags::INVALID;
             }
@@ -572,7 +572,7 @@ fn compare_g<F: Format>(a: u64, b: u64, signal_all: bool, env: Env) -> (u32, Fla
 /// `FPConvert`).
 #[must_use]
 pub fn single_to_double(a: u32, env: Env) -> (u64, Flags) {
-    float::convert::<B32, B64>(u64::from(a), env)
+    rsemu_float::convert::<B32, B64>(u64::from(a), env)
 }
 
 /// `VCVT.F32.F64`: a double to a single, rounded in the `FPSCR` mode, with
@@ -580,7 +580,7 @@ pub fn single_to_double(a: u32, env: Env) -> (u64, Flags) {
 /// single-precision result.
 #[must_use]
 pub fn double_to_single(a: u64, env: Env) -> (u32, Flags) {
-    single(float::convert::<B64, B32>(a, env))
+    single(rsemu_float::convert::<B64, B32>(a, env))
 }
 
 /// `VCVTB`/`VCVTT` half to single.
@@ -591,7 +591,7 @@ pub fn double_to_single(a: u64, env: Env) -> (u32, Flags) {
 /// the destination format holds perfectly well.
 #[must_use]
 pub fn half_to_single(half: u16, env: Env) -> (u32, Flags) {
-    single(float::convert::<B16, B32>(
+    single(rsemu_float::convert::<B16, B32>(
         u64::from(half),
         env.flush(false),
     ))
@@ -600,14 +600,14 @@ pub fn half_to_single(half: u16, env: Env) -> (u32, Flags) {
 /// `VCVTB`/`VCVTT` single to half, with the same rule about flushing.
 #[must_use]
 pub fn single_to_half(value: u32, env: Env) -> (u16, Flags) {
-    let (v, f) = float::convert::<B32, B16>(u64::from(value), env.flush(false));
+    let (v, f) = rsemu_float::convert::<B32, B16>(u64::from(value), env.flush(false));
     (v as u16, f)
 }
 
 /// `FPToFixed`: float to a `bits`-wide integer, scaled by `2^fbits`.
 ///
 /// Out of range saturates and a NaN gives zero, both with invalid raised —
-/// [`float::IntOverflow::SaturateNanZero`], which `Env::ARM` already carries.
+/// [`rsemu_float::IntOverflow::SaturateNanZero`], which `Env::ARM` already carries.
 /// The result is returned extended to the whole word, as `VCVT` writes it to
 /// `Sd`: zero-extended when unsigned, sign-extended when signed — `S[d] = if
 /// unsigned then ZeroExtend(result, 32) else SignExtend(result, 32)` (DDI
@@ -692,20 +692,20 @@ fn data_g<F: Format>(op: DataOp, d: u64, n: u64, m: u64, env: Env) -> (u64, Flag
     let (a, b, c) = (d, n, m);
     let neg = neg_g::<F>;
     let chained = |acc: u64, negate_product: bool| {
-        let (p, f1) = float::mul::<F>(b, c, env);
+        let (p, f1) = rsemu_float::mul::<F>(b, c, env);
         let p = if negate_product { neg(p) } else { p };
-        let (v, f2) = float::add::<F>(acc, p, env);
+        let (v, f2) = rsemu_float::add::<F>(acc, p, env);
         (v, f1 | f2)
     };
     match op {
-        DataOp::Add => float::add::<F>(b, c, env),
-        DataOp::Sub => float::sub::<F>(b, c, env),
-        DataOp::Mul => float::mul::<F>(b, c, env),
+        DataOp::Add => rsemu_float::add::<F>(b, c, env),
+        DataOp::Sub => rsemu_float::sub::<F>(b, c, env),
+        DataOp::Mul => rsemu_float::mul::<F>(b, c, env),
         DataOp::Nmul => {
-            let (v, f) = float::mul::<F>(b, c, env);
+            let (v, f) = rsemu_float::mul::<F>(b, c, env);
             (neg(v), f)
         }
-        DataOp::Div => float::div::<F>(b, c, env),
+        DataOp::Div => rsemu_float::div::<F>(b, c, env),
         DataOp::Mla => chained(a, false),
         DataOp::Mls => chained(a, true),
         DataOp::Nmla => chained(neg(a), true),
@@ -741,12 +741,12 @@ pub fn unary64(op: UnaryOp, a: u64, env: Env) -> (u64, Flags) {
 
 /// Every [`UnaryOp`] at either precision.
 fn unary_g<F: Format>(op: UnaryOp, a: u64, env: Env) -> (u64, Flags) {
-    let round_int = |env, signal| float::round_to_integral::<F>(a, env, signal);
+    let round_int = |env, signal| rsemu_float::round_to_integral::<F>(a, env, signal);
     match op {
         UnaryOp::Mov => (a, Flags::NONE),
         UnaryOp::Abs => (a & !F::SIGN, Flags::NONE),
         UnaryOp::Neg => (neg_g::<F>(a), Flags::NONE),
-        UnaryOp::Sqrt => float::sqrt::<F>(a, env),
+        UnaryOp::Sqrt => rsemu_float::sqrt::<F>(a, env),
         UnaryOp::RintR => round_int(env, false),
         UnaryOp::RintZ => round_int(env.round(Round::TowardZero), false),
         UnaryOp::RintX => round_int(env, true),
@@ -911,9 +911,9 @@ fn to_fixed_g<F: Format>(
     env: Env,
 ) -> (u64, Flags) {
     if unsigned {
-        float::to_unsigned_fixed::<F>(value, bits, fbits, env)
+        rsemu_float::to_unsigned_fixed::<F>(value, bits, fbits, env)
     } else {
-        let (v, f) = float::to_signed_fixed::<F>(value, bits, fbits, env);
+        let (v, f) = rsemu_float::to_signed_fixed::<F>(value, bits, fbits, env);
         (v as u64, f)
     }
 }
@@ -928,9 +928,9 @@ fn from_fixed_g<F: Format>(
     env: Env,
 ) -> (u64, Flags) {
     if unsigned {
-        float::from_unsigned_fixed::<F>(value, bits, fbits, env)
+        rsemu_float::from_unsigned_fixed::<F>(value, bits, fbits, env)
     } else {
-        float::from_signed_fixed::<F>(value as i64, bits, fbits, env)
+        rsemu_float::from_signed_fixed::<F>(value as i64, bits, fbits, env)
     }
 }
 

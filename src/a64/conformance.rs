@@ -195,9 +195,9 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use std::path::Path;
 
-use crate::core::exec::{Exit, ExitMask, ExitReason, ExitingCore};
-use crate::core::sched::Budget;
-use crate::core::space::{AddressSpace, RamStore, Region, UnassignedPolicy};
+use rsemu_core::exec::{Exit, ExitMask, ExitReason, ExitingCore};
+use rsemu_core::sched::Budget;
+use rsemu_core::space::{AddressSpace, RamStore, Region, UnassignedPolicy};
 
 use super::elf::Elf;
 use super::{Config, Cpu};

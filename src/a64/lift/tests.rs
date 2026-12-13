@@ -1,7 +1,7 @@
 use super::super::differential;
 use super::*;
-use crate::ir::verify;
 use alloc::vec;
+use rsemu_ir::verify;
 
 /// A part with everything this core implements, in bare mode with
 /// alignment checking off — the shape a `.machine` file's `cortex-a53`
@@ -1190,7 +1190,7 @@ fn the_feature_fold_stays_above_every_physical_page() {
 #[cfg(feature = "jit")]
 #[test]
 fn two_parts_sharing_a_block_cache_never_serve_each_other() {
-    use crate::jit::BlockCache;
+    use rsemu_jit::BlockCache;
     // Two parts that agree on every base flag and differ in one extension:
     // the same `MRS X0, ID_AA64ISAR0_EL1` lifts to a different constant on
     // each, so a cache that confused them would hand one core the other's

@@ -122,10 +122,10 @@ use alloc::fmt;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::core::error::Result;
-use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
-use crate::core::sync::{self, AtomicU32, AtomicU64, LockRank, Ordering};
-use crate::core::value::Endian;
+use rsemu_core::error::Result;
+use rsemu_core::state::{ChunkReader, ChunkWriter, Sink, Source};
+use rsemu_core::sync::{self, AtomicU32, AtomicU64, LockRank, Ordering};
+use rsemu_core::value::Endian;
 
 use super::cp::{
     AccessKind, Coprocessor, CpEffect, CpFault, CpOp, CpResult, Fault, Mmu, Pa, PhysMem, Regime, Va,

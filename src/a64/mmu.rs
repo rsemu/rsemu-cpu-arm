@@ -51,8 +51,8 @@
 //! translation-table walk, the VMSAv8-64 descriptor formats, the access
 //! permissions and the fault encodings `ESR_ELx.DFSC` uses.
 
-use crate::core::space::{AccessCache, AddressSpace, MemAttrs, MemResult, ReadCache};
-use crate::core::value::Width;
+use rsemu_core::space::{AccessCache, AddressSpace, MemAttrs, MemResult, ReadCache};
+use rsemu_core::value::Width;
 
 use super::sysreg::{El, SysRegs, sctlr};
 
@@ -610,11 +610,11 @@ pub struct Tlb {
     /// The space's plain memory, for the interpreter's loads and stores —
     /// see [`Tlb::read_phys`] and [`Tlb::write_phys`].
     mem: AccessCache,
-    /// A [`jit::Tlb`](crate::jit::Tlb) indexed exactly as this table is, so a
+    /// A [`jit::Tlb`](rsemu_jit::Tlb) indexed exactly as this table is, so a
     /// compiled access can resolve a guest address to a host one without
     /// calling back. See [`Tlb::attach_shadow`].
     #[cfg(feature = "jit")]
-    shadow: Option<alloc::boxed::Box<crate::jit::Tlb>>,
+    shadow: Option<alloc::boxed::Box<rsemu_jit::Tlb>>,
 }
 
 impl Default for Tlb {
@@ -778,7 +778,7 @@ impl Tlb {
         }
     }
 
-    /// Give this TLB a [`jit::Tlb`](crate::jit::Tlb) shadow over `space`.
+    /// Give this TLB a [`jit::Tlb`](rsemu_jit::Tlb) shadow over `space`.
     ///
     /// # What the shadow is
     ///
@@ -821,8 +821,8 @@ impl Tlb {
     /// virtual page number here is a virtual page number there.
     #[cfg(feature = "jit")]
     #[cfg_attr(docsrs, doc(cfg(feature = "jit")))]
-    pub fn attach_shadow(&mut self, space: alloc::sync::Arc<crate::core::space::AddressSpace>) {
-        let shadow = crate::jit::Tlb::with_entries(space, TLB_ENTRIES as u64);
+    pub fn attach_shadow(&mut self, space: alloc::sync::Arc<rsemu_core::space::AddressSpace>) {
+        let shadow = rsemu_jit::Tlb::with_entries(space, TLB_ENTRIES as u64);
         debug_assert_eq!(
             shadow.entries(),
             TLB_ENTRIES as u64,
@@ -835,7 +835,7 @@ impl Tlb {
     #[cfg(feature = "jit")]
     #[cfg_attr(docsrs, doc(cfg(feature = "jit")))]
     #[inline]
-    pub fn shadow_mut(&mut self) -> Option<&mut crate::jit::Tlb> {
+    pub fn shadow_mut(&mut self) -> Option<&mut rsemu_jit::Tlb> {
         self.shadow.as_deref_mut()
     }
 

@@ -155,13 +155,13 @@ use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::core::error::{BusError, Result};
-use crate::core::space::{AddressSpace, Aliasing, MemAttrs, MemResult, Perms, ReadCache};
-use crate::core::value::Width;
+use rsemu_core::error::{BusError, Result};
+use rsemu_core::space::{AddressSpace, Aliasing, MemAttrs, MemResult, Perms, ReadCache};
+use rsemu_core::value::Width;
 #[cfg(debug_assertions)]
-use crate::ir::verify;
-use crate::ir::{AccessKind, InsnStart, IrHost, MemOp, RegSlot, Stretch};
-use crate::jit::{
+use rsemu_ir::verify;
+use rsemu_ir::{AccessKind, InsnStart, IrHost, MemOp, RegSlot, Stretch};
+use rsemu_jit::{
     BlockCache, Context, DirtyPages, Dispatcher, Entry, Epoch, FastMem, Frontend, MemPlan,
     SlotPlan, SlotStorePlan, Stop, StoreLog, Tlb, Translation,
 };
@@ -629,9 +629,9 @@ pub(super) fn host_pays() -> bool {
         )
     ))]
     {
-        crate::jit::host::compiles(crate::ir::Opcode::DIV_U)
-            && crate::jit::host::compiles(crate::ir::Opcode::DIV_S)
-            && crate::jit::host::compiles(crate::ir::Opcode::CALL_HELPER)
+        rsemu_jit::host::compiles(rsemu_ir::Opcode::DIV_U)
+            && rsemu_jit::host::compiles(rsemu_ir::Opcode::DIV_S)
+            && rsemu_jit::host::compiles(rsemu_ir::Opcode::CALL_HELPER)
     }
     #[cfg(not(any(
         all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
@@ -797,17 +797,17 @@ impl Runtime {
             )
         ))]
         let disp = match (engine == Engine::JitHost)
-            .then(|| crate::jit::host::Engine::with_capacity(CODE_BUFFER))
+            .then(|| rsemu_jit::host::Engine::with_capacity(CODE_BUFFER))
             .flatten()
         {
             Some(host) => {
                 // A block the backend refuses runs whole on the IR
                 // interpreter, so a divide it does not lower is left to the
                 // instruction interpreter instead (`lift::Features::divide`).
-                divide = crate::jit::host::compiles(crate::ir::Opcode::DIV_U);
+                divide = rsemu_jit::host::compiles(rsemu_ir::Opcode::DIV_U);
                 // And the same for the floating-point and DSP arithmetic,
                 // which is pure helper calls (`super::helpers`).
-                helpers = crate::jit::host::compiles(crate::ir::Opcode::CALL_HELPER);
+                helpers = rsemu_jit::host::compiles(rsemu_ir::Opcode::CALL_HELPER);
                 tlb = Some(Fast {
                     tlb: Tlb::with_entries(Arc::clone(space), TLB_ENTRIES),
                     filled: false,
@@ -2130,7 +2130,7 @@ impl IrHost for Host<'_, '_> {
     fn call_helper(&mut self, id: u32, args: &[u128]) -> Result<(u128, u128)> {
         super::helpers::eval(id, args)
             .map(|(a, b)| (u128::from(a), u128::from(b)))
-            .ok_or(crate::core::error::Error::Unimplemented(
+            .ok_or(rsemu_core::error::Error::Unimplemented(
                 "a v7-M helper id no lifter emits",
             ))
     }

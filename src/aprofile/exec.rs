@@ -92,12 +92,12 @@ use ::core::cell::Cell;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::core::exec::{Access as ExitAccess, Exit, ExitMask, ExitReason};
-use crate::core::space::{
+use rsemu_core::exec::{Access as ExitAccess, Exit, ExitMask, ExitReason};
+use rsemu_core::space::{
     AccessCache, AccessPurpose, AddressSpace, BusLockGuard, MemAttrs, MonitorSlot,
 };
-use crate::core::sync::{AtomicU64, Ordering};
-use crate::core::value::{Endian, Width};
+use rsemu_core::sync::{AtomicU64, Ordering};
+use rsemu_core::value::{Endian, Width};
 
 use super::cp::{
     AccessKind, Coprocessor, CpEffect, CpFault, CpOp, CpTransfer, Fault, Mmu, Pa, PhysMem, Regime,
@@ -110,7 +110,7 @@ use super::isa::{
 use super::monitor::{GlobalMonitor, LocalMonitor};
 use super::thumb::{AluOp, HiOp, ImmOp, MemRegOp, MemSize, SmallOperand, Thumb};
 use super::{Config, Mode, Regs, fault_detail, psr};
-use crate::cpu::arm::t32::ItState;
+use crate::t32::ItState;
 
 /// The VFP executor: a child module, so it can reach this one's load/store
 /// path rather than growing a second one.
@@ -560,7 +560,7 @@ pub(super) struct Exec<'a> {
     /// Cycles this step has charged.
     used: u64,
     /// The core's `exc` trace counters: wiring lent from `Lines`, not state.
-    exceptions: &'a crate::core::trace::Exceptions,
+    exceptions: &'a rsemu_core::trace::Exceptions,
     /// Which traps leave the core instead of vectoring into the guest
     /// (`core::exec`). Configuration, read once per budget.
     exits: ExitMask,
@@ -591,7 +591,7 @@ impl<'a> Exec<'a> {
         cfg: &'a Config,
         global: Option<&'a dyn GlobalMonitor>,
         slot: Option<&'a MonitorSlot>,
-        exceptions: &'a crate::core::trace::Exceptions,
+        exceptions: &'a rsemu_core::trace::Exceptions,
         exits: ExitMask,
     ) -> Exec<'a> {
         let attrs = MemAttrs::DEFAULT.with_requester(cfg.requester);

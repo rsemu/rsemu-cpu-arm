@@ -11,7 +11,7 @@
 //!
 //! [`Fmt::SimdScalarByElemFp`]: super::super::isa::Fmt::SimdScalarByElemFp
 
-use crate::float::Flags;
+use rsemu_float::Flags;
 
 use super::super::fp;
 use super::super::isa::{self, Op};

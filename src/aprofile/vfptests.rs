@@ -12,8 +12,8 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::core::space::{AddressSpace, RamStore, Region, UnassignedPolicy};
-use crate::core::state::{MachineShape, Migrations, StateReader, StateWriter};
+use rsemu_core::space::{AddressSpace, RamStore, Region, UnassignedPolicy};
+use rsemu_core::state::{MachineShape, Migrations, StateReader, StateWriter};
 
 use super::cp::{AccessKind, Fault, Mmu, Pa, PhysMem, Regime, Va};
 use super::vfp::{self, VfpRegs, fpexc, fpscr};
@@ -574,7 +574,7 @@ fn reset_turns_the_unit_off_and_keeps_the_registers() {
 
 #[test]
 fn cortex_a9_constructs_from_props() {
-    let props = crate::core::props::Props::new().with("cpu", "cortex-a9");
+    let props = rsemu_core::props::Props::new().with("cpu", "cortex-a9");
     let cpu = Arm::from_props(&props).expect("the feature is on");
     assert_eq!(cpu.config().arch.ext.vfp, Some(Vfp::V3_D32));
     let neon = Config {

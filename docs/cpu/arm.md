@@ -120,7 +120,7 @@ secondary reference for the exception model.
   floating-point instruction the handler executes. `FPCCR.LSPEN`/`LSPACT` and
   `FPCAR` are that mechanism, and firmware's interrupt latency depends on it, so
   it is modelled rather than collapsed into an eager push. The arithmetic itself
-  is `crate::float`, shared with every other core, because
+  is `rsemu_float`, shared with every other core, because
   [`ROADMAP.md`](https://github.com/rsemu/rsemu/blob/master/ROADMAP.md) §9.1 makes guest floating point
   bit-reproducible across hosts. `tests/conformance/ledgers/cpu-arm-v7m-fp.txt`
   is the list of what is deliberately absent.

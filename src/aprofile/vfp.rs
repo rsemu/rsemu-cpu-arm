@@ -1,8 +1,8 @@
 //! The VFP register file, its system registers, and the ARMv7 rules that wrap
-//! [`crate::float`].
+//! [`rsemu_float`].
 //!
 //! The arithmetic is not here. Every value this module computes comes out of
-//! [`crate::float`], the crate's one software IEEE-754 implementation, because
+//! [`rsemu_float`], the crate's one software IEEE-754 implementation, because
 //! `ROADMAP.md` §9.1 makes guest floating point bit-reproducible across hosts.
 //! What *is* here is the paperwork that turns IEEE-754 into a VFP:
 //!
@@ -12,7 +12,7 @@
 //!    "Advanced SIMD and Floating-point Extension registers"). Held as
 //!    doubles, so the aliasing is a shift and a mask rather than a second copy
 //!    that has to be kept in step.
-//! 2. **`FPSCR` as a [`float::Env`]** — which NaN rule `DN` selects, which
+//! 2. **`FPSCR` as a [`rsemu_float::Env`]** — which NaN rule `DN` selects, which
 //!    direction `RMode` names, what `FZ` flushes.
 //! 3. **The rules that are ARMv7's pseudocode rather than IEEE's**: the
 //!    four-way `FPCompare`, the chained (twice-rounded) multiply-accumulates,
@@ -69,9 +69,9 @@
 //! identification values. No emulator source of any licence was consulted
 //! (`ROADMAP.md` §1).
 
-use crate::core::error::Result;
-use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
-use crate::float::{self, B16, B32, B64, Category, Env, Flags, Round};
+use rsemu_core::error::Result;
+use rsemu_core::state::{ChunkReader, ChunkWriter, Sink, Source};
+use rsemu_float::{B16, B32, B64, Category, Env, Flags, Round};
 
 use super::arch::Vfp;
 
@@ -139,7 +139,7 @@ impl VfpRegs {
     }
 
     /// Read a register at a precision: `Dn` when `dp`, `Sn` otherwise, as a
-    /// bit pattern in a `u64` the way [`crate::float`] takes one.
+    /// bit pattern in a `u64` the way [`rsemu_float`] takes one.
     #[inline]
     #[must_use]
     pub const fn get(&self, dp: bool, n: u8) -> u64 {
@@ -376,16 +376,16 @@ pub fn env(fpscr: u32) -> Env {
 }
 
 // ---------------------------------------------------------------------------
-// The arithmetic, all of it through `crate::float`
+// The arithmetic, all of it through `rsemu_float`
 // ---------------------------------------------------------------------------
 
 /// Dispatch one `float` operation on the precision.
 macro_rules! by_prec {
     ($dp:expr, $f:ident, $($arg:expr),*) => {
         if $dp {
-            float::$f::<B64>($($arg),*)
+            rsemu_float::$f::<B64>($($arg),*)
         } else {
-            float::$f::<B32>($($arg),*)
+            rsemu_float::$f::<B32>($($arg),*)
         }
     };
 }
@@ -416,9 +416,9 @@ pub const fn abs(dp: bool, a: u64) -> u64 {
 #[must_use]
 pub fn classify(dp: bool, a: u64) -> Category {
     if dp {
-        float::classify::<B64>(a)
+        rsemu_float::classify::<B64>(a)
     } else {
-        float::classify::<B32>(a)
+        rsemu_float::classify::<B32>(a)
     }
 }
 
@@ -521,9 +521,9 @@ pub fn compare(dp: bool, a: u64, b: u64, signal_all: bool, env: Env) -> (u32, Fl
     let a = flush_input(dp, a, env, &mut flags);
     let b = flush_input(dp, b, env, &mut flags);
     let ord = if dp {
-        float::compare::<B64>(a, b)
+        rsemu_float::compare::<B64>(a, b)
     } else {
-        float::compare::<B32>(a, b)
+        rsemu_float::compare::<B32>(a, b)
     };
     let nzcv = match ord {
         Some(Ordering::Equal) => fpscr::Z | fpscr::C,
@@ -546,9 +546,9 @@ pub fn compare(dp: bool, a: u64, b: u64, signal_all: bool, env: Env) -> (u32, Fl
 #[must_use]
 pub fn convert_precision(to_double: bool, value: u64, env: Env) -> (u64, Flags) {
     if to_double {
-        float::convert::<B32, B64>(value, env)
+        rsemu_float::convert::<B32, B64>(value, env)
     } else {
-        float::convert::<B64, B32>(value, env)
+        rsemu_float::convert::<B64, B32>(value, env)
     }
 }
 
@@ -628,7 +628,7 @@ pub fn half_to_single(half: u16, ahp: bool, env: Env) -> (u32, Flags) {
         let frac = u32::from(half & 0x3ff) << 13;
         return (sign | ((31 - 15 + 127) << 23) | frac, Flags::NONE);
     }
-    let (v, f) = float::convert::<B16, B32>(u64::from(half), env.flush(false));
+    let (v, f) = rsemu_float::convert::<B16, B32>(u64::from(half), env.flush(false));
     (v as u32, f)
 }
 
@@ -646,10 +646,10 @@ pub fn single_to_half(value: u32, ahp: bool, env: Env) -> (u16, Flags) {
     let env = env.flush(false);
     let sign = (value >> 16) as u16 & 0x8000;
     if !ahp {
-        let (v, f) = float::convert::<B32, B16>(u64::from(value), env);
+        let (v, f) = rsemu_float::convert::<B32, B16>(u64::from(value), env);
         return (v as u16, f | flags);
     }
-    match float::classify::<B32>(u64::from(value)) {
+    match rsemu_float::classify::<B32>(u64::from(value)) {
         Category::QuietNan | Category::SignalingNan => (0, flags | Flags::INVALID),
         Category::NegativeInfinity | Category::PositiveInfinity => {
             (sign | 0x7fff, flags | Flags::INVALID)
@@ -659,14 +659,14 @@ pub fn single_to_half(value: u32, ahp: bool, env: Env) -> (u16, Flags) {
             // Below 2^15 the two formats are the same encoding: the extra
             // binade AHP has is exponent field 31, which holds [2^16, 2^17).
             if magnitude < 0x4700_0000 {
-                let (v, f) = float::convert::<B32, B16>(u64::from(value), env);
+                let (v, f) = rsemu_float::convert::<B32, B16>(u64::from(value), env);
                 return (v as u16, f | flags);
             }
             // At or above 2^15, halving is exact and moves the value onto the
             // IEEE format's grid one binade down; rounding there and adding
             // one to the exponent field is rounding on AHP's grid.
             let halved = value - (1 << 23);
-            let (v, f) = float::convert::<B32, B16>(u64::from(halved), env);
+            let (v, f) = rsemu_float::convert::<B32, B16>(u64::from(halved), env);
             // Overflow in the IEEE format one binade down is overflow in AHP:
             // `FPRound` then delivers the largest magnitude and raises invalid
             // — not overflow, not inexact — in every rounding mode, including
@@ -737,7 +737,7 @@ mod tests {
                     assert!(
                         !code.contains(needle),
                         "{name}:{}: `{needle}` on the guest path — guest \
-                         floating point must go through `crate::float`",
+                         floating point must go through `rsemu_float`",
                         n + 1
                     );
                 }

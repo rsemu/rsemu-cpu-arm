@@ -99,16 +99,16 @@
 //! ## The level-3 path
 //!
 //! [`Arm`] is an [`ExitingCore`] too, so a user program can run on it with
-//! no guest kernel ([`crate::core::exec`], and `crate::usermode` with the
+//! no guest kernel ([`rsemu_core::exec`], and `crate::usermode` with the
 //! `usermode` feature). [`Arm::enter_user_mode`] leaves the core where a
 //! Linux kernel leaves a new process — User mode, the reset discarded, the
 //! VFP unit on — and [`Arm::set_tpidruro`] is the host's `set_tls`. With
 //! [`ExitMask::USER`] armed, `SVC` (A32 or Thumb) leaves the core past
 //! itself with its immediate in the exit's `detail`; the aborts and the
 //! Undefined Instruction exception leave it *at* the instruction, as a
-//! [`FAULT`](crate::core::exec::ExitReason::FAULT) whose detail
+//! [`FAULT`](rsemu_core::exec::ExitReason::FAULT) whose detail
 //! [`fault_detail`] describes; and `BKPT` leaves it as a
-//! [`BREAKPOINT`](crate::core::exec::ExitReason::BREAKPOINT) when the mask
+//! [`BREAKPOINT`](rsemu_core::exec::ExitReason::BREAKPOINT) when the mask
 //! names one. With the mask empty — the default — every one of them vectors
 //! into the guest exactly as it does on a machine. The Linux EABI's call
 //! number (`R7`), arguments (`R0`–`R6`) and result (`R0`) are the
@@ -129,7 +129,7 @@
 //! | [`cp15`] | the ARMv5 system control coprocessor and the VMSAv5 table walk |
 //! | `exec` (private) | the interpreter, and the timing model it implements; `exec_v6.rs` is its ARMv6-and-later half |
 //! | [`cp15v7`] | the Cortex-A9 system control coprocessor and the VMSAv7 short-descriptor walk |
-//! | `vfp` (feature `cpu-arm-aprofile-vfp`) | the VFP register file, `FPSCR`/`FPEXC`/`FPSID`/`MVFR`, and the ARMv7 rules around [`crate::float`] |
+//! | `vfp` (feature `cpu-arm-aprofile-vfp`) | the VFP register file, `FPSCR`/`FPEXC`/`FPSID`/`MVFR`, and the ARMv7 rules around [`rsemu_float`] |
 //! | `vfpisa` (same feature) | the VFP A32 decoder and its disassembly |
 //!
 //! # Sources
@@ -188,20 +188,20 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::core::device::{
+use rsemu_core::device::{
     DebugTranslation, Device, DeviceClass, Export, ExportId, Initiator, PropertySpec, RealizeCtx,
     ResetKind, SinkPin,
 };
-use crate::core::error::{Error, Result};
-use crate::core::exec::{ExitMask, ExitingCore, Run};
-use crate::core::props::{Props, ValueKind};
-use crate::core::registry::Registry;
-use crate::core::sched::{Budget, Consumed, TickCursor};
-use crate::core::space::{AddressSpace, MemAttrs, MonitorSlot, RequesterId};
-use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
-use crate::core::sync::{self, AtomicBool, AtomicU32, AtomicU64, LockRank, Ordering};
-use crate::core::value::Endian;
-use crate::core::wire::{FanIn, Level, Resolve, WireId, WireSink};
+use rsemu_core::error::{Error, Result};
+use rsemu_core::exec::{ExitMask, ExitingCore, Run};
+use rsemu_core::props::{Props, ValueKind};
+use rsemu_core::registry::Registry;
+use rsemu_core::sched::{Budget, Consumed, TickCursor};
+use rsemu_core::space::{AddressSpace, MemAttrs, MonitorSlot, RequesterId};
+use rsemu_core::state::{ChunkReader, ChunkWriter, Sink, Source};
+use rsemu_core::sync::{self, AtomicBool, AtomicU32, AtomicU64, LockRank, Ordering};
+use rsemu_core::value::Endian;
+use rsemu_core::wire::{FanIn, Level, Resolve, WireId, WireSink};
 
 pub use arch::{Arch, Extensions, Version, Vfp};
 use cp::{Coprocessor, FlatMmu, Mmu, Tlb};
@@ -248,15 +248,15 @@ pub mod psr {
     pub const MODE: u32 = 0x1f;
 }
 
-/// What [`Exit::detail`](crate::core::exec::Exit::detail) carries for a
-/// [`FAULT`](crate::core::exec::ExitReason::FAULT) exit from this core.
+/// What [`Exit::detail`](rsemu_core::exec::Exit::detail) carries for a
+/// [`FAULT`](rsemu_core::exec::ExitReason::FAULT) exit from this core.
 ///
 /// The architecture-independent half — the address and whether it was a
 /// read, a write or a fetch — is in the exit's `address` and `access`; this
 /// is the AArch32 half, for a consumer that knows it is running one. A
-/// [`SYSCALL`](crate::core::exec::ExitReason::SYSCALL) exit's detail is the
+/// [`SYSCALL`](rsemu_core::exec::ExitReason::SYSCALL) exit's detail is the
 /// `SVC` immediate and a
-/// [`BREAKPOINT`](crate::core::exec::ExitReason::BREAKPOINT) exit's the
+/// [`BREAKPOINT`](rsemu_core::exec::ExitReason::BREAKPOINT) exit's the
 /// `BKPT` one; neither uses these.
 ///
 /// | Bits | Holds |
@@ -839,7 +839,7 @@ pub(crate) struct Lines {
     /// which is what the channel's counters must be. `Exec` is lent a
     /// reference at its one construction site and counts in
     /// `Exec::take_exception`, the entry every exception goes through.
-    exceptions: crate::core::trace::Exceptions,
+    exceptions: rsemu_core::trace::Exceptions,
 }
 
 impl Default for Lines {
@@ -850,7 +850,7 @@ impl Default for Lines {
             reset: AtomicBool::new(false),
             event: AtomicBool::new(false),
             hold: AtomicBool::new(false),
-            exceptions: crate::core::trace::Exceptions::new(Lines::EXCEPTION_CODES),
+            exceptions: rsemu_core::trace::Exceptions::new(Lines::EXCEPTION_CODES),
         }
     }
 }
@@ -868,7 +868,7 @@ impl Lines {
     /// Every exception taken so far, named by its vector. `BKPT` is counted
     /// under `prefetch-abort`, because that is the exception it takes (ARM ARM
     /// A2.6.5): the row says what the guest's handler saw.
-    fn exception_report(&self) -> Vec<crate::core::trace::ExceptionCount> {
+    fn exception_report(&self) -> Vec<rsemu_core::trace::ExceptionCount> {
         self.exceptions.report(|code| {
             let (name, asynchronous) = match code {
                 0 => ("reset", false),
@@ -1087,7 +1087,7 @@ pub struct Arm {
     ///
     /// Separate from [`Config::requester`] because a machine file names no
     /// requester: the machine layer allocates one per initiator and hands it
-    /// over in [`Instance::bind`](crate::machine::Instance::bind), which is
+    /// over in [`Instance::bind`](rsemu_core::machine::Instance::bind), which is
     /// after `new` (`ROADMAP.md` §4.4).
     requester: AtomicU32,
     session: sync::Mutex<Session>,
@@ -1149,7 +1149,7 @@ enum Runner<'a> {
 impl Runner<'_> {
     /// The exit the last step produced, if it produced one.
     #[inline]
-    fn take_exit(&mut self) -> Option<crate::core::exec::Exit> {
+    fn take_exit(&mut self) -> Option<rsemu_core::exec::Exit> {
         match self {
             Runner::Attached(exec) => exec.take_exit(),
             Runner::Detached { .. } => None,
@@ -2211,7 +2211,7 @@ impl Arm {
             let pa = exec::debug_translate(&space, mmu.as_ref(), &cfg, a)
                 .ok_or(disasm::Missing::Untranslated)?;
             space
-                .read(u64::from(pa), crate::core::value::Width::U8, attrs)
+                .read(u64::from(pa), rsemu_core::value::Width::U8, attrs)
                 .map(|v| v as u8)
                 .map_err(|_| disasm::Missing::Unmapped)
         })
@@ -2243,7 +2243,7 @@ impl Arm {
         let attrs = MemAttrs::DEBUG.with_requester(self.config().requester);
         disasm::disassemble_run_for(&self.cfg.arch, addr, count, thumb, |a| {
             space
-                .read(u64::from(a), crate::core::value::Width::U8, attrs)
+                .read(u64::from(a), rsemu_core::value::Width::U8, attrs)
                 .map(|v| v as u8)
                 .map_err(|_| disasm::Missing::Unmapped)
         })
@@ -2383,7 +2383,7 @@ pub static CLASS: DeviceClass = DeviceClass {
 /// # Errors
 ///
 /// If a step is already registered for this class.
-pub fn migrations(migrations: &mut crate::core::state::Migrations) -> Result<()> {
+pub fn migrations(migrations: &mut rsemu_core::state::Migrations) -> Result<()> {
     migrations.register(CLASS.name, 3, |r, out| {
         let body = r.take(r.remaining())?;
         out.extend_from_slice(body);
@@ -2687,7 +2687,7 @@ impl Device for Arm {
         Some(SinkPin { sink, line: 0 })
     }
 
-    fn exceptions(&self) -> Option<Vec<crate::core::trace::ExceptionCount>> {
+    fn exceptions(&self) -> Option<Vec<rsemu_core::trace::ExceptionCount>> {
         Some(self.lines.exception_report())
     }
 
@@ -2768,8 +2768,8 @@ impl Initiator for Arm {
 /// What a downstream SoC still does through [`Arm::attach_mmu`] and
 /// [`Arm::attach_coprocessor`] is add what is genuinely its own: the caches,
 /// the TCMs, a coprocessor 14.
-impl crate::machine::Instance for Arm {
-    fn bind(&self, ctx: &crate::machine::BindCtx<'_>) -> Result<()> {
+impl rsemu_core::machine::Instance for Arm {
+    fn bind(&self, ctx: &rsemu_core::machine::BindCtx<'_>) -> Result<()> {
         // A CPU with no address space cannot fetch, and a machine that runs
         // zero instructions and says nothing is the worst of both worlds.
         let space = ctx.space().ok_or_else(|| Error::Config {
@@ -2794,14 +2794,14 @@ impl crate::machine::Instance for Arm {
 /// # Errors
 ///
 /// If the class name is already bound.
-pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
+pub fn bind(bindings: &mut rsemu_core::machine::Bindings) -> Result<()> {
     bindings.bind(CLASS.name, |props| Ok(Arc::new(Arm::from_props(props)?)))
 }
 
 /// What the validator should know about `cpu.arm`.
 #[must_use]
-pub fn schema() -> crate::machine::validate::ClassSchema {
-    use crate::machine::validate::{ClassSchema, PortDir, PropSchema};
+pub fn schema() -> rsemu_core::machine::validate::ClassSchema {
+    use rsemu_core::machine::validate::{ClassSchema, PortDir, PropSchema};
     ClassSchema::new(CLASS.name)
         .prop(PropSchema::new("big-endian", ValueKind::Bool))
         .prop(PropSchema::new("high-vectors", ValueKind::Bool))
@@ -2852,7 +2852,7 @@ impl WireSink for HoldPin {
 /// interrupt controller — but wire-OR is the right default for the open-drain
 /// case, and it is what an SoC without a controller does.
 ///
-/// [`Wire`]: crate::core::wire::Wire
+/// [`Wire`]: rsemu_core::wire::Wire
 #[derive(Debug)]
 pub struct InterruptPin {
     lines: Arc<Lines>,
@@ -2921,7 +2921,7 @@ impl WireSink for InterruptPin {
 /// zero. Asserting the line latches a request; the sequence itself runs on the
 /// next [`Arm::step`], which is when the core can fetch from the vector.
 ///
-/// [`Wire`]: crate::core::wire::Wire
+/// [`Wire`]: rsemu_core::wire::Wire
 #[derive(Debug)]
 pub struct ResetPin {
     lines: Arc<Lines>,

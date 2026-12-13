@@ -10,10 +10,10 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::core::device::Device;
-use crate::core::props::{Props, Value};
-use crate::core::space::{AddressSpace, RamStore, Region, UnassignedPolicy};
-use crate::core::state::{MachineShape, Migrations, StateReader, StateWriter};
+use rsemu_core::device::Device;
+use rsemu_core::props::{Props, Value};
+use rsemu_core::space::{AddressSpace, RamStore, Region, UnassignedPolicy};
+use rsemu_core::state::{MachineShape, Migrations, StateReader, StateWriter};
 
 use super::isa::{Insn, decode, decode_for};
 use super::sys::{Exception, control, exc_return, shcsr};
@@ -273,8 +273,8 @@ fn syst_calib_is_the_boards_and_survives_a_reset() {
         assert_eq!(s.read_word(0xe000_e01c, true), Some(0x8000_0000));
     });
     for kind in [
-        crate::core::device::ResetKind::Warm,
-        crate::core::device::ResetKind::Cold,
+        rsemu_core::device::ResetKind::Warm,
+        rsemu_core::device::ResetKind::Cold,
     ] {
         Device::reset(&cpu, kind);
         assert_eq!(
@@ -788,7 +788,7 @@ fn aircr_reports_a_big_endian_build() {
     // LDR r3, [r1] at AIRCR. ENDIANNESS is bit 15 (DDI 0419E B3.2.6); the
     // Cortex-M0 TRM's Table 4-1 gives 0x00008000 for a big-endian build.
     let cfg = Config {
-        endian: crate::core::value::Endian::Big,
+        endian: rsemu_core::value::Endian::Big,
         ..Config::CORTEX_M0
     };
     let h = Harness::new(cfg, &[0x680b, PARK]);
@@ -796,7 +796,7 @@ fn aircr_reports_a_big_endian_build() {
     // reset vectors back the way it reads them and reset.
     h.ram.write_at(0, &STACK.to_be_bytes()).unwrap();
     h.ram.write_at(4, &(ENTRY | 1).to_be_bytes()).unwrap();
-    h.cpu.reset(crate::core::device::ResetKind::Warm);
+    h.cpu.reset(rsemu_core::device::ResetKind::Warm);
     h.cpu.step();
     h.cpu.set_reg(1, 0xe000_ed0c);
     h.cpu.step();

@@ -19,10 +19,10 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::core::device::Device;
-use crate::core::exec::{Access, ExitMask, ExitReason, ExitingCore};
-use crate::core::space::{AddressSpace, RamStore, Region, UnassignedPolicy};
-use crate::core::state::{MachineShape, Migrations, StateReader, StateWriter};
+use rsemu_core::device::Device;
+use rsemu_core::exec::{Access, ExitMask, ExitReason, ExitingCore};
+use rsemu_core::space::{AddressSpace, RamStore, Region, UnassignedPolicy};
+use rsemu_core::state::{MachineShape, Migrations, StateReader, StateWriter};
 
 use super::sys::{Exception, control, fsr};
 use super::*;
@@ -411,14 +411,14 @@ fn the_trait_drives_the_core_and_sets_pc_and_sp() {
     let u = User::m4(&[svc(0), PARK, svc(9), PARK], ExitMask::USER);
     let core: &dyn ExitingCore = &u.cpu;
     assert_eq!(core.exit_mask(), ExitMask::USER);
-    let run = core.run_to_exit(crate::core::sched::Budget::of(100));
+    let run = core.run_to_exit(rsemu_core::sched::Budget::of(100));
     assert_eq!(run.exit.map(|e| e.detail), Some(0));
     // A signal-handler-shaped redirect: new pc (Thumb bit and all), new sp.
     core.set_pc(u64::from(CODE + 4) | 1);
     core.set_sp(u64::from(STACK - 0x100));
     assert_eq!(core.pc(), u64::from(CODE + 4));
     assert_eq!(u.cpu.regs().psp, STACK - 0x100);
-    let run = core.run_to_exit(crate::core::sched::Budget::of(100));
+    let run = core.run_to_exit(rsemu_core::sched::Budget::of(100));
     assert_eq!(run.exit.map(|e| e.detail), Some(9));
 }
 

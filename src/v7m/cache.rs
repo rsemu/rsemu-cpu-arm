@@ -89,10 +89,10 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::core::error::{Error, Result};
-use crate::core::space::{AddressSpace, MemAttrs, MemResult};
-use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
-use crate::core::value::Width;
+use rsemu_core::error::{Error, Result};
+use rsemu_core::space::{AddressSpace, MemAttrs, MemResult};
+use rsemu_core::state::{ChunkReader, ChunkWriter, Sink, Source};
+use rsemu_core::value::Width;
 
 use super::sys::Sys;
 

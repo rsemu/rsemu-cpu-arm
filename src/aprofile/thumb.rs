@@ -531,7 +531,7 @@ pub fn decode(raw: u16) -> Thumb {
 /// Decode one Thumb halfword for the part `arch` describes.
 ///
 /// On a part with Thumb-2 a halfword that starts a 32-bit instruction
-/// ([`crate::cpu::arm::t32::is_32bit`]) is not a whole instruction, and the
+/// ([`crate::t32::is_32bit`]) is not a whole instruction, and the
 /// interpreter never asks this function about it; asked anyway, it answers
 /// with the ARMv5T `BL`/`BLX` half the bits spell, as a listing of raw
 /// halfwords would.
@@ -981,7 +981,7 @@ impl fmt::Display for Thumb {
                 write!(f, "{name} {}, +{offset}", RegName(rn))
             }
             Thumb::It { firstcond, mask } => {
-                let name = crate::cpu::arm::t32::ItState::mnemonic(firstcond, mask);
+                let name = crate::t32::ItState::mnemonic(firstcond, mask);
                 // `Cond`'s own spelling of `AL` is the empty suffix; an `IT`
                 // operand has to say it.
                 match Cond(firstcond) {

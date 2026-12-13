@@ -14,14 +14,14 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::core::device::{Device, ResetKind};
+use rsemu_core::device::{Device, ResetKind};
 
-use crate::core::space::{
+use rsemu_core::space::{
     AccessConstraints, AddressSpace, MemAttrs, MemOps, MemResult, Region, UnassignedPolicy,
 };
-use crate::core::state::{MachineShape, Migrations, StateReader, StateWriter};
-use crate::core::sync::{self, LockRank};
-use crate::core::value::{Endian, Width};
+use rsemu_core::state::{MachineShape, Migrations, StateReader, StateWriter};
+use rsemu_core::sync::{self, LockRank};
+use rsemu_core::value::{Endian, Width};
 
 use super::cp::{
     self, AccessKind, Coprocessor, Cp15Stub, CpEffect, CpFault, CpOp, Fault, FlatMmu, Mmu, Pa,
@@ -68,7 +68,7 @@ impl MemOps for LogRam {
         let mut m = self.inner.lock();
         let at = offset as usize;
         if at + dst.len() > m.0.len() {
-            return Err(crate::core::error::BusError::BadAccess);
+            return Err(rsemu_core::error::BusError::BadAccess);
         }
         dst.copy_from_slice(&m.0[at..at + dst.len()]);
         if !attrs.debug {
@@ -92,7 +92,7 @@ impl MemOps for LogRam {
         let mut m = self.inner.lock();
         let at = offset as usize;
         if at + src.len() > m.0.len() {
-            return Err(crate::core::error::BusError::BadAccess);
+            return Err(rsemu_core::error::BusError::BadAccess);
         }
         m.0[at..at + src.len()].copy_from_slice(src);
         if !attrs.debug {
@@ -1209,7 +1209,7 @@ fn fiq_outranks_irq_and_masks_both() {
 /// up rather than something the guest took.
 #[test]
 fn every_exception_taken_is_counted_once_for_the_exc_channel() {
-    let _exc = crate::core::trace::counting_exceptions();
+    let _exc = rsemu_core::trace::counting_exceptions();
     let h = running(&[
         0xef00_0001, // SWI #1
         0xe7f0_00f0, // UNDEFINED
@@ -1760,8 +1760,8 @@ fn the_device_surface_is_wired_up() {
 
     let used = Device::run(
         h.cpu.as_ref(),
-        crate::core::sched::Budget {
-            until: crate::core::clock::GlobalTime::ZERO,
+        rsemu_core::sched::Budget {
+            until: rsemu_core::clock::GlobalTime::ZERO,
             ticks: 2,
         },
     );
@@ -1777,11 +1777,11 @@ fn realize_does_nothing_outward_because_the_space_has_not_arrived_yet() {
     // is in `Instance::bind`, and the test for it is
     // `binding_a_core_with_no_address_space_is_a_machine_error` below.
     let cpu = Arm::new(Config::ARM926EJS);
-    let mut deferred = crate::core::device::Deferred::new();
-    let ctx_hosts = crate::core::HostObjects::new();
-    let mut ctx = crate::core::device::RealizeCtx::new(
+    let mut deferred = rsemu_core::device::Deferred::new();
+    let ctx_hosts = rsemu_core::HostObjects::new();
+    let mut ctx = rsemu_core::device::RealizeCtx::new(
         "cpu",
-        crate::core::space::RequesterId::ANONYMOUS,
+        rsemu_core::space::RequesterId::ANONYMOUS,
         &mut deferred,
         &ctx_hosts,
     );
@@ -1792,20 +1792,20 @@ fn realize_does_nothing_outward_because_the_space_has_not_arrived_yet() {
 fn binding_a_core_with_no_address_space_is_a_machine_error() {
     // Through the machine layer, because that is the only thing that can build
     // a `BindCtx` — and it is the path a user's typo actually takes.
-    let mut options = crate::machine::BuildOptions::new();
+    let mut options = rsemu_core::machine::BuildOptions::new();
     options.classes.insert(super::schema());
     super::bind(&mut options.bindings).expect("nothing else claims cpu.arm");
-    crate::machine::builtin::bind(&mut options.bindings).expect("ram and rom");
-    for schema in crate::machine::builtin::schemas() {
+    rsemu_core::machine::builtin::bind(&mut options.bindings).expect("ram and rom");
+    for schema in rsemu_core::machine::builtin::schemas() {
         options.classes.insert(schema);
     }
 
-    let mut registry = crate::core::Registry::new();
-    crate::machine::builtin::register(&mut registry).expect("ram and rom");
+    let mut registry = rsemu_core::Registry::new();
+    rsemu_core::machine::builtin::register(&mut registry).expect("ram and rom");
     super::register(&mut registry).expect("nothing else claims cpu.arm");
 
     let text = "machine \"m\" {\n  osc x = 1000000 Hz\n  space mem { width = 32 }\n                  object dram \"ram\" { size = 4K }\n  object cpu \"cpu.arm\" { clock = x }\n                  map mem 0 size 4K = dram\n}\n";
-    let err = crate::machine::build("t.machine", text, &registry, &options)
+    let err = rsemu_core::machine::build("t.machine", text, &registry, &options)
         .expect_err("a core with no `space =` cannot fetch");
     let text = alloc::format!("{err}");
     assert!(
@@ -1838,7 +1838,7 @@ fn a_warm_reset_keeps_the_registers_and_the_input_levels() {
 
 #[test]
 fn properties_build_a_configured_core() {
-    let props = crate::core::props::Props::new()
+    let props = rsemu_core::props::Props::new()
         .with("big-endian", true)
         .with("high-vectors", true)
         .with("store-pc-offset", 12u64);
@@ -1847,13 +1847,13 @@ fn properties_build_a_configured_core() {
     assert!(cpu.config().high_vectors);
     assert_eq!(cpu.config().store_pc_offset, 12);
 
-    let bad = crate::core::props::Props::new().with("nonsense", 1u64);
+    let bad = rsemu_core::props::Props::new().with("nonsense", 1u64);
     assert!(Arm::from_props(&bad).is_err());
 }
 
 #[test]
 fn an_interrupt_pin_drives_the_input() {
-    use crate::core::wire::{Level, WireId, WireSink};
+    use rsemu_core::wire::{Level, WireId, WireSink};
     let h = running(&[0xe3a0_0042]);
     let pin = InterruptPin::new(h.cpu.clone(), Interrupt::Fiq, &[WireId(1), WireId(2)]);
     assert_eq!(pin.which(), Interrupt::Fiq);
@@ -2366,7 +2366,7 @@ fn a_block_transfer_forces_its_base_word_aligned_without_rotating() {
 // The machine surface: the input pins a `.machine` file can wire
 // ---------------------------------------------------------------------------
 
-use crate::core::wire::{Wire, WireId};
+use rsemu_core::wire::{Wire, WireId};
 
 /// Build a one-driver net onto `port` of `cpu`, the way the realizer does.
 ///
@@ -3074,7 +3074,7 @@ fn a_cold_reset_switches_the_mmu_back_off() {
 
 #[test]
 fn the_cp15_property_is_what_a_machine_file_writes() {
-    use crate::core::props::Props;
+    use rsemu_core::props::Props;
 
     let mut props = Props::new();
     props.insert("cp15", "arm926ejs");

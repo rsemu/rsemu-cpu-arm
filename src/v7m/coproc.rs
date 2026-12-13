@@ -80,14 +80,14 @@
 use ::core::fmt;
 use alloc::sync::Arc;
 
-use crate::core::device::ExportId;
-use crate::core::space::RequesterId;
+use rsemu_core::device::ExportId;
+use rsemu_core::space::RequesterId;
 
 /// How many coprocessor numbers a SoC may attach to: `CP0`–`CP7`.
 pub const COPROCESSORS: usize = 8;
 
 /// The export a coprocessor device publishes: an
-/// [`Export::Opaque`](crate::core::device::Export::Opaque) holding a
+/// [`Export::Opaque`](rsemu_core::device::Export::Opaque) holding a
 /// [`CoprocessorPort`].
 ///
 /// Declared here rather than beside the others in `core::device` because the
@@ -286,7 +286,7 @@ pub struct CpAccess {
     /// The address of the instruction, for a diagnostic.
     pub pc: u32,
     /// The issuing processor: the id its bus accesses carry in
-    /// [`MemAttrs::requester`](crate::core::space::MemAttrs::requester).
+    /// [`MemAttrs::requester`](rsemu_core::space::MemAttrs::requester).
     pub requester: RequesterId,
     /// Whether the processor is executing privileged.
     pub privileged: bool,

@@ -10,16 +10,16 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use super::*;
-use crate::core::device::{Device, ResetKind};
-use crate::core::space::{AddressSpace, MemAttrs, RamStore, Region};
-use crate::core::state::{MachineShape, Migrations, StateReader, StateWriter};
-use crate::core::value::Width;
-use crate::cpu::arm::aprofile::{Arm, CLASS, Mode};
+use crate::aprofile::{Arm, CLASS, Mode};
+use rsemu_core::device::{Device, ResetKind};
+use rsemu_core::space::{AddressSpace, MemAttrs, RamStore, Region};
+use rsemu_core::state::{MachineShape, Migrations, StateReader, StateWriter};
+use rsemu_core::value::Width;
 // Only the VFP-gated tests below name a `System`, so without that feature the
 // import is unused and `-D warnings` makes it an error. Gated rather than
 // deleted: deleting it fixes that build and breaks the one with VFP.
 #[cfg(feature = "cpu-arm-aprofile-vfp")]
-use crate::cpu::arm::aprofile::System;
+use crate::aprofile::System;
 
 // ---------------------------------------------------------------------------
 // Unit harness
@@ -1014,8 +1014,8 @@ fn an_arm926_snapshot_is_the_same_bytes_it_always_was_and_a_v3_one_still_loads()
     let v3 = writer.to_vec().unwrap();
 
     let migrations = {
-        let mut m = crate::core::state::Migrations::new();
-        crate::cpu::arm::aprofile::migrations(&mut m).expect("the component's migrations");
+        let mut m = rsemu_core::state::Migrations::new();
+        crate::aprofile::migrations(&mut m).expect("the component's migrations");
         m
     };
     let reader = StateReader::new(&v3).unwrap();
@@ -1032,7 +1032,7 @@ fn an_arm926_snapshot_is_the_same_bytes_it_always_was_and_a_v3_one_still_loads()
 #[cfg(feature = "cpu-arm-aprofile-vfp")]
 #[test]
 fn the_cpu_property_brings_its_cp15_and_the_mp_properties_reach_it() {
-    use crate::core::props::Props;
+    use rsemu_core::props::Props;
 
     let mut props = Props::new();
     props.insert("cpu", "cortex-a9");
@@ -1082,7 +1082,7 @@ fn join_cluster_links_two_cores_tlbs() {
 #[cfg(not(feature = "cpu-arm-aprofile-vfp"))]
 #[test]
 fn a_cortex_a9_without_the_vfp_feature_is_refused_by_name() {
-    use crate::core::props::Props;
+    use rsemu_core::props::Props;
 
     let mut props = Props::new();
     props.insert("cpu", "cortex-a9");

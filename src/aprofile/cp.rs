@@ -58,7 +58,7 @@
 
 use alloc::fmt;
 
-use crate::core::sync::{AtomicU32, AtomicU64, Ordering};
+use rsemu_core::sync::{AtomicU32, AtomicU64, Ordering};
 
 /// Which register a coprocessor instruction names.
 ///
@@ -642,9 +642,9 @@ pub trait Mmu: Send + Sync + fmt::Debug {
     ///
     /// The question is *where is this mapped*, and nothing else: no access
     /// kind, no privilege, no permission check. See
-    /// [`Device::debug_translate`](crate::core::device::Device::debug_translate)
+    /// [`Device::debug_translate`](rsemu_core::device::Device::debug_translate)
     /// for why a debugger asks it that way, and note that `mem` here reads the
-    /// tables with [`MemAttrs::DEBUG`](crate::core::space::MemAttrs::DEBUG).
+    /// tables with [`MemAttrs::DEBUG`](rsemu_core::space::MemAttrs::DEBUG).
     ///
     /// The default is the ordinary walk, asked as a privileged read. That is
     /// correct for any MMU in this family, because the seam makes it so:
@@ -679,7 +679,7 @@ pub trait Mmu: Send + Sync + fmt::Debug {
 /// The default: a flat address space with no MMU and no faults.
 ///
 /// This is what makes the core usable on its own — hand it an
-/// [`AddressSpace`](crate::core::space::AddressSpace) and it runs, exactly as
+/// [`AddressSpace`](rsemu_core::space::AddressSpace) and it runs, exactly as
 /// an ARM7TDMI or a cacheless bring-up configuration does.
 ///
 /// It carries the two control bits anyway, seeded from the core's

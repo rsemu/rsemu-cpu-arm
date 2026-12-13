@@ -5,7 +5,7 @@
 //! `cpu.arm.a64` object reaches [`advance`], and `machines/arm64-virt.machine`
 //! boots on it.
 //!
-//! [`jit`]: crate::jit
+//! [`jit`]: rsemu_jit
 //!
 //! # The claim, and what it costs to keep
 //!
@@ -101,7 +101,7 @@
 //! The blocks the code generator refused are the ones holding a `UDIV` or an
 //! `SDIV`, which are the only two ops this frontend emits that `jit::x86` does
 //! not lower. That is 0.003%, and it is why [`lift`](super::lift) goes out of
-//! its way not to emit [`Opcode::ADDC`](crate::ir::Opcode::ADDC): the
+//! its way not to emit [`Opcode::ADDC`](rsemu_ir::Opcode::ADDC): the
 //! architecture's own `AddWithCarry` is refused too, and `CMP` is `SUBS`, so a
 //! lifter that used it would have had *every* block refused rather than six
 //! hundred.
@@ -280,12 +280,12 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 
-use crate::core::error::{BusError, Result};
-use crate::core::exec::{Exit, ExitMask};
-use crate::core::space::{AddressSpace, MemAttrs, MemResult, MonitorSlot};
-use crate::core::value::Width;
-use crate::ir::{InsnStart, IrHost, MemOp, RegSlot, Stretch, verify};
-use crate::jit::{
+use rsemu_core::error::{BusError, Result};
+use rsemu_core::exec::{Exit, ExitMask};
+use rsemu_core::space::{AddressSpace, MemAttrs, MemResult, MonitorSlot};
+use rsemu_core::value::Width;
+use rsemu_ir::{InsnStart, IrHost, MemOp, RegSlot, Stretch, verify};
+use rsemu_jit::{
     BlockCache, DirtyPages, Dispatcher, Entry, Epoch, FastMem, Frontend, MemPlan, PAGE_MASK, Stop,
     StoreLog, Translation,
 };
@@ -471,7 +471,7 @@ impl Jit {
             )
         ))]
         let disp = match host_code
-            .then(|| crate::jit::host::Engine::with_capacity(CODE_BUFFER))
+            .then(|| rsemu_jit::host::Engine::with_capacity(CODE_BUFFER))
             .flatten()
         {
             Some(engine) => disp.with_backend(engine),
@@ -523,7 +523,7 @@ impl Jit {
         {
             self.disp
                 .backend()
-                .map(crate::jit::host::Engine::stats)
+                .map(rsemu_jit::host::Engine::stats)
                 .map_or((0, 0), |s| (s.fast_loads, s.fast_stores))
         }
         #[cfg(not(any(
@@ -1444,7 +1444,7 @@ impl Lifter<'_> {
     /// is enforced against a read carrying `AccessPurpose::FETCH` and the reads
     /// below deliberately carry [`MemAttrs::DEBUG`] instead — a lift must not
     /// pop a FIFO. So the permission is asked for separately, by
-    /// [`jit::executable_run`](crate::jit::executable_run), and the bytes still
+    /// [`jit::executable_run`](rsemu_jit::executable_run), and the bytes still
     /// come out with no side effects.
     ///
     /// Per *word* rather than per page, because a flat entry is not a page: a
@@ -1479,7 +1479,7 @@ impl Lifter<'_> {
             let phys = base | (addr & PAGE_MASK);
             let end = phys.wrapping_add(4);
             if phys < run.0 || end > run.1 {
-                match crate::jit::executable_run(space, phys) {
+                match rsemu_jit::executable_run(space, phys) {
                     // The whole word has to be inside one permitting run. A
                     // word straddling two of them is refused rather than
                     // stitched: the interpreter would ask the bus twice and
@@ -1894,8 +1894,8 @@ impl FastMem for Host<'_, '_> {
 
     /// The slot array, which is all [`IrHost::read_slot`] reads: a pure index
     /// into it, whatever has been charged or announced.
-    fn slot_plan(&mut self) -> Option<crate::jit::SlotPlan> {
-        Some(crate::jit::SlotPlan {
+    fn slot_plan(&mut self) -> Option<rsemu_jit::SlotPlan> {
+        Some(rsemu_jit::SlotPlan {
             base: self.slots.as_ptr(),
         })
     }
@@ -1908,10 +1908,10 @@ impl FastMem for Host<'_, '_> {
     ///
     /// The promise is about that method's body, and it is three lines above:
     /// a host that ever makes a slot write do more has to withdraw this or
-    /// stop [`SlotStorePlan::len`](crate::jit::SlotStorePlan::len) short of
+    /// stop [`SlotStorePlan::len`](rsemu_jit::SlotStorePlan::len) short of
     /// the slot.
-    fn slot_store_plan(&mut self) -> Option<crate::jit::SlotStorePlan> {
-        Some(crate::jit::SlotStorePlan {
+    fn slot_store_plan(&mut self) -> Option<rsemu_jit::SlotStorePlan> {
+        Some(rsemu_jit::SlotStorePlan {
             base: self.slots.as_mut_ptr(),
             len: self.slots.len(),
         })
