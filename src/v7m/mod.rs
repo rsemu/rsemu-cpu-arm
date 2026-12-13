@@ -179,6 +179,12 @@
 //! values (`CPUID`, the number of priority bits, MPU region count) and the
 //! instruction timings. No emulator source of any licence was consulted
 //! (`ROADMAP.md` §1).
+//!
+//! [`fp`]: https://docs.rs/rsemu-cpu-arm/latest/rsemu_cpu_arm/v7m/fp/index.html
+//! [`Config::CORTEX_M33`]: https://docs.rs/rsemu-cpu-arm/latest/rsemu_cpu_arm/v7m/struct.Config.html#associatedconstant.CORTEX_M33
+//! [`Config::CORTEX_M35P`]: https://docs.rs/rsemu-cpu-arm/latest/rsemu_cpu_arm/v7m/struct.Config.html#associatedconstant.CORTEX_M35P
+//! [`Security::TrustZone`]: https://docs.rs/rsemu-cpu-arm/latest/rsemu_cpu_arm/v7m/enum.Security.html#variant.TrustZone
+//! [`rsemu_float`]: https://docs.rs/rsemu-float/latest/rsemu_float/index.html
 
 pub mod cache;
 pub mod coproc;
@@ -616,11 +622,11 @@ impl Engine {
     /// request for one is a request for speed, and this answers with the
     /// interpreter wherever the translated engine would be slower than it:
     ///
-    /// * [`Jit`](Engine::Jit) runs every block on the portable IR backend,
+    /// * [`Jit`](https://docs.rs/rsemu-cpu-arm/latest/rsemu_cpu_arm/v7m/enum.Engine.html#variant.Jit) runs every block on the portable IR backend,
     ///   which is slower than the interpreter on every guest
     ///   `benches/v7m_dispatch.rs` has — between a quarter and a half of its
     ///   speed on x86-64 — so it resolves to [`Interp`](Engine::Interp).
-    /// * [`JitHost`](Engine::JitHost) stays itself only where this build has
+    /// * [`JitHost`](https://docs.rs/rsemu-cpu-arm/latest/rsemu_cpu_arm/v7m/enum.Engine.html#variant.JitHost) stays itself only where this build has
     ///   a host code generator (`jit::host`: `jit-x86` on x86-64 Linux,
     ///   `jit-arm64` on aarch64 Linux and macOS) that compiles what the lift
     ///   needs to keep divides and the floating-point and DSP arithmetic in
@@ -3855,7 +3861,7 @@ impl ArmV7m {
     /// # There is only one kind of address here
     ///
     /// The A profile has to say whether it means a virtual or a physical
-    /// address ([`Arm::disassemble_virtual`](super::aprofile::Arm::disassemble_virtual)
+    /// address ([`Arm::disassemble_virtual`](https://docs.rs/rsemu-cpu-arm/latest/rsemu_cpu_arm/aprofile/struct.Arm.html#method.disassemble_virtual)
     /// and its physical twin). An ARMv7-M does not, and this is not an omission:
     /// the M profile is **PMSA**. Its MPU *checks* an access against a region's
     /// permissions and never remaps one, so a virtual address and a physical

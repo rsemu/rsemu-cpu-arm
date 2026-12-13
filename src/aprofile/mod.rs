@@ -143,6 +143,8 @@
 //! exception model and the event register.
 //! Cycle counts from ARM's own instruction-cycle timing summaries. No emulator
 //! source of any licence was consulted (`ROADMAP.md` §1).
+//!
+//! [`rsemu_float`]: https://docs.rs/rsemu-float/latest/rsemu_float/index.html
 
 pub mod arch;
 pub mod cp;
