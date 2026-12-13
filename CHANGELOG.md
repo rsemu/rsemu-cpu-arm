@@ -10,6 +10,16 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.4.2](https://github.com/rsemu/rsemu-cpu-arm/compare/v0.4.1...v0.4.2) - 2026-12-13
+
+### Other
+
+- publish releases using crates.io trusted publishing
+- resolve links when building one feature at a time
+- import APIs directly from their owning crates
+- align contributor guidance with the split repositories
+- show a runnable catalog example and the local checkout layout
+- link A64 atomicity results to the core threading guide
 ## [0.4.1](https://github.com/rsemu/rsemu-cpu-arm/compare/v0.4.0...v0.4.1) - 2026-12-13
 
 ### Added
