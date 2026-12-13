@@ -386,6 +386,10 @@ fn instruction_boundary_interleaving_never_loses_an_exclusive_update() {
         out.plain < 2 * N,
         "the two programs never interleaved, so the run proves nothing"
     );
+    assert!(
+        out.bus > 4 * N,
+        "the fixed interleaving must force at least one retry"
+    );
     assert_eq!(out.atomic, 2 * N, "an update was lost on one host thread");
 }
 
@@ -400,11 +404,10 @@ fn instruction_boundary_interleaving_never_loses_an_exclusive_update() {
 fn concurrent_cores_never_lose_an_exclusive_update() {
     let out = concurrent(&llsc_program());
     report("concurrent ll/sc", &out);
-    assert!(
-        out.bus > 4 * N,
-        "both halves of every pair take the bus, and a contended run retries \
-         some of the store-conditionals on top"
-    );
+    // The host can run both loops in sequence. Each successful increment
+    // takes two bus transactions, and each retry adds another pair.
+    assert!(out.bus >= 4 * N, "both halves of each pair take the bus");
+    assert_eq!(out.bus % 2, 0, "a retry must execute both halves");
     assert_eq!(
         out.atomic,
         2 * N,
@@ -508,6 +511,17 @@ fn a_byte_swp_spinlock_released_by_a_plain_store_loses_no_release() {
     assert_eq!(total, 2 * SPIN_N, "two cores were inside the lock at once");
 }
 
+/// The halfword path used by ticket locks. Arm DDI 0487, C6.2,
+/// SWPAH and STLRH: size = 01 selects a halfword in both instructions.
+#[cfg(feature = "ram-wide")]
+#[test]
+fn a_halfword_swp_spinlock_released_by_a_plain_store_loses_no_release() {
+    // acq: swpah w1, w5, [x0] ; cbnz w5, acq ... stlrh wzr, [x0]
+    let program = spinlock_program_releasing(&[0x78a1_8005, cbnz_w(5, -1)], 0x489f_fc1f);
+    let total = spin_concurrently(&program);
+    assert_eq!(total, 2 * SPIN_N, "two cores were inside the lock at once");
+}
+
 /// `SWPA` on a word, released by `STLR`.
 ///
 /// Only with `ram-wide`. Without it guest RAM is a row of byte cells with
@@ -522,6 +536,21 @@ fn a_byte_swp_spinlock_released_by_a_plain_store_loses_no_release() {
 fn a_swp_spinlock_released_by_a_plain_store_loses_no_release() {
     // acq: swpa w1, w5, [x0] ; cbnz w5, acq
     let total = spin_concurrently(&spinlock_program(&[0xb8a1_8005, cbnz_w(5, -1)]));
+    assert_eq!(total, 2 * SPIN_N, "two cores were inside the lock at once");
+}
+
+/// A 64-bit exchange requires a single host access to the doubleword.
+/// Other 32-bit hosts split the word in half even with `ram-wide`.
+#[cfg(all(
+    feature = "ram-wide",
+    any(target_pointer_width = "64", target_arch = "wasm32")
+))]
+#[test]
+fn a_doubleword_swp_spinlock_released_by_a_plain_store_loses_no_release() {
+    // acq: swpa x1, x5, [x0] ; cbnz w5, acq ... stlr xzr, [x0]
+    // The only possible lock values are 0 and 1, so testing W5 suffices.
+    let program = spinlock_program_releasing(&[0xf8a1_8005, cbnz_w(5, -1)], 0xc89f_fc1f);
+    let total = spin_concurrently(&program);
     assert_eq!(total, 2 * SPIN_N, "two cores were inside the lock at once");
 }
 
