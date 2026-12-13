@@ -516,7 +516,7 @@ fn a_byte_swp_spinlock_released_by_a_plain_store_loses_no_release() {
 /// be made one host operation and stays the read and write under the bus
 /// lock it always was: a plain store can still land between them. That is
 /// the same reason a naturally aligned word load can tear there
-/// (`docs/techniques/parallel-execution.md`, "What does not work yet").
+/// (`rsemu-core/docs/techniques/parallel-execution.md`, "What does not work yet").
 #[cfg(feature = "ram-wide")]
 #[test]
 fn a_swp_spinlock_released_by_a_plain_store_loses_no_release() {
