@@ -134,7 +134,7 @@ pub mod t32;
 // Every core is optional, and a build with none still compiles this module.
 #[allow(unused_variables)]
 pub fn register(c: &mut crate::machine::Catalog) -> crate::core::Result<()> {
-    c.family("cpu-arm", |c| {
+    c.versioned_family("cpu-arm", crate::VERSION, |c| {
         #[cfg(feature = "cpu-arm-a64")]
         {
             c.add_classes(a64::register, a64::bind, [a64::schema()])?;
