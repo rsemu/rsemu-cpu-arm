@@ -1725,6 +1725,10 @@ impl<'a> Exec<'a> {
     /// every pair of steps, and charge all counters after every step.
     #[inline(always)]
     pub(super) fn step(&mut self, nmi: bool) -> u64 {
+        // Keep the SEVONPEND snapshot behind a reference across execution.
+        // Passing it by value copied the whole bitmap even on steps with
+        // no snapshot.
+        let snapshot;
         let pends = if self.arbitrated && !self.state.reset_pending && !nmi {
             // `execute_one` resets the PC and branch bookkeeping. An
             // instruction allowed to keep the answer left no event, SVC,
@@ -1733,14 +1737,16 @@ impl<'a> Exec<'a> {
             debug_assert!(!self.state.asleep && !self.state.locked_up);
             debug_assert!(!sevonpend_armed(&self.state.sys));
             self.used = 0;
-            Some(None)
+            None
         } else {
-            self.step_prologue(nmi)
+            let Some(before) = self.step_prologue(nmi) else {
+                return self.used;
+            };
+            snapshot = before;
+            snapshot.as_ref()
         };
-        if let Some(pends) = pends {
-            self.arbitrated = self.execute_one() && pends.is_none();
-            self.step_epilogue(pends.as_ref());
-        }
+        self.arbitrated = self.execute_one() && pends.is_none();
+        self.step_epilogue(pends);
         self.used
     }
 
@@ -4891,7 +4897,9 @@ impl<'a> Exec<'a> {
             Operand::Imm { value, carry } => (value, carry.unwrap_or(carry_in)),
             Operand::Reg { rm, shift } => shift_imm(shift, self.reg(rm), carry_in),
         };
-        let a = if op.is_unary() { 0 } else { self.reg(rn) };
+        // MOV and MVN ignore a. Reading a register has no side effects,
+        // so leave that choice to `alu`'s existing dispatch on the opcode.
+        let a = self.reg(rn);
         let (result, c, v) = alu(op, a, b, carry_in, shifter_carry, self.flag(xpsr::V));
         if !op.is_test() {
             if rd == 15 {
@@ -4905,9 +4913,14 @@ impl<'a> Exec<'a> {
             }
         }
         if s {
-            self.set_nz(result);
-            self.set_flag(xpsr::C, c);
-            self.set_flag(xpsr::V, v);
+            // Write NZCV together. Four separate flag updates made
+            // the common arithmetic instructions branch on their result.
+            const NZCV: u32 = xpsr::N | xpsr::Z | xpsr::C | xpsr::V;
+            self.state.xpsr = (self.state.xpsr & !NZCV)
+                | (result & xpsr::N)
+                | (u32::from(result == 0) * xpsr::Z)
+                | (u32::from(c) * xpsr::C)
+                | (u32::from(v) * xpsr::V);
         }
         Ok(())
     }
