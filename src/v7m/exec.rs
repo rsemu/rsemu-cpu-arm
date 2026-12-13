@@ -920,6 +920,12 @@ pub(super) struct Exec<'a> {
     /// that already knows no input is asserted says so, and then `levels`
     /// and `pend_mask` are stale and not looked at.
     leveled: bool,
+    /// The last arbitration still stands for the next interpreted step.
+    /// Only `step` sets this, after an instruction that left its inputs
+    /// alone and with SEVONPEND off. A new sample (`set_levels`), a
+    /// SysTick pend from either timer, and a full prologue (including a
+    /// handoff to a translated block) all discard the answer.
+    arbitrated: bool,
     /// `levels` as the pending bitmap is laid out — one bit per *exception*,
     /// so sixteen places up — which is what a step folds into it
     /// ([`Exec::merge_external`]). Worked out when the levels are sampled
@@ -1368,6 +1374,7 @@ impl<'a> Exec<'a> {
             spent: 0,
             levels: [0; Exception::COUNT / 32],
             leveled: false,
+            arbitrated: false,
             pend_mask: [0; Exception::COUNT / 32],
             attrs,
             fetch_attrs: attrs.with_purpose(AccessPurpose::FETCH),
@@ -1689,6 +1696,7 @@ impl<'a> Exec<'a> {
     /// is what a peripheral that has not been serviced does; an edge-triggered
     /// source pends itself through `NVIC_ISPR` or `STIR` instead.
     pub(super) fn set_levels(&mut self, external: Option<&[u32; Exception::COUNT / 32]>) {
+        self.arbitrated = false;
         self.leveled = external.is_some();
         let Some(levels) = external else {
             return;
@@ -1710,13 +1718,27 @@ impl<'a> Exec<'a> {
     /// `nmi` is the level of the non-maskable interrupt input; the external
     /// interrupt inputs are the ones [`Exec::set_levels`] was last given.
     ///
-    /// Apart from those, a step owes nothing to the one before it:
-    /// everything this struct keeps for the length of a step is put back to
-    /// what [`Exec::new`] sets before anything else happens, so stepping one
-    /// `Exec` many times is stepping many of them once each.
+    /// The session lock protects the NVIC and the core's masks throughout
+    /// a stretch. If neither the core nor its inputs have changed them,
+    /// folding in the same levels and choosing a winner again gives the
+    /// same answer. We still sample lines and check the budget between
+    /// every pair of steps, and charge all counters after every step.
+    #[inline(always)]
     pub(super) fn step(&mut self, nmi: bool) -> u64 {
-        if let Some(pends) = self.step_prologue(nmi) {
-            self.execute_one();
+        let pends = if self.arbitrated && !self.state.reset_pending && !nmi {
+            // `execute_one` resets the PC and branch bookkeeping. An
+            // instruction allowed to keep the answer left no event, SVC,
+            // sleep or fault behind.
+            debug_assert!(!self.sev && !self.svc_entry);
+            debug_assert!(!self.state.asleep && !self.state.locked_up);
+            debug_assert!(!sevonpend_armed(&self.state.sys));
+            self.used = 0;
+            Some(None)
+        } else {
+            self.step_prologue(nmi)
+        };
+        if let Some(pends) = pends {
+            self.arbitrated = self.execute_one() && pends.is_none();
             self.step_epilogue(pends.as_ref());
         }
         self.used
@@ -1736,8 +1758,9 @@ impl<'a> Exec<'a> {
     /// which makes this step's prologue the first instruction of a block's
     /// and then runs the block in its place. One body, so the two cannot
     /// come to disagree about what a step owes before its instruction.
-    #[inline]
+    #[inline(never)]
     pub(super) fn step_prologue(&mut self, nmi: bool) -> Option<Option<Pends>> {
+        self.arbitrated = false;
         self.used = 0;
         self.sev = false;
         self.svc_entry = false;
@@ -1897,6 +1920,26 @@ impl<'a> Exec<'a> {
         if self.state.sys.counters_off() {
             return;
         }
+        // A processor-clocked SysTick between wraps needs just the
+        // subtraction in `Sys::tick_systick`. There is no reference phase
+        // to advance unless the other bank is counting it. Keep reloads,
+        // wraps and either bank's reference clock on the general path.
+        let sys = &mut self.state.sys;
+        #[cfg(feature = "cpu-arm-v8m")]
+        let other = sys.bank.syst_csr & 1 != 0;
+        #[cfg(not(feature = "cpu-arm-v8m"))]
+        let other = false;
+        let cur = sys.syst_cvr & 0x00ff_ffff;
+        if sys.syst_csr & 0b101 == 0b101
+            && !other
+            && sys.syst_rvr != 0
+            && self.used < u64::from(cur)
+            && self.used != 0
+        {
+            sys.syst_cvr = cur - self.used as u32;
+            sys.tick_cyccnt(self.used);
+            return;
+        }
         self.tick_counters();
     }
 
@@ -1924,6 +1967,7 @@ impl<'a> Exec<'a> {
     /// Pend the SysTick exception of the timer that just wrapped.
     #[cold]
     fn pend_systick(&mut self, secure: bool) {
+        self.arbitrated = false;
         #[cfg(feature = "cpu-arm-v8m")]
         {
             self.state.sys.pend(Exception::SYSTICK, secure, true);
@@ -3940,8 +3984,11 @@ impl<'a> Exec<'a> {
     // The instruction loop
     // -----------------------------------------------------------------
 
-    /// Fetch, decode, and execute one instruction.
-    fn execute_one(&mut self) {
+    /// Fetch, decode, and execute one instruction. A true result permits
+    /// reusing the prologue's arbitration. On any trap we have changed
+    /// contexts, and even an intercepted trap ends the stretch.
+    #[inline(always)]
+    fn execute_one(&mut self) -> bool {
         let pc = self.state.r[15];
         self.insn_addr = pc;
         self.branched = false;
@@ -3956,17 +4003,17 @@ impl<'a> Exec<'a> {
             #[cfg(feature = "cpu-arm-v8m")]
             if self.state.ns && !self.state.sys.attribution(pc, true, false).ns {
                 self.take_trap(tz::secure_fault(tz::sfsr::INVEP, None), pc);
-                return;
+                return false;
             }
             self.take_trap(Trap::INVSTATE, pc);
-            return;
+            return false;
         }
 
         let (first, second) = match self.fetch_insn(pc) {
             Ok(halves) => halves,
             Err(trap) => {
                 self.take_trap(trap, pc);
-                return;
+                return false;
             }
         };
         let wide = is_32bit(first);
@@ -4029,17 +4076,17 @@ impl<'a> Exec<'a> {
         {
             self.stkof = false;
         }
-        let outcome = if passed { self.execute(insn) } else { Ok(()) };
+        let outcome = if passed { self.execute(insn) } else { Ok(true) };
         // An `SP` write the limit refused, turned into the synchronous fault
         // the instruction owes (`super::v8m`).
         #[cfg(feature = "cpu-arm-v8m")]
         let outcome = match outcome {
-            Ok(()) if self.stkof => Err(Trap::STKOF),
+            Ok(_) if self.stkof => Err(Trap::STKOF),
             other => other,
         };
 
         match outcome {
-            Ok(()) => {
+            Ok(steady) => {
                 // `IT` sets ITSTATE; everything else advances it, executed or
                 // skipped — "when an instruction in an IT block completes its
                 // execution normally, ITSTATE is advanced" (DDI 0403E.b
@@ -4061,6 +4108,7 @@ impl<'a> Exec<'a> {
                 if !self.branched {
                     self.state.r[15] = pc.wrapping_add(width);
                 }
+                steady
             }
             Err(trap) => {
                 // A synchronous fault stacks the *faulting* instruction's
@@ -4069,13 +4117,66 @@ impl<'a> Exec<'a> {
                 // through here (DDI 0403 B1.5.6).
                 self.state.r[15] = pc;
                 self.take_trap(trap, pc);
+                false
             }
         }
     }
 
-    /// Execute one decoded instruction.
+    /// Dispatch the common integer, memory and branch families in the
+    /// instruction loop. None require DSP. Keep the much larger match and
+    /// its feature checks out of that loop.
+    ///
+    /// Only successful operations known to leave the exception state,
+    /// masks, sleep and outputs alone can answer true. A new instruction
+    /// defaults to asking for arbitration again.
+    #[inline(always)]
+    fn execute(&mut self, insn: Insn) -> Ex<bool> {
+        match insn {
+            Insn::DataProc {
+                op,
+                s,
+                rd,
+                rn,
+                operand,
+            } => self.data_proc(op, s, rd, rn, operand).map(|()| true),
+            Insn::Branch { offset, .. } => {
+                let target = self.state.r[15].wrapping_add(offset as u32);
+                self.branch_write_pc(target);
+                Ok(true)
+            }
+            Insn::LoadStore { .. } => self.load_store(insn),
+            _ => self.execute_other(insn).map(|()| {
+                matches!(
+                    insn,
+                    Insn::ShiftReg { .. }
+                        | Insn::Adr { .. }
+                        | Insn::MovImm16 { .. }
+                        | Insn::Mul { .. }
+                        | Insn::DualMul { .. }
+                        | Insn::Simd { .. }
+                        | Insn::HalfMul { .. }
+                        | Insn::SatQ { .. }
+                        | Insn::Sat { .. }
+                        | Insn::Sel { .. }
+                        | Insn::Usad { .. }
+                        | Insn::Pkh { .. }
+                        | Insn::Extend { .. }
+                        | Insn::Misc { .. }
+                        | Insn::Div { .. }
+                        | Insn::MulLong { .. }
+                        | Insn::Bitfield { .. }
+                        | Insn::BranchLink { .. }
+                        | Insn::Cbz { .. }
+                        | Insn::It { .. }
+                )
+            }),
+        }
+    }
+
+    /// The rest of the instruction set, including every DSP instruction.
+    #[inline(never)]
     #[allow(clippy::too_many_lines)] // One arm per instruction shape.
-    fn execute(&mut self, insn: Insn) -> Ex {
+    fn execute_other(&mut self, insn: Insn) -> Ex {
         // An instruction the configured part does not have must trap, not
         // execute: that is how a guest probes for the DSP extension, and
         // decoding it anyway would tell the guest a Cortex-M3 is a
@@ -4084,13 +4185,7 @@ impl<'a> Exec<'a> {
             return Err(Trap::UNDEFINED);
         }
         match insn {
-            Insn::DataProc {
-                op,
-                s,
-                rd,
-                rn,
-                operand,
-            } => self.data_proc(op, s, rd, rn, operand),
+            Insn::DataProc { .. } | Insn::Branch { .. } | Insn::LoadStore { .. } => unreachable!(),
             Insn::ShiftReg { ty, s, rd, rn, rm } => {
                 let value = self.reg(rn);
                 let amount = self.reg(rm) & 0xff;
@@ -4124,11 +4219,6 @@ impl<'a> Exec<'a> {
                         u32::from(imm)
                     },
                 );
-                Ok(())
-            }
-            Insn::Branch { offset, .. } => {
-                let target = self.state.r[15].wrapping_add(offset as u32);
-                self.branch_write_pc(target);
                 Ok(())
             }
             Insn::BranchLink { offset } => {
@@ -4182,7 +4272,6 @@ impl<'a> Exec<'a> {
                 self.state.set_itstate((cond.0 << 4) | mask);
                 Ok(())
             }
-            Insn::LoadStore { .. } => self.load_store(insn),
             Insn::LoadLiteral {
                 size,
                 signed,
@@ -4795,6 +4884,7 @@ impl<'a> Exec<'a> {
     // Data processing
     // -----------------------------------------------------------------
 
+    #[inline(always)]
     fn data_proc(&mut self, op: DpOp, s: bool, rd: u8, rn: u8, operand: Operand) -> Ex {
         let carry_in = self.flag(xpsr::C);
         let (b, shifter_carry) = match operand {
@@ -4858,7 +4948,7 @@ impl<'a> Exec<'a> {
     // Memory instructions
     // -----------------------------------------------------------------
 
-    fn load_store(&mut self, insn: Insn) -> Ex {
+    fn load_store(&mut self, insn: Insn) -> Ex<bool> {
         let Insn::LoadStore {
             load,
             size,
@@ -4898,7 +4988,8 @@ impl<'a> Exec<'a> {
                 self.set_reg(rn, offset_addr);
             }
             if rt == 15 {
-                return self.bx_write_pc(value);
+                // A load into PC can be an exception return.
+                return self.bx_write_pc(value).map(|()| false);
             }
             self.set_reg(rt, value);
         } else {
@@ -4908,7 +4999,9 @@ impl<'a> Exec<'a> {
                 self.set_reg(rn, offset_addr);
             }
         }
-        Ok(())
+        // PPB accesses can reach the NVIC. Board devices signal their
+        // interrupts through the lines sampled before the next step.
+        Ok(!in_ppb(addr))
     }
 
     fn block_transfer(&mut self, load: bool, rn: u8, list: u16, wback: bool, before: bool) -> Ex {
@@ -5813,7 +5906,7 @@ impl Exec<'_> {
             // On ARMv7-M these bits were should-be-zero, and the encoding
             // ran as the `BX`/`BLX` it otherwise is; it still does, so a
             // v7-M part behaves exactly as it did before this decode existed.
-            Insn::Bxns { link, rm } if !v8 => self.execute(if link {
+            Insn::Bxns { link, rm } if !v8 => self.execute_other(if link {
                 Insn::Blx { rm }
             } else {
                 Insn::Bx { rm }

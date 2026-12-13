@@ -4504,6 +4504,40 @@ fn driven_harness(reset_at: u32) -> Harness {
     h
 }
 
+/// Changes inside the core do not write an input line. The next step of
+/// the same budget still has to arbitrate again, exactly as a single step
+/// at that boundary would.
+#[test]
+fn a_mid_budget_pend_preempts_before_the_following_instruction() {
+    // MOVS r0, #1; ADDS r2, #1; STR r0, [r1]; ADDS r2, #1; B .
+    let code = [0x2001, 0x3201, 0x6008, 0x3201, 0xe7fe];
+    for (addr, exc) in [(0xe000_e200, Exception::IRQ0), (SRAM, Exception::SYSTICK)] {
+        let setup = || {
+            let h = Harness::m4(&code);
+            h.cpu.set_reg(1, addr);
+            h.cpu.with_sys(|s| {
+                if exc == Exception::IRQ0 {
+                    s.set_enable(exc, true); // the store sets NVIC_ISPR0
+                } else {
+                    // Two one-cycle instructions, then the two-cycle store.
+                    s.syst_rvr = 100;
+                    s.syst_cvr = 4;
+                    s.syst_csr = 0b111;
+                }
+            });
+            h
+        };
+        let stepped = setup();
+        let ran = setup();
+        let ticks = (0..4).map(|_| stepped.cpu.step()).sum::<u64>();
+        assert_eq!(stepped.cpu.current_exception(), exc);
+        assert_eq!(stepped.cpu.reg(2), 1);
+        assert_eq!(ran.cpu.run(ticks), ticks);
+        assert_eq!(ran.cpu.regs(), stepped.cpu.regs());
+        assert_eq!(ran.word(ran.cpu.reg(13) + 24), ENTRY + 6);
+    }
+}
+
 #[test]
 fn an_input_a_device_moves_mid_budget_is_seen_by_the_next_instruction_through_every_door() {
     // `step` samples every input before every instruction. `run` and

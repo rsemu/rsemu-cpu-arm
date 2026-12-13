@@ -3371,7 +3371,10 @@ impl ArmV7m {
     /// whether the core now sits where an idle skip can start, and whether
     /// the step left an output for [`Outputs::flush`] to drive once the lock
     /// is released.
-    #[inline]
+    ///
+    /// Inline through `Exec::step` so an ordinary instruction does not
+    /// have to build a call frame and return this tuple through memory.
+    #[inline(always)]
     fn step_exec(
         &self,
         exec: &mut Exec<'_>,
