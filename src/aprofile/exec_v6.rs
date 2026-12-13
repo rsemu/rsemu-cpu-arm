@@ -543,26 +543,12 @@ impl Exec<'_> {
     ///
     /// # Check and store are one transaction
     ///
-    /// Consulting the monitors and writing memory are two acts, and on
-    /// several host threads they have to be one, or two cores that marked the
-    /// same lock word both read their monitors as passing and only then store
-    /// — both report success and one update is lost. Two things close that:
-    ///
-    /// * the space's bus lock is held from the check through the store, so
-    ///   two store-exclusives into one space are serialized: the second is
-    ///   checked only after the first's store has broken its mark;
-    /// * the store is a host **compare-exchange** against what the
-    ///   load-exclusive read ([`commit_exclusive`](Exec::commit_exclusive)),
-    ///   so a *plain* store — which takes no lock — that landed anywhere
-    ///   between the load-exclusive's read and this write fails the pair
-    ///   instead of being overwritten. That is the window the bus lock alone
-    ///   cannot see into, and Linux walks into it: its ARM ticket-lock unlock
-    ///   is a plain halfword store beside the `LDREX`/`STREX` that takes the
-    ///   next ticket.
-    ///
-    /// The compare-exchange also keeps two cores on *different* address
-    /// spaces over one shared memory correct, where the bus locks are not
-    /// shared: the loser finds the value moved and fails.
+    /// The bus lock orders store-exclusives against each other. Ordinary
+    /// stores can bypass the bus lock, including the plain halfword store
+    /// Linux uses to release an ARM ticket lock. For plain RAM, the space
+    /// rechecks this CPU's reservation and the original bytes under the
+    /// same guard as ordinary value stores by other registered CPUs.
+    /// A same-value store still invalidates the reservation.
     fn store_exclusive(&mut self, size: ExSize, rd: u8, rt: u8, rt2: u8, rn: u8, imm: u16) -> Ex {
         if self.bad_a32_pair(size, rt) {
             self.undefined_instruction();
@@ -583,31 +569,23 @@ impl Exec<'_> {
         // core's slot in the space's monitor with it.
         self.state.monitor.clear();
         let read = self.state.exclusive_read.take();
+        // Keep the shared slot live through the guarded RAM commit. Even
+        // on a device fault the attempt consumes the reservation.
+        let stored = if passed {
+            self.commit_exclusive(address, pa, size, (rt, rt2), read)
+        } else {
+            Ok(false)
+        };
         if let Some(slot) = self.slot {
             slot.clear();
         }
-        let stored = if passed {
-            self.commit_exclusive(address, pa, size, (rt, rt2), read)?
-        } else {
-            false
-        };
-        self.set_reg(rd, u32::from(!stored));
+        self.set_reg(rd, u32::from(!stored?));
         Ok(())
     }
 
-    /// The store of a store-exclusive whose monitors passed: whether it
-    /// landed.
-    ///
-    /// A compare-exchange against the value the load-exclusive read, when
-    /// that read is known to be this access — same physical address, same
-    /// size — and the target is plain RAM. `false` is "memory no longer holds
-    /// what was read", which only a store the monitors did not see can have
-    /// done, and the guest's retry loop goes round again.
-    ///
-    /// Otherwise — a restored snapshot, a load-exclusive of another size or
-    /// address in the granule (which the architecture leaves to the
-    /// implementation, DDI 0406C A3.4.5), a target that is not RAM — it is
-    /// the plain store it always was, still under the bus lock.
+    /// Commit a matching load-exclusive's value under the space monitor.
+    /// A change to either word of a doubleword fails the entire attempt.
+    /// Devices retain the original write sequence under the bus lock.
     fn commit_exclusive(
         &mut self,
         va: u32,
@@ -619,9 +597,13 @@ impl Exec<'_> {
         let privileged = self.privileged();
         let value = self.reg(rt);
         let high = self.reg(rt2);
-        let exchanged = read
-            .filter(|r| r.pa == pa && r.size == size)
-            .and_then(|r| self.exchange_ram(pa, size, (r.low, r.high), (value, high)));
+        // A different address or size in the same granule is not a
+        // matching pair (DDI 0406C A3.4.5). Fail conservatively, as on
+        // restore when the derived expected value is absent.
+        let Some(read) = read.filter(|r| r.pa == pa && r.size == size) else {
+            return Ok(false);
+        };
+        let exchanged = self.exchange_ram(pa, size, (read.low, read.high), (value, high));
         match exchanged {
             Some(Ok(stored)) => {
                 // What the plain store charges: one per word.
@@ -655,15 +637,11 @@ impl Exec<'_> {
         }
     }
 
-    /// Exchange `old` for `new` at `pa` as one host compare-exchange, if
-    /// `pa` is plain RAM: `Some(Ok(whether it held old))`, `Some(Err(()))`
-    /// for a bus fault, `None` when the space cannot do it there.
-    ///
-    /// The register values are put in bus order exactly as
-    /// [`store`](Exec::store) puts them (`CPSR.E`, then the region's byte
-    /// order), and a doubleword's two words are combined the way the region
-    /// reads eight bytes: the word at `pa` low on a little-endian region,
-    /// high on a big-endian one.
+    /// Exchange `old` for `new` in plain RAM, returning `None` to request
+    /// the device path. Convert each register to bus order exactly as
+    /// [`store`](Exec::store) does. A paired commit takes two words in
+    /// address order. Only the fallback for a CPU without a monitor slot
+    /// needs to pack a doubleword for a single host compare-exchange.
     fn exchange_ram(
         &self,
         pa: u32,
@@ -674,6 +652,16 @@ impl Exec<'_> {
         let bus = |width: Width, value: u32| -> u64 {
             u64::from(self.to_cpu_order(pa, width, self.data_order(width, value)))
         };
+        if let (Some(slot), ExSize::Double) = (self.slot, size) {
+            let pair = |(a, b)| [bus(Width::U32, a), bus(Width::U32, b)];
+            let (expected, replacement) = (pair(old), pair(new));
+            let Some(view) = self.space.try_view() else {
+                return Some(Ok(false));
+            };
+            return view
+                .store_exclusive_pair_ram(slot, u64::from(pa), Width::U32, expected, replacement)
+                .map(|done| done.map_err(|_| ()));
+        }
         let (width, expected, replacement) = match size {
             ExSize::Byte => (
                 Width::U8,
@@ -699,10 +687,15 @@ impl Exec<'_> {
                 (Width::U64, pair(old), pair(new))
             }
         };
-        self.space
-            .try_view()?
-            .compare_exchange_ram(u64::from(pa), width, expected, replacement)
-            .map(|done| done.map_err(|_| ()))
+        let Some(view) = self.space.try_view() else {
+            return Some(Ok(false));
+        };
+        let pa = u64::from(pa);
+        match self.slot {
+            Some(slot) => view.store_exclusive_ram(slot, pa, width, expected, replacement),
+            None => view.compare_exchange_ram(pa, width, expected, replacement),
+        }
+        .map(|done| done.map_err(|_| ()))
     }
 
     /// `TBB` and `TBH` (A8.8.411): a forward branch by twice a table entry.

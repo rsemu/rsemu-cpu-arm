@@ -3670,6 +3670,105 @@ fn a_load_exclusive_pair_reads_both_halves_and_reserves_them() {
     assert_eq!(h.cpu.x(7), 0xbbbb_bbbb_bbbb_bbbb);
 }
 
+/// Open the window before the final monitor notification by updating
+/// the backing RAM directly. A stale pair must fail without storing
+/// either element. The second attempt has no remaining reservation.
+#[test]
+fn a_changed_element_blocks_the_entire_exclusive_pair() {
+    for offset in [0, 8] {
+        let h = Harness::a53(&[
+            movz(1, 0, 0x8000, 0),
+            ldxp_x(1, 2, 0),
+            stxp_x(3, 4, 5, 0),
+            stxp_x(6, 4, 5, 0),
+        ]);
+        h.cpu.set_x(4, 123);
+        h.cpu.set_x(5, 456);
+        h.steps(2);
+        h.write64(0x8000 + offset, 99);
+        h.steps(2);
+        assert_eq!(h.cpu.x(3), 1);
+        assert_eq!(h.cpu.x(6), 1);
+        assert_eq!(h.read64(0x8000 + offset), 99);
+        assert_eq!(h.read64(0x8008 - offset), 0);
+    }
+}
+
+#[test]
+fn same_value_and_aba_stores_break_single_and_paired_exclusives() {
+    use rsemu_core::space::MemAttrs;
+
+    for (load, store) in [
+        (ldxr_x(1, 0), stxr_x(3, 4, 0)),
+        (ldxp_x(1, 2, 0), stxp_x(3, 4, 5, 0)),
+    ] {
+        for writes in [&[0][..], &[7, 0]] {
+            let h = Harness::a53(&[movz(1, 0, 0x8000, 0), load, store]);
+            h.cpu.set_x(4, 123);
+            h.cpu.set_x(5, 456);
+            h.steps(2);
+            let space = h.cpu.space().unwrap();
+            for &value in writes {
+                space
+                    .write(0x8000, Width::U64, value, MemAttrs::DEFAULT)
+                    .unwrap();
+            }
+            h.steps(1);
+            assert_eq!(h.cpu.x(3), 1);
+            assert_eq!(h.read64(0x8000), 0);
+            assert_eq!(h.read64(0x8008), 0);
+            assert_eq!(space.monitor().outstanding(), 0);
+        }
+    }
+}
+
+/// The RAM comparison must never read a device again or replay a
+/// successful first write. Record every access to both elements.
+#[test]
+fn an_exclusive_pair_issues_exactly_one_device_access_per_element() {
+    use rsemu_core::space::{AccessConstraints, MemAttrs, MemOps, MemResult};
+    use rsemu_core::sync::Mutex;
+
+    #[derive(Debug)]
+    struct DeviceLog(Mutex<Vec<(u64, Option<u64>)>>);
+
+    impl MemOps for DeviceLog {
+        fn read(&self, offset: u64, dst: &mut [u8], _: MemAttrs) -> MemResult {
+            self.0.lock().push((offset, None));
+            dst.copy_from_slice(&offset.to_le_bytes());
+            Ok(())
+        }
+
+        fn write(&self, offset: u64, src: &[u8], _: MemAttrs) -> MemResult {
+            let value = u64::from_le_bytes(src.try_into().unwrap());
+            self.0.lock().push((offset, Some(value)));
+            Ok(())
+        }
+
+        fn constraints(&self) -> AccessConstraints {
+            AccessConstraints::ANY
+        }
+    }
+
+    let h = Harness::a53(&[ldxp_x(1, 2, 0), stxp_x(3, 4, 5, 0)]);
+    let space = h.cpu.space().unwrap();
+    let log = Arc::new(DeviceLog(Mutex::new(Vec::new())));
+    space
+        .topology()
+        .map(Region::io("device", 16, log.clone()), RAM)
+        .unwrap();
+    h.cpu.set_x(0, RAM);
+    h.cpu.set_x(4, 123);
+    h.cpu.set_x(5, 456);
+    h.steps(2);
+    assert_eq!((h.cpu.x(1), h.cpu.x(2), h.cpu.x(3)), (0, 8, 0));
+    assert_eq!(
+        log.0.lock().as_slice(),
+        &[(0, None), (8, None), (0, Some(123)), (8, Some(456))]
+    );
+    assert_eq!(space.monitor().outstanding(), 0);
+}
+
 /// A store into *either* half of the pair breaks the reservation. The second
 /// half is the interesting one: an implementation that watched only the
 /// address the `LDXP` named would let this succeed.

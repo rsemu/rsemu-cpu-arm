@@ -317,7 +317,11 @@ fn concurrent(words: &[u32]) -> Outcome {
     let space = space(words);
     let cores = [core(&space, FIRST_AT), core(&space, SECOND_AT)];
     let parks = [park(words, FIRST_AT), park(words, SECOND_AT)];
-    let ceiling = ceiling(words);
+    run_cores(&cores, parks, ceiling(words));
+    outcome(&space)
+}
+
+fn run_cores(cores: &[Arc<Cpu>; 2], parks: [u64; 2], ceiling: u64) {
     std::thread::scope(|s| {
         for (cpu, at) in cores.iter().zip(parks) {
             let cpu = Arc::clone(cpu);
@@ -332,7 +336,6 @@ fn concurrent(words: &[u32]) -> Outcome {
             });
         }
     });
-    outcome(&space)
 }
 
 fn report(what: &str, out: &Outcome) {
@@ -578,4 +581,55 @@ fn an_exclusive_spinlock_released_by_a_plain_store_loses_no_release() {
         cbnz_w(6, -3),
     ]));
     assert_eq!(total, 2 * SPIN_N, "two cores were inside the lock at once");
+}
+
+/// DDI 0487 C6.2, LDXP/STXP. One processor repeatedly tries to store back
+/// exactly what it read. The other stores a descending sequence into the
+/// second element and reads it back. A successful no-op STXP cannot
+/// change the value, even when the ordinary store races the second write.
+/// This also holds on byte-backed RAM. Any successful conditional store
+/// writes the same bytes, and a racing ordinary store breaks its claim.
+#[test]
+fn a_paired_store_cannot_undo_an_ordinary_word_store() {
+    for (load_pair, store_pair, offset) in [
+        (0x887f_1404, 0x8826_1404, 4), // w4, w5
+        (0xc87f_1404, 0xc826_1404, 8), // x4, x5
+    ] {
+        let mut words = prologue().to_vec();
+        words.push(load_pair); // ldxp ..., [x0]
+        words.push(store_pair); // stxp w6, ..., [x0]
+        words.push(SUBS);
+        words.push(b_ne(-3));
+        words.push(PARK);
+        let writer = [
+            movz(0, WORD as u32 + offset),
+            movz(2, N as u32),
+            0xb900_0002, // str w2, [x0]
+            0xb940_0004, // ldr w4, [x0]
+            0x6b02_009f, // cmp w4, w2
+            b_ne(3),     // early park with w2 nonzero
+            SUBS,
+            b_ne(-5),
+            PARK,
+        ];
+        let space = space(&words);
+        let bytes: Vec<_> = writer.iter().flat_map(|w| w.to_le_bytes()).collect();
+        space
+            .write_bytes(SECOND_AT, &bytes, MemAttrs::DEFAULT)
+            .unwrap();
+        let cores = [core(&space, FIRST_AT), core(&space, SECOND_AT)];
+        let parks = [park(&words, FIRST_AT), park(&writer, SECOND_AT)];
+        run_cores(&cores, parks, ceiling(&words));
+        assert_eq!(space.bus_lock().taken(), 2 * N);
+        assert_eq!(
+            cores[1].x(2),
+            0,
+            "a plain store at pair offset {offset} read back stale"
+        );
+        assert_eq!(
+            space.read(WORD + u64::from(offset), Width::U32, MemAttrs::DEFAULT),
+            Ok(1),
+            "the last plain store must survive"
+        );
+    }
 }

@@ -119,6 +119,14 @@ impl Trap {
     }
 }
 
+/// What the matching store-exclusive must still find in RAM. Pair
+/// elements are in address order, independent of their register numbers.
+#[derive(Debug, Clone, Copy)]
+enum ExclusiveValue {
+    Single(u64),
+    Pair([u64; 2]),
+}
+
 /// The architectural state of one core.
 ///
 /// Split from the device wrapper because the interrupt *lines* live outside
@@ -155,11 +163,9 @@ pub(super) struct State {
     /// involves a translation. See the monitor's module docs for why the
     /// shared half is deliberately not serialized.
     pub exclusive: Option<u64>,
-    /// Where the last single-register load-exclusive read, how many bytes,
-    /// and what it found: the value a store-exclusive compares the word against before it
-    /// stores (`Exec::store_exchange`). Derived, like a cache: not in the
-    /// snapshot, and a restored core's first store-exclusive stores plainly.
-    pub exclusive_value: Option<(u64, u64, u64)>,
+    /// Address, transfer size and unextended data from the load-exclusive.
+    /// Derived like the global claim, which is cleared on restore.
+    exclusive_value: Option<(u64, u64, ExclusiveValue)>,
     /// Bus accesses since reset.
     pub cycles: u64,
     /// Cycles already executed past the last budget, owed to the next one.
@@ -1355,31 +1361,23 @@ impl<'a> Exec<'a> {
         }
     }
 
-    /// The store of a locked read-modify-write — an LSE atomic, a
-    /// store-exclusive — that read `expected` from the naturally aligned
-    /// `bytes` at `va` under the bus lock: store `value` there **only if it
-    /// still holds `expected`**, as one host compare-exchange where it is
-    /// plain RAM (`SpaceView::compare_exchange_ram`). Returns whether it
-    /// stored.
+    /// Try the write half of an LSE or single-register exclusive.
+    /// A plain `STLRH` can release a Linux spinlock while an LSE instruction
+    /// holds the bus. Compare against the unextended word that was read,
+    /// using a host compare-exchange where supported. On mismatch the LSE
+    /// caller retries and a store-exclusive reports failure.
     ///
-    /// What the bus lock leaves open: it excludes the other locked
-    /// instructions and not a sibling's plain store, which could land
-    /// between this instruction's read and its write and be overwritten —
-    /// Linux's arm64 spinlock, taken with `LDADDA` and released with a plain
-    /// `STLRH`, loses its release that way and stays locked. `false` is that
-    /// store having landed; the caller reads again, or reports the
-    /// store-exclusive as failed. Where the location is not plain RAM, or
-    /// the store cannot do it in one host operation, it is the plain store
-    /// it always was, and `true`.
-    ///
-    /// Everything else is [`Exec::store`]'s, in its order: the local
-    /// monitor, the translation, the charge, the page noted.
+    /// A store-exclusive also needs the physical claim to survive through
+    /// the commit. The space orders this check against ordinary RAM stores
+    /// by other registered CPUs, including ones that restore the original
+    /// value. Devices retain the single write with no additional read.
     fn store_exchange(
         &mut self,
         va: u64,
         bytes: u64,
         expected: u64,
         value: u64,
+        reservation: Option<&MonitorSlot>,
     ) -> Result<bool, Trap> {
         self.check_align(va, bytes, Access::Store, false)?;
         self.break_reservation(va);
@@ -1391,9 +1389,14 @@ impl<'a> Exec<'a> {
         self.note_write(pa);
         self.publish();
         let space = self.space;
-        let exchanged = space
-            .try_view()
-            .and_then(|view| view.compare_exchange_ram(pa, width, expected, value));
+        let exchanged = match (space.try_view(), reservation) {
+            (Some(view), Some(slot)) => view.store_exclusive_ram(slot, pa, width, expected, value),
+            (Some(view), None) => view.compare_exchange_ram(pa, width, expected, value),
+            // Losing the mapping during retopology cannot turn an exclusive
+            // into an unchecked plain RAM write.
+            (None, Some(_)) => Some(Ok(false)),
+            (None, None) => None,
+        };
         let done = match exchanged {
             Some(done) => done,
             None => self
@@ -1563,6 +1566,7 @@ impl<'a> Exec<'a> {
     /// Give up the reservation, in both monitors.
     fn drop_reservation(&mut self) {
         self.st.exclusive = None;
+        self.st.exclusive_value = None;
         if let Some(monitor) = self.monitor {
             monitor.clear();
         }
@@ -3225,8 +3229,9 @@ impl<'a> Exec<'a> {
             // which is what hardware gives by construction: the reservation is
             // taken by the same coherent access that returns the data.
             //
-            // Split apart, they lose updates even with the reservation taken
-            // first and the sibling's `STXR` holding the bus, because
+            // Before guarded RAM commits, splitting them lost updates even
+            // with the reservation taken first and `STXR` holding the bus.
+            // The original interleaving was possible because
             // `SpaceView::write_span` breaks reservations **before** it
             // transfers (`core::space`, and deliberately: a store that then
             // faults has still broken them, which is a licensed spurious
@@ -3265,7 +3270,7 @@ impl<'a> Exec<'a> {
             let value = self.reserve_then_read(addr, elem)?;
             // What the store-exclusive will compare the word against
             // (`Exec::store_exchange`).
-            self.st.exclusive_value = Some((addr, bytes, value));
+            self.st.exclusive_value = Some((addr, bytes, ExclusiveValue::Single(value)));
             // No fence for `LDAXR`'s `o0`, for the reason the rest of this
             // family gives: the guard closes after the read with a `SeqCst`
             // fence of its own, which is where an acquire's would have gone
@@ -3306,30 +3311,19 @@ impl<'a> Exec<'a> {
         // the fences it replaces — a release that fenced only on the successful
         // path would order the guest's earlier accesses on some iterations of a
         // retry loop and not on others.
-        // Stored only if the word still holds what the load-exclusive read,
-        // where that is known (`Exec::store_exchange`): a sibling's plain
-        // store that landed after the monitor was consulted fails the pair
-        // as having broken it, rather than being overwritten. Unknown — a
-        // restored snapshot, a load-exclusive of another width — it is the
-        // plain store it always was. Another address in the granule, which
-        // the architecture leaves unpredictable, likewise.
-        let stored = if matched {
-            let value = self.read_reg(t, 64, false);
-            match self.st.exclusive_value {
-                Some((at, read, expected)) if at == addr && read == bytes => {
-                    self.store_exchange(addr, bytes, expected, value)?
-                }
-                _ => {
-                    self.store(addr, bytes, value)?;
-                    true
-                }
+        // A plain store can still arrive while translating or catching
+        // up a device. Recheck the shared claim at the RAM commit itself.
+        let stored = match self.st.exclusive_value {
+            Some((at, read, ExclusiveValue::Single(expected)))
+                if matched && at == addr && read == bytes =>
+            {
+                let value = self.read_reg(t, 64, false);
+                self.store_exchange(addr, bytes, expected, value, self.monitor)
             }
-        } else {
-            false
+            _ => Ok(false),
         };
-        // The monitor is cleared by the attempt, successful or not.
         self.drop_reservation();
-        self.write_reg(status_reg, 32, false, u64::from(!stored));
+        self.write_reg(status_reg, 32, false, u64::from(!stored?));
         Ok(())
     }
 
@@ -3488,34 +3482,19 @@ impl<'a> Exec<'a> {
     /// 16-byte reservation granule, which is in turn what lets one monitor
     /// entry cover it.
     ///
-    /// # Single-copy atomicity, and how far the bus lock carries it
+    /// # Ordering the two elements
     ///
-    /// The architecture requires the 16-byte access to be single-copy atomic,
-    /// and this issues it as two eight-byte bus accesses because that is what
-    /// [`AddressSpace`] offers. [`Exec::lock_bus`] is held across both halves,
-    /// which closes the case that matters and leaves one that does not:
+    /// The bus lock excludes another pair or `CASP` during either
+    /// instruction. An ordinary store may still separate the two reads of
+    /// `LDXP`. It breaks the reservation so a later `STXP` cannot commit
+    /// that observation. On plain RAM the store rechecks the physical
+    /// reservation and both expected elements before writing either.
+    /// The space orders ordinary value stores by registered CPUs against
+    /// that commit and validates short RAM reads during a paired update.
     ///
-    /// * **Against another 16-byte atomic — closed.** The only ways a guest
-    ///   reaches sixteen indivisible bytes are this pair and `CASP`, both of
-    ///   which now hold the bus lock across the whole access, so neither can
-    ///   see the other's halves separately. That is the case the pair exists
-    ///   for: `AtomicU128::compare_exchange` on an Armv8.0 part is an
-    ///   `LDAXP`/`STLXP` loop and nothing else.
-    /// * **Against a plain store — open**, and it is
-    ///   [`BusLock`](rsemu_core::space::BusLock)'s documented residual rather
-    ///   than something new here. Note there is no plain 16-byte store to race
-    ///   with: `STP` of two `X` registers is *not* single-copy atomic across
-    ///   its sixteen bytes (DDI 0487 B2.2.1 gives it per-register atomicity
-    ///   only), so a guest racing one against a pair has no architectural
-    ///   claim to begin with. What is left is a plain 8-byte `STR` overlapping
-    ///   half the pair, which the architecture does order and this does not —
-    ///   the same line the bus lock draws everywhere else, for the same
-    ///   reason: closing it means every store in the machine taking the lock.
-    ///
-    /// The `STXP` half needed the lock for a second reason, which
-    /// [`Exec::exclusive`] states where it applies to `STXR` too: the
-    /// reservation check and the store are separate acts, and two cores that
-    /// both checked before either stored would both succeed.
+    /// Device accesses, separate mappings and native host-pointer writes
+    /// outside the space do not provide that RAM guarantee. Two distinct
+    /// guest loads may still observe the commit between them.
     fn exclusive_pair(&mut self, word: u32, fmt: Fmt) -> Result<(), Trap> {
         // Held across both halves and both directions, before either issues an
         // access: the load's two reads are one 16-byte access to any other
@@ -3559,22 +3538,72 @@ impl<'a> Exec<'a> {
                     return Err(trap);
                 }
             };
+            self.st.exclusive_value = Some((addr, total, ExclusiveValue::Pair([first, second])));
             self.write_reg(t, width, false, first);
             self.write_reg(t2, width, false, second);
             return Ok(());
         }
 
         let status_reg = isa::rm(word);
-        let matched = self.reservation_holds(addr);
-        if matched {
-            let first = self.read_reg(t, 64, false);
-            let second = self.read_reg(t2, 64, false);
-            self.store(addr, elem, first)?;
-            self.store(addr.wrapping_add(elem), elem, second)?;
-        }
+        let stored = match self.st.exclusive_value {
+            Some((at, read, ExclusiveValue::Pair(expected)))
+                if at == addr && read == total && self.reservation_holds(addr) =>
+            {
+                let values = [
+                    self.read_reg(t, width, false),
+                    self.read_reg(t2, width, false),
+                ];
+                let each = Width::from_bytes(elem).ok_or_else(Trap::undefined)?;
+                self.store_exclusive_pair(addr, each, expected, values)
+            }
+            _ => Ok(false),
+        };
         self.drop_reservation();
-        self.write_reg(status_reg, 32, false, u64::from(!matched));
+        self.write_reg(status_reg, 32, false, u64::from(!stored?));
         Ok(())
+    }
+
+    /// DDI 0487 B2.9. A naturally aligned pair lies in one translation
+    /// page. Resolve the entire span before modifying RAM so a change to
+    /// either element fails the attempt without storing the other one.
+    /// Keep two access charges, as for the two reads of LDXP.
+    fn store_exclusive_pair(
+        &mut self,
+        addr: u64,
+        each: Width,
+        expected: [u64; 2],
+        values: [u64; 2],
+    ) -> Result<bool, Trap> {
+        let pa = self.translate_for(addr, Access::Store)?;
+        self.charge();
+        self.note_write(pa);
+        self.publish();
+        let exchanged = self.monitor.and_then(|slot| {
+            let Some(view) = self.space.try_view() else {
+                return Some(Ok(false));
+            };
+            view.store_exclusive_pair_ram(slot, pa, each, expected, values)
+        });
+        let first = exchanged.unwrap_or_else(|| {
+            // MMIO and split spans retain the original two accesses, with
+            // no extra device read or replay of the first write.
+            self.tlb
+                .write_phys(self.space, pa, each, values[0], self.base_attrs())
+                .map(|()| true)
+        });
+        self.settle();
+        let stored = first.map_err(|_| {
+            self.st.faults = self.st.faults.wrapping_add(1);
+            self.data_abort(addr, mmu::Fault::External, Access::Store)
+        })?;
+        if exchanged.is_some() {
+            self.charge();
+            self.publish();
+            self.settle();
+        } else {
+            self.write_once(addr.wrapping_add(each.bytes()), each, values[1])?;
+        }
+        Ok(stored)
     }
 
     /// The `FEAT_LSE` atomics.
@@ -3655,7 +3684,7 @@ impl<'a> Exec<'a> {
                     break old;
                 }
                 let new = self.read_reg(t, width, false);
-                if self.store_exchange(addr, bytes, old, new)? {
+                if self.store_exchange(addr, bytes, old, new, None)? {
                     break old;
                 }
             };
@@ -3692,7 +3721,7 @@ impl<'a> Exec<'a> {
                     _ => old.min(operand),
                 }
             };
-            if self.store_exchange(addr, bytes, old, new)? {
+            if self.store_exchange(addr, bytes, old, new, None)? {
                 break old;
             }
         };

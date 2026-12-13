@@ -737,6 +737,20 @@ fn a_strex_without_a_ldrex_fails_and_a_different_granule_fails() {
 }
 
 #[test]
+fn a_different_word_in_the_same_granule_is_not_a_matching_pair() {
+    let m = V7::a9();
+    // ldrex r0, [r1] then strex r2, r0, [r3]
+    m.run(&[0xe191_0f9f, 0xe183_2f90]);
+    m.set(1, 0x4000);
+    m.set(3, 0x4004);
+    m.poke(0x4000, 7);
+    m.steps(2);
+    assert_eq!(m.r(2), 1);
+    assert_eq!(m.peek(0x4004), 0);
+    assert_eq!(m.cpu.space().unwrap().monitor().outstanding(), 0);
+}
+
+#[test]
 fn an_exception_between_the_pair_breaks_it() {
     let m = V7::a9();
     // ldrex r0, [r1]; strex r2, r0, [r1] with an IRQ taken in between.
@@ -784,12 +798,67 @@ fn byte_half_and_doubleword_exclusives() {
 }
 
 #[test]
+fn a_big_endian_strexd_swaps_each_word_in_address_order() {
+    let m = V7::a9();
+    // setend be, ldrexd r4, r5, [r1], strexd r3, r6, r7, [r1]
+    m.run(&[0xf101_0200, 0xe1b1_4f9f, 0xe1a1_3f96]);
+    m.poke(0x4000, 0x4433_2211);
+    m.poke(0x4004, 0x8877_6655);
+    m.set(1, 0x4000);
+    m.set(6, 0x0123_4567);
+    m.set(7, 0x89ab_cdef);
+    m.steps(3);
+    assert_eq!((m.r(4), m.r(5)), (0x1122_3344, 0x5566_7788));
+    assert_eq!(m.r(3), 0);
+    assert_eq!((m.peek(0x4000), m.peek(0x4004)), (0x6745_2301, 0xefcd_ab89));
+}
+
+#[test]
 fn a_misaligned_exclusive_faults_whatever_sctlr_a_says() {
     let m = one(0xe191_0f9f, &[(1, 0x4002)]); // ldrex r0, [r1]
     assert_eq!(m.cpu.mode(), Mode::ABORT);
     assert_eq!(m.cpu.pc(), 0x10);
     let m = one(0xe1b2_0f9f, &[(2, 0x4004)]); // ldrexd at a word, not doubleword
     assert_eq!(m.cpu.mode(), Mode::ABORT);
+}
+
+/// Inject the write after the CPU's preliminary slot check but before
+/// STREX commits. Comparing the bytes alone would miss both stores.
+#[test]
+fn a_store_after_the_initial_monitor_check_invalidates_strex_even_on_aba() {
+    use rsemu_core::space::{MemAttrs, RequesterId};
+    use rsemu_core::value::Width;
+
+    #[derive(Debug)]
+    struct Intervene(Arc<AddressSpace>);
+
+    impl GlobalMonitor for Intervene {
+        fn mark(&self, _: RequesterId, _: u64, _: u32) {}
+
+        fn store_exclusive(&self, _: RequesterId, pa: u64, _: u32) -> bool {
+            for value in [7, 0] {
+                self.0
+                    .write(pa, Width::U32, value, MemAttrs::DEFAULT)
+                    .unwrap();
+            }
+            true
+        }
+
+        fn observe_store(&self, _: RequesterId, _: u64, _: u32) {}
+    }
+
+    let m = V7::a9();
+    let space = m.cpu.space().unwrap();
+    m.cpu
+        .attach_global_monitor(Arc::new(Intervene(space.clone())));
+    // ldrex r0, [r1] then strex r2, r3, [r1]
+    m.run(&[0xe191_0f9f, 0xe181_2f93]);
+    m.set(1, 0x4000);
+    m.set(3, 99);
+    m.steps(2);
+    assert_eq!(m.r(2), 1, "STREX must fail");
+    assert_eq!(m.peek(0x4000), 0);
+    assert_eq!(space.monitor().outstanding(), 0);
 }
 
 #[test]
