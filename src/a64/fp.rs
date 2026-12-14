@@ -502,17 +502,6 @@ pub const fn inf(prec: Prec, negative: bool) -> u64 {
 ///   nothing about IEEE 754 predicts it.
 #[must_use]
 pub fn mul_add(prec: Prec, addend: u64, op1: u64, op2: u64, env: Env) -> (u64, Flags) {
-    let class = |v: u64| classify(prec, v);
-    let (ca, c1, c2) = (class(addend), class(op1), class(op2));
-    let is_inf = |c: Category| matches!(c, Category::NegativeInfinity | Category::PositiveInfinity);
-    let is_zero = |c: Category| matches!(c, Category::NegativeZero | Category::PositiveZero);
-
-    // The override, which beats the propagation below: it fires on a *quiet*
-    // NaN addend only, so a signaling one still propagates through
-    // `process_nans`.
-    if ca == Category::QuietNan && ((is_inf(c1) && is_zero(c2)) || (is_zero(c1) && is_inf(c2))) {
-        return (default_nan(prec, env), Flags::INVALID);
-    }
     if let Some(result) = process_nans(prec, [addend, op1, op2], env) {
         return result;
     }
@@ -530,26 +519,40 @@ pub fn mul_add(prec: Prec, addend: u64, op1: u64, op2: u64, env: Env) -> (u64, F
 /// operand still wins over the special case.
 #[must_use]
 pub fn mulx(prec: Prec, a: u64, b: u64, env: Env) -> (u64, Flags) {
-    let (ca, cb) = (classify(prec, a), classify(prec, b));
-    let is_inf = |c: Category| matches!(c, Category::NegativeInfinity | Category::PositiveInfinity);
-    let is_sub =
-        |c: Category| matches!(c, Category::NegativeSubnormal | Category::PositiveSubnormal);
-    let flushes = env.subnormal_inputs.flushes();
-    let is_zero = |c: Category| {
-        matches!(c, Category::NegativeZero | Category::PositiveZero) || (flushes && is_sub(c))
-    };
-    if (is_inf(ca) && is_zero(cb)) || (is_zero(ca) && is_inf(cb)) {
-        let flags = if flushes && (is_sub(ca) || is_sub(cb)) {
-            Flags::DENORMAL
-        } else {
-            Flags::NONE
-        };
+    let ca = classify(prec, a);
+    let cb = classify(prec, b);
+    if inf_times_zero(ca, cb, env) {
+        let flags = input_flags(&[ca, cb], env);
         // `FPTwo(sign)`: exponent one above the bias and a zero fraction,
         // which at every precision is the top two bits `01`.
         let two = 1u64 << (8 * prec.bytes() - 2);
         return (two | ((a ^ b) & sign_bit(prec)), flags);
     }
     mul(prec, a, b, env)
+}
+
+fn is_subnormal(c: Category) -> bool {
+    matches!(c, Category::NegativeSubnormal | Category::PositiveSubnormal)
+}
+
+/// The zero tested by `FPMulX` and `FPMulAdd` is the one after `FPUnpack`.
+fn inf_times_zero(a: Category, b: Category, env: Env) -> bool {
+    let is_inf = |c| matches!(c, Category::NegativeInfinity | Category::PositiveInfinity);
+    let is_zero = |c| {
+        matches!(c, Category::NegativeZero | Category::PositiveZero)
+            || (env.subnormal_inputs.flushes() && is_subnormal(c))
+    };
+    (is_inf(a) && is_zero(b)) || (is_zero(a) && is_inf(b))
+}
+
+/// Recover the operand exceptions on paths that bypass `float`'s unpacking.
+/// Half-precision FZ16 flushes silently, whereas FZ reports IDC.
+fn input_flags(classes: &[Category], env: Env) -> Flags {
+    if env.subnormal_inputs.reports() && classes.iter().copied().any(is_subnormal) {
+        Flags::DENORMAL
+    } else {
+        Flags::NONE
+    }
 }
 
 /// `FPProcessNaNs3`: which NaN a three-operand instruction returns.
@@ -563,23 +566,27 @@ pub fn mulx(prec: Prec, a: u64, b: u64, env: Env) -> (u64, Flags) {
 ///
 /// `None` means no operand was a NaN and the caller should do arithmetic.
 fn process_nans(prec: Prec, ops: [u64; 3], env: Env) -> Option<(u64, Flags)> {
-    let class = |v: u64| classify(prec, v);
-    let signaling = ops.iter().any(|&v| class(v) == Category::SignalingNan);
-    let flags = if signaling {
-        Flags::INVALID
-    } else {
-        Flags::NONE
-    };
-    let pick = ops
+    let classes = ops.map(|v| classify(prec, v));
+    let pick = classes
         .iter()
-        .find(|&&v| class(v) == Category::SignalingNan)
-        .or_else(|| ops.iter().find(|&&v| class(v) == Category::QuietNan))?;
+        .position(|&c| c == Category::SignalingNan)
+        .or_else(|| classes.iter().position(|&c| c == Category::QuietNan))?;
+
+    // FPMulAdd unpacks all three operands before processing any NaN. A
+    // subnormal elsewhere still sets IDC even when this path returns early.
+    let mut flags = input_flags(&classes, env);
+    if classes[0] == Category::QuietNan && inf_times_zero(classes[1], classes[2], env) {
+        return Some((default_nan(prec, env), flags | Flags::INVALID));
+    }
+    if classes[pick] == Category::SignalingNan {
+        flags |= Flags::INVALID;
+    }
     if env.nan.propagate == rsemu_float::Propagate::Default {
         return Some((default_nan(prec, env), flags));
     }
     // A propagated NaN always comes back quiet, sign and payload intact
     // (IEEE 754-2019 §6.2.3).
-    Some((pick | quiet_bit(prec), flags))
+    Some((ops[pick] | quiet_bit(prec), flags))
 }
 
 /// The significand bit that distinguishes a quiet NaN from a signaling one.
@@ -650,23 +657,14 @@ pub fn compare(prec: Prec, a: u64, b: u64, signal_all: bool, env: Env) -> (Nzcv,
 
 /// `FPUnpack`'s treatment of a subnormal operand, as a bit operation.
 ///
-/// The arithmetic in `float` does this itself, from the same [`Env`] fields —
-/// this exists only for [`compare`], which reaches `float` through a function
-/// that takes no environment because comparison is not arithmetic and raises
-/// nothing of its own.
+/// Used by comparisons and format conversions that handle input flushing
+/// separately from the arithmetic in `float`.
 fn flush_operand(prec: Prec, value: u64, env: Env) -> (u64, Flags) {
-    let subnormal = matches!(
-        classify(prec, value),
-        Category::NegativeSubnormal | Category::PositiveSubnormal
-    );
-    if !subnormal {
+    let class = classify(prec, value);
+    if !is_subnormal(class) {
         return (value, Flags::NONE);
     }
-    let flags = if env.subnormal_inputs.reports() {
-        Flags::DENORMAL
-    } else {
-        Flags::NONE
-    };
+    let flags = input_flags(&[class], env);
     let value = if env.subnormal_inputs.flushes() {
         value & sign_bit(prec)
     } else {
@@ -831,31 +829,54 @@ pub fn from_alt_half(to: Prec, value: u64) -> (u64, Flags) {
 /// `Env::ARM` already carries.
 #[must_use]
 pub fn to_int(prec: Prec, value: u64, bits: u32, signed: bool, env: Env) -> (u64, Flags) {
+    to_fixed(prec, value, bits, 0, signed, env)
+}
+
+/// `FPToFixed` unpacks the original input under FPCR, scales the exponent
+/// exactly and rounds once. A separate floating-point multiply would consume
+/// a flushed operand's IDC and could raise spurious overflow or inexact.
+pub(super) fn to_fixed(
+    prec: Prec,
+    value: u64,
+    bits: u32,
+    fbits: u32,
+    signed: bool,
+    env: Env,
+) -> (u64, Flags) {
     if signed {
-        let (v, f) = by_prec!(prec, to_signed, value, bits, env);
+        let (v, f) = by_prec!(prec, to_signed_fixed, value, bits, fbits, env);
         (v as u64, f)
     } else {
-        by_prec!(prec, to_unsigned, value, bits, env)
+        by_prec!(prec, to_unsigned_fixed, value, bits, fbits, env)
     }
 }
 
 /// `SCVTF`/`UCVTF`: integer to float.
 #[must_use]
 pub fn from_int(prec: Prec, value: u64, bits: u32, signed: bool, env: Env) -> (u64, Flags) {
+    from_fixed(prec, value, bits, 0, signed, env)
+}
+
+/// `FixedToFP` also scales before rounding, even when the unscaled integer
+/// is too large to fit the destination format.
+pub(super) fn from_fixed(
+    prec: Prec,
+    value: u64,
+    bits: u32,
+    fbits: u32,
+    signed: bool,
+    env: Env,
+) -> (u64, Flags) {
     if signed {
-        by_prec!(prec, from_signed, value as i64, bits, env)
+        by_prec!(prec, from_signed_fixed, value as i64, bits, fbits, env)
     } else {
-        by_prec!(prec, from_unsigned, value, bits, env)
+        by_prec!(prec, from_unsigned_fixed, value, bits, fbits, env)
     }
 }
 
-/// Scale a floating-point value by `2^shift`, for the fixed-point conversions.
-///
-/// Multiplying by a power of two is exact whenever it does not leave the
-/// format's range, so this is a real multiply rather than an exponent poke:
-/// the underflow and overflow a fixed-point conversion at an extreme scale
-/// genuinely can produce then come out of the same rounding step as everything
-/// else. `FixedToFP` and `FPToFixed` both spell it as a multiplication too.
+/// Scale a floating-point value by `2^shift`, rounding at each multiplication
+/// and collecting each step's flags. Fixed-point instructions scale exactly
+/// inside the conversion instead.
 #[must_use]
 pub fn scale_by_pow2(prec: Prec, value: u64, shift: i32, env: Env) -> (u64, Flags) {
     let mut out = value;
@@ -865,9 +886,6 @@ pub fn scale_by_pow2(prec: Prec, value: u64, shift: i32, env: Env) -> (u64, Flag
     } else {
         (half(prec), -shift)
     };
-    // A fixed-point scale is at most 64, so this is a bounded loop over a
-    // small count rather than a shift that has to worry about overflowing an
-    // exponent field.
     for _ in 0..count {
         let (v, f) = mul(prec, out, step, env);
         out = v;
@@ -1063,6 +1081,26 @@ mod tests {
         // Without `FZ` the inexact product is a subnormal and says both.
         let (_, f) = mul(Prec::Double, min, d(0.3), Env::ARM);
         assert_eq!(f, Flags::UNDERFLOW | Flags::INEXACT);
+    }
+
+    #[test]
+    fn extended_multiply_preserves_input_exceptions_for_infinity_times_zero() {
+        for (prec, control, flags) in [
+            (Prec::Half, fpcr::FZ16, Flags::NONE),
+            (Prec::Single, fpcr::FZ, Flags::DENORMAL),
+            (Prec::Double, fpcr::FZ, Flags::DENORMAL),
+        ] {
+            let negative_subnormal = sign_bit(prec) | 1;
+            assert_eq!(
+                mulx(
+                    prec,
+                    negative_subnormal,
+                    inf(prec, false),
+                    env(control, prec)
+                ),
+                (sign_bit(prec) | two(prec), flags)
+            );
+        }
     }
 
     #[test]

@@ -1483,6 +1483,24 @@ static LEDGER: &[Row] = &[
         0x7fc0_0000,
         fpscr::IOC,
     ),
+    // Under FZ even a quiet-NaN result records the other operand's
+    // replacement by zero. Infinity times that zero also raises invalid.
+    row(
+        Op::MulAdd(0x7fc0_abcd),
+        0,
+        1,
+        fpscr::FZ,
+        0x7fc0_abcd,
+        fpscr::IDC,
+    ),
+    row(
+        Op::MulAdd(0x7fc0_abcd),
+        0x7f80_0000,
+        1,
+        fpscr::FZ,
+        0x7fc0_0000,
+        fpscr::IDC | fpscr::IOC,
+    ),
     // The ordinary fused case: one rounding over the whole product.
     row(
         Op::MulAdd(0xbf80_0002),

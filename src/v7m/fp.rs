@@ -459,13 +459,17 @@ pub fn mul_add64(addend: u64, op1: u64, op2: u64, env: Env) -> (u64, Flags) {
 
 /// `FPMulAdd` at either precision.
 fn mul_add_g<F: Format>(addend: u64, op1: u64, op2: u64, env: Env) -> (u64, Flags) {
-    if rsemu_float::classify::<F>(addend) == Category::QuietNan
-        && ((is_inf::<F>(op1) && is_zero::<F>(op2)) || (is_zero::<F>(op1) && is_inf::<F>(op2)))
-    {
-        return (default_nan::<F>(env), Flags::INVALID);
-    }
-    if let Some(result) = process_nans3::<F>([addend, op1, op2], env) {
-        return result;
+    let operands = [addend, op1, op2];
+    if let Some((nan, mut flags)) = process_nans3::<F>(operands, env) {
+        // This path bypasses fma, so account for FPUnpack on every operand
+        // here. A flushed multiplier is zero for the infinity override.
+        let [a, x, y] = operands.map(|v| flush_operand::<F>(v, env, &mut flags));
+        if rsemu_float::classify::<F>(a) == Category::QuietNan
+            && ((is_inf::<F>(x) && is_zero::<F>(y)) || (is_zero::<F>(x) && is_inf::<F>(y)))
+        {
+            return (default_nan::<F>(env), flags | Flags::INVALID);
+        }
+        return (nan, flags);
     }
     rsemu_float::fma::<F>(op1, op2, addend, env)
 }
@@ -473,17 +477,21 @@ fn mul_add_g<F: Format>(addend: u64, op1: u64, op2: u64, env: Env) -> (u64, Flag
 /// `FPProcessNaNs3`: which NaN a three-operand instruction returns, or `None`
 /// when no operand is a NaN and the caller should do arithmetic.
 fn process_nans3<F: Format>(ops: [u64; 3], env: Env) -> Option<(u64, Flags)> {
-    let class = |v: u64| rsemu_float::classify::<F>(v);
-    let signaling = ops.iter().any(|&v| class(v) == Category::SignalingNan);
-    let flags = if signaling {
-        Flags::INVALID
-    } else {
-        Flags::NONE
-    };
-    let pick = ops
-        .iter()
-        .find(|&&v| class(v) == Category::SignalingNan)
-        .or_else(|| ops.iter().find(|&&v| class(v) == Category::QuietNan))?;
+    // Remember the first quiet NaN while looking for a signaling one.
+    let mut pick = None;
+    let mut flags = Flags::NONE;
+    for v in ops {
+        match rsemu_float::classify::<F>(v) {
+            Category::SignalingNan => {
+                pick = Some(v);
+                flags |= Flags::INVALID;
+                break;
+            }
+            Category::QuietNan if pick.is_none() => pick = Some(v),
+            _ => {}
+        }
+    }
+    let pick = pick?;
     if env.nan.propagate == rsemu_float::Propagate::Default {
         return Some((default_nan::<F>(env), flags));
     }
@@ -523,29 +531,30 @@ pub fn compare64(a: u64, b: u64, signal_all: bool, env: Env) -> (u32, Flags) {
     compare_g::<B64>(a, b, signal_all, env)
 }
 
+/// `FPUnpack` applies FPSCR.FZ even when a comparison or a NaN result
+/// bypasses the arithmetic that usually reports the operand exceptions.
+fn flush_operand<F: Format>(v: u64, env: Env, flags: &mut Flags) -> u64 {
+    if env.subnormal_inputs.flushes()
+        && matches!(
+            rsemu_float::classify::<F>(v),
+            Category::NegativeSubnormal | Category::PositiveSubnormal
+        )
+    {
+        if env.subnormal_inputs.reports() {
+            *flags |= Flags::DENORMAL;
+        }
+        v & F::SIGN
+    } else {
+        v
+    }
+}
+
 /// `FPCompare` at either precision.
 fn compare_g<F: Format>(a: u64, b: u64, signal_all: bool, env: Env) -> (u32, Flags) {
     use ::core::cmp::Ordering;
     let mut flags = Flags::NONE;
-    // `FPCompare` unpacks its operands *through* `FPSCR`, so flush-to-zero
-    // applies here as it does to arithmetic: with `FZ` set, a subnormal
-    // compares equal to a zero of the same sign and sets `IDC`. A comparison
-    // that read the raw encodings would call the same pair unequal.
-    let mut flush = |v: u64| {
-        let subnormal = matches!(
-            rsemu_float::classify::<F>(v),
-            Category::NegativeSubnormal | Category::PositiveSubnormal
-        );
-        if subnormal && env.subnormal_inputs.flushes() {
-            if env.subnormal_inputs.reports() {
-                flags |= Flags::DENORMAL;
-            }
-            v & F::SIGN
-        } else {
-            v
-        }
-    };
-    let (a, b) = (flush(a), flush(b));
+    let a = flush_operand::<F>(a, env, &mut flags);
+    let b = flush_operand::<F>(b, env, &mut flags);
     let nzcv = match rsemu_float::compare::<F>(a, b) {
         Some(Ordering::Equal) => fpscr::Z | fpscr::C,
         Some(Ordering::Less) => fpscr::N,

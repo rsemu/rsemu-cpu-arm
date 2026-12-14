@@ -4102,17 +4102,6 @@ impl<'a> Exec<'a> {
 
     /// Conversion between a SIMD&FP register and a fixed-point value in a
     /// general one.
-    ///
-    /// # Why scaling by a power of two is done as a multiplication
-    ///
-    /// `FixedToFP` and `FPToFixed` both divide or multiply by `2^fbits` in
-    /// *unbounded* real arithmetic and round once at the end. Doing it as a
-    /// sequence of exact multiplications by two gives the same answer here,
-    /// and the reason is a range argument rather than luck: `fbits` is at most
-    /// 64 and the integer is at most 64 bits, so every intermediate value in
-    /// the `SCVTF` direction stays above `2^-64` — far inside binary32's
-    /// normal range, let alone binary64's — and every multiplication by two or
-    /// by a half is therefore exact. Nothing rounds twice.
     fn fp_fixed_convert(&mut self, word: u32) -> Result<(), Trap> {
         let d = isa::rd(word);
         let n = isa::rn(word);
@@ -4128,54 +4117,19 @@ impl<'a> Exec<'a> {
         }
         let fbits = isa::fbits(word);
         let env = fp::env(self.st.sys.fpcr, prec);
-        if prec == fp::Prec::Half {
-            // The range argument above is binary32's and binary64's, not
-            // binary16's: 2^-64 is far below half precision's subnormals,
-            // so the chain of halvings would round more than once. Half
-            // goes through `float`'s fixed-point conversions, which scale
-            // on the exponent and round once.
-            let opcode = isa::cvt_opcode(word);
-            if opcode > 0b011 {
-                return Err(Trap::undefined());
-            }
-            // `SCVTF` 0b010, `UCVTF` 0b011, `FCVTZS` 0b000, `FCVTZU` 0b001.
-            let to_float = opcode & 0b010 != 0;
-            let signed = opcode & 1 == 0;
-            let value = if to_float {
-                self.read_reg(n, int_bits, false)
-            } else {
-                self.st.v.read(n, bytes)
-            };
-            let (result, flags) = fp16::fixed(to_float, signed, value, int_bits, fbits, env);
-            self.set_fp_flags(flags);
-            if to_float {
-                self.st.v.write(d, bytes, result);
-            } else {
-                self.write_reg(d, int_bits, false, result);
-            }
-            return Ok(());
-        }
         match isa::cvt_opcode(word) {
-            0b010 | 0b011 => {
-                let signed = isa::cvt_opcode(word) == 0b010;
+            opcode @ (0b010 | 0b011) => {
                 let value = self.read_reg(n, int_bits, false);
-                let (converted, mut flags) = fp::from_int(prec, value, int_bits, signed, env);
-                let (result, scale_flags) =
-                    fp::scale_by_pow2(prec, converted, -(fbits as i32), env);
-                flags |= scale_flags;
+                let (result, flags) =
+                    fp::from_fixed(prec, value, int_bits, fbits, opcode == 0b010, env);
                 self.set_fp_flags(flags);
                 self.st.v.write(d, bytes, result);
             }
             opcode @ (0b000 | 0b001) => {
                 let value = self.st.v.read(n, bytes);
-                // The scale-up is discarded of its own exceptions on purpose:
-                // `FPToFixed` performs it in real arithmetic, so it can raise
-                // nothing, and a value large enough to overflow the format
-                // here was already out of the integer's range — which the
-                // conversion below reports as invalid, exactly as it should.
-                let (scaled, _) = fp::scale_by_pow2(prec, value, fbits as i32, env);
                 let env = env.round(Round::TowardZero);
-                let (result, flags) = fp::to_int(prec, scaled, int_bits, opcode == 0b000, env);
+                let (result, flags) =
+                    fp::to_fixed(prec, value, int_bits, fbits, opcode == 0b000, env);
                 self.set_fp_flags(flags);
                 self.write_reg(d, int_bits, false, result);
             }
@@ -6404,37 +6358,15 @@ fn fixed_convert(
     fbits: u32,
     env: Env,
 ) -> Result<(u64, Flags), Trap> {
-    let op = match op {
-        Op::ScvtfFixScalar => Op::ScvtfFixVec,
-        Op::UcvtfFixScalar => Op::UcvtfFixVec,
-        Op::FcvtzsFixScalar => Op::FcvtzsFixVec,
-        Op::FcvtzuFixScalar => Op::FcvtzuFixVec,
-        op => op,
-    };
-    if prec == fp::Prec::Half {
-        // Exactly, for the reason `Exec::fp_fixed_convert` gives.
-        let to_float = matches!(op, Op::ScvtfFixVec | Op::UcvtfFixVec);
-        let signed = matches!(op, Op::ScvtfFixVec | Op::FcvtzsFixVec);
-        if !to_float && !matches!(op, Op::FcvtzsFixVec | Op::FcvtzuFixVec) {
-            return Err(Trap::undefined());
-        }
-        return Ok(fp16::fixed(to_float, signed, value, bits, fbits, env));
-    }
     match op {
-        Op::ScvtfFixVec | Op::UcvtfFixVec => {
-            let (converted, mut flags) =
-                fp::from_int(prec, value, bits, op == Op::ScvtfFixVec, env);
-            let (result, scale) = fp::scale_by_pow2(prec, converted, -(fbits as i32), env);
-            flags |= scale;
-            Ok((result, flags))
+        Op::ScvtfFixScalar | Op::ScvtfFixVec | Op::UcvtfFixScalar | Op::UcvtfFixVec => {
+            let signed = matches!(op, Op::ScvtfFixScalar | Op::ScvtfFixVec);
+            Ok(fp::from_fixed(prec, value, bits, fbits, signed, env))
         }
-        Op::FcvtzsFixVec | Op::FcvtzuFixVec => {
-            // As on the scalar side, the scale-up cannot raise anything of its
-            // own: it happens in real arithmetic in `FPToFixed`, and a value
-            // too large for the format was already out of the integer's range.
-            let (scaled, _) = fp::scale_by_pow2(prec, value, fbits as i32, env);
+        Op::FcvtzsFixScalar | Op::FcvtzsFixVec | Op::FcvtzuFixScalar | Op::FcvtzuFixVec => {
+            let signed = matches!(op, Op::FcvtzsFixScalar | Op::FcvtzsFixVec);
             let env = env.round(Round::TowardZero);
-            Ok(fp::to_int(prec, scaled, bits, op == Op::FcvtzsFixVec, env))
+            Ok(fp::to_fixed(prec, value, bits, fbits, signed, env))
         }
         _ => Err(Trap::undefined()),
     }

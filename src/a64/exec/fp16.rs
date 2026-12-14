@@ -1010,32 +1010,3 @@ fn bf_dot_add(addend: u64, a1: u64, a2: u64, b1: u64, b2: u64) -> u64 {
 fn bf16_convert(value: u64, fpcr: u64) -> (u64, Flags) {
     rsemu_float::convert::<B32, Bf16>(value, fp::env(fpcr, Prec::Single))
 }
-
-/// `FixedToFP` and `FPToFixed` on a half, for the fixed-point conversions
-/// the base interpreter reaches with `ftype == 0b11` or halfword lanes:
-/// `float`'s fixed-point conversions, which scale on the exponent and round
-/// once.
-pub(super) fn fixed(
-    to_float: bool,
-    signed: bool,
-    value: u64,
-    int_bits: u32,
-    fbits: u32,
-    env: Env,
-) -> (u64, Flags) {
-    if to_float {
-        if signed {
-            rsemu_float::from_signed_fixed::<B16>(value as i64, int_bits, fbits, env)
-        } else {
-            rsemu_float::from_unsigned_fixed::<B16>(value, int_bits, fbits, env)
-        }
-    } else {
-        let env = env.round(Round::TowardZero);
-        if signed {
-            let (v, f) = rsemu_float::to_signed_fixed::<B16>(value, int_bits, fbits, env);
-            (v as u64, f)
-        } else {
-            rsemu_float::to_unsigned_fixed::<B16>(value, int_bits, fbits, env)
-        }
-    }
-}
