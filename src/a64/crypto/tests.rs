@@ -91,7 +91,7 @@ fn aes_128_encrypts_and_decrypts_fips_197_c1() {
 #[test]
 fn clmul_is_carry_less() {
     // (x + 1)^2 = x^2 + 1 over GF(2), where an integer multiply would carry.
-    assert_eq!(clmul(3, 3), 5);
-    assert_eq!(clmul(u64::MAX, 1), u128::from(u64::MAX));
-    assert_eq!(clmul(1 << 63, 1 << 63), 1 << 126);
+    assert_eq!(clmul::<64>(3, 3), 5);
+    assert_eq!(clmul::<64>(u64::MAX, 1), u128::from(u64::MAX));
+    assert_eq!(clmul::<64>(1 << 63, 1 << 63), 1 << 126);
 }

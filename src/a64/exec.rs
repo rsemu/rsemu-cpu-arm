@@ -4348,12 +4348,13 @@ impl<'a> Exec<'a> {
             Fmt::VecTwoMiscFp | Fmt::VecCmpZeroFp => self.simd_two_misc_fp(word, op),
             Fmt::VecNarrow => self.simd_narrow(word, op),
             Fmt::VecWiden => self.simd_widen(word),
+            Fmt::VecPairLong => self.simd_pair_long(word, op),
             Fmt::VecAcross => self.simd_across(word, op),
             Fmt::VecAcrossFp => self.simd_across_fp(word, op),
             Fmt::VecExt => self.simd_ext(word),
             Fmt::VecTable => self.simd_table(word, op),
             Fmt::VecShiftImm => self.simd_shift_imm(word, op, false),
-            Fmt::SimdScalarShiftD => self.simd_shift_imm(word, op, true),
+            Fmt::SimdScalarShiftD | Fmt::SimdScalarFix => self.simd_shift_imm(word, op, true),
             Fmt::VecShiftLong | Fmt::VecShiftLongFixed => self.simd_shift_long(word, op),
             Fmt::VecShiftNarrow => self.simd_shift_narrow(word, op),
             Fmt::VecThreeDiff | Fmt::VecThreeWide => self.simd_three_diff(word, op, fmt),
@@ -4517,6 +4518,8 @@ impl<'a> Exec<'a> {
                     | Op::UminVec
                     | Op::SabdVec
                     | Op::UabdVec
+                    | Op::SabaVec
+                    | Op::UabaVec
                     | Op::SmaxpVec
                     | Op::SminpVec
                     | Op::UmaxpVec
@@ -4585,8 +4588,7 @@ impl<'a> Exec<'a> {
             return Ok(());
         }
 
-        // `MLA` and `MLS` accumulate into the destination, so they read it.
-        let accumulate = matches!(op, Op::MlaVec | Op::MlsVec);
+        let accumulate = matches!(op, Op::MlaVec | Op::MlsVec | Op::SabaVec | Op::UabaVec);
         let current = self.st.v.q(d);
         let f: fn(u32, u64, u64) -> u64 = match op {
             Op::AddVec => simd::add,
@@ -4596,8 +4598,10 @@ impl<'a> Exec<'a> {
             Op::SminVec => simd::smin,
             Op::UmaxVec => simd::umax,
             Op::UminVec => simd::umin,
-            Op::SabdVec => simd::sabd,
-            Op::UabdVec => simd::uabd,
+            Op::SabdVec | Op::SabaVec => simd::sabd,
+            Op::UabdVec | Op::UabaVec => simd::uabd,
+            // PMUL fixes size=00 in the table. set_elem keeps the low byte.
+            Op::PmulVec => |_, a, b| super::crypto::clmul::<8>(a, b) as u64,
             Op::CmgtVec => simd::cmgt,
             Op::CmgeVec => simd::cmge,
             Op::CmhiVec => simd::cmhi,
@@ -4612,17 +4616,15 @@ impl<'a> Exec<'a> {
         for lane in 0..arr.lanes {
             let x = simd::elem(a, e, lane);
             let y = simd::elem(b, e, lane);
-            let product = f(e, x, y);
-            let value = if accumulate {
+            let mut value = f(e, x, y);
+            if accumulate {
                 let acc = simd::elem(current, e, lane);
-                if op == Op::MlaVec {
-                    simd::add(e, acc, product)
+                value = if op == Op::MlsVec {
+                    simd::sub(e, acc, value)
                 } else {
-                    simd::sub(e, acc, product)
-                }
-            } else {
-                product
-            };
+                    simd::add(e, acc, value)
+                };
+            }
             out = simd::set_elem(out, e, lane, value);
         }
         self.vset(d, arr, out);
@@ -5150,26 +5152,16 @@ impl<'a> Exec<'a> {
         Ok((31 - immh.leading_zeros(), immhb))
     }
 
-    /// Shifts by an immediate that keep the element width.
-    ///
-    /// `scalar` selects the doubleword-only forms ([`Fmt::SimdScalarShiftD`]),
-    /// which are this arithmetic over **one** lane. They are here rather than
-    /// in [`Self::simd_scalar_sat`] because that is all they are: `SHL D0, D1,
-    /// #32` is `SHL V0.2D, V1.2D, #32` with the second lane taken away, and
-    /// the eleven `Op` arms below would otherwise be written twice. What the
-    /// scalar rows do *not* share is the width rule — every one of them pins
-    /// `immh<3>`, so there is no arrangement to decode and no `Q` to read.
+    /// Same-width shifts and fixed-point conversions. The scalar forms
+    /// use one lane. The shift rows pin `immh<3>` to select D, while the
+    /// conversions take H, S or D from the highest set bit of `immh`.
     fn simd_shift_imm(&mut self, word: u32, op: Op, scalar: bool) -> Result<(), Trap> {
         let (e, immhb) = Self::shift_width(word)?;
         let arr = if scalar {
-            // One 64-bit lane, and `vset` below zeroes the rest of the
-            // register exactly as a 64-bit vector operation does — which is
-            // also what the architecture says a scalar write does.
-            Arrangement { esize: 3, lanes: 1 }
+            Arrangement { esize: e, lanes: 1 }
         } else {
             Arrangement::from_size(e, isa::q(word)).ok_or_else(Trap::undefined)?
         };
-        let e = arr.esize;
         let bits = arr.bits();
         let d = isa::rd(word);
         let a = self.st.v.q(isa::rn(word));
@@ -5260,8 +5252,7 @@ impl<'a> Exec<'a> {
                 }
                 _ => {
                     // The fixed-point conversions: `immh:immb` names the
-                    // number of fraction bits rather than a shift, and only
-                    // the 32- and 64-bit element widths carry one.
+                    // number of fraction bits. A byte is always reserved.
                     let Some((prec, env)) = env else {
                         return Err(Trap::undefined());
                     };
@@ -5352,6 +5343,34 @@ impl<'a> Exec<'a> {
         Ok(())
     }
 
+    /// DDI 0487 C7.2, SADDLP/UADDLP and SADALP/UADALP. Each pair
+    /// contributes to one wider lane, including 2S → 1D at Q=0.
+    fn simd_pair_long(&mut self, word: u32, op: Op) -> Result<(), Trap> {
+        let src = isa::simd_size(word);
+        let dst = src + 1;
+        let arr = Arrangement::whole(dst, isa::q(word)).ok_or_else(Trap::undefined)?;
+        let signed = matches!(op, Op::SaddlpVec | Op::SadalpVec);
+        let d = isa::rd(word);
+        let acc = if matches!(op, Op::SadalpVec | Op::UadalpVec) {
+            self.st.v.q(d)
+        } else {
+            0
+        };
+        let a = self.st.v.q(isa::rn(word));
+        let widen = |i| {
+            let x = simd::elem(a, src, i);
+            if signed { simd::sext(x, src) as u64 } else { x }
+        };
+        let mut out = 0;
+        for lane in 0..arr.lanes {
+            let sum = widen(2 * lane).wrapping_add(widen(2 * lane + 1));
+            let value = simd::add(dst, simd::elem(acc, dst, lane), sum);
+            out = simd::set_elem(out, dst, lane, value);
+        }
+        self.vset(d, arr, out);
+        Ok(())
+    }
+
     /// The widening three-register operations: `Vd` is twice the width of the
     /// narrow sources, and `Q` selects which half of them to read.
     fn simd_three_diff(&mut self, word: u32, op: Op, fmt: Fmt) -> Result<(), Trap> {
@@ -5428,6 +5447,20 @@ impl<'a> Exec<'a> {
                 }
                 Op::SaddlVec | Op::UaddlVec | Op::SaddwVec | Op::UaddwVec => simd::add(dst, x, y),
                 Op::SsublVec | Op::UsublVec | Op::SsubwVec | Op::UsubwVec => simd::sub(dst, x, y),
+                Op::SabdlVec | Op::UabdlVec | Op::SabalVec | Op::UabalVec => {
+                    // The magnitude always fits in the narrow width. Zero-extend
+                    // it even when the input pair is signed.
+                    let diff = if matches!(op, Op::SabdlVec | Op::SabalVec) {
+                        simd::sabd(src, raw_x, raw_y)
+                    } else {
+                        simd::uabd(src, raw_x, raw_y)
+                    };
+                    if matches!(op, Op::SabalVec | Op::UabalVec) {
+                        simd::add(dst, simd::elem(current, dst, lane), diff)
+                    } else {
+                        diff
+                    }
+                }
                 Op::SmullVec | Op::UmullVec => simd::mul(dst, x, y),
                 Op::SmlalVec | Op::UmlalVec => {
                     simd::add(dst, simd::elem(current, dst, lane), simd::mul(dst, x, y))
@@ -5646,6 +5679,8 @@ impl<'a> Exec<'a> {
             Op::FcmeqScalar
                 | Op::FcmgeScalar
                 | Op::FcmgtScalar
+                | Op::FacgeScalar
+                | Op::FacgtScalar
                 | Op::FabdScalar
                 | Op::FmulxScalar
                 | Op::FcmeqZeroScalar
@@ -5704,6 +5739,8 @@ impl<'a> Exec<'a> {
                             Op::FcmeqScalar | Op::FcmeqZeroScalar => (FpCmp::Eq, false),
                             Op::FcmgeScalar | Op::FcmgeZeroScalar => (FpCmp::Ge, false),
                             Op::FcmgtScalar | Op::FcmgtZeroScalar => (FpCmp::Gt, false),
+                            Op::FacgeScalar => (FpCmp::AbsGe, false),
+                            Op::FacgtScalar => (FpCmp::AbsGt, false),
                             Op::FcmleZeroScalar => (FpCmp::Ge, true),
                             Op::FcmltZeroScalar => (FpCmp::Gt, true),
                             _ => return Err(Trap::undefined()),
@@ -6367,6 +6404,13 @@ fn fixed_convert(
     fbits: u32,
     env: Env,
 ) -> Result<(u64, Flags), Trap> {
+    let op = match op {
+        Op::ScvtfFixScalar => Op::ScvtfFixVec,
+        Op::UcvtfFixScalar => Op::UcvtfFixVec,
+        Op::FcvtzsFixScalar => Op::FcvtzsFixVec,
+        Op::FcvtzuFixScalar => Op::FcvtzuFixVec,
+        op => op,
+    };
     if prec == fp::Prec::Half {
         // Exactly, for the reason `Exec::fp_fixed_convert` gives.
         let to_float = matches!(op, Op::ScvtfFixVec | Op::UcvtfFixVec);

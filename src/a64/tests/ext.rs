@@ -186,7 +186,7 @@ fn pmull_on_bytes_is_eight_carry_less_products() {
         for lane in 0..8 {
             let x = simd_byte(a, 8 * half + lane);
             let y = simd_byte(b, 8 * half + lane);
-            want |= crypto::clmul(x, y) << (16 * lane);
+            want |= crypto::clmul::<8>(x, y) << (16 * lane);
         }
         assert_eq!(
             h.cpu.v(reg),

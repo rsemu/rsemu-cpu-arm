@@ -709,13 +709,13 @@ impl Exec<'_> {
         let a = simd::elem(self.st.v.q(isa::rn(word)), 3, half);
         let b = simd::elem(self.st.v.q(isa::rm(word)), 3, half);
         let result = if op == Op::Pmull64 {
-            crypto::clmul(a, b)
+            crypto::clmul::<64>(a, b)
         } else {
             let mut out = 0u128;
             for lane in 0..8 {
                 let x = simd::elem(u128::from(a), 0, lane);
                 let y = simd::elem(u128::from(b), 0, lane);
-                out = simd::set_elem(out, 1, lane, crypto::clmul(x, y) as u64);
+                out = simd::set_elem(out, 1, lane, crypto::clmul::<8>(x, y) as u64);
             }
             out
         };

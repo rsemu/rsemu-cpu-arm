@@ -7242,4 +7242,5 @@ mod by_elem;
 mod ext;
 mod fp_elem;
 mod pauth;
+mod simd_arithmetic;
 mod sp_tbi;

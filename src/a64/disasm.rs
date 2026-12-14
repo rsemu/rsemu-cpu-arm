@@ -331,6 +331,8 @@ fn fp_scalar(op: isa::Op) -> bool {
         isa::Op::FcmeqScalar
             | isa::Op::FcmgeScalar
             | isa::Op::FcmgtScalar
+            | isa::Op::FacgeScalar
+            | isa::Op::FacgtScalar
             | isa::Op::FabdScalar
             | isa::Op::FmulxScalar
             | isa::Op::FcmeqZeroScalar
@@ -1241,6 +1243,12 @@ pub fn disassemble(word: u32, pc: u64, features: isa::Features) -> Disassembled 
             let arr = two_misc_arr(word, insn.fmt, insn.op);
             let _ = write!(ops, "{}, {}", varr(d, arr), varr(n, arr));
         }
+        Fmt::VecPairLong => {
+            let src = simd::Arrangement::from_size(isa::simd_size(word), isa::q(word));
+            // Q=0 and size=10 gives a valid 1D destination.
+            let dst = simd::Arrangement::whole(isa::simd_size(word) + 1, isa::q(word));
+            let _ = write!(ops, "{}, {}", varr(d, dst), varr(n, src));
+        }
         Fmt::VecCmpZero => {
             let arr = simd::Arrangement::from_size(isa::simd_size(word), isa::q(word));
             let _ = write!(ops, "{}, {}, #0", varr(d, arr), varr(n, arr));
@@ -1635,6 +1643,12 @@ pub fn disassemble(word: u32, pc: u64, features: isa::Features) -> Disassembled 
                 "{letter}{d}, {letter}{n}, #{}",
                 immhb.wrapping_sub(8 << esize)
             );
+        }
+        Fmt::SimdScalarFix => {
+            let (esize, immhb) = shift_of(word);
+            let letter = simd::elem_letter(esize);
+            let amount = (16 << esize) - immhb;
+            let _ = write!(ops, "{letter}{d}, {letter}{n}, #{amount}");
         }
         Fmt::SimdScalarShiftD => {
             // A doubleword by construction — `immh<3>` is pinned in the row,

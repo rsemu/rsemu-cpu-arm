@@ -63,15 +63,9 @@
 //!
 //! # What is deliberately absent
 //!
-//! Polynomial multiply, the reciprocal-estimate family (`FRECPE`, `FRSQRTE`,
-//! `FRECPS`, `FRSQRTS`, `FMULX`, `FRECPX`), `FEAT_FP16` arithmetic, the
-//! pairwise long adds (`SADDLP`, `UADALP`), the absolute-difference-long
-//! group (`SABAL`, `UABDL`), `FCVTXN`, the **scalar fixed-point conversions** (`SCVTF S0, S1, #32` and
-//! its three relatives, which share the scalar shift-by-immediate encoding
-//! with the shifts below and are the only thing left in it),
-//! `LD2`/`LD3`/`LD4` of a *single* structure and the replicating loads other
-//! than `LD1R`, and everything Armv8.1 and later added. Each is absent from
-//! the table, so each raises `UNDEFINED` rather than being quietly wrong.
+//! The single- and double-precision reciprocal estimates and steps
+//! (`FRECPE`, `FRSQRTE`, `FRECPS`, `FRSQRTS`, `FRECPX`) and `FCVTXN`
+//! still raise `UNDEFINED`.
 //!
 //! # What came off that list, and how it was chosen
 //!
@@ -242,9 +236,8 @@ impl Arrangement {
 
     /// The floating-point format the lanes hold.
     ///
-    /// `None` for a byte or halfword lane: half-precision *arithmetic* needs
-    /// `FEAT_FP16`, which this core does not have, and a byte is not a
-    /// floating-point format at all.
+    /// A byte has no floating-point format. Callers supporting halfword
+    /// arithmetic check `FEAT_FP16` separately.
     #[must_use]
     pub const fn prec(self) -> Option<Prec> {
         match self.esize {

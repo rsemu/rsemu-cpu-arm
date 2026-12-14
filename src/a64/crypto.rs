@@ -167,12 +167,12 @@ pub(crate) fn aes_inv_mix_columns(v: u128) -> u128 {
 }
 
 /// `PolynomialMult` (DDI 0487 J1.3): the carry-less product of two
-/// polynomials over GF(2), as wide as both together. Shared by the 8-bit and
-/// 64-bit `PMULL`; the caller masks the operands to their width.
+/// polynomials over GF(2), as wide as both together. The caller supplies
+/// byte lanes for `PMUL` and `PMULL`, or 64-bit lanes for `PMULL`.
 #[must_use]
-pub(crate) fn clmul(a: u64, b: u64) -> u128 {
+pub(crate) fn clmul<const BITS: u32>(a: u64, b: u64) -> u128 {
     let mut out = 0u128;
-    for i in 0..64 {
+    for i in 0..BITS {
         if (b >> i) & 1 != 0 {
             out ^= u128::from(a) << i;
         }

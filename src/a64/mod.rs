@@ -122,10 +122,7 @@
 //!
 //! # What is deliberately absent
 //!
-//! The reciprocal-estimate family, `PMUL` (the vector polynomial multiply;
-//! `PMULL` is here, below), the pairwise long
-//! adds, the absolute-difference-long group, `FCVTXN`, the scalar
-//! floating-point by-element forms (`FMUL S0, S1, V2.S[1]`), and `FMULX`.
+//! Single- and double-precision reciprocal estimates and steps, `FCVTXN`,
 //! `FEAT_FP16` arithmetic on a part without it (half precision is
 //! then only a conversion format, which is Armv8.0-A), EL2 and EL3 (so
 //! `HVC` and `SMC` are `UNDEFINED`, and so `CNTVOFF_EL2` does not exist and
@@ -230,11 +227,9 @@
 //! is not implemented, so `FPCR.EBF` does not exist here and `BFDOT` is
 //! always the round-to-odd, flags-free form.
 //!
-//! Not here yet: the single- and double-precision reciprocal estimates
-//! and steps (`FRECPE`, `FRSQRTE`, `FRECPS`, `FRSQRTS`, `FRECPX` and
-//! `FMULX` exist here at half precision only), the scalar fixed-point
-//! conversions in the Advanced SIMD shift-by-immediate encoding at every
-//! precision, the SM3/SM4 instructions, and `FEAT_LRCPC3`.
+//! The single- and double-precision reciprocal estimates and steps
+//! (`FRECPE`, `FRSQRTE`, `FRECPS`, `FRSQRTS`, `FRECPX`), SM3/SM4
+//! instructions, and `FEAT_LRCPC3` remain unimplemented.
 //!
 //! Where an ID field's encodings nest —
 //! `AES` and `PMULL`, `SHA2` and SHA-512, `LRCPC` and `LRCPC2`, `TS` and
@@ -302,10 +297,9 @@
 //! register triples, plus every one- and two-bit flip of the four new rows'
 //! canonical words — 2 800 words, **nothing this core accepts that `llvm-mc`
 //! rejects**, and all 756 words in the halving-narrow family disassembling to
-//! `llvm-mc`'s own text. The 185 words `llvm-mc` decodes and this core does
-//! not are that group's remaining deliberate absences: `SABAL`, `SABDL`,
-//! `UABAL`, `UABDL`, `PMULL`, `SADALP`/`UADALP` and the by-element
-//! `SMLSL`/`UMLSL`.
+//! `llvm-mc`'s own text. The 185 words `llvm-mc` alone decoded at
+//! that point included `SABAL`, `SABDL`, `UABAL`, `UABDL`, `PMULL`,
+//! `SADALP`/`UADALP` and the by-element `SMLSL`/`UMLSL`.
 //!
 //! The **two-register-misc** encodings, vector and scalar, were swept the
 //! same way when `SHLL` and the scalar integer conversions landed: every `Q`,
@@ -313,9 +307,9 @@
 //! and two-bit flip of five canonical words — 5 388 words, nothing this core
 //! accepts that `llvm-mc` rejects, and all 719 words `llvm-mc` calls `SHLL`
 //! or one of the twelve conversions disassembling to its own text. The 248
-//! it decodes and this core does not are that group's remaining deliberate
-//! absences: the reciprocal estimates, the pairwise long adds, `FMULX`,
-//! `FCVTXN` and the `SQDMULL` family's by-element forms.
+//! only `llvm-mc` decoded at that point included the reciprocal estimates,
+//! the pairwise long adds, `FMULX`, `FCVTXN` and the `SQDMULL` family's
+//! by-element forms.
 //!
 //! That sweep is also where this round's harness trap was, and it is a third
 //! one worth writing beside the other two: `ESR_EL1.EC` is **zero for an
@@ -337,12 +331,12 @@
 //! accept that one of the new rows decodes disassembles to `llvm-mc`'s own
 //! text.
 //!
-//! The words `llvm-mc` decodes and this core does not are, again, deliberate
-//! absences: 768 scalar **fixed-point** conversions (`SCVTF S0, S1, #32` and
-//! its three relatives, which share that encoding and are the only thing left
-//! in it), 32 `CASP`, 46 `FEAT_LOR` accesses (`LDLARB`/`STLLRB` and
-//! relatives), and 32 by-element and `SQDMLAL`-family words that a two-bit
-//! flip wanders into from the rows next door.
+//! At that point only `llvm-mc` decoded 768 scalar **fixed-point** conversions
+//! (`SCVTF S0, S1, #32` and its three relatives), 32 `CASP`, 46 `FEAT_LOR`
+//! accesses (`LDLARB`/`STLLRB` and relatives), and 32 by-element and
+//! `SQDMLAL`-family words reached by flipping two bits in neighboring
+//! encodings. Scalar fixed-point conversions,
+//! pairwise long adds and long absolute differences have since landed.
 //!
 //! That sweep is also where a defect in the round's *own* work was found,
 //! which is the argument for enumerating rather than spot-checking. The
