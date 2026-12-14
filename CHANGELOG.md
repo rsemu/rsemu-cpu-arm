@@ -10,6 +10,11 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.4.6](https://github.com/rsemu/rsemu-cpu-arm/compare/v0.4.5...v0.4.6) - 2026-12-14
+
+### Fixed
+
+- *(cpu-arm)* allow nested ARMv6-M returns to Thread mode
 ## [0.4.5](https://github.com/rsemu/rsemu-cpu-arm/compare/v0.4.4...v0.4.5) - 2026-12-14
 
 ### Fixed
