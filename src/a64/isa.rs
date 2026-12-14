@@ -1094,9 +1094,6 @@ pub enum Fmt {
     /// `Vd.<Ta>, Vn.<Tb>` — a widening two-register operation, whose `Q`
     /// selects the top half of the *source* (`FCVTL`/`FCVTL2`).
     VecWiden,
-    /// `Vd.<Ta>, Vn.<Tb>` — pair adjacent lanes into half as many lanes
-    /// of twice the width. Both registers have the width selected by `Q`.
-    VecPairLong,
     /// `<V>d, Vn.<T>` — a reduction across the lanes.
     VecAcross,
     /// The same, with the arrangement from `sz`:`Q`.
@@ -1207,9 +1204,6 @@ pub enum Fmt {
     /// `immh:immb - 64` for `SHL` and `SLI` and `128 - immh:immb` for the
     /// rest, which is what [`super::disasm`]'s `left_shift` decides.
     SimdScalarShiftD,
-    /// `<V>d, <V>n, #fbits` — the scalar SIMD fixed-point conversions.
-    /// The highest set bit of `immh` selects H, S or D.
-    SimdScalarFix,
     /// `<Vb>d, <Va>n, #shift` — a narrowing scalar shift by an immediate.
     SimdScalarShiftNarrow,
     /// `<V>d, <V>n, #0` / `#0.0` — a scalar SIMD compare against zero.
@@ -1317,6 +1311,13 @@ pub enum Fmt {
     Bf16Cvt,
     /// `Vd.<T>, Vn.4S` — `BFCVTN` (`4H`) and `BFCVTN2` (`8H`).
     Bf16Cvtn,
+    // Append new formats to preserve the public discriminants.
+    /// `Vd.<Ta>, Vn.<Tb>` — pair adjacent lanes into half as many lanes
+    /// of twice the width. Both registers have the width selected by `Q`.
+    VecPairLong,
+    /// `<V>d, <V>n, #fbits` — the scalar SIMD fixed-point conversions.
+    /// The highest set bit of `immh` selects H, S or D.
+    SimdScalarFix,
 }
 
 impl Fmt {
@@ -2221,8 +2222,6 @@ a64! {
     0xbf20fc00 0x2e206c00 UminVec "umin" VecThreeSame AdvSimd "unsigned minimum of each lane pair";
     0xbf20fc00 0x0e207400 SabdVec "sabd" VecThreeSame AdvSimd "signed absolute difference of each lane pair";
     0xbf20fc00 0x2e207400 UabdVec "uabd" VecThreeSame AdvSimd "unsigned absolute difference of each lane pair";
-    0xbf20fc00 0x0e207c00 SabaVec "saba" VecThreeSame AdvSimd "accumulate signed absolute differences";
-    0xbf20fc00 0x2e207c00 UabaVec "uaba" VecThreeSame AdvSimd "accumulate unsigned absolute differences";
     0xbf20fc00 0x0e208400 AddVec "add" VecThreeSame AdvSimd "add lanewise";
     0xbf20fc00 0x2e208400 SubVec "sub" VecThreeSame AdvSimd "subtract lanewise";
     0xbf20fc00 0x0e208c00 CmtstVec "cmtst" VecThreeSame AdvSimd "compare lanes for a common set bit";
@@ -2230,7 +2229,6 @@ a64! {
     0xbf20fc00 0x0e209400 MlaVec "mla" VecThreeSame AdvSimd "multiply and accumulate lanewise";
     0xbf20fc00 0x2e209400 MlsVec "mls" VecThreeSame AdvSimd "multiply and subtract lanewise";
     0xbf20fc00 0x0e209c00 MulVec "mul" VecThreeSame AdvSimd "multiply lanewise";
-    0xbfe0fc00 0x2e209c00 PmulVec "pmul" VecThreeSame AdvSimd "multiply byte polynomials and keep each low byte";
     0xbf20fc00 0x0e20a400 SmaxpVec "smaxp" VecThreeSame AdvSimd "pairwise signed maximum";
     0xbf20fc00 0x0e20ac00 SminpVec "sminp" VecThreeSame AdvSimd "pairwise signed minimum";
     0xbf20fc00 0x2e20a400 UmaxpVec "umaxp" VecThreeSame AdvSimd "pairwise unsigned maximum";
@@ -2352,10 +2350,6 @@ a64! {
     // -- Advanced SIMD: reductions across the lanes --------------------------
     0xbf3ffc00 0x0e303800 SaddlvVec "saddlv" VecAcross AdvSimd "add the lanes signed into a wider destination";
     0xbf3ffc00 0x2e303800 UaddlvVec "uaddlv" VecAcross AdvSimd "add the lanes unsigned into a wider destination";
-    0xbf3ffc00 0x0e202800 SaddlpVec "saddlp" VecPairLong AdvSimd "add adjacent signed lanes into wider lanes";
-    0xbf3ffc00 0x2e202800 UaddlpVec "uaddlp" VecPairLong AdvSimd "add adjacent unsigned lanes into wider lanes";
-    0xbf3ffc00 0x0e206800 SadalpVec "sadalp" VecPairLong AdvSimd "accumulate adjacent signed lane sums into wider lanes";
-    0xbf3ffc00 0x2e206800 UadalpVec "uadalp" VecPairLong AdvSimd "accumulate adjacent unsigned lane sums into wider lanes";
     0xbf3ffc00 0x0e30a800 SmaxvVec "smaxv" VecAcross AdvSimd "signed maximum across the lanes";
     0xbf3ffc00 0x0e31a800 SminvVec "sminv" VecAcross AdvSimd "signed minimum across the lanes";
     0xbf3ffc00 0x2e30a800 UmaxvVec "umaxv" VecAcross AdvSimd "unsigned maximum across the lanes";
@@ -2386,10 +2380,6 @@ a64! {
     0xbf20fc00 0x2e202000 UsublVec "usubl" VecThreeDiff AdvSimd "subtract unsigned lanes into wider ones";
     0xbf20fc00 0x0e203000 SsubwVec "ssubw" VecThreeWide AdvSimd "subtract narrow signed lanes from wide ones";
     0xbf20fc00 0x2e203000 UsubwVec "usubw" VecThreeWide AdvSimd "subtract narrow unsigned lanes from wide ones";
-    0xbf20fc00 0x0e205000 SabalVec "sabal" VecThreeDiff AdvSimd "accumulate signed absolute differences into wider lanes";
-    0xbf20fc00 0x2e205000 UabalVec "uabal" VecThreeDiff AdvSimd "accumulate unsigned absolute differences into wider lanes";
-    0xbf20fc00 0x0e207000 SabdlVec "sabdl" VecThreeDiff AdvSimd "widen signed absolute differences";
-    0xbf20fc00 0x2e207000 UabdlVec "uabdl" VecThreeDiff AdvSimd "widen unsigned absolute differences";
     0xbf20fc00 0x0e208000 SmlalVec "smlal" VecThreeDiff AdvSimd "signed multiply-accumulate into wider lanes";
     0xbf20fc00 0x2e208000 UmlalVec "umlal" VecThreeDiff AdvSimd "unsigned multiply-accumulate into wider lanes";
     0xbf20fc00 0x0e20a000 SmlslVec "smlsl" VecThreeDiff AdvSimd "signed multiply-subtract from wider lanes";
@@ -2438,10 +2428,6 @@ a64! {
     0xbf80fc00 0x2f00e400 UcvtfFixVec "ucvtf" VecShiftImm AdvSimd "convert unsigned fixed-point lanes to floating point";
     0xbf80fc00 0x0f00fc00 FcvtzsFixVec "fcvtzs" VecShiftImm AdvSimd "convert lanes to signed fixed point, toward zero";
     0xbf80fc00 0x2f00fc00 FcvtzuFixVec "fcvtzu" VecShiftImm AdvSimd "convert lanes to unsigned fixed point, toward zero";
-    0xff80fc00 0x5f00e400 ScvtfFixScalar "scvtf" SimdScalarFix AdvSimd "convert a signed fixed-point scalar to floating point";
-    0xff80fc00 0x7f00e400 UcvtfFixScalar "ucvtf" SimdScalarFix AdvSimd "convert an unsigned fixed-point scalar to floating point";
-    0xff80fc00 0x5f00fc00 FcvtzsFixScalar "fcvtzs" SimdScalarFix AdvSimd "convert a scalar to signed fixed point, toward zero";
-    0xff80fc00 0x7f00fc00 FcvtzuFixScalar "fcvtzu" SimdScalarFix AdvSimd "convert a scalar to unsigned fixed point, toward zero";
 
     // -- Advanced SIMD: one source is a single element -----------------------
     0xbf00f400 0x0f008000 MulElem "mul" VecByElem AdvSimd "multiply each lane by one element";
@@ -2482,8 +2468,6 @@ a64! {
     0xffa0fc00 0x5e20e400 FcmeqScalar "fcmeq" SimdScalarThree AdvSimd "compare two scalars for equality";
     0xffa0fc00 0x7e20e400 FcmgeScalar "fcmge" SimdScalarThree AdvSimd "compare scalars greater or equal";
     0xffa0fc00 0x7ea0e400 FcmgtScalar "fcmgt" SimdScalarThree AdvSimd "compare scalars greater than";
-    0xffa0fc00 0x7e20ec00 FacgeScalar "facge" SimdScalarThree AdvSimd "compare absolute scalars greater or equal";
-    0xffa0fc00 0x7ea0ec00 FacgtScalar "facgt" SimdScalarThree AdvSimd "compare absolute scalars greater than";
     0xffa0fc00 0x7ea0d400 FabdScalar "fabd" SimdScalarThree AdvSimd "absolute difference of two scalars";
     0xfffffc00 0x5ee0b800 AbsScalar "abs" SimdScalarTwo AdvSimd "absolute value of a doubleword scalar";
     0xfffffc00 0x7ee0b800 NegScalar "neg" SimdScalarTwo AdvSimd "negate a doubleword scalar";
@@ -3000,6 +2984,26 @@ a64! {
     0xffc0f400 0x4fc0f000 BfmlaltElem  "bfmlalt"  Bf16MlalElem Bf16 "BFloat16 multiply-add of the odd lanes by one element";
     0xfffffc00 0x0ea16800 Bfcvtn       "bfcvtn"   Bf16Cvtn     Bf16 "convert singles to BFloat16 into the low half";
     0xfffffc00 0x4ea16800 Bfcvtn2      "bfcvtn2"  Bf16Cvtn     Bf16 "convert singles to BFloat16 into the high half";
+
+    // -- Additional Advanced SIMD arithmetic and scalar conversions --------
+    // Append rows here to keep existing Op discriminants stable.
+    0xbf20fc00 0x0e207c00 SabaVec "saba" VecThreeSame AdvSimd "accumulate signed absolute differences";
+    0xbf20fc00 0x2e207c00 UabaVec "uaba" VecThreeSame AdvSimd "accumulate unsigned absolute differences";
+    0xbfe0fc00 0x2e209c00 PmulVec "pmul" VecThreeSame AdvSimd "multiply byte polynomials and keep each low byte";
+    0xbf3ffc00 0x0e202800 SaddlpVec "saddlp" VecPairLong AdvSimd "add adjacent signed lanes into wider lanes";
+    0xbf3ffc00 0x2e202800 UaddlpVec "uaddlp" VecPairLong AdvSimd "add adjacent unsigned lanes into wider lanes";
+    0xbf3ffc00 0x0e206800 SadalpVec "sadalp" VecPairLong AdvSimd "accumulate adjacent signed lane sums into wider lanes";
+    0xbf3ffc00 0x2e206800 UadalpVec "uadalp" VecPairLong AdvSimd "accumulate adjacent unsigned lane sums into wider lanes";
+    0xbf20fc00 0x0e205000 SabalVec "sabal" VecThreeDiff AdvSimd "accumulate signed absolute differences into wider lanes";
+    0xbf20fc00 0x2e205000 UabalVec "uabal" VecThreeDiff AdvSimd "accumulate unsigned absolute differences into wider lanes";
+    0xbf20fc00 0x0e207000 SabdlVec "sabdl" VecThreeDiff AdvSimd "widen signed absolute differences";
+    0xbf20fc00 0x2e207000 UabdlVec "uabdl" VecThreeDiff AdvSimd "widen unsigned absolute differences";
+    0xff80fc00 0x5f00e400 ScvtfFixScalar "scvtf" SimdScalarFix AdvSimd "convert a signed fixed-point scalar to floating point";
+    0xff80fc00 0x7f00e400 UcvtfFixScalar "ucvtf" SimdScalarFix AdvSimd "convert an unsigned fixed-point scalar to floating point";
+    0xff80fc00 0x5f00fc00 FcvtzsFixScalar "fcvtzs" SimdScalarFix AdvSimd "convert a scalar to signed fixed point, toward zero";
+    0xff80fc00 0x7f00fc00 FcvtzuFixScalar "fcvtzu" SimdScalarFix AdvSimd "convert a scalar to unsigned fixed point, toward zero";
+    0xffa0fc00 0x7e20ec00 FacgeScalar "facge" SimdScalarThree AdvSimd "compare absolute scalars greater or equal";
+    0xffa0fc00 0x7ea0ec00 FacgtScalar "facgt" SimdScalarThree AdvSimd "compare absolute scalars greater than";
 }
 
 // ---------------------------------------------------------------------------
