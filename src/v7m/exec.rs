@@ -3722,17 +3722,25 @@ impl<'a> Exec<'a> {
             return Err(Trap::NOCP);
         }
         let nested = self.state.sys.active_count() > 1;
-        let mismatched = (!to_handler && nested && self.state.sys.ccr & ccr::NONBASETHRDENA == 0)
-            || (to_handler && !nested);
-        if mismatched {
+        let nested_thread = !to_handler && nested;
+        if nested_thread && self.cfg.is_v6m() {
+            // DDI 0419E B1.5.8 leaves this return UNPREDICTABLE. Follow
+            // the SC000: PendSV can return straight to Thread mode from
+            // inside SVCall. Drop all active handlers before checking for
+            // a tail-chain, so the abandoned SVCall cannot block a new SVC.
+            self.state.sys.active.fill(0);
+        } else if (nested_thread && self.state.sys.ccr & ccr::NONBASETHRDENA == 0)
+            || (to_handler && !nested)
+        {
             if in_place {
                 self.fail_exception_return(returning, magic);
                 return Ok(());
             }
             return Err(Trap::INVPC);
+        } else {
+            self.state.sys.set_active(returning, false);
         }
 
-        self.state.sys.set_active(returning, false);
         self.it_settled = true;
         // Exception return, like entry, sets the event register, so a `WFE`
         // that follows an interrupt it was waiting on does not sleep

@@ -16,7 +16,7 @@ use rsemu_core::space::{AddressSpace, RamStore, Region, UnassignedPolicy};
 use rsemu_core::state::{MachineShape, Migrations, StateReader, StateWriter};
 
 use super::isa::{Insn, decode, decode_for};
-use super::sys::{Exception, control, exc_return, shcsr};
+use super::sys::{Exception, ccr, control, exc_return, fsr, shcsr};
 use super::v6m::{CPUID_CORTEX_M0, CPUID_CORTEX_M0PLUS, CPUID_SC000, permits_32};
 use super::{Arch, ArmV7m, Config, xpsr};
 
@@ -1040,6 +1040,51 @@ fn a_return_to_thread_takes_no_ipsr_from_the_frame() {
     assert_eq!(h.cpu.xpsr() & xpsr::EXCEPTION, 0);
     assert_eq!(h.cpu.regs().control & control::NPRIV, control::NPRIV);
     assert_eq!(h.cpu.pc(), ENTRY + 6);
+}
+
+#[test]
+fn a_nested_return_to_thread_abandons_the_preempted_handler_on_v6m() {
+    let nested_return = |cfg, nonbase| {
+        let h = Harness::new(cfg, &[SVC, SVC, PARK]);
+        if nonbase {
+            h.cpu.with_sys(|s| s.ccr |= ccr::NONBASETHRDENA);
+        }
+        h.handler(&[BX_LR]);
+        h.cpu.step();
+        assert_eq!(h.cpu.current_exception(), Exception::SVCALL);
+        let thread_frame = h.cpu.msp();
+        // Lower SVCall's priority and pend PendSV so it preempts SVCall.
+        h.ppb_write(0xe000_ed1c, 0xc000_0000);
+        h.ppb_write(0xe000_ed04, 1 << 28);
+        h.cpu.step();
+        assert_eq!(h.cpu.current_exception(), Exception::PEND_SV);
+        // PendSV returns straight to the original Thread frame.
+        h.cpu.set_reg(13, thread_frame);
+        h.cpu.set_reg(14, exc_return::THREAD_MSP);
+        h.cpu.step();
+        h
+    };
+
+    let h = nested_return(Config::SC000, false);
+    assert_eq!(h.cpu.current_exception(), Exception::THREAD);
+    assert_eq!(h.cpu.pc(), ENTRY + 2);
+    assert_eq!(h.cpu.msp(), STACK);
+    assert!(!h.cpu.with_sys(|s| s.any_active()));
+    // An SVCall still active would escalate this second SVC to HardFault.
+    h.cpu.step();
+    assert_eq!(h.cpu.current_exception(), Exception::SVCALL);
+
+    // ARMv7-M checks the same return with CCR.NONBASETHRDENA clear.
+    let h = nested_return(Config::CORTEX_M3, false);
+    assert_eq!(h.cpu.current_exception(), Exception::HARD_FAULT);
+    assert_ne!(h.cpu.with_sys(|s| s.cfsr) & fsr::UF_INVPC, 0);
+    assert!(h.cpu.with_sys(|s| s.is_active(Exception::SVCALL)));
+
+    // With the bit set ARMv7-M returns but keeps SVCall active.
+    let h = nested_return(Config::CORTEX_M3, true);
+    assert_eq!(h.cpu.current_exception(), Exception::THREAD);
+    assert!(h.cpu.with_sys(|s| s.is_active(Exception::SVCALL)));
+    assert!(!h.cpu.with_sys(|s| s.is_active(Exception::PEND_SV)));
 }
 
 #[test]

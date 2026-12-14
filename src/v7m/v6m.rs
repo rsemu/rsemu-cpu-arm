@@ -47,6 +47,7 @@
 //! | `CONTROL` | `SPSEL`, and `nPRIV` only with the Unprivileged/Privileged Extension (B1.4.4) |
 //! | `CPS` | `PRIMASK` only — the `F` form has no `FAULTMASK` to reach (B4.2.1) |
 //! | Exception return | the three integer `EXC_RETURN` values; anything else is a HardFault. The stacked `xPSR` restores `N`, `Z`, `C`, `V`, `T` and, on a return to Handler mode, `IPSR[5:0]`, and nothing else; a return to Thread mode sets `IPSR` to zero whatever the frame says (B1.5.8 `PopStack`) |
+//! | Nested return to Thread mode | follows the SC000 and deactivates all handlers. B1.5.8 leaves a return to Thread mode with another exception active UNPREDICTABLE |
 //! | Alignment | `CCR` is read-only with `UNALIGN_TRP` and `STKALIGN` reading one: every unaligned halfword or word access faults, every frame is 8-byte aligned (B3.2.8) |
 //! | NVIC | one word each of `ISER`/`ICER`/`ISPR`/`ICPR` — 32 interrupts — and `IPR0`–`IPR7`; no `IABR`, no `STIR`, no `ICTR` (B3.4.2) |
 //! | SCB | `CPUID`, `ICSR` (no `RETTOBASE`; `ISRPENDING` is debug-only and reads zero), `VTOR` if the part has one, `AIRCR` (no `PRIGROUP`), `SCR`, `CCR`, `SHPR2` (SVCall) and `SHPR3` (PendSV, SysTick), `SHCSR.SVCALLPENDED` (B3.2.2) |
