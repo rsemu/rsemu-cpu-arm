@@ -836,6 +836,49 @@ fn sevonpend_makes_even_a_masked_pend_wake_wfe() {
 }
 
 #[test]
+fn sevonpend_counts_a_held_input_once_across_wfe() {
+    // The input arrives either at WFE itself or before a steady ADD.
+    // The first WFE consumes its event. The second must sleep even with
+    // the disabled IRQ still high and pending.
+    for skip in [0, 1] {
+        let h = Harness::m4(&[0x3201, 0xbf20, 0xbf20, 0x2001][skip..]);
+        h.set_word(SCR, SEVONPEND);
+        h.cpu.session.lock().state.event = false;
+        h.cpu.set_irq(3, true);
+        h.cpu.run(8);
+        assert!(h.cpu.is_asleep());
+        assert_eq!(h.cpu.reg(15), ENTRY + 6 - 2 * skip as u32);
+        assert!(!event(&h));
+    }
+}
+
+#[test]
+fn sevonpend_catches_a_store_or_timer_wrap_mid_budget() {
+    // MOVS r0,#1 ; ADDS r2,#1 ; STR r0,[r1] ; WFE ; ADDS r2,#1 ; WFE
+    for addr in [0xe000_e200, SRAM] {
+        let h = Harness::m4(&[0x2001, 0x3201, 0x6008, 0xbf20, 0x3201, 0xbf20]);
+        h.set_word(SCR, SEVONPEND);
+        h.cpu.set_reg(1, addr);
+        h.cpu.session.lock().state.event = false;
+        if addr == SRAM {
+            // Wrap at the end of the ordinary store, with SysTick masked.
+            h.cpu.session.lock().state.primask = true;
+            h.cpu.with_sys(|s| {
+                s.syst_rvr = 100;
+                s.syst_cvr = 4;
+                s.syst_csr = 0b111;
+            });
+        }
+        // Otherwise the store pends disabled IRQ0 through NVIC_ISPR0.
+        h.cpu.run(10);
+        assert_eq!(h.cpu.reg(2), 2);
+        assert_eq!(h.cpu.reg(15), ENTRY + 12);
+        assert!(h.cpu.is_asleep());
+        assert!(!event(&h));
+    }
+}
+
+#[test]
 fn an_exception_return_sets_the_event_register() {
     let h = Harness::m4(&[0xbf00, 0xe7fe]);
     h.set_word(14 * 4, 0x301); // PendSV

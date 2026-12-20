@@ -24,7 +24,7 @@
 //! them, in [`Host`]:
 //!
 //! * **at every boundary** the step before it is *closed* — the
-//!   interpreter's own epilogue ([`Exec::step_epilogue`]) and the idle
+//!   counter and event updates ([`Exec::step_epilogue`]) and the idle
 //!   tracker's step — and the next one *opened* ([`Exec::begin_insn`]);
 //! * **every access** is the interpreter's own load or store
 //!   ([`Exec::lifted_load`]), which charges its cycle, publishes the core's

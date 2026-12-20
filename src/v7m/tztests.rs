@@ -563,6 +563,34 @@ fn each_state_has_its_own_systick() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn sevonpend_checks_the_other_systick_even_with_no_new_inputs() {
+    use super::sys::scr::SEVONPEND;
+
+    for armed_ns in [false, true] {
+        let h = Harness::m33();
+        h.go(S_PARK);
+        h.cpu.with_state(|s| {
+            s.event = false;
+            if armed_ns {
+                s.sys.bank.scr |= SEVONPEND;
+            } else {
+                s.sys.scr |= SEVONPEND;
+            }
+            // S_PARK is a three-cycle branch. The Non-secure SysTick
+            // wraps on the second one, before it can preempt the third.
+            s.sys.bank.syst_rvr = 99;
+            s.sys.bank.syst_cvr = 6;
+            s.sys.bank.syst_csr = 0b111;
+        });
+        assert_eq!(h.cpu.run(6), 6);
+        h.cpu.with_state(|s| {
+            assert_ne!(s.sys.ns_pending & (1 << Exception::SYSTICK.0), 0);
+            assert_eq!(s.event, armed_ns);
+        });
+    }
+}
+
+#[test]
 fn sevonpend_is_decided_by_the_scr_of_the_state_an_interrupt_targets() {
     // `SCR.SEVONPEND` is banked, and each copy covers the interrupts
     // assigned to its own security state (DDI 0553A.k D1.2 `SCR`). IRQ0 and

@@ -45,6 +45,8 @@
 //! * **`systick`** — the `alu` loop under a SysTick interrupt every 1000
 //!   cycles, whose handler counts in RAM: exception entry and return, and the
 //!   pending scan with something in it.
+//! * **`sevpend`** — the same SysTick loop with `SCR.SEVONPEND` set, so
+//!   a newly pending interrupt must also set the event register.
 //! * **`div`** — `UDIV` and `SDIV` by a nonzero register, and the
 //!   arithmetic that feeds the next pair.
 //! * **`fp`** — three single-precision operations, a `VLDR` and a `VSTR`
@@ -219,6 +221,16 @@ const FP: &[u16] = &[
     0xe7f4, // b .-20
 ];
 
+fn systick(cpu: &ArmV7m) {
+    cpu.set_reg(1, 0x9e37_79b9);
+    cpu.with_sys(|sys| {
+        // ENABLE | TICKINT | CLKSOURCE, a wrap every 1000 cycles.
+        sys.syst_rvr = 999;
+        sys.syst_cvr = 999;
+        sys.syst_csr = 0b111;
+    });
+}
+
 fn guests() -> Vec<Guest> {
     // Pushed to only when the FPU guest is built in.
     #[cfg_attr(not(feature = "cpu-arm-v7m-fp"), allow(unused_mut))]
@@ -280,14 +292,15 @@ fn guests() -> Vec<Guest> {
             name: "systick",
             cfg: Config::CORTEX_M4,
             code: ALU,
+            setup: systick,
+        },
+        Guest {
+            name: "sevpend",
+            cfg: Config::CORTEX_M4,
+            code: ALU,
             setup: |cpu| {
-                cpu.set_reg(1, 0x9e37_79b9);
-                cpu.with_sys(|sys| {
-                    // ENABLE | TICKINT | CLKSOURCE, a wrap every 1000 cycles.
-                    sys.syst_rvr = 999;
-                    sys.syst_cvr = 999;
-                    sys.syst_csr = 0b111;
-                });
+                systick(cpu);
+                cpu.with_sys(|sys| sys.scr |= rsemu_cpu_arm::v7m::sys::scr::SEVONPEND);
             },
         },
     ];

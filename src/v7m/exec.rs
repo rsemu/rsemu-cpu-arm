@@ -924,10 +924,13 @@ pub(super) struct Exec<'a> {
     leveled: bool,
     /// The last arbitration still stands for the next interpreted step.
     /// Only `step` sets this, after an instruction that left its inputs
-    /// alone and with SEVONPEND off. A new sample (`set_levels`), a
-    /// SysTick pend from either timer, and a full prologue (including a
-    /// handoff to a translated block) all discard the answer.
+    /// alone. A new sample (`set_levels`), a SysTick pend from either
+    /// timer and a full prologue (including a handoff to a translated
+    /// block) all discard the answer.
     arbitrated: bool,
+    /// Pending bits after the last input merge, valid while `arbitrated`.
+    /// SEVONPEND needs a comparison only when that answer expires.
+    arbitration_pends: Option<Pends>,
     /// `levels` as the pending bitmap is laid out — one bit per *exception*,
     /// so sixteen places up — which is what a step folds into it
     /// ([`Exec::merge_external`]). Worked out when the levels are sampled
@@ -1382,6 +1385,7 @@ impl<'a> Exec<'a> {
             levels: [0; Exception::COUNT / 32],
             leveled: false,
             arbitrated: false,
+            arbitration_pends: None,
             pend_mask: [0; Exception::COUNT / 32],
             attrs,
             fetch_attrs: attrs.with_purpose(AccessPurpose::FETCH),
@@ -1738,28 +1742,31 @@ impl<'a> Exec<'a> {
     /// every pair of steps, and charge all counters after every step.
     #[inline(always)]
     pub(super) fn step(&mut self, nmi: bool) -> u64 {
-        // Keep the SEVONPEND snapshot behind a reference across execution.
-        // Passing it by value copied the whole bitmap even on steps with
-        // no snapshot.
-        let snapshot;
-        let pends = if self.arbitrated && !self.state.reset_pending && !nmi {
+        if self.arbitrated && !self.state.reset_pending && !nmi {
             // `execute_one` resets the PC and branch bookkeeping. An
             // instruction allowed to keep the answer left no event, SVC,
             // sleep or fault behind.
             debug_assert!(!self.sev && !self.svc_entry);
             debug_assert!(!self.state.asleep && !self.state.locked_up);
-            debug_assert!(!sevonpend_armed(&self.state.sys));
+            debug_assert_eq!(
+                self.arbitration_pends,
+                sevonpend_armed(&self.state.sys).then(|| pend_bits(&self.state.sys))
+            );
             self.used = 0;
-            None
         } else {
-            let Some(before) = self.step_prologue(nmi) else {
+            let Some(pends) = self.step_prologue(nmi) else {
                 return self.used;
             };
-            snapshot = before;
-            snapshot.as_ref()
-        };
-        self.arbitrated = self.execute_one() && pends.is_none();
-        self.step_epilogue(pends);
+            self.arbitration_pends = pends;
+        }
+        self.arbitrated = self.execute_one();
+        self.tick_time();
+        // A steady instruction leaves the pending set alone. Either
+        // SysTick can still change it, invalidating the answer in tick_time.
+        if !self.arbitrated {
+            let pends = self.arbitration_pends;
+            self.note_pends(pends.as_ref());
+        }
         self.used
     }
 
@@ -1769,9 +1776,9 @@ impl<'a> Exec<'a> {
     ///
     /// `None` when one of those *was* the step — its cycles are charged and
     /// its counters advanced, and [`Exec::used`] says how many. Otherwise
-    /// the step is an instruction at `r[15]`, and what comes back is what
-    /// [`Exec::step_epilogue`] needs once it has executed: the pending set
-    /// as `SCR.SEVONPEND` saw it before the inputs were folded in.
+    /// the step is an instruction at `r[15]`. Both engines use the returned
+    /// pending set to detect new `SCR.SEVONPEND` events after the inputs
+    /// have been folded in.
     ///
     /// Split out of `step` for the translated engine (`super::engine`),
     /// which makes this step's prologue the first instruction of a block's
@@ -1821,10 +1828,15 @@ impl<'a> Exec<'a> {
         // `SCR.SEVONPEND`: any exception becoming pending in this step —
         // an input, an NVIC write, a SysTick wrap — sets the event register,
         // enabled or not, maskable or not (DDI 0403E B1.5.18).
-        let pends = sevonpend_armed(&self.state.sys).then(|| pend_bits(&self.state.sys));
-
-        self.merge_external(nmi);
-        self.note_pends(pends.as_ref());
+        let armed = sevonpend_armed(&self.state.sys);
+        if self.leveled || nmi {
+            let before = armed.then(|| pend_bits(&self.state.sys));
+            self.merge_external(nmi);
+            self.note_pends(before.as_ref());
+        }
+        // An input has already raised its event. If WFE consumes it, the
+        // epilogue must not raise it again for the same transition.
+        let pends = armed.then(|| pend_bits(&self.state.sys));
 
         // Arbitration happens before anything else in the step, so an
         // exception that arrives while a lower-priority one is being taken is
@@ -1867,18 +1879,17 @@ impl<'a> Exec<'a> {
         Some(pends)
     }
 
-    /// What [`Exec::step`] does after the instruction: advance the counters
-    /// by the cycles the step charged, and with `SCR.SEVONPEND` armed, make
-    /// what became pending an event (`pends` is [`Exec::step_prologue`]'s).
+    /// A translated step always checks for new pending exceptions.
+    #[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
     #[inline]
     pub(super) fn step_epilogue(&mut self, pends: Option<&Pends>) {
         self.tick_time();
         self.note_pends(pends);
     }
 
-    /// With `SCR.SEVONPEND` set (`pends` is then what was pending when the
-    /// step began), set the event register if anything has become pending
-    /// since. A `WFE` asleep on it wakes at the next step.
+    /// With `SCR.SEVONPEND` set, set the event register if anything has
+    /// become pending since the snapshot. A `WFE` asleep on it wakes at
+    /// the next step.
     #[inline]
     fn note_pends(&mut self, pends: Option<&Pends>) {
         if let Some(before) = pends
