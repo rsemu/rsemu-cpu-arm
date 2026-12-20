@@ -10,6 +10,20 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.4.12](https://github.com/rsemu/rsemu-cpu-arm/compare/v0.4.11...v0.4.12) - 2026-12-20
+
+### Added
+
+- *(cpu-arm)* support optional M-profile integrity observers
+- *(cpu-arm)* add a Cortex-A53 AArch32 subset and Generic Timer
+
+### Fixed
+
+- *(cpu-arm)* preserve the Arm1176 system discriminant
+
+### Other
+
+- *(cpu-arm)* share the Generic Timer comparator and edge arithmetic
 ## [0.4.11](https://github.com/rsemu/rsemu-cpu-arm/compare/v0.4.10...v0.4.11) - 2026-12-20
 
 ### Added
