@@ -16,15 +16,12 @@ use alloc::vec::Vec;
 
 use rsemu_core::debug::{Access, Arch, Computed, Feature, RegDesc, RegType, RetireCounter, field};
 
-// -- ARMv5TE ----------------------------------------------------------------
+// -- AArch32 ----------------------------------------------------------------
 
-/// `src/cpu/arm/aprofile/mod.rs`'s `save`: `r[0..16]` then `cpsr`, all `u32`.
-///
-/// Re-verified at chunk version 6. v3 appended CP15's registers at the *end*
-/// of the chunk, and only when the core was built with one; v4 to v6 (the
-/// ARMv6/v7 PSR fields, VFP, the VMSAv7 CP15) append after that again. The
-/// prefix these offsets index -- `r[0..16]`, `cpsr`, the banks, the `SPSR`s and
-/// then the cycle counter at byte 176 -- is byte-for-byte what v2 wrote.
+/// A-profile snapshots start with sixteen 32-bit registers and CPSR,
+/// followed by the banked registers and SPSRs. The cycle counter starts
+/// at byte 176. Versions 3 through 8 only extended the data after this
+/// prefix. See `aprofile::Arm::save`.
 #[cfg(feature = "cpu-arm-aprofile")]
 static ARM_REGS: [RegDesc; 17] = arm_regs();
 
@@ -52,13 +49,12 @@ const fn arm_regs() -> [RegDesc; 17] {
     out
 }
 
-/// The ARM926EJ-S-class core.
+/// A-profile cores in 32-bit ARM and Thumb states.
 #[cfg(feature = "cpu-arm-aprofile")]
 pub static ARM: Arch = Arch {
     class: &super::aprofile::CLASS,
-    // 7 appends the hold latch and reset address after everything else; the
-    // register offsets are those of 6.
-    verified_version: 7,
+    // v8 appends Generic Timer state only on Cortex-A53 AArch32.
+    verified_version: 8,
     features: &[Feature::whole("org.rsemu.arm")],
     architecture: Some("arm"),
     regs: &ARM_REGS,
