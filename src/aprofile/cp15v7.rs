@@ -1427,6 +1427,31 @@ impl Cp15v7 {
 }
 
 impl Cp15v7 {
+    /// AArch32 CP14, Cortex-A53 TRM DDI 0500D tables 11-7 through 11-10.
+    /// Report the part's six breakpoint pairs, four watchpoint pairs and
+    /// two context comparators. This core has no EL2, EL3, double lock
+    /// or external debug port, so the corresponding feature bits are clear.
+    /// A guest can probe DBGDIDR directly even with ID_DFR0.CopDbg left
+    /// at zero. The writable controls and debug events are unimplemented.
+    fn debug_target(&self, op: CpOp, write: bool) -> Option<Target> {
+        use Target::{Const, Raz};
+        if self.part == Part::Arm1176 {
+            return self.debug_target_1176(op, write);
+        }
+        if self.part != Part::CortexA53 || op.opc1 != 0 {
+            return None;
+        }
+        match (op.crn, op.crm, op.opc2) {
+            (0, 0, 0) => Some(Const(0x3516_c000)), // DBGDIDR
+            _ if !op.privileged => None,
+            (0, 6, 0) => Some(Raz),                  // DBGWFAR
+            (2, 0, 2) | (7, 0, 7) => Some(Const(0)), // DBGDSAR, DBGDEVID2
+            (7, 1, 7) => Some(Const(2)),             // DBGDEVID1
+            (7, 2, 7) => Some(Const(0xf10)),         // DBGDEVID
+            _ => None,
+        }
+    }
+
     /// The ARM1176's CP14 debug register at `op`, if it is one (TRM 13.3.1,
     /// table 13-2): `{opc2, CRm}` is the register number, `opc1` and `CRn`
     /// are zero.
@@ -1436,7 +1461,7 @@ impl Cp15v7 {
     /// watchpoint programmed here is stored and never fires. `DTR`, the
     /// debug-state cache and MMU controls and the reserved numbers read as
     /// zero and ignore writes.
-    fn debug_target(&self, op: CpOp, write: bool) -> Option<Target> {
+    fn debug_target_1176(&self, op: CpOp, write: bool) -> Option<Target> {
         use Target::{Const, Raz, Stored};
         if self.part != Part::Arm1176 || op.opc1 != 0 || op.crn != 0 {
             return None;

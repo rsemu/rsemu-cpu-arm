@@ -1341,8 +1341,8 @@ impl Arm {
             }
             Some(SystemCp::V7(cp)) => {
                 coprocessors[15] = Some(Arc::clone(cp) as Arc<dyn Coprocessor>);
-                // The ARM1176's CP14 debug registers live in the same object.
-                if cp.is_arm1176() {
+                // CP14 and CP15 share an object on the parts with debug registers.
+                if cp.is_arm1176() || cfg.system == System::CortexA53A32 {
                     coprocessors[14] = Some(Arc::clone(cp) as Arc<dyn Coprocessor>);
                 }
                 Arc::clone(cp) as Arc<dyn Mmu>

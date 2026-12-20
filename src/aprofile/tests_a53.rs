@@ -50,6 +50,54 @@ fn id_registers_describe_the_implemented_subset() {
 }
 
 #[test]
+fn cp14_identifies_the_a53_without_advertising_debug_event_support() {
+    let probe = cpu(&[
+        0xee10_0e10, // DBGDIDR
+        0xee17_1ef2, // DBGDEVID
+        0xee17_2ef1, // DBGDEVID1
+        0xee17_3ef0, // DBGDEVID2
+        0xee10_4f51, // ID_DFR0
+        0xee12_5e50, // DBGDSAR
+        0xee10_6e16, // DBGWFAR
+        0xeaff_fffe,
+    ]);
+    probe.run_budget(100);
+    assert_eq!(probe.mode(), Mode::SUPERVISOR);
+    // Six breakpoint pairs, four watchpoint pairs, two context comparators,
+    // ARMv8 debug ID. No EL3, EL2, double lock or PC sampling.
+    assert_eq!(probe.reg(0), 0x3516_c000);
+    assert_eq!(probe.reg(1), 0xf10);
+    assert_eq!(probe.reg(2), 2);
+    for reg in 3..=6 {
+        assert_eq!(probe.reg(reg), 0);
+    }
+}
+
+#[test]
+fn cp14_discovery_respects_user_access_and_read_only_ids() {
+    let user = cpu(&[
+        0xee10_0e10, // DBGDIDR is accessible from EL0
+        0xee17_1ef2, // DBGDEVID requires privilege
+    ]);
+    user.step(); // reset
+    user.step(); // reset vector
+    assert_eq!(user.pc(), START);
+    user.enter_user_mode();
+    user.step();
+    assert_eq!(user.mode(), Mode::USER);
+    assert_eq!(user.reg(0), 0x3516_c000);
+    user.step();
+    assert_eq!(user.mode(), Mode::UNDEFINED);
+
+    let write = cpu(&[0xee00_6e10]); // MCR p14,0,r6,c0,c0,0
+    write.run_budget(32);
+    assert_eq!(write.mode(), Mode::UNDEFINED);
+    let a9 = Machine::new(Config::CORTEX_A9, &image(&arm(&[0xee10_0e10])), true);
+    a9.cpu.run_budget(32);
+    assert_eq!(a9.cpu.mode(), Mode::UNDEFINED);
+}
+
+#[test]
 fn counters_and_full_width_compare_values_use_pair_transfers() {
     let cpu = cpu(&[
         0xec51_0f0e, // mrrc p15,0,r0,r1,c14

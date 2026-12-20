@@ -75,6 +75,9 @@ With `cpu-arm-aprofile-vfp`, select `cpu = "cortex-a53-a32"` on
 integer divide, short-descriptor translation and VFPv3-D32. The part
 reports its own MIDR and advertises the implemented feature subset.
 AArch64 transitions, EL2, EL3, LPAE and Advanced SIMD are outside it.
+CP14 supports AArch32 debug identification reads for kernel discovery.
+Debug controls and breakpoint events are unimplemented, so the core
+leaves `ID_DFR0.CopDbg` clear.
 
 The physical and virtual Generic Timer counters share an epoch and
 have zero offset. Set `cntfrq` in Hz (default 1 GHz) and `cntdiv` in
