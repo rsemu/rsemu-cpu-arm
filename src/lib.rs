@@ -99,7 +99,7 @@ pub mod t32;
 #[cfg(any(feature = "cpu-arm-v7m-lift", feature = "cpu-arm-aprofile-lift"))]
 mod lift32;
 
-#[cfg(feature = "cpu-arm-a64")]
+#[cfg(any(feature = "cpu-arm-a64", feature = "cpu-arm-aprofile"))]
 mod generic_timer;
 
 /// Register every Arm core this build has with a

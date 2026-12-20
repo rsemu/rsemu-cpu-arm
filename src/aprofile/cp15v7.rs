@@ -1,5 +1,6 @@
-//! CP15 for an ARMv7-A part: the Cortex-A9's system control coprocessor and
-//! the VMSAv7 short-descriptor table walk.
+//! CP15 with short-descriptor translation for Cortex-A9, ARM1176 and
+//! the Cortex-A53 AArch32 subset. The latter uses the VMSAv7 walker
+//! and delegates its c14 Generic Timer registers to [super::timer].
 //!
 //! The ARMv7 sibling of [`cp15`](super::cp15), and a sibling rather than an
 //! extension of it. VMSAv7 changed the descriptor format (execute-never,
@@ -402,6 +403,8 @@ pub mod id1176 {
 enum Part {
     /// A Cortex-A9 (ARMv7-A).
     CortexA9,
+    /// Cortex-A53 in AArch32, with short descriptors only.
+    CortexA53,
     /// An ARM1176JZF-S (ARMv6KZ).
     Arm1176,
 }
@@ -569,6 +572,18 @@ impl Cp15v7 {
     /// [`Config::cpu_id`], [`Config::cluster_id`] and [`Config::periphbase`].
     #[must_use]
     pub fn cortex_a9(cfg: &Config) -> Cp15v7 {
+        Self::short_descriptor(cfg, Part::CortexA9, id::MIDR)
+    }
+
+    /// The AArch32 system registers of the Cortex-A53 subset.
+    /// MIDR r0p4 matches this crate's AArch64 preset. See Arm DDI 0500D
+    /// tables 4-122 and 4-123 for the AArch32 CP15 register encodings.
+    #[must_use]
+    pub fn cortex_a53_a32(cfg: &Config) -> Cp15v7 {
+        Self::short_descriptor(cfg, Part::CortexA53, 0x410f_d034)
+    }
+
+    fn short_descriptor(cfg: &Config, part: Part, midr: u32) -> Cp15v7 {
         let mut sctlr = sctlr::READ_AS_ONE;
         if cfg.high_vectors {
             sctlr |= sctlr::V;
@@ -605,8 +620,8 @@ impl Cp15v7 {
         reset[reg::CPACR] = one;
 
         Cp15v7 {
-            part: Part::CortexA9,
-            midr: id::MIDR,
+            part,
+            midr,
             regs: ::core::array::from_fn(|i| AtomicU32::new(reset[i])),
             reset,
             // Bit 31 set: the multiprocessor format. `U` (bit 30) clear: part
@@ -683,7 +698,7 @@ impl Cp15v7 {
     /// How many registers the part has, and so how many its snapshot holds.
     fn count(&self) -> usize {
         match self.part {
-            Part::CortexA9 => reg::A9_COUNT,
+            Part::CortexA9 | Part::CortexA53 => reg::A9_COUNT,
             Part::Arm1176 => reg::COUNT,
         }
     }
@@ -704,6 +719,12 @@ impl Cp15v7 {
             return;
         }
         for (me, them) in [(self, other), (other, self)] {
+            if me.part == Part::CortexA53
+                && them.part == Part::CortexA53
+                && let (Some(lines), Some(peer)) = (&me.lines, &them.lines)
+            {
+                lines.join(peer);
+            }
             let mut peers = me.peers.lock();
             if !peers.iter().any(|p| Arc::ptr_eq(p, &them.watched)) {
                 peers.push(Arc::clone(&them.watched));
@@ -914,6 +935,16 @@ impl Cp15v7 {
 
     /// The `CCSIDR` `CSSELR` currently selects.
     fn ccsidr(&self) -> u32 {
+        if self.part == Part::CortexA53 {
+            // 64-byte lines. 32 KiB 4-way D, 32 KiB 2-way I, 512 KiB
+            // unified L2 (16-way). The caches themselves are not timed.
+            return match self.get(reg::CSSELR) & 15 {
+                0 => 0x700f_e01a,
+                1 => 0x201f_e00a,
+                2 => 0x703f_e07a,
+                _ => 0,
+            };
+        }
         match self.get(reg::CSSELR) & 0xf {
             0 => id::CCSIDR_DATA,
             1 => id::CCSIDR_INSN,
@@ -992,7 +1023,19 @@ impl Cp15v7 {
         if self.part == Part::Arm1176 {
             return self.target_1176(op, write);
         }
+        let a53 = self.part == Part::CortexA53;
         let t = match (op.opc1, op.crn, op.crm, op.opc2) {
+            // DDI 0500D table 4-122. Describe only the implemented subset:
+            // a generic timer and both divides, no EL2/EL3, no LPAE or
+            // Advanced SIMD. Other extension fields retain the shared
+            // short-descriptor core's conservative feature values.
+            (0, 0, 0, 1) if a53 => Const(0x8444_8004),
+            (0, 0, 1, 0) if a53 => Const(0x131),
+            (0, 0, 1, 1) if a53 => Const(0x0001_0001),
+            (0, 0, 2, 0) if a53 => Const(0x0210_1110),
+            (1, 0, 0, 1) if a53 => Const(0x0a20_0023),
+            (0, 1, 0, 1) if a53 => Raz,
+            (0, 1, 1, _) | (_, 15, _, _) if a53 => return None,
             // ---- c0: identification (DDI 0406C B4.1.105, B3.18.1) ----
             (0, 0, 0, 0 | 4 | 7) => Target::Special(S::Midr),
             (0, 0, 0, 1) => Const(id::CTR),
@@ -1507,7 +1550,7 @@ impl Coprocessor for Cp15v7 {
                 Special::Sctlr => {
                     let old = self.sctlr();
                     let new = match self.part {
-                        Part::CortexA9 => {
+                        Part::CortexA9 | Part::CortexA53 => {
                             (value & sctlr::WRITABLE) | sctlr::READ_AS_ONE | (old & sctlr::NMFI)
                         }
                         Part::Arm1176 => (value & sctlr::WRITABLE_1176) | sctlr::READ_AS_ONE_1176,
@@ -1623,10 +1666,10 @@ impl Mmu for Cp15v7 {
             alignment_faults: sctlr & sctlr::A != 0,
             // ARMv7 always performs unaligned accesses (`SCTLR.U` is RAO); an
             // ARM1176 does when `U` says so.
-            unaligned: self.part == Part::CortexA9 || sctlr & sctlr::U != 0,
+            unaligned: self.part != Part::Arm1176 || sctlr & sctlr::U != 0,
             vector_base: self.vbar(),
             // ARMv6 has no `TE`: exceptions are taken in ARM state.
-            thumb_exceptions: self.part == Part::CortexA9 && sctlr & sctlr::TE != 0,
+            thumb_exceptions: self.part != Part::Arm1176 && sctlr & sctlr::TE != 0,
             big_endian_exceptions: sctlr & sctlr::EE != 0,
             cp_access: self.cpacr(),
         }

@@ -68,6 +68,22 @@ cargo bench --bench arm32_dispatch --features cpu-arm-aprofile-lift,jit-x86 -- -
 cargo bench --bench arm32_dispatch --features cpu-arm-aprofile-lift,jit-x86 -- --engine jit-host
 ```
 
+### Cortex-A53 in AArch32
+
+With `cpu-arm-aprofile-vfp`, select `cpu = "cortex-a53-a32"` on
+`cpu.arm`. The supported subset includes A32 and T32 through ARMv7-A,
+integer divide, short-descriptor translation and VFPv3-D32. The part
+reports its own MIDR and advertises the implemented feature subset.
+AArch64 transitions, EL2, EL3, LPAE and Advanced SIMD are outside it.
+
+The physical and virtual Generic Timer counters share an epoch and
+have zero offset. Set `cntfrq` in Hz (default 1 GHz) and `cntdiv` in
+core cycles per counter tick (default 1). The active-high outputs
+`cntp` and `cntv` drive the CPU IRQ directly unless routed to an
+interrupt controller. Set a distinct `cpu-id` on each sibling.
+Cores in the same machine and `cluster-id` exchange SEV events and
+inner-shareable TLB invalidations.
+
 ## Developing
 
 Clone [rsemu-dev](https://github.com/rsemu/rsemu-dev) and run these commands

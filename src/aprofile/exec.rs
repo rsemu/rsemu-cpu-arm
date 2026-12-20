@@ -248,6 +248,7 @@ pub(super) struct State {
     pub regs: Regs,
     /// Bus cycles executed since power-on.
     pub cycles: u64,
+    pub timer: Option<super::timer::Timer>,
     /// Waiting for an interrupt, as `MCR p15, 0, Rd, c7, c0, 4` asks.
     pub halted: bool,
     /// A reset was requested and its sequence has not run yet.
@@ -301,6 +302,7 @@ impl State {
         State {
             regs: Regs::new(),
             cycles: 0,
+            timer: None,
             halted: false,
             reset_pending: true,
             faults: 0,
@@ -565,7 +567,7 @@ pub(super) struct Exec<'a> {
     /// Cycles this step has charged.
     used: u64,
     /// The core's `exc` trace counters: wiring lent from `Lines`, not state.
-    exceptions: &'a rsemu_core::trace::Exceptions,
+    lines: &'a super::Lines,
     /// Which traps leave the core instead of vectoring into the guest
     /// (`core::exec`). Configuration, read once per budget.
     exits: ExitMask,
@@ -596,7 +598,7 @@ impl<'a> Exec<'a> {
         cfg: &'a Config,
         global: Option<&'a dyn GlobalMonitor>,
         slot: Option<&'a MonitorSlot>,
-        exceptions: &'a rsemu_core::trace::Exceptions,
+        lines: &'a super::Lines,
         exits: ExitMask,
     ) -> Exec<'a> {
         let attrs = MemAttrs::DEFAULT.with_requester(cfg.requester);
@@ -619,7 +621,7 @@ impl<'a> Exec<'a> {
             branched: false,
             it_done: false,
             used: 0,
-            exceptions,
+            lines,
             exits,
             exit: None,
             insn_len: 0,
@@ -663,6 +665,9 @@ impl<'a> Exec<'a> {
 
         if self.state.reset_pending {
             self.state.reset_pending = false;
+            if let Some(timer) = &mut self.state.timer {
+                timer.reset();
+            }
             self.state.halted = false;
             // Reset disables the FPU (`FPEXC.EN` is 0 out of any reset).
             #[cfg(feature = "cpu-arm-aprofile-vfp")]
@@ -1064,7 +1069,7 @@ impl<'a> Exec<'a> {
         // The code is the vector offset over four; reset is the core coming
         // up rather than an exception the guest took, and is left out.
         if kind != Exception::Reset {
-            self.exceptions.count(kind.vector() / 4);
+            self.lines.exceptions.count(kind.vector() / 4);
         }
         // The SPSR keeps the IT state this instruction ran under, so the
         // handler's return restarts it in the right place of its block.
@@ -2311,6 +2316,28 @@ impl<'a> Exec<'a> {
                 Ok(())
             }
             Insn::CpRegPair {
+                cp: 15,
+                load,
+                opc,
+                rd,
+                rn,
+                crm: 14,
+            } if self.state.timer.is_some() => {
+                let privileged = self.privileged();
+                let value =
+                    (!load).then(|| (u64::from(self.reg(rn)) << 32) | u64::from(self.reg(rd)));
+                let timer = self.state.timer.as_mut().expect("timer present");
+                match timer.pair(self.state.cycles, opc, privileged, value) {
+                    Ok(v) if load => {
+                        self.set_reg(rd, v as u32);
+                        self.set_reg(rn, (v >> 32) as u32);
+                    }
+                    Ok(_) => {}
+                    Err(CpFault::Undefined) => self.undefined_instruction(),
+                }
+                Ok(())
+            }
+            Insn::CpRegPair {
                 cp,
                 load,
                 opc,
@@ -2927,6 +2954,19 @@ impl<'a> Exec<'a> {
             opc2,
             privileged: self.privileged(),
         };
+        if cp == 15 && crn == 14 && self.state.timer.is_some() {
+            let value = (!load).then(|| self.reg(rd));
+            let timer = self.state.timer.as_mut().expect("timer present");
+            match timer.single(self.state.cycles, op, value) {
+                Ok(v) if load && rd == 15 => {
+                    self.state.regs.cpsr = (self.state.regs.cpsr & 0x0fff_ffff) | (v & 0xf000_0000)
+                }
+                Ok(v) if load => self.set_reg(rd, v),
+                Ok(_) => {}
+                Err(CpFault::Undefined) => self.undefined_instruction(),
+            }
+            return;
+        }
         let Some(coprocessor) = self.coprocessor(cp).cloned() else {
             self.undefined_instruction();
             return;

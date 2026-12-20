@@ -214,6 +214,28 @@ impl Arch {
         },
     };
 
+    /// AArch32 on Cortex-A53, restricted to the ARMv7-A subset including
+    /// ARM and Thumb divide, VFPv3, the MP extension and wait hints.
+    /// There is no Monitor mode, virtualization or Advanced SIMD.
+    pub const CORTEX_A53_A32: Arch = Arch {
+        version: Version::V7,
+        ext: Extensions {
+            thumb: true,
+            dsp: true,
+            v6: true,
+            v6k: true,
+            thumb2: true,
+            v7: true,
+            mp: true,
+            security: false,
+            idiv_thumb: true,
+            idiv_arm: true,
+            vfp: Some(Vfp::V3_D32),
+            neon: false,
+            wait_hints: true,
+        },
+    };
+
     /// An ARM1176JZF-S (ARMv6KZ): Thumb, the DSP extensions, the ARMv6 media
     /// instructions and the ARMv6K exclusives, the Security Extensions and a
     /// VFPv2 unit (VFP11) — and no Thumb-2, no ARMv7 additions, no hardware

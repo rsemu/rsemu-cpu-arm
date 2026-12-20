@@ -753,10 +753,10 @@ impl Exec<'_> {
                     self.state.waiting_for_event = true;
                 }
             }
-            // With one core, the core that sent the event is the only one
-            // that can see it. `Arm::send_event` is the entry point another
-            // core's `SEV` will use once there are several.
-            HintOp::Sev => self.state.event = true,
+            HintOp::Sev => {
+                self.state.event = true;
+                self.lines.signal_peers();
+            }
             HintOp::Nop | HintOp::Yield | HintOp::Dbg(_) | HintOp::Other(_) => {}
         }
     }

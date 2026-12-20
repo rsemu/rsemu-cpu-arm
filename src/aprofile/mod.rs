@@ -26,6 +26,11 @@
 //! The PSR gains `GE`, `E`, `A`, `J` and the IT state, with ARMv6's `MSR`
 //! write rules and exception entry.
 //!
+//! The Cortex-A53 AArch32 option ([`Config::CORTEX_A53_A32`]) runs
+//! the ARMv7-A instruction subset, hardware divide and a [Generic Timer](timer).
+//! Cores sharing a cluster in one machine exchange SEV and broadcast
+//! TLB maintenance. AArch64 is a separate CPU class.
+//!
 //! Between the two sits the ARM1176JZF-S ([`Config::ARM1176JZFS`],
 //! `cpu = "arm1176jzf-s"`), the core of the BCM2835: ARMv6KZ — the media
 //! instructions, `CPS`/`SRS`/`RFE`/`SETEND`, the exclusives with the v6K
@@ -175,6 +180,7 @@ pub mod media;
 pub mod monitor;
 pub mod thumb;
 pub mod thumb2;
+pub mod timer;
 #[cfg(feature = "cpu-arm-aprofile-vfp")]
 #[cfg_attr(docsrs, doc(cfg(feature = "cpu-arm-aprofile-vfp")))]
 pub mod vfp;
@@ -219,7 +225,7 @@ use rsemu_core::space::{AddressSpace, MemAttrs, MonitorSlot, RequesterId};
 use rsemu_core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use rsemu_core::sync::{self, AtomicBool, AtomicU32, AtomicU64, LockRank, Ordering};
 use rsemu_core::value::Endian;
-use rsemu_core::wire::{FanIn, Level, Resolve, WireId, WireSink};
+use rsemu_core::wire::{FanIn, Level, Resolve, WireId, WireSink, WireSource};
 
 pub use arch::{Arch, Extensions, Version, Vfp};
 use cp::{Coprocessor, FlatMmu, Mmu, Tlb};
@@ -778,6 +784,15 @@ impl Config {
         ..Config::ARM926EJS
     };
 
+    /// AArch32 on Cortex-A53. A32/T32, hardware divide, VFPv3, Generic
+    /// Timer and the short-descriptor MMU. No AArch64 transitions, EL2,
+    /// EL3, LPAE or Advanced SIMD. See [`Arm::with_counter`].
+    pub const CORTEX_A53_A32: Config = Config {
+        system: System::CortexA53A32,
+        arch: Arch::CORTEX_A53_A32,
+        ..Config::ARM926EJS
+    };
+
     /// An ARM1176JZF-S: ARMv6KZ with its CP15 — the VMSAv6 MMU in both its
     /// page-table formats, the part's identification registers, the cache and
     /// TLB maintenance operations, CP15 wait-for-interrupt and the performance
@@ -867,6 +882,8 @@ pub(crate) struct Lines {
     /// same reason as `reset`: whoever sends it must not need this core's
     /// execution lock.
     event: AtomicBool,
+    // Weak references keep a detached member from retaining the cluster.
+    peers: sync::Mutex<Vec<alloc::sync::Weak<Lines>>>,
     /// Held in reset by the `hold` input: the core executes nothing until it
     /// is released, and the release is a reset.
     hold: AtomicBool,
@@ -889,6 +906,7 @@ impl Default for Lines {
             fiq: AtomicBool::new(false),
             reset: AtomicBool::new(false),
             event: AtomicBool::new(false),
+            peers: sync::Mutex::with_rank(LockRank::LEAF, Vec::new()),
             hold: AtomicBool::new(false),
             exceptions: rsemu_core::trace::Exceptions::new(Lines::EXCEPTION_CODES),
         }
@@ -896,6 +914,25 @@ impl Default for Lines {
 }
 
 impl Lines {
+    fn join(&self, other: &Arc<Self>) {
+        let mut peers = self.peers.lock();
+        let link = Arc::downgrade(other);
+        if !peers.iter().any(|p| p.ptr_eq(&link)) {
+            peers.push(link);
+        }
+    }
+
+    fn signal_peers(&self) {
+        for peer in self
+            .peers
+            .lock()
+            .iter()
+            .filter_map(alloc::sync::Weak::upgrade)
+        {
+            peer.event.store(true, Ordering::Release);
+        }
+    }
+
     /// The `exc` code space: the exception's vector offset divided by four
     /// (ARM ARM A2.6, "Exception vectors"; DDI 0406C B1.8.1), which is the
     /// number the architecture already gives each one. Eight slots cover the
@@ -1005,6 +1042,8 @@ pub enum System {
     /// MPCore registers. What `cpu = "cortex-a9"` gets unless the machine
     /// says otherwise. See [`cp15v7`].
     CortexA9,
+    /// The Cortex-A53 AArch32 subset, including the Generic Timer.
+    CortexA53A32,
     /// An ARM1176JZF-S CP15: the VMSAv6 MMU — the ARMv6 page-table format
     /// (`SCTLR.XP` set), which is the VMSAv7 short-descriptor format, and the
     /// backwards-compatible one with subpage permissions (`XP` clear) — the
@@ -1023,12 +1062,19 @@ impl System {
             System::None => "none",
             System::Arm926EjS => "arm926ejs",
             System::CortexA9 => "cortex-a9",
+            System::CortexA53A32 => "cortex-a53-a32",
             System::Arm1176 => "arm1176",
         }
     }
 
     /// Every name the `cp15` property accepts.
-    pub const NAMES: &'static [&'static str] = &["none", "arm926ejs", "cortex-a9", "arm1176"];
+    pub const NAMES: &'static [&'static str] = &[
+        "none",
+        "arm926ejs",
+        "cortex-a9",
+        "arm1176",
+        "cortex-a53-a32",
+    ];
 
     /// Parse one of [`NAMES`](System::NAMES).
     ///
@@ -1041,6 +1087,7 @@ impl System {
             "none" => Some(System::None),
             "arm926ejs" => Some(System::Arm926EjS),
             "cortex-a9" => Some(System::CortexA9),
+            "cortex-a53-a32" => Some(System::CortexA53A32),
             "arm1176" => Some(System::Arm1176),
             _ => None,
         }
@@ -1122,6 +1169,7 @@ pub struct Arm {
     /// has ever run, and a monitor or a test wants the concrete type rather
     /// than a `dyn Mmu`.
     cp15: Option<SystemCp>,
+    timers: Option<timer::Outputs>,
     lines: Arc<Lines>,
     /// This core's identity in `MemAttrs::requester`, assigned at bind time.
     ///
@@ -1276,6 +1324,9 @@ impl Arm {
             System::CortexA9 => Some(SystemCp::V7(Arc::new(
                 Cp15v7::cortex_a9(&cfg).with_lines(Arc::clone(&lines)),
             ))),
+            System::CortexA53A32 => Some(SystemCp::V7(Arc::new(
+                Cp15v7::cortex_a53_a32(&cfg).with_lines(Arc::clone(&lines)),
+            ))),
             System::Arm1176 => Some(SystemCp::V7(Arc::new(
                 Cp15v7::arm1176(&cfg).with_lines(Arc::clone(&lines)),
             ))),
@@ -1303,15 +1354,20 @@ impl Arm {
                 alignment_faults: cfg.alignment_faults,
             }),
         };
+        let timers =
+            (cfg.system == System::CortexA53A32).then(|| timer::Outputs::new(1_000_000_000, 1));
+        let mut state = State::new();
+        state.timer = timers.as_ref().map(timer::Outputs::initial);
         Arm {
             cfg,
             cp15,
+            timers,
             lines,
             requester: AtomicU32::new(cfg.requester.0),
             session: sync::Mutex::with_rank(
                 LockRank::BUS,
                 Session {
-                    state: State::new(),
+                    state,
                     space: None,
                     mmu,
                     coprocessors,
@@ -1435,7 +1491,8 @@ impl Arm {
     }
 
     /// Put this core and `other` in one inner-shareable domain, so a
-    /// broadcast TLB operation on either invalidates both TLBs.
+    /// broadcast TLB operation on either invalidates both TLBs. Two
+    /// Cortex-A53 cores also receive one another’s `SEV` events.
     ///
     /// An MPCore machine calls this for every pair of its cores. Without it an
     /// inner-shareable `TLBIALLIS` reaches only the core that executed it —
@@ -1467,10 +1524,18 @@ impl Arm {
         // still removes it.
         let default_system = match part {
             "cortex-a9" => "cortex-a9",
+            "cortex-a53-a32" => "cortex-a53-a32",
             "arm1176jzf-s" => "arm1176",
             _ => "none",
         };
         let system = r.or_enum("cp15", default_system, System::NAMES)?;
+        let counter = if system == "cortex-a53-a32" {
+            let hz = r.or_range("cntfrq", 1_000_000_000u64, 1..=u64::from(u32::MAX))?;
+            let div = r.or_range("cntdiv", 1u64, 1..=u64::from(u32::MAX))?;
+            Some((hz as u32, div as u32))
+        } else {
+            None
+        };
         let cpu_id = r.or_range("cpu-id", 0u64, 0..=3)?;
         let cluster_id = r.or_range("cluster-id", 0u64, 0..=15)?;
         let periphbase = r.or_addr("periphbase", 0)?;
@@ -1500,6 +1565,7 @@ impl Arm {
             System::None => None,
             System::Arm926EjS => Some("arm926ejs"),
             System::CortexA9 => Some("cortex-a9"),
+            System::CortexA53A32 => Some("cortex-a53-a32"),
             System::Arm1176 => Some("arm1176jzf-s"),
         };
         if let Some(own) = own
@@ -1527,6 +1593,23 @@ impl Arm {
             periphbase,
         })?;
         let mut core = if held { core.held() } else { core };
+        if let Some((hz, div)) = counter {
+            core = core.with_counter(hz, div)?;
+            if let Some(SystemCp::V7(cp)) = &core.cp15 {
+                // A local cluster must not reach a second build sharing
+                // the embedding application's host-object table.
+                let cluster = props.machine_host(
+                    rsemu_core::hosts::HostKind::rendezvous("arm-a53-a32-cluster"),
+                    &alloc::format!("{cluster_id}"),
+                    || sync::Mutex::with_rank(LockRank::DEVICE, Vec::new()),
+                )?;
+                let mut cores = cluster.lock();
+                for other in cores.iter().filter_map(alloc::sync::Weak::upgrade) {
+                    cp.join(&other);
+                }
+                cores.push(Arc::downgrade(cp));
+            }
+        }
         core.monitor_link = monitor_link;
         Ok(core.with_engine(engine))
     }
@@ -1853,7 +1936,12 @@ impl Arm {
     pub fn step(&self) -> u64 {
         let cfg = self.config();
         let mut session = self.session.lock();
-        self.step_runner(&mut self.runner(&mut session, &cfg))
+        let cycles = self.step_runner(&mut self.runner(&mut session, &cfg));
+        if let Some((output, levels)) = self.changed_timer(&session.state) {
+            drop(session);
+            output.drive(levels);
+        }
+        cycles
     }
 
     /// Borrow a locked session for some number of steps.
@@ -1895,7 +1983,7 @@ impl Arm {
                 cfg,
                 global_monitor.as_deref(),
                 slot.as_ref(),
-                &self.lines.exceptions,
+                &self.lines,
                 ExitMask::from_bits(self.exits.load(Ordering::Relaxed)),
             )),
             None => Runner::Detached { state, tlb },
@@ -1943,6 +2031,7 @@ impl Arm {
             return 0;
         };
         let resetting = exec.state().reset_pending;
+        let irq = irq || self.direct_timer(exec.state());
         let used = exec.step(irq, fiq);
         let state = exec.state();
         if resetting {
@@ -1963,7 +2052,10 @@ impl Arm {
     #[inline]
     fn advance_runner(&self, runner: &mut Runner<'_>, remaining: u64) -> u64 {
         #[cfg(feature = "cpu-arm-aprofile-lift")]
+        let remaining = self.edge_room(runner.parts().0, remaining);
+        #[cfg(feature = "cpu-arm-aprofile-lift")]
         if let Runner::Attached(exec) = runner
+            && !self.direct_timer(exec.state())
             && let Some(used) = exec.translated(&self.lines, remaining)
         {
             self.idle.store(false, Ordering::Relaxed);
@@ -1993,6 +2085,14 @@ impl Arm {
                 break;
             }
             used += n;
+            if let Some((output, levels)) = self.changed_timer(runner.parts().0) {
+                // A routed comparator can synchronously raise an interrupt
+                // through another device. Publish outside the session lock.
+                drop(session);
+                output.drive(levels);
+                session = self.session.lock();
+                runner = self.runner(&mut session, &cfg);
+            }
         }
         used
     }
@@ -2084,15 +2184,17 @@ impl Arm {
                 break;
             }
             if self.idle.load(Ordering::Relaxed) && used < allowance {
-                // Halted (WFI, WFE, or held in reset) with nothing to wake it.
-                // Stepping on would charge one cycle per call until the budget
-                // ran out and change nothing else: an input can only change
-                // when the scheduler runs whatever drives it, which is after
-                // this budget. So the rest passes at once, and the cycle count
-                // still says it passed.
-                let rest = allowance - used;
-                runner.parts().0.cycles += rest;
-                used = allowance;
+                // Sleep until the end of the budget or the first timer
+                // comparator edge. A pending IRQ may wake a masked WFI.
+                used += self.idle_skip(runner.parts().0, allowance - used);
+            }
+            if let Some((output, levels)) = self.changed_timer(runner.parts().0) {
+                // A routed comparator can synchronously raise an interrupt
+                // through another device. Publish outside the session lock.
+                drop(session);
+                output.drive(levels);
+                session = self.session.lock();
+                runner = self.runner(&mut session, &cfg);
             }
         }
         if used >= allowance {
@@ -2146,8 +2248,15 @@ impl Arm {
             if self.idle.load(Ordering::Relaxed) && used < allowance {
                 // Halted with nothing to wake it: the rest of the budget
                 // passes at once, as in `run_budget`.
-                runner.parts().0.cycles += allowance - used;
-                used = allowance;
+                used += self.idle_skip(runner.parts().0, allowance - used);
+            }
+            if let Some((output, levels)) = self.changed_timer(runner.parts().0) {
+                // A routed comparator can synchronously raise an interrupt
+                // through another device. Publish outside the session lock.
+                drop(session);
+                output.drive(levels);
+                session = self.session.lock();
+                runner = self.runner(&mut session, &cfg);
             }
         }
         let total = owed + used;
@@ -2329,13 +2438,14 @@ impl Arm {
 
 /// Every name the `cpu` property accepts: the part whose architecture the
 /// core implements.
-pub const PARTS: &[&str] = &["arm926ejs", "cortex-a9", "arm1176jzf-s"];
+pub const PARTS: &[&str] = &["arm926ejs", "cortex-a9", "arm1176jzf-s", "cortex-a53-a32"];
 
 /// The architecture a part name selects. `or_enum` has already rejected
 /// anything not in [`PARTS`].
 fn part_arch(part: &str) -> Arch {
     match part {
         "cortex-a9" => Arch::CORTEX_A9,
+        "cortex-a53-a32" => Arch::CORTEX_A53_A32,
         "arm1176jzf-s" => Arch::ARM1176JZFS,
         _ => Arch::V5TE,
     }
@@ -2365,8 +2475,10 @@ pub static CLASS: DeviceClass = DeviceClass {
     //    it is fetching untranslated after switching the MMU on -- ten
     //    bytes, last; the v6 step in `migrations` appends what a v6 core
     //    implied (not held, the architectural vector, translated fetches).
-    version: 7,
-    summary: "A-profile 32-bit ARM CPU core: ARMv5TE (ARM926EJ-S) with Thumb, ARMv6KZ (ARM1176JZF-S), or ARMv7-A (Cortex-A9) with A32 and Thumb-2",
+    // 8: only the newly introduced Cortex-A53 AArch32 part appends the
+    //    Generic Timer registers. Existing payloads are unchanged.
+    version: 8,
+    summary: "A-profile 32-bit ARM CPU core: ARMv5TE (ARM926EJ-S) with Thumb, ARMv6KZ (ARM1176JZF-S), ARMv7-A (Cortex-A9), or the Cortex-A53 AArch32 subset",
     properties: &[
         PropertySpec {
             name: "big-endian",
@@ -2390,7 +2502,19 @@ pub static CLASS: DeviceClass = DeviceClass {
             name: "cp15",
             kind: ValueKind::Str,
             required: false,
-            summary: "the system control coprocessor: `none`, `arm926ejs` (VMSAv5), `cortex-a9` (VMSAv7) or `arm1176` (VMSAv6); defaults to the part's own",
+            summary: "the system control coprocessor: `none`, `arm926ejs` (VMSAv5), `cortex-a9` (VMSAv7), `arm1176` (VMSAv6) or `cortex-a53-a32`; defaults to the part's own",
+        },
+        PropertySpec {
+            name: "cntfrq",
+            kind: ValueKind::Uint,
+            required: false,
+            summary: "Cortex-A53 AArch32 counter frequency in Hz at reset",
+        },
+        PropertySpec {
+            name: "cntdiv",
+            kind: ValueKind::Uint,
+            required: false,
+            summary: "Cortex-A53 AArch32 core cycles per counter tick",
         },
         PropertySpec {
             name: "cpu-id",
@@ -2414,7 +2538,7 @@ pub static CLASS: DeviceClass = DeviceClass {
             name: "cpu",
             kind: ValueKind::Str,
             required: false,
-            summary: "which part's architecture: `arm926ejs` (ARMv5TE), `cortex-a9` (ARMv7-A) or `arm1176jzf-s` (ARMv6KZ)",
+            summary: "which part's architecture: `arm926ejs` (ARMv5TE), `cortex-a9` (ARMv7-A), `arm1176jzf-s` (ARMv6KZ) or `cortex-a53-a32`",
         },
         PropertySpec {
             name: "store-pc-offset",
@@ -2487,6 +2611,10 @@ pub fn migrations(migrations: &mut rsemu_core::state::Migrations) -> Result<()> 
         out.extend_from_slice(&NO_RESET_ADDRESS.to_le_bytes());
         out.push(0);
         Ok(())
+    })?;
+    migrations.register(CLASS.name, 7, |r, out| {
+        out.extend_from_slice(r.take(r.remaining())?);
+        Ok(())
     })
 }
 
@@ -2552,10 +2680,14 @@ impl Device for Arm {
             session.tlb.flush();
             if kind.is_power_on() {
                 session.state = State::new();
+                session.state.timer = self.timers.as_ref().map(timer::Outputs::initial);
             } else {
                 // A warm reset is a pulse on the reset input: the reset
                 // sequence runs, and nothing else is forced.
                 session.state.reset_pending = true;
+                if let Some(timer) = session.state.timer.as_mut() {
+                    timer.reset();
+                }
                 session.state.halted = false;
                 session.state.waiting_for_event = false;
             }
@@ -2575,6 +2707,7 @@ impl Device for Arm {
         if self.held_at_reset {
             self.lines.hold.store(true, Ordering::Release);
         }
+        self.publish_timer();
     }
 
     fn save(&self, w: &mut ChunkWriter<'_>) -> Result<()> {
@@ -2651,7 +2784,11 @@ impl Device for Arm {
         // v7, last for every part.
         w.write_bool(self.lines.hold.load(Ordering::Acquire))?;
         w.write_u64(self.reset_address.load(Ordering::Acquire))?;
-        w.write_bool(state.flat_fetch)
+        w.write_bool(state.flat_fetch)?;
+        if let Some(timer) = state.timer {
+            timer.save(w)?;
+        }
+        Ok(())
     }
 
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
@@ -2705,6 +2842,11 @@ impl Device for Arm {
         let held = r.read_bool()?;
         let reset_address = r.read_u64()?;
         state.flat_fetch = r.read_bool()?;
+        if let Some(outputs) = &self.timers {
+            let mut timer = outputs.initial();
+            timer.load(r)?;
+            state.timer = Some(timer);
+        }
         // Stored, not set: a restore is not a release.
         self.lines.hold.store(held, Ordering::Release);
         self.reset_address.store(reset_address, Ordering::Release);
@@ -2716,7 +2858,18 @@ impl Device for Arm {
             session.tlb.flush();
         }
         self.lines.restore((irq, fiq));
+        self.publish_timer();
         Ok(())
+    }
+
+    fn connect(&self, port: &str, source: WireSource) -> Result<()> {
+        self.timers
+            .as_ref()
+            .ok_or_else(|| Error::Property("timer outputs require cortex-a53-a32".into()))?
+            .connect(port, source)
+    }
+    fn announce(&self, _port: &str) {
+        self.publish_timer();
     }
 
     fn sink(&self, port: &str, sources: &[WireId]) -> Option<SinkPin> {
@@ -2886,15 +3039,16 @@ pub fn schema() -> rsemu_core::machine::validate::ClassSchema {
         .prop(PropSchema::new("store-pc-offset", ValueKind::Uint).range(8, 12))
         .prop(PropSchema::new("cp15", ValueKind::Str).values(System::NAMES))
         .prop(PropSchema::new("cpu", ValueKind::Str).values(PARTS))
+        .prop(PropSchema::new("cntfrq", ValueKind::Uint).range(1, u64::from(u32::MAX)))
+        .prop(PropSchema::new("cntdiv", ValueKind::Uint).range(1, u64::from(u32::MAX)))
         .prop(PropSchema::new("cpu-id", ValueKind::Uint).range(0, 3))
         .prop(PropSchema::new("cluster-id", ValueKind::Uint).range(0, 15))
         .prop(PropSchema::new("periphbase", ValueKind::Addr))
         .prop(PropSchema::new("held", ValueKind::Bool))
         .prop(PropSchema::new("monitor", ValueKind::Link))
         .prop(PropSchema::new("engine", ValueKind::Str).values(ENGINES))
-        // Inputs only: an ARM926EJ-S drives nothing this core models. The
-        // bus-facing outputs a real part has -- `nMREQ`, `nRW`, `nWAIT` -- are
-        // the address space's business, not a wire's.
+        .port("cntp", PortDir::Out)
+        .port("cntv", PortDir::Out)
         .port("irq", PortDir::In)
         .port("fiq", PortDir::In)
         .port("reset", PortDir::In)

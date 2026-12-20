@@ -1718,3 +1718,6 @@ fn a_fetch_after_a_remap_comes_from_where_the_space_now_says() {
 #[cfg(feature = "cpu-arm-aprofile-lift")]
 #[path = "tests_engine.rs"]
 mod translated;
+
+#[path = "tests_a53.rs"]
+mod a53;
