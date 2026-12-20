@@ -10,6 +10,13 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.4.14](https://github.com/rsemu/rsemu-cpu-arm/compare/v0.4.13...v0.4.14) - 2026-12-20
+
+### Added
+
+- *(cpu-arm)* implement AArch32 SIMD table lookups and lane copies
+- *(cpu-arm)* implement AArch32 SIMD core and scalar transfers
+- *(cpu-arm)* add an opt-in AArch32 integer SIMD subset
 ## [0.4.13](https://github.com/rsemu/rsemu-cpu-arm/compare/v0.4.12...v0.4.13) - 2026-12-20
 
 ### Fixed
