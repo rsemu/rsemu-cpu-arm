@@ -2,15 +2,31 @@
 //! A7.7, A7.8, A8.8 and B1.11.1. A32 and T32 use different prefixes and
 //! positions for U. They agree on the remaining 24 bits.
 //!
-//! A Q operand names an even/odd pair of VFP D registers. Every operation
-//! here acts within each D independently, so reading the sources before
-//! writing each half handles overlapping operands too.
+//! A Q operand names an even/odd pair of VFP D registers. Operations
+//! spanning halves read their inputs before writing either register.
+//! The other operations act on each D independently.
 
 use super::{AccessKind, Ex, Exec, psr};
 use crate::simd_int as lane;
 use rsemu_core::value::{Endian, Width};
 
 enum Operation {
+    Broadcast {
+        m: u8,
+        size: u32,
+        index: u32,
+    },
+    Table {
+        n: u8,
+        m: u8,
+        len: u8,
+        keep: bool,
+    },
+    Extract {
+        n: u8,
+        m: u8,
+        offset: u32,
+    },
     Duplicate {
         rt: u8,
         size: u32,
@@ -259,13 +275,47 @@ fn decode(word: u32, thumb: bool) -> Option<Vector> {
         (true, 0xff) | (false, 0xf3) => true,
         _ => return None,
     };
+    let n = (((word >> 16) & 15) | ((word >> 3) & 16)) as u8;
+    let m = ((word & 15) | ((word >> 1) & 16)) as u8;
     let q = word & 64 != 0;
+    let special = word & 0x00b0_0010 == 0x00b0_0000;
+    // A8.8.419 VTBL/VTBX always operate on a single D. Bit 6 selects
+    // whether out-of-range indices preserve the destination byte.
+    if special && u && word & 0xc00 == 0x800 {
+        let len = ((word >> 8) & 3) as u8 + 1;
+        if n + len > 32 {
+            return None;
+        }
+        return Some(Vector {
+            d,
+            regs: 1,
+            operation: Operation::Table { n, m, len, keep: q },
+        });
+    }
     if q && d & 1 != 0 {
         return None;
     }
-    let operation = if word & (1 << 23) == 0 {
-        let n = (((word >> 16) & 15) | ((word >> 3) & 16)) as u8;
-        let m = ((word & 15) | ((word >> 1) & 16)) as u8;
+    let operation = if special && !u {
+        // A8.8.316 VEXT selects a byte offset in the concatenation m:n.
+        let offset = (word >> 8) & 15;
+        if (q && (n | m) & 1 != 0) || (!q && offset >= 8) {
+            return None;
+        }
+        Operation::Extract { n, m, offset }
+    } else if special && word & 0xf80 == 0xc00 {
+        // A8.8.313 VDUP (scalar). The low set bit in imm4 selects
+        // the element width and its upper bits select the source lane.
+        let imm4 = (word >> 16) & 15;
+        let size = imm4.trailing_zeros();
+        if size > 2 {
+            return None;
+        }
+        Operation::Broadcast {
+            m,
+            size,
+            index: imm4 >> (size + 1),
+        }
+    } else if word & (1 << 23) == 0 {
         if q && (n | m) & 1 != 0 {
             return None;
         }
@@ -302,6 +352,45 @@ impl Exec<'_> {
             return Ok(());
         }
         match operation {
+            Operation::Broadcast { m, size, index } => {
+                let scalar = lane::elem(u128::from(self.state.vfp.d(m)), size, index);
+                let value = lane::replicate(scalar, size);
+                for i in d..d + regs {
+                    self.state.vfp.set_d(i, value);
+                }
+            }
+            Operation::Table { n, m, len, keep } => {
+                let v = &mut self.state.vfp;
+                let indices = v.d(m).to_le_bytes();
+                let mut bytes = if keep { v.d(d).to_le_bytes() } else { [0; 8] };
+                for (index, dest) in indices.into_iter().zip(&mut bytes) {
+                    if index < len * 8 {
+                        *dest = v.d(n + index / 8).to_le_bytes()[usize::from(index % 8)];
+                    }
+                }
+                v.set_d(d, u64::from_le_bytes(bytes));
+            }
+            Operation::Extract { n, m, offset } => {
+                let v = &mut self.state.vfp;
+                let read = |reg| {
+                    let lo = u128::from(v.d(reg));
+                    if regs == 1 {
+                        lo
+                    } else {
+                        lo | (u128::from(v.d(reg + 1)) << 64)
+                    }
+                };
+                let result = if offset == 0 {
+                    read(n)
+                } else {
+                    let shift = offset * 8;
+                    (read(n) >> shift) | (read(m) << (u32::from(regs) * 64 - shift))
+                };
+                v.set_d(d, result as u64);
+                if regs == 2 {
+                    v.set_d(d + 1, (result >> 64) as u64);
+                }
+            }
             Operation::Duplicate { rt, size } => {
                 let value = lane::replicate(u64::from(self.reg(rt)), size);
                 for i in d..d + regs {

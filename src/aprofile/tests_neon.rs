@@ -196,6 +196,11 @@ fn alignment_and_bus_faults_preserve_the_base() {
 fn unsupported_or_invalid_operations_remain_undefined() {
     let words = [
         0xeeef_0b90, // VDUP odd Q destination
+        0xf3fd_dbad, // VTBL four registers starting at D29
+        0xf3f8_ec6f, // VDUP invalid scalar size
+        0xf3ff_fc6f, // VDUP odd Q destination
+        0xf2b1_3802, // VEXT eight-byte offset on D
+        0xf2b9_4d44, // VEXT odd Q source
         0xeeee_0bb0, // VDUP invalid element width
         0xee6f_fbf0, // VMOV with R15
         0xee9f_0b90, // unsigned VMOV.32 is reserved
@@ -352,4 +357,104 @@ fn t32_core_transfers_and_disabled_unit() {
         off.run_budget(100);
         assert_eq!(off.mode(), Mode::UNDEFINED);
     }
+}
+
+#[test]
+fn byte_table_lookups_handle_overlapping_indices_and_out_of_range_values() {
+    let cpu = user(&arm(&[
+        0xf3b1_0802, // vtbl.8 d0,{d1},d2
+        0xf3b4_3943, // vtbx.8 d3,{d4,d5},d3
+        0xf3fc_dbad, // vtbl.8 d29,{d28,d29,d30,d31},d29
+    ]))
+    .cpu;
+    let mut v = cpu.vfp().unwrap();
+    let indices = u64::from_le_bytes([0, 7, 8, 15, 16, 23, 31, 255]);
+    v.set_d(0, u64::MAX);
+    v.set_d(1, 0x1716_1514_1312_1110);
+    v.set_d(2, indices);
+    v.set_d(3, indices);
+    v.set_d(4, 0x2726_2524_2322_2120);
+    v.set_d(5, 0x3736_3534_3332_3130);
+    v.set_d(28, v.d(1));
+    v.set_d(29, indices);
+    v.set_d(30, v.d(4));
+    v.set_d(31, v.d(5));
+    cpu.set_vfp(v);
+    for _ in 0..3 {
+        cpu.step();
+    }
+    let v = cpu.vfp().unwrap();
+    assert_eq!(v.d(0).to_le_bytes(), [0x10, 0x17, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(
+        v.d(3).to_le_bytes(),
+        [0x20, 0x27, 0x30, 0x37, 16, 23, 31, 255]
+    );
+    assert_eq!(
+        v.d(29).to_le_bytes(),
+        [0x10, 0x17, 0, 255, 0x20, 0x27, 0x37, 0]
+    );
+}
+
+#[test]
+fn vector_lane_duplication_and_extraction_read_the_entire_old_input() {
+    let cpu = user(&arm(&[
+        0xf3ff_ec6f, // vdup.8 q15,d31[7]
+        0xf3b6_7c22, // vdup.16 d7,d18[1]
+        0xf3bc_8c47, // vdup.32 q4,d7[1]
+        0xf2b1_3702, // vext.8 d3,d1,d2,#7
+        0xf2b8_4d44, // vext.8 q2,q4,q2,#13
+        0xf2b2_2048, // vext.8 q1,q1,q4,#0
+        0xf2b8_4844, // vext.8 q2,q4,q2,#8
+    ]))
+    .cpu;
+    let mut v = cpu.vfp().unwrap();
+    v.set_d(31, 0x9100_0000_0000_0000);
+    v.set_d(18, 0x1234_5678_2211_99aa);
+    v.set_d(1, 0x0706_0504_0302_0100);
+    v.set_d(2, 0x0f0e_0d0c_0b0a_0908);
+    v.set_d(4, v.d(1));
+    v.set_d(5, v.d(2));
+    cpu.set_vfp(v);
+    for _ in 0..6 {
+        cpu.step();
+    }
+    let v = cpu.vfp().unwrap();
+    for i in [30, 31] {
+        assert_eq!(v.d(i), 0x9191_9191_9191_9191);
+    }
+    for i in [7, 8, 9] {
+        assert_eq!(v.d(i), 0x2211_2211_2211_2211);
+    }
+    assert_eq!(v.d(3), 0x0e0d_0c0b_0a09_0807);
+    assert_eq!(v.d(4), 0x0403_0201_0022_1122);
+    assert_eq!(v.d(5), 0x0c0b_0a09_0807_0605);
+    cpu.step();
+    assert_eq!(cpu.vfp().unwrap().d(4), v.d(9));
+    assert_eq!(cpu.vfp().unwrap().d(5), v.d(4));
+}
+
+#[test]
+fn thumb2_tables_and_scalar_duplication() {
+    let cpu = user(&thumb(&[
+        0xffb1, 0x5a04, // vtbl.8 d5,{d1,d2,d3},d4
+        0xffb2, 0x5844, // vtbx.8 d5,{d2},d4
+        0xffbe, 0x2c45, // vdup.16 q1,d5[3]
+        0xefb2, 0x0344, // vext.8 q0,q1,q2,#3
+        0xe7fe,
+    ]))
+    .cpu;
+    let mut v = cpu.vfp().unwrap();
+    v.set_d(1, 0x0101_0101_0101_0101);
+    v.set_d(2, 0x0202_0202_0202_0202);
+    v.set_d(3, 0x0303_0303_0303_0303);
+    v.set_d(4, u64::from_le_bytes([0, 7, 8, 15, 16, 23, 0, 20]));
+    cpu.set_vfp(v);
+    cpu.run_budget(100);
+    assert_eq!(cpu.mode(), Mode::USER);
+    let v = cpu.vfp().unwrap();
+    assert_eq!(v.d(5).to_le_bytes(), [2, 2, 2, 2, 3, 3, 2, 3]);
+    assert_eq!(v.d(2), 0x0302_0302_0302_0302);
+    assert_eq!(v.d(3), v.d(2));
+    assert_eq!(v.d(0), 0x0203_0203_0203_0203);
+    assert_eq!(v.d(1).to_le_bytes(), [3, 2, 3, 2, 3, 0, 7, 8]);
 }

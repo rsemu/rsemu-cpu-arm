@@ -103,7 +103,8 @@ and T32. It handles these forms.
 - Integer VADD, VSUB, VMUL, VMLA, VMLS, VCEQ, VCGE, VCGT, VTST, VMAX and
   VMIN. Only VADD and VSUB accept 64-bit integer elements.
 - VMOV, VMVN, VORR and VBIC with modified immediates.
-- VDUP from a core register and VMOV between core registers and lanes.
+- VDUP from a core register or vector lane, and VMOV between a core register and a lane.
+- Byte table lookups (VTBL and VTBX) and extraction (VEXT) across vectors.
 - VLD1 and VST1 of one to four consecutive D registers with optional
   post-indexing, including alignment and memory faults.
 
