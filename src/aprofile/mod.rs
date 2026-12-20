@@ -49,6 +49,18 @@
 //! deliberately absent (`SMC` executes as Undefined; Monitor mode, a global
 //! exclusive monitor, ThumbEE and Advanced SIMD are elsewhere or later).
 //!
+//! # Translated execution
+//!
+//! With `cpu-arm-aprofile-lift`, choose `engine = "jit"` for portable IR or
+//! `engine = "jit-host"` for hot blocks on the available native backend.
+//! Both use the interpreter's ARM and Thumb-1 decoders. Blocks cover integer
+//! operations, direct branches and ARMv6 media arithmetic in little-endian
+//! executable RAM and ROM. Entry requires a warm instruction TLB when the
+//! MMU is enabled. The interpreter handles walks, loads and stores, indirect
+//! branches, Thumb-2, exceptions, coprocessors and every unsupported form.
+//! Single stepping always uses the interpreter. The engine and its caches
+//! are separate from architectural state and excluded from snapshots.
+//!
 //! # Using it from another crate
 //!
 //! This core is built to be consumed directly, without a `.machine` file.
@@ -155,6 +167,10 @@ pub mod exclusive;
 mod exec;
 pub mod isa;
 pub mod isa_v6;
+#[cfg(feature = "cpu-arm-aprofile-lift")]
+mod lift;
+#[cfg(feature = "cpu-arm-aprofile-lift")]
+pub use exec::engine::JitStats;
 pub mod media;
 pub mod monitor;
 pub mod thumb;
@@ -213,6 +229,28 @@ use exec::{Derived, Exec, State};
 use monitor::{GlobalMonitor, LocalMonitor};
 
 pub use exec::Exception;
+
+/// Execution backend selected for an A-profile core. Engine state is
+/// derived, so a snapshot can be restored on a different backend.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Engine {
+    /// Execute one decoded instruction at a time.
+    #[default]
+    Interp,
+    /// Translate integer blocks to the portable IR.
+    #[cfg(feature = "cpu-arm-aprofile-lift")]
+    Jit,
+    /// Translate to host code where a native backend is available,
+    /// otherwise run the same blocks on the portable backend.
+    #[cfg(feature = "cpu-arm-aprofile-lift")]
+    JitHost,
+}
+
+#[cfg(feature = "cpu-arm-aprofile-lift")]
+const ENGINES: &[&str] = &["interp", "jit", "jit-host"];
+#[cfg(not(feature = "cpu-arm-aprofile-lift"))]
+const ENGINES: &[&str] = &["interp"];
 
 /// The current program status register's bits (ARM ARM A2.5).
 pub mod psr {
@@ -1438,10 +1476,13 @@ impl Arm {
         let periphbase = r.or_addr("periphbase", 0)?;
         let held = r.or("held", false)?;
         let monitor_link = r.optional_link("monitor")?.map(|l| l.as_str().to_string());
-        // Accepted and ignored: there is one engine until phase 5, and a
-        // machine file that names it should not have to be edited when the
-        // second one lands.
-        let _engine = r.or_enum("engine", "interp", &["interp"])?;
+        let engine = match r.or_enum("engine", "interp", ENGINES)? {
+            #[cfg(feature = "cpu-arm-aprofile-lift")]
+            "jit" => Engine::Jit,
+            #[cfg(feature = "cpu-arm-aprofile-lift")]
+            "jit-host" => Engine::JitHost,
+            _ => Engine::Interp,
+        };
         r.finish()?;
         if store_pc_offset != 8 && store_pc_offset != 12 {
             return Err(Error::Property(
@@ -1487,7 +1528,26 @@ impl Arm {
         })?;
         let mut core = if held { core.held() } else { core };
         core.monitor_link = monitor_link;
-        Ok(core)
+        Ok(core.with_engine(engine))
+    }
+
+    /// Select a backend. Single stepping always uses the interpreter.
+    #[must_use]
+    pub fn with_engine(self, engine: Engine) -> Arm {
+        #[cfg(feature = "cpu-arm-aprofile-lift")]
+        {
+            self.session.lock().derived.jit = exec::engine::Runtime::new(engine);
+        }
+        #[cfg(not(feature = "cpu-arm-aprofile-lift"))]
+        let _ = engine;
+        self
+    }
+
+    /// Counts from the translated engine, or `None` for the interpreter.
+    #[cfg(feature = "cpu-arm-aprofile-lift")]
+    #[must_use]
+    pub fn jit_stats(&self) -> Option<JitStats> {
+        self.session.lock().derived.jit.as_ref().map(|j| j.stats())
     }
 
     /// This core's configuration, with the bind-time requester folded in.
@@ -1899,6 +1959,21 @@ impl Arm {
         used
     }
 
+    /// Run a chain of translated blocks, or one interpreter step.
+    #[inline]
+    fn advance_runner(&self, runner: &mut Runner<'_>, remaining: u64) -> u64 {
+        #[cfg(feature = "cpu-arm-aprofile-lift")]
+        if let Runner::Attached(exec) = runner
+            && let Some(used) = exec.translated(&self.lines, remaining)
+        {
+            self.idle.store(false, Ordering::Relaxed);
+            return used;
+        }
+        #[cfg(not(feature = "cpu-arm-aprofile-lift"))]
+        let _ = remaining;
+        self.step_runner(runner)
+    }
+
     /// Execute until at least `budget` cycles have been charged.
     ///
     /// Returns the cycles actually used, which overshoots by at most one
@@ -1913,7 +1988,7 @@ impl Arm {
         let mut runner = self.runner(&mut session, &cfg);
         let mut used = 0;
         while used < budget {
-            let n = self.step_runner(&mut runner);
+            let n = self.advance_runner(&mut runner, budget - used);
             if n == 0 {
                 break;
             }
@@ -1988,7 +2063,7 @@ impl Arm {
                 here = offset.wrapping_add(runner.parts().0.cycles);
                 cursor.set(here);
             }
-            let n = self.step_runner(&mut runner);
+            let n = self.advance_runner(&mut runner, allowance - used);
             if n == 0 {
                 // No address space. Stop — retrying would spin.
                 break;
@@ -2051,7 +2126,7 @@ impl Arm {
         let mut used = 0u64;
         let mut exit = None;
         while used < allowance {
-            let n = self.step_runner(&mut runner);
+            let n = self.advance_runner(&mut runner, allowance - used);
             used += n;
             // The exit is collected *before* a zero-cycle step is read as
             // "no address space", because a step can exit having charged
@@ -2351,7 +2426,7 @@ pub static CLASS: DeviceClass = DeviceClass {
             name: "engine",
             kind: ValueKind::Str,
             required: false,
-            summary: "which execution engine; only `interp` exists until phase 5",
+            summary: "interp (default), jit or jit-host with cpu-arm-aprofile-lift",
         },
         PropertySpec {
             name: "monitor",
@@ -2816,7 +2891,7 @@ pub fn schema() -> rsemu_core::machine::validate::ClassSchema {
         .prop(PropSchema::new("periphbase", ValueKind::Addr))
         .prop(PropSchema::new("held", ValueKind::Bool))
         .prop(PropSchema::new("monitor", ValueKind::Link))
-        .prop(PropSchema::new("engine", ValueKind::Str).values(&["interp"]))
+        .prop(PropSchema::new("engine", ValueKind::Str).values(ENGINES))
         // Inputs only: an ARM926EJ-S drives nothing this core models. The
         // bus-facing outputs a real part has -- `nMREQ`, `nRW`, `nWAIT` -- are
         // the address space's business, not a wire's.

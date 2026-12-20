@@ -1714,3 +1714,7 @@ fn a_fetch_after_a_remap_comes_from_where_the_space_now_says() {
     assert_eq!(m.rerun(), 0xdd, "a fetch from a hole aborts");
     assert_eq!(m.cpu.bus_faults().0, faults + 1);
 }
+
+#[cfg(feature = "cpu-arm-aprofile-lift")]
+#[path = "tests_engine.rs"]
+mod translated;

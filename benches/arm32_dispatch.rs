@@ -1,12 +1,9 @@
-//! How fast the 32-bit ARM A-profile interpreter runs, by what the guest does.
+//! A-profile throughput with the interpreter or translated engines.
 //!
-//! The A-profile core (`cpu::arm::aprofile`: ARM, Thumb and Thumb-2, ARMv4T
-//! through ARMv7-A) has no translator, so unlike `a64_dispatch` and
-//! `x86_dispatch` there is no mechanism ladder to climb here. What this file
-//! measures instead is the interpreter itself, one row per *kind of guest
-//! work*, so a change to the core can be priced against each of the things an
-//! interpreter spends its time on: fetch, decode, the condition test, the
-//! barrel shifter, the data path, translation, and exception entry.
+//! Build with `cpu-arm-aprofile-lift,jit-x86` (or `jit-arm64`) and pass
+//! `--engine jit-host` to exercise native code. The default is `interp`.
+//! The same interpreter calibration and final fingerprint check apply to
+//! every backend.
 //!
 //! `harness = false` because libtest's bench harness is nightly-only and this
 //! project is stable, and no `criterion` because the dependency policy is
@@ -47,6 +44,8 @@
 //! * **`a9-alu`** — the same words on a Cortex-A9, which decodes through the
 //!   ARMv6/v7 tables and tests for the VFP space first.
 //! * **`thumb-alu`** — the same shape in 16-bit Thumb on the ARM926EJ-S.
+//! * **`v6-alu`**, **`v6-thumb`** and **`v6-media`** — ARM, Thumb-1 and
+//!   packed arithmetic on the ARM1176JZF-S.
 //! * **`t2-alu`** — the same in Thumb-2 on the Cortex-A9: 32-bit encodings
 //!   (two fetches each), a bit-field extract, a `MOVW`, and an `IT` block.
 //! * **`mem`** — word, byte and halfword loads and stores with immediate and
@@ -71,6 +70,7 @@
 //! cargo bench --bench arm32_dispatch --features cpu-arm-aprofile -- --insns 50000000 --reps 9
 //! cargo bench --bench arm32_dispatch --features cpu-arm-aprofile -- --only mmu-v5
 //! cargo bench --bench arm32_dispatch --features cpu-arm-aprofile -- --smoke
+//! cargo bench --bench arm32_dispatch --features cpu-arm-aprofile-lift,jit-x86 -- --engine jit-host
 //! ```
 
 use std::sync::{Arc, OnceLock, Weak};
@@ -80,7 +80,7 @@ use rsemu_core::space::{
     AddressSpace, MemAttrs, MemOps, MemResult, RamStore, Region, UnassignedPolicy,
 };
 use rsemu_core::value::{Endian, Width};
-use rsemu_cpu_arm::aprofile::{Arm, Config, Regs};
+use rsemu_cpu_arm::aprofile::{Arm, Config, Engine, Regs};
 
 /// RAM is mapped at zero, where the vectors are.
 const RAM_SIZE: u64 = 2 << 20;
@@ -106,8 +106,8 @@ const IRQ_QUANTUM: u64 = 250;
 fn main() {
     let args = Args::parse(std::env::args().skip(1));
     println!(
-        "rsemu arm32 interpreter benchmark — at least {} guest instructions per run, {} runs\n",
-        args.insns, args.reps
+        "rsemu arm32 {:?} benchmark — at least {} guest instructions per run, {} runs\n",
+        args.engine, args.insns, args.reps
     );
     println!(
         "{:<10} {:>10} {:>10} {:>10} {:>12} {:>9}  fingerprint",
@@ -122,7 +122,9 @@ fn main() {
             continue;
         }
         let plan = calibrate(&w, args.insns);
-        let mut mips: Vec<f64> = (0..args.reps).map(|_| timed(&w, &plan)).collect();
+        let mut mips: Vec<f64> = (0..args.reps)
+            .map(|_| timed(&w, &plan, args.engine))
+            .collect();
         mips.sort_by(f64::total_cmp);
         println!(
             "{:<10} {:>10.2} {:>10.2} {:>10.2} {:>12} {:>9.3}  {:016x}",
@@ -155,7 +157,7 @@ struct Plan {
 
 /// Run `w` through `Arm::step`, counting, until at least `insns` have run.
 fn calibrate(w: &Workload, insns: u64) -> Plan {
-    let m = Machine::new(w);
+    let m = Machine::new(w, Engine::Interp);
     let (mut steps, mut debt, mut quanta) = (0u64, 0u64, 0u64);
     while steps < insns {
         if w.interrupts {
@@ -189,8 +191,8 @@ fn calibrate(w: &Workload, insns: u64) -> Plan {
 
 /// Replay `plan` through `Arm::run_budget` on a fresh machine and report
 /// millions of guest instructions per second.
-fn timed(w: &Workload, plan: &Plan) -> f64 {
-    let m = Machine::new(w);
+fn timed(w: &Workload, plan: &Plan, engine: Engine) -> f64 {
+    let m = Machine::new(w, engine);
     let start = Instant::now();
     for _ in 0..plan.quanta {
         if w.interrupts {
@@ -243,7 +245,7 @@ struct Machine {
 }
 
 impl Machine {
-    fn new(w: &Workload) -> Machine {
+    fn new(w: &Workload, engine: Engine) -> Machine {
         let ram = Arc::new(RamStore::new(RAM_SIZE));
         let word = |at: u64, value: u32| {
             ram.write_value(at, Width::U32, u64::from(value), Endian::Little)
@@ -303,7 +305,7 @@ impl Machine {
             )
             .expect("ack maps");
         }
-        let cpu = Arc::new(Arm::new(w.config));
+        let cpu = Arc::new(Arm::new(w.config).with_engine(engine));
         cpu.attach_space(Arc::new(space));
         ack.cpu.set(Arc::downgrade(&cpu)).expect("set once");
         Machine { cpu, ram }
@@ -497,6 +499,17 @@ fn workloads() -> Vec<Workload> {
         0xf47f, 0xafe7, //    bne.w  1b
         0xe7e5, //            b      1b
     ]);
+    let media = arm(&[
+        0xe281_1001, // 1: add r1,r1,#1
+        0xe6bf_2f31, // rev r2,r1
+        0xe651_0f92, // uadd8 r0,r1,r2
+        0xe681_3fb2, // sel r3,r1,r2
+        0xe6a7_4013, // ssat r4,#8,r3
+        0xe700_3211, // smlad r0,r1,r2,r3
+        0xe6af_5474, // sxtb r5,r4,ror #8
+        0xe681_6812, // pkhbt r6,r1,r2,lsl #16
+        0xeaff_fff6, // b 1b
+    ]);
     let mem = arm(&[
         0xe3a0_d802, //    mov   sp, #0x20000
         0xe3a0_a801, //    mov   r10, #0x10000
@@ -584,6 +597,12 @@ fn workloads() -> Vec<Workload> {
 
     vec![
         Workload::new("arm-alu", Config::ARM926EJS_MMU, alu.clone()),
+        Workload::new("v6-alu", Config::ARM1176JZFS, alu.clone()),
+        Workload::new("v6-media", Config::ARM1176JZFS, media),
+        Workload {
+            thumb: true,
+            ..Workload::new("v6-thumb", Config::ARM1176JZFS, thumb_alu.clone())
+        },
         Workload::new("a9-alu", Config::CORTEX_A9, alu),
         Workload {
             thumb: true,
@@ -616,6 +635,7 @@ fn workloads() -> Vec<Workload> {
 // ---------------------------------------------------------------------------
 
 struct Args {
+    engine: Engine,
     insns: u64,
     reps: usize,
     only: Option<String>,
@@ -624,12 +644,23 @@ struct Args {
 impl Args {
     fn parse(mut argv: impl Iterator<Item = String>) -> Args {
         let mut args = Args {
+            engine: Engine::Interp,
             insns: 20_000_000,
             reps: 5,
             only: None,
         };
         while let Some(arg) = argv.next() {
             match arg.as_str() {
+                "--engine" => {
+                    args.engine = match argv.next().as_deref() {
+                        Some("interp") => Engine::Interp,
+                        #[cfg(feature = "cpu-arm-aprofile-lift")]
+                        Some("jit") => Engine::Jit,
+                        #[cfg(feature = "cpu-arm-aprofile-lift")]
+                        Some("jit-host") => Engine::JitHost,
+                        _ => panic!("unknown or disabled engine"),
+                    };
+                }
                 "--insns" => {
                     args.insns = argv
                         .next()

@@ -112,6 +112,9 @@ use super::thumb::{AluOp, HiOp, ImmOp, MemRegOp, MemSize, SmallOperand, Thumb};
 use super::{Config, Mode, Regs, fault_detail, psr};
 use crate::t32::ItState;
 
+#[cfg(feature = "cpu-arm-aprofile-lift")]
+#[path = "engine.rs"]
+pub(super) mod engine;
 /// The VFP executor: a child module, so it can reach this one's load/store
 /// path rather than growing a second one.
 #[cfg(feature = "cpu-arm-aprofile-vfp")]
@@ -428,6 +431,8 @@ impl<T: Copy> Memo<T> {
 /// `Exec::step_thumb`.
 #[derive(Debug, Default)]
 pub(super) struct Derived {
+    #[cfg(feature = "cpu-arm-aprofile-lift")]
+    pub(super) jit: Option<alloc::boxed::Box<engine::Runtime>>,
     /// The space's plain memory, for instruction fetches.
     fetch: AccessCache,
     /// The space's plain memory, for loads and stores.

@@ -96,7 +96,7 @@ pub mod trace;
 #[cfg(any(feature = "cpu-arm-aprofile", feature = "cpu-arm-v7m"))]
 pub mod t32;
 
-#[cfg(feature = "cpu-arm-v7m-lift")]
+#[cfg(any(feature = "cpu-arm-v7m-lift", feature = "cpu-arm-aprofile-lift"))]
 mod lift32;
 
 /// Register every Arm core this build has with a

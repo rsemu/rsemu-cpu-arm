@@ -115,12 +115,7 @@ impl Exec<'_> {
                 ra,
             } => {
                 self.cycle(1);
-                let (lo, hi) = media::dual_products(self.reg(rn), self.reg(rm), exchange);
-                let mut sum = if sub {
-                    i64::from(lo) - i64::from(hi)
-                } else {
-                    i64::from(lo) + i64::from(hi)
-                };
+                let mut sum = media::dual_sum(self.reg(rn), self.reg(rm), exchange, sub);
                 if let Some(ra) = ra {
                     sum += i64::from(self.reg(ra) as i32);
                 }
@@ -140,12 +135,7 @@ impl Exec<'_> {
                 rm,
             } => {
                 self.cycle(2);
-                let (lo, hi) = media::dual_products(self.reg(rn), self.reg(rm), exchange);
-                let product = if sub {
-                    i64::from(lo) - i64::from(hi)
-                } else {
-                    i64::from(lo) + i64::from(hi)
-                };
+                let product = media::dual_sum(self.reg(rn), self.reg(rm), exchange, sub);
                 let acc = ((u64::from(self.reg(rdhi)) << 32) | u64::from(self.reg(rdlo))) as i64;
                 let result = acc.wrapping_add(product) as u64;
                 self.set_reg(rdlo, result as u32);
@@ -160,20 +150,11 @@ impl Exec<'_> {
                 ra,
             } => {
                 self.cycle(if ra.is_some() { 2 } else { 1 });
-                let product = i64::from(self.reg(rn) as i32) * i64::from(self.reg(rm) as i32);
-                let base = ra.map_or(0, |ra| i64::from(self.reg(ra) as i32) << 32);
-                // Only bits 63:32 of the exact result are kept, so modular
-                // 64-bit arithmetic gives the same answer as the manual's
-                // unbounded integers.
-                let mut result = if sub {
-                    base.wrapping_sub(product)
-                } else {
-                    base.wrapping_add(product)
-                };
-                if round {
-                    result = result.wrapping_add(0x8000_0000);
-                }
-                self.set_reg(rd, (result >> 32) as u32);
+                let acc = ra.map_or(0, |r| self.reg(r));
+                self.set_reg(
+                    rd,
+                    media::high_product(self.reg(rn), self.reg(rm), acc, sub, round),
+                );
             }
             Insn::Usad8 { rd, rn, rm, ra } => {
                 let sum = media::usad8(self.reg(rn), self.reg(rm));
@@ -182,11 +163,8 @@ impl Exec<'_> {
             }
             Insn::Umaal { rdhi, rdlo, rn, rm } => {
                 self.cycle(2);
-                // (2^32 - 1)^2 + 2 * (2^32 - 1) is exactly 2^64 - 1: it cannot
-                // overflow, which is the point of the instruction.
-                let result = u64::from(self.reg(rn)) * u64::from(self.reg(rm))
-                    + u64::from(self.reg(rdhi))
-                    + u64::from(self.reg(rdlo));
+                let result =
+                    media::umaal(self.reg(rn), self.reg(rm), self.reg(rdlo), self.reg(rdhi));
                 self.set_reg(rdlo, result as u32);
                 self.set_reg(rdhi, (result >> 32) as u32);
             }

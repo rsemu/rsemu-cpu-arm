@@ -38,7 +38,7 @@ fn main() -> rsemu_core::Result<()> {
 ```
 
 Component features include `cpu-arm-a64`, `cpu-arm-a64-lift`,
-`cpu-arm-aprofile`, `cpu-arm-aprofile-vfp`, `cpu-arm-v6m`, `cpu-arm-v7m`,
+`cpu-arm-aprofile`, `cpu-arm-aprofile-lift`, `cpu-arm-aprofile-vfp`, `cpu-arm-v6m`, `cpu-arm-v7m`,
 `cpu-arm-v7m-fp`, `cpu-arm-v7m-lift`, `cpu-arm-v8m`.
 The only default feature is `std`. See [Cargo.toml](Cargo.toml) for the full
 feature list. For a `no_std` build with `alloc`, set `default-features = false`
@@ -46,6 +46,27 @@ on both dependencies and keep the component features you need.
 
 The rsemu dependencies declared by this crate are `rsemu-float`, `rsemu-core`,
 `rsemu-ir`, `rsemu-jit`.
+
+## A-profile execution
+
+The default `cpu.arm` engine is `interp`. Enable `cpu-arm-aprofile-lift`
+and set `engine = "jit-host"` to translate hot ARM and Thumb-1 arithmetic
+and branch sequences, including ARMv6 media operations. Add `jit-x86` on
+x86-64 Linux or `jit-arm64` on AArch64 Linux or macOS for native code.
+Without a native backend the same IR runs portably. `engine = "jit"`
+selects portable IR explicitly.
+
+Data memory accesses, page walks, exceptions, interworking, coprocessor
+instructions and Thumb-2 are interpreted. Single stepping always uses the
+interpreter. Snapshots can be restored on another engine. Workloads dominated
+by short blocks or device accesses may run faster with `interp`.
+
+Compare the engines on the same instruction stream and final state with
+
+```sh
+cargo bench --bench arm32_dispatch --features cpu-arm-aprofile-lift,jit-x86 -- --engine interp
+cargo bench --bench arm32_dispatch --features cpu-arm-aprofile-lift,jit-x86 -- --engine jit-host
+```
 
 ## Developing
 

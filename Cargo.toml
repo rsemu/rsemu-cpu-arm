@@ -188,6 +188,10 @@ cpu-arm-a64-lift = ["cpu-arm-a64", "rsemu-ir", "rsemu-ir/ir", "rsemu-float", "rs
 # Adds no dependencies and is `no_std + alloc`.
 cpu-arm-aprofile = []
 
+# A32 and Thumb-1 translation using the A-profile decoder and the shared
+# dispatcher. jit-x86 or jit-arm64 adds native code on supported hosts.
+cpu-arm-aprofile-lift = ["cpu-arm-aprofile", "jit"]
+
 # VFPv2/VFPv3 floating point for `cpu-arm-aprofile` (src/cpu/arm/aprofile/
 # vfp.rs, vfpisa.rs and exec/vfp.rs): the D0-D31 register file with S0-S31
 # aliasing its lower half, FPSCR, FPEXC, FPSID and MVFR0/1, and every A32
@@ -369,12 +373,10 @@ harness          = false
 required-features = ["jit", "cpu-arm-a64-lift"]
 
 [[bench]]
-# How fast the 32-bit ARM A-profile interpreter runs, one row per kind of guest
+# How fast the 32-bit ARM A-profile engines run, one row per kind of guest
 # work: ARM, Thumb and Thumb-2 arithmetic, loads and stores, calls and
 # conditional execution, the MMU on over a multi-page working set (VMSAv5 and
-# VMSAv7), and an interrupt-driven loop. That core has no translator, so there
-# is no mechanism ladder as in `a64_dispatch` -- the rows are what
-# an interpreter spends its time on instead. It times `Arm::run_budget`, the
+# VMSAv7), and an interrupt-driven loop. It times `Arm::run_budget`, the
 # call the scheduler makes, against a stepped run of the same quanta, and a
 # timed run that ends on a different machine state fails rather than reporting
 # a number. `harness = false` for the reason `a64_dispatch` gives.

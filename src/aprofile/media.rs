@@ -403,5 +403,37 @@ pub const fn dual_products(n: u32, m: u32, exchange: bool) -> (i32, i32) {
     (lo, hi)
 }
 
+/// The signed sum before accumulation and any truncation.
+pub(super) fn dual_sum(n: u32, m: u32, exchange: bool, sub: bool) -> i64 {
+    let (lo, hi) = dual_products(n, m, exchange);
+    if sub {
+        i64::from(lo) - i64::from(hi)
+    } else {
+        i64::from(lo) + i64::from(hi)
+    }
+}
+
+/// Most significant word of a signed multiply-accumulate. Keeping bits
+/// 63:32 makes modular arithmetic equivalent to the unbounded operation.
+pub(super) fn high_product(n: u32, m: u32, acc: u32, sub: bool, round: bool) -> u32 {
+    let product = i64::from(n as i32) * i64::from(m as i32);
+    let base = i64::from(acc as i32) << 32;
+    let mut result = if sub {
+        base.wrapping_sub(product)
+    } else {
+        base.wrapping_add(product)
+    };
+    if round {
+        result = result.wrapping_add(0x8000_0000);
+    }
+    (result >> 32) as u32
+}
+
+/// UMAAL adds two zero-extended words to the product. The maximum
+/// (2^32 - 1)^2 + 2 * (2^32 - 1) is exactly 2^64 - 1.
+pub(super) fn umaal(n: u32, m: u32, lo: u32, hi: u32) -> u64 {
+    u64::from(n) * u64::from(m) + u64::from(lo) + u64::from(hi)
+}
+
 #[cfg(test)]
 mod tests;
