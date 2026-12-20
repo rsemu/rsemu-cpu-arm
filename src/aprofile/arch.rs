@@ -46,6 +46,9 @@ impl Version {
     pub const V6T2: Version = Version(0x62);
     /// ARMv7: Cortex-A8, Cortex-A9.
     pub const V7: Version = Version(0x70);
+    /// Armv8-A, AArch32 subset. The individual extensions still gate
+    /// floating point, SIMD, virtualization and other optional facilities.
+    pub const V8_A32: Version = Version(0x80);
 
     /// The name a debugger or an error message prints.
     #[must_use]
@@ -57,6 +60,7 @@ impl Version {
             0x6b => "ARMv6K",
             0x62 => "ARMv6T2",
             0x70 => "ARMv7",
+            0x80 => "Armv8-A (AArch32 subset)",
             _ => "ARM?",
         }
     }
@@ -212,11 +216,11 @@ impl Arch {
         },
     };
 
-    /// AArch32 on Cortex-A53, restricted to the ARMv7-A subset including
-    /// ARM and Thumb divide, VFPv3, the MP extension and wait hints.
+    /// AArch32 on Cortex-A53. The Armv7-A subset with ARM and Thumb divide,
+    /// VFPv3, MP and wait hints, plus Armv8 acquire/release transfers.
     /// There is no Monitor mode, virtualization or Advanced SIMD.
     pub const CORTEX_A53_A32: Arch = Arch {
-        version: Version::V7,
+        version: Version::V8_A32,
         ext: Extensions {
             thumb: true,
             dsp: true,
@@ -268,6 +272,13 @@ impl Arch {
             wait_hints: false,
         },
     };
+
+    /// Armv8-A's A32/T32 acquire and release instructions, including
+    /// the exclusive forms. These are independent of VFP and Advanced SIMD.
+    #[must_use]
+    pub const fn has_acquire_release(self) -> bool {
+        matches!(self.version, Version::V8_A32)
+    }
 
     /// Whether an unaligned word or halfword access is performed as such
     /// (when `SCTLR.U` or ARMv7 says so) rather than rotated.

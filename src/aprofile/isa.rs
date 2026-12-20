@@ -1331,6 +1331,23 @@ pub enum Insn {
         /// Byte offset added to `Rn`, as for [`Insn::LoadExclusive`].
         imm: u16,
     },
+    /// Armv8-A `LDA`/`STL` and `LDAEX`/`STLEX`, including the sized forms.
+    AcquireRelease {
+        /// Load-acquire or store-release.
+        load: bool,
+        /// Test or establish a reservation.
+        exclusive: bool,
+        /// Access size (doubleword only for exclusives).
+        size: ExSize,
+        /// Store-exclusive result register, otherwise the fixed field 15.
+        rd: u8,
+        /// Transferred register.
+        rt: u8,
+        /// Second transferred register for a doubleword.
+        rt2: u8,
+        /// Address register.
+        rn: u8,
+    },
     /// `CLREX` (ARMv6K).
     Clrex,
     /// `NOP`, `YIELD`, `WFE`, `WFI`, `SEV`, `DBG` (ARMv6K / ARMv7).
@@ -1479,7 +1496,7 @@ pub fn decode_for(arch: &Arch, raw: u32) -> Decoded {
     Decoded {
         raw,
         cond,
-        insn: decode_conditional(raw, ext),
+        insn: decode_conditional(raw, arch),
     }
 }
 
@@ -1537,9 +1554,10 @@ pub(super) fn mode2_offset(raw: u32) -> Offset {
 }
 
 /// Everything with a real condition field.
-fn decode_conditional(raw: u32, ext: &Extensions) -> Insn {
+fn decode_conditional(raw: u32, arch: &Arch) -> Insn {
+    let ext = &arch.ext;
     match field(raw, 27, 25) {
-        0b000 => decode_group_000(raw, ext),
+        0b000 => decode_group_000(raw, arch),
         0b001 => decode_group_001(raw, ext),
         0b010 => decode_load_store(raw, false),
         0b011 => {
@@ -1575,12 +1593,13 @@ fn decode_conditional(raw: u32, ext: &Extensions) -> Insn {
 
 /// `0b000`: data processing with a register operand, plus the multiply, misc
 /// and extra load/store spaces carved out of it (ARM ARM A3.4, A3.5).
-fn decode_group_000(raw: u32, ext: &Extensions) -> Insn {
+fn decode_group_000(raw: u32, arch: &Arch) -> Insn {
+    let ext = &arch.ext;
     if bit(raw, 7) && bit(raw, 4) {
         // A3.5: bits 7 and 4 both set is the multiply / extra load-store
         // space, never a data-processing instruction.
         return if field(raw, 7, 4) == 0b1001 {
-            decode_multiply_or_swap(raw, ext)
+            decode_multiply_or_swap(raw, arch)
         } else {
             decode_extra_load_store(raw, ext)
         };
@@ -1594,7 +1613,8 @@ fn decode_group_000(raw: u32, ext: &Extensions) -> Insn {
 }
 
 /// `MUL`, `MLA`, the long multiplies, and `SWP` (ARM ARM A3.5).
-fn decode_multiply_or_swap(raw: u32, ext: &Extensions) -> Insn {
+fn decode_multiply_or_swap(raw: u32, arch: &Arch) -> Insn {
+    let ext = &arch.ext;
     if field(raw, 27, 23) == 0b00000
         && let Some(insn) = super::isa_v6::decode_multiply_v6(raw, ext)
     {
@@ -1625,7 +1645,7 @@ fn decode_multiply_or_swap(raw: u32, ext: &Extensions) -> Insn {
             rm: field(raw, 3, 0) as u8,
         },
         // DDI 0406C A5.2.10: the load/store exclusives.
-        0b00011 => super::isa_v6::decode_exclusive(raw, ext),
+        0b00011 => super::isa_v6::decode_exclusive(raw, arch),
         _ => Insn::Undefined,
     }
 }

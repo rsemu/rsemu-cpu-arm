@@ -27,7 +27,8 @@
 //! write rules and exception entry.
 //!
 //! The Cortex-A53 AArch32 option ([`Config::CORTEX_A53_A32`]) runs
-//! the ARMv7-A instruction subset, hardware divide and a [Generic Timer](timer).
+//! the ARMv7-A instruction subset, hardware divide, Armv8-A acquire/release
+//! loads and stores and a [Generic Timer](timer).
 //! Cores sharing a cluster in one machine exchange SEV and broadcast
 //! TLB maintenance. With `cpu-arm-aprofile-neon`, the opt-in
 //! `cortex-a53-a32-simd` preset adds an A32/T32 integer SIMD subset.

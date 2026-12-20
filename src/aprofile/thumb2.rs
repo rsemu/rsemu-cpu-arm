@@ -107,7 +107,7 @@ pub fn decode_for(arch: &Arch, hw1: u16, hw2: u16) -> Decoded {
             } else if bit(a, 9) {
                 dp_shifted(a, b)
             } else if bit(a, 6) {
-                dual_exclusive(a, b, ext)
+                dual_exclusive(a, b, arch)
             } else {
                 load_store_multiple(a, b)
             }
@@ -574,7 +574,8 @@ fn load_store_multiple(a: u32, b: u32) -> Insn {
 }
 
 /// A6.3.6: load/store dual, load/store exclusive, table branch.
-fn dual_exclusive(a: u32, b: u32, ext: &Extensions) -> Insn {
+fn dual_exclusive(a: u32, b: u32, arch: &Arch) -> Insn {
+    let ext = &arch.ext;
     let p = bit(a, 8);
     let u = bit(a, 7);
     let w = bit(a, 5);
@@ -606,6 +607,18 @@ fn dual_exclusive(a: u32, b: u32, ext: &Extensions) -> Insn {
             };
         }
         let rm = field(b, 3, 0) as u8;
+        if bit(b, 7) {
+            let size = match field(b, 5, 4) {
+                0 => ExSize::Byte,
+                1 => ExSize::Half,
+                2 => ExSize::Word,
+                _ => ExSize::Double,
+            };
+            if size != ExSize::Double && rt2 != 15 {
+                return Insn::Undefined;
+            }
+            return super::isa_v6::acquire_release(arch, load, bit(b, 6), size, rm, rt, rt2, rn);
+        }
         let size = match field(b, 7, 4) {
             0b0100 => Some(ExSize::Byte),
             0b0101 => Some(ExSize::Half),

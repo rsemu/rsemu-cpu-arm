@@ -35,7 +35,7 @@
 
 use ::core::fmt;
 
-use super::arch::Extensions;
+use super::arch::{Arch, Extensions};
 use super::isa::{Addressing, Decoded, Index, Insn, RegName, bit, field, mode2_offset};
 use super::media::{ExtendSize, ParKind, ParOp, ParShape, RevOp};
 
@@ -412,8 +412,46 @@ pub(super) fn decode_multiply_v6(raw: u32, ext: &Extensions) -> Option<Insn> {
     })
 }
 
-/// A5.2.10: `cond 0001 1xxx … 1001`, the load/store exclusives.
-pub(super) fn decode_exclusive(raw: u32, ext: &Extensions) -> Insn {
+/// DDI 0487, AArch32 LDA, STL, LDAEX, STLEX and sized variants.
+/// The fixed 1111 field in STL identifies a plain store. It is never a
+/// status register. Choose UNDEFINED for constrained-unpredictable overlaps.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn acquire_release(
+    arch: &Arch,
+    load: bool,
+    exclusive: bool,
+    size: ExSize,
+    rd: u8,
+    rt: u8,
+    rt2: u8,
+    rn: u8,
+) -> Insn {
+    let double = size == ExSize::Double;
+    let status = exclusive && !load;
+    if !arch.has_acquire_release()
+        || rn == 15
+        || rt == 15
+        || double && (!exclusive || rt2 == 15 || (load && rt == rt2))
+        || status && (rd == 15 || rd == rt || rd == rn || (double && rd == rt2))
+        || !status && rd != 15
+    {
+        return Insn::Undefined;
+    }
+    Insn::AcquireRelease {
+        load,
+        exclusive,
+        size,
+        rd,
+        rt,
+        rt2,
+        rn,
+    }
+}
+
+/// A5.2.10: `cond 0001 1xxx … 1001`, the load/store exclusives
+/// and the Armv8-A acquire/release forms.
+pub(super) fn decode_exclusive(raw: u32, arch: &Arch) -> Insn {
+    let ext = &arch.ext;
     let size = match field(raw, 22, 21) {
         0b00 if ext.v6 => ExSize::Word,
         0b01 if ext.v6k => ExSize::Double,
@@ -422,7 +460,23 @@ pub(super) fn decode_exclusive(raw: u32, ext: &Extensions) -> Insn {
         _ => return Insn::Undefined,
     };
     let rn = reg(raw, 19);
-    if bit(raw, 20) {
+    let load = bit(raw, 20);
+    match field(raw, 11, 8) {
+        op @ (0xc | 0xe) => {
+            let (rt, rd) = if load {
+                (reg(raw, 15), reg(raw, 3))
+            } else {
+                (reg(raw, 3), reg(raw, 15))
+            };
+            if size == ExSize::Double && rt & 1 != 0 {
+                return Insn::Undefined;
+            }
+            return acquire_release(arch, load, op == 0xe, size, rd, rt, rt + 1, rn);
+        }
+        0xf => {}
+        _ => return Insn::Undefined,
+    }
+    if load {
         let rt = reg(raw, 15);
         Insn::LoadExclusive {
             size,
@@ -857,6 +911,27 @@ pub(super) fn fmt_insn(d: &Decoded, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 write!(f, "{}, ", r(rt2))?;
             }
             exclusive_address(f, rn, imm)
+        }
+        Insn::AcquireRelease {
+            load,
+            exclusive,
+            size,
+            rd,
+            rt,
+            rt2,
+            rn,
+        } => {
+            let name = if load { "LDA" } else { "STL" };
+            let ex = if exclusive { "EX" } else { "" };
+            write!(f, "{name}{ex}{}{c} ", size.suffix())?;
+            if !load && exclusive {
+                write!(f, "{}, ", r(rd))?;
+            }
+            write!(f, "{}, ", r(rt))?;
+            if size == ExSize::Double {
+                write!(f, "{}, ", r(rt2))?;
+            }
+            exclusive_address(f, rn, 0)
         }
         Insn::TableBranch { half, rn, rm } => {
             if half {

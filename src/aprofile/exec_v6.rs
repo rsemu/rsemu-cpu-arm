@@ -262,6 +262,34 @@ impl Exec<'_> {
             } => {
                 return self.store_exclusive(size, rd, rt, rt2, rn, imm);
             }
+            Insn::AcquireRelease {
+                load,
+                exclusive,
+                size,
+                rd,
+                rt,
+                rt2,
+                rn,
+            } => {
+                // DDI 0487, AArch32 Load-Acquire and Store-Release. Preserve
+                // ordering even on a weakly ordered host. Reuse the existing
+                // monitor and guarded commit for the exclusive forms only.
+                use rsemu_core::sync::{Ordering, fence};
+                if !load {
+                    fence(Ordering::SeqCst);
+                }
+                if exclusive {
+                    if load {
+                        self.load_exclusive(size, rt, rt2, rn, 0)?;
+                    } else {
+                        self.store_exclusive(size, rd, rt, rt2, rn, 0)?;
+                    }
+                } else {
+                    self.ordered_transfer(load, size, rt, rn)?;
+                }
+                // Also order a release against a later acquire (RCsc).
+                fence(Ordering::SeqCst);
+            }
             Insn::TableBranch { half, rn, rm } => return self.table_branch(half, rn, rm),
             Insn::LoadStoreDual {
                 load,
@@ -424,6 +452,36 @@ impl Exec<'_> {
     pub(super) fn exception_returned(&mut self) {
         self.state.monitor.clear();
         self.state.event = true;
+    }
+
+    /// Plain LDA/STL require natural alignment even with SCTLR.A clear.
+    fn ordered_transfer(&mut self, load: bool, size: ExSize, rt: u8, rn: u8) -> Ex {
+        let address = self.reg(rn);
+        let privileged = self.privileged();
+        let width = match size {
+            ExSize::Byte => Width::U8,
+            ExSize::Half => Width::U16,
+            ExSize::Word => Width::U32,
+            ExSize::Double => {
+                self.undefined_instruction();
+                return Ok(());
+            }
+        };
+        if load {
+            Exec::require_alignment(address, size.bytes(), AccessKind::Read)?;
+            let value = self.load(address, width, privileged)?;
+            self.cycle(1);
+            self.set_reg(rt, value);
+        } else {
+            Exec::require_alignment(address, size.bytes(), AccessKind::Write)?;
+            self.store(
+                address,
+                width,
+                self.reg(rt) & width.mask() as u32,
+                privileged,
+            )?;
+        }
+        Ok(())
     }
 
     /// Translate an exclusive's address, for the monitor's tag. The access

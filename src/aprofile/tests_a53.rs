@@ -268,3 +268,173 @@ fn system_names_follow_the_published_discriminants() {
         assert_eq!(system.as_str(), *name);
     }
 }
+
+fn ordered_user(wide_thumb: bool, program: &[u32]) -> Machine {
+    let code = if wide_thumb {
+        let halves = program
+            .iter()
+            .flat_map(|w| [(w >> 16) as u16, *w as u16])
+            .collect::<Vec<_>>();
+        thumb(&halves)
+    } else {
+        arm(program)
+    };
+    let m = Machine::new(Config::CORTEX_A53_A32, &image(&code), true);
+    m.cpu.enter_user_mode();
+    m.cpu.set_pc(START);
+    if wide_thumb {
+        m.cpu.step();
+        m.cpu.step();
+    }
+    m.cpu.set_reg(3, 0x200);
+    m
+}
+
+#[test]
+fn release_stores_never_write_pc_and_plain_acquires_never_reserve() {
+    for (thumb, program) in [
+        (
+            false,
+            [
+                0xe1c3_fc91,
+                0xe1d3_1c9f, // stlb r1,[r3] / ldab r1,[r3]
+                0xe1e3_fc91,
+                0xe1f3_1c9f, // stlh / ldah
+                0xe183_fc91,
+                0xe193_1c9f, // stl / lda
+                0xe183_0e91, // stlex r0,r1,[r3]
+            ],
+        ),
+        (
+            true,
+            [
+                0xe8c3_1f8f,
+                0xe8d3_1f8f,
+                0xe8c3_1f9f,
+                0xe8d3_1f9f,
+                0xe8c3_1faf,
+                0xe8d3_1faf,
+                0xe8c3_1fe0,
+            ],
+        ),
+    ] {
+        let m = ordered_user(thumb, &program);
+        let cpu = &m.cpu;
+        for expected in [0xef, 0xcdef, 0x89ab_cdef] {
+            cpu.set_reg(1, 0x89ab_cdef);
+            let pc = cpu.pc();
+            cpu.step();
+            assert_eq!(cpu.pc(), pc + 4);
+            assert_eq!(m.word(0x200), expected);
+            cpu.set_reg(1, 0);
+            cpu.step();
+            assert_eq!(cpu.reg(1), expected);
+            assert_eq!(cpu.mode(), Mode::USER);
+        }
+        cpu.set_reg(1, 42);
+        cpu.step();
+        assert_eq!(cpu.reg(0), 1);
+        assert_eq!(m.word(0x200), 0x89ab_cdef);
+    }
+}
+
+#[test]
+fn ordered_exclusive_pairs_use_the_monitor_in_both_states() {
+    for (thumb, program) in [
+        (
+            false,
+            [
+                0xe1d3_1e9f,
+                0xe1c3_0e91, // ldaexb r1,[r3] / stlexb r0,r1,[r3]
+                0xe1f3_1e9f,
+                0xe1e3_0e91, // ldaexh / stlexh
+                0xe193_1e9f,
+                0xe183_0e91, // ldaex / stlex
+                0xe1b3_0e9f,
+                0xe1a3_2e90, // ldaexd r0,r1,[r3] / stlexd r2,r0,r1,[r3]
+                0xe1a3_2e90, // second stlexd must fail
+            ],
+        ),
+        (
+            true,
+            [
+                0xe8d3_1fcf,
+                0xe8c3_1fc0,
+                0xe8d3_1fdf,
+                0xe8c3_1fd0,
+                0xe8d3_1fef,
+                0xe8c3_1fe0,
+                0xe8d3_01ff,
+                0xe8c3_01f2,
+                0xe8c3_01f2,
+            ],
+        ),
+    ] {
+        let m = ordered_user(thumb, &program);
+        let cpu = &m.cpu;
+        for expected in [0x78, 0x5678, 0x1234_5678] {
+            let old = m.word(0x200);
+            cpu.step();
+            assert_eq!(cpu.reg(1), old);
+            cpu.set_reg(1, 0x1234_5678);
+            cpu.set_reg(0, 1);
+            cpu.step();
+            assert_eq!(cpu.reg(0), 0);
+            assert_eq!(m.word(0x200), expected);
+        }
+        cpu.step();
+        assert_eq!(cpu.reg(0), 0x1234_5678);
+        assert_eq!(cpu.reg(1), 0);
+        cpu.set_reg(0, 0x2345_6789);
+        cpu.set_reg(1, 0xfeed_face);
+        cpu.set_reg(2, 1);
+        cpu.step();
+        assert_eq!(cpu.reg(2), 0);
+        cpu.set_reg(1, 1);
+        cpu.step();
+        assert_eq!(cpu.reg(2), 1);
+        assert_eq!(m.word(0x200), 0x2345_6789);
+        assert_eq!(m.word(0x204), 0xfeed_face);
+        assert_eq!(cpu.mode(), Mode::USER);
+    }
+}
+
+#[test]
+fn acquire_release_alignment_faults_and_invalid_encodings() {
+    for word in [0xe183_fc91, 0xe193_1c9f, 0xe1e3_fc91, 0xe1f3_1c9f] {
+        let m = ordered_user(false, &[word]);
+        m.cpu.set_reg(3, 0x201);
+        m.cpu.set_reg(1, 123);
+        m.cpu.step();
+        assert_eq!(m.cpu.mode(), Mode::ABORT);
+        assert_eq!(m.word(0x200), 0);
+        assert_eq!(m.cpu.reg(1), 123);
+    }
+    use isa::Insn::Undefined;
+    for arch in [Arch::CORTEX_A9, Arch::ARM1176JZFS, Config::ARM926EJS.arch] {
+        assert_eq!(isa::decode_for(&arch, 0xe183_fc91).insn, Undefined);
+        assert_eq!(thumb2::decode_for(&arch, 0xe8d3, 0x1fef).insn, Undefined);
+    }
+    let arch = &Arch::CORTEX_A53_A32;
+    for word in [
+        0xe183_0c91,
+        0xe183_fe91,
+        0xe1b3_1e9f,
+        0xe1b3_0c9f,
+        0xe193_fc9f,
+        0xe18f_fc91,
+    ] {
+        assert_eq!(isa::decode_for(arch, word).insn, Undefined);
+    }
+    for second in [0x1f80, 0x1fbf, 0x1fef, 0x01a0] {
+        assert_eq!(thumb2::decode_for(arch, 0xe8c3, second).insn, Undefined);
+    }
+    assert_eq!(
+        alloc::format!("{}", isa::decode_for(arch, 0x1183_fc91)),
+        "STLNE r1, [r3]"
+    );
+    assert_eq!(
+        alloc::format!("{}", thumb2::decode_for(arch, 0xe8c3, 0x01f2)),
+        "STLEXD r2, r0, r1, [r3]"
+    );
+}

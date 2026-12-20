@@ -72,8 +72,11 @@ cargo bench --bench arm32_dispatch --features cpu-arm-aprofile-lift,jit-x86 -- -
 
 With `cpu-arm-aprofile-vfp`, select `cpu = "cortex-a53-a32"` on
 `cpu.arm`. The supported subset includes A32 and T32 through ARMv7-A,
-integer divide, short-descriptor translation and VFPv3-D32. The part
-reports its own MIDR and advertises the implemented feature subset.
+integer divide, short-descriptor translation and VFPv3-D32. Both A53
+presets also support the Armv8-A acquire/release instructions in A32
+and T32. LDA and STL transfer bytes, halfwords or words. LDAEX and
+STLEX use the exclusive monitor and also support doublewords.
+The part reports its own MIDR and the implemented feature subset.
 AArch64 transitions, EL2, EL3, LPAE and Advanced SIMD are outside it.
 CP14 supports AArch32 debug identification reads for kernel discovery.
 Debug controls and breakpoint events are unimplemented, so the core
