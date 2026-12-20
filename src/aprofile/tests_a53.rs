@@ -438,3 +438,92 @@ fn acquire_release_alignment_faults_and_invalid_encodings() {
         "STLEXD r2, r0, r1, [r3]"
     );
 }
+
+#[cfg(feature = "cpu-arm-aprofile-vfp")]
+#[test]
+fn scalar_fused_operations_apply_the_signs_before_one_rounding() {
+    let cases = [
+        (0xeea1_0b02, 7.0f64), // vfma.f64 d0,d1,d2
+        (0xeea1_0b42, -5.0),   // vfms.f64 d0,d1,d2
+        (0xee91_0b42, -7.0),   // vfnma.f64 d0,d1,d2
+        (0xee91_0b02, 5.0),    // vfnms.f64 d0,d1,d2
+        (0xeea0_0a81, 7.0),    // vfma.f32 s0,s1,s2
+        (0xeea0_0ac1, -5.0),   // vfms.f32 s0,s1,s2
+        (0xee90_0ac1, -7.0),   // vfnma.f32 s0,s1,s2
+        (0xee90_0a81, 5.0),    // vfnms.f32 s0,s1,s2
+    ];
+    let cpu = ordered_user(false, &cases.map(|(word, _)| word)).cpu;
+    for (word, expected) in cases {
+        let dp = word & 0x100 != 0;
+        let bits = |x: f64| {
+            if dp {
+                x.to_bits()
+            } else {
+                u64::from((x as f32).to_bits())
+            }
+        };
+        let mut v = cpu.vfp().unwrap();
+        for i in 0..3 {
+            v.set(dp, i, bits(f64::from(i + 1)));
+        }
+        cpu.set_vfp(v);
+        cpu.step();
+        v.set(dp, 0, bits(expected));
+        assert_eq!(cpu.vfp().unwrap(), v, "{word:08x}");
+        assert_eq!(cpu.mode(), Mode::USER);
+    }
+
+    let cpu = ordered_user(
+        true,
+        &[
+            0xeeed_fbae, // vfma.f64 d31,d29,d30
+            0xeeee_fa8f, // vfma.f32 s31,s29,s30
+        ],
+    )
+    .cpu;
+    let mut v = cpu.vfp().unwrap();
+    // (1+epsilon)*(1-epsilon)-1 = -epsilon^2. A separately
+    // rounded product would give zero in both precisions.
+    v.set_d(29, 0x3ff0_0000_0000_0001);
+    v.set_d(30, 0x3fef_ffff_ffff_fffe);
+    v.set_d(31, 0xbff0_0000_0000_0000);
+    v.set_s(29, 0x3f80_0001);
+    v.set_s(30, 0x3f7f_fffe);
+    v.set_s(31, 0xbf80_0000);
+    cpu.set_vfp(v);
+    cpu.step();
+    cpu.step();
+    v.set_d(31, 0xb970_0000_0000_0000);
+    v.set_s(31, 0xa880_0000);
+    assert_eq!(cpu.vfp().unwrap(), v);
+    assert_eq!(cpu.mode(), Mode::USER);
+}
+
+#[cfg(feature = "cpu-arm-aprofile-vfp")]
+#[test]
+fn fused_nan_order_invalid_and_vfp_access_checks() {
+    use vfp::fpscr;
+    const VFMA: u32 = 0xeea1_0b02;
+    let cpu = ordered_user(false, &[VFMA; 4]).cpu;
+    let mut v = cpu.vfp().unwrap();
+    v.set_d(0, 0x7ff8_0000_0000_1111);
+    v.set_d(1, 0x7ff8_0000_0000_2222);
+    cpu.set_vfp(v);
+    cpu.step();
+    assert_eq!(cpu.vfp().unwrap(), v);
+    v.set_d(1, 0x7ff0_0000_0000_0000);
+    cpu.set_vfp(v);
+    cpu.step();
+    v.set_d(0, 0x7ff8_0000_0000_0000);
+    v.fpscr |= fpscr::IOC;
+    assert_eq!(cpu.vfp().unwrap(), v);
+    v.fpexc = 0;
+    cpu.set_vfp(v);
+    cpu.step();
+    assert_eq!(cpu.mode(), Mode::UNDEFINED);
+    assert!(vfpisa::decode(VFMA).is_none());
+    let a = disasm::disassemble_arm(0, 0x1ea1_0b02);
+    let t = disasm::disassemble_thumb_for(&Arch::CORTEX_A53_A32, 0, 0xeeed, 0xfbae);
+    assert!(alloc::format!("{a}").ends_with("VFMANE.F64 d0, d1, d2"));
+    assert!(alloc::format!("{t}").ends_with("VFMA.F64 d31, d29, d30"));
+}

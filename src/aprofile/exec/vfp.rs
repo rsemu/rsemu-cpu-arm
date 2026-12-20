@@ -59,7 +59,7 @@ use rsemu_float::Round;
 use super::super::cp::{AccessKind, Fault};
 use super::super::psr;
 use super::super::vfp::{self, fpexc, fpscr, sysreg};
-use super::super::vfpisa::{self, DataOp, UnaryOp, VfpInsn};
+use super::super::vfpisa::{self, DataOp, Fused, UnaryOp, VfpInsn};
 use super::{Abort, Ex, Exec};
 
 /// What the access checks say about one VFP instruction.
@@ -73,6 +73,12 @@ enum Permit {
     Undefined,
 }
 
+#[derive(Clone, Copy)]
+enum Scalar {
+    Base(VfpInsn),
+    Fused(Fused),
+}
+
 impl Exec<'_> {
     /// Execute one word from the VFP part of the coprocessor space, whose
     /// condition has already passed.
@@ -84,7 +90,14 @@ impl Exec<'_> {
             self.undefined_instruction();
             return Ok(());
         };
-        let Some(insn) = vfpisa::decode(word) else {
+        let scalar = vfpisa::decode(word).map(Scalar::Base).or_else(|| {
+            if self.cfg.arch.version == super::super::Version::V8_A32 {
+                Fused::decode(word).map(Scalar::Fused)
+            } else {
+                None
+            }
+        });
+        let Some(insn) = scalar else {
             // A7.8 shares the CP11 window. The 32-bit VMOV lane form
             // already belongs to VFP. Narrow VMOV and VDUP need SIMD.
             #[cfg(feature = "cpu-arm-aprofile-neon")]
@@ -95,7 +108,13 @@ impl Exec<'_> {
             return Ok(());
         };
         match self.vfp_permitted(word, insn, unit) {
-            Permit::Yes => self.run_vfp(insn),
+            Permit::Yes => match insn {
+                Scalar::Base(v) => self.run_vfp(v),
+                Scalar::Fused(v) => {
+                    self.run_fused(v);
+                    Ok(())
+                }
+            },
             Permit::Disabled => {
                 self.fp_access_denied();
                 Ok(())
@@ -113,7 +132,7 @@ impl Exec<'_> {
     /// answer [`Permit::Disabled`], which an exit reports apart from the
     /// rest: it is the trap a lazy floating-point switch is built on, while
     /// a privileged register or a missing instruction is the guest's error.
-    fn vfp_permitted(&self, word: u32, insn: VfpInsn, unit: super::super::arch::Vfp) -> Permit {
+    fn vfp_permitted(&self, word: u32, insn: Scalar, unit: super::super::arch::Vfp) -> Permit {
         let cp = if word & (1 << 8) != 0 { 11 } else { 10 };
         let privileged = self.privileged();
         let granted = match (self.regime.cp_access >> (cp * 2)) & 3 {
@@ -126,7 +145,7 @@ impl Exec<'_> {
         }
         let v = &self.state.vfp;
         match insn {
-            VfpInsn::Sys { reg, .. } if reg != sysreg::FPSCR => {
+            Scalar::Base(VfpInsn::Sys { reg, .. }) if reg != sysreg::FPSCR => {
                 if !privileged {
                     return Permit::Undefined;
                 }
@@ -137,16 +156,39 @@ impl Exec<'_> {
                 }
             }
         }
-        if unit.version < 3 && insn.needs_v3() {
+        let (needs_v3, max_double, data) = match insn {
+            Scalar::Base(i) => (i.needs_v3(), i.max_double(), i.is_data_processing()),
+            Scalar::Fused(f) => (true, f.dp.then(|| f.d.max(f.n).max(f.m)), true),
+        };
+        if unit.version < 3 && needs_v3 {
             return Permit::Undefined;
         }
-        if !unit.d32 && insn.max_double().is_some_and(|d| d >= 16) {
+        if !unit.d32 && max_double.is_some_and(|d| d >= 16) {
             return Permit::Undefined;
         }
-        if insn.is_data_processing() && v.fpscr & (fpscr::LEN | fpscr::STRIDE) != 0 {
+        if data && v.fpscr & (fpscr::LEN | fpscr::STRIDE) != 0 {
             return Permit::Undefined;
         }
         Permit::Yes
+    }
+
+    /// Apply sign changes before a single scalar FPMulAdd. In particular
+    /// FMS negates the first factor, not the rounded product.
+    fn run_fused(&mut self, f: Fused) {
+        let r = &self.state.vfp;
+        let read = |index, negate| {
+            let x = r.get(f.dp, index);
+            if negate { vfp::neg(f.dp, x) } else { x }
+        };
+        let acc = read(f.d, f.negate_addend);
+        let n = read(f.n, f.subtract);
+        let m = read(f.m, false);
+        let (value, flags) = if f.dp {
+            crate::fma32::mul_add_g::<rsemu_float::B64>(acc, n, m, r.env())
+        } else {
+            crate::fma32::mul_add_g::<rsemu_float::B32>(acc, n, m, r.env())
+        };
+        self.vfp_finish(f.dp, f.d, value, flags);
     }
 
     #[allow(clippy::too_many_lines)] // One arm per form; splitting hides the table.

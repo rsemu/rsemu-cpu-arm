@@ -67,6 +67,7 @@
 //! the Cortex-M4 and Cortex-M7 Technical Reference Manuals'. No emulator
 //! source of any licence was consulted (`ROADMAP.md` §1).
 
+use crate::fma32::{flush_operand, mul_add_g};
 use rsemu_float::{B16, B32, B64, Category, Env, Flags, Format, Round};
 
 // ---------------------------------------------------------------------------
@@ -269,22 +270,6 @@ pub fn accumulate(fpscr: &mut u32, flags: Flags) {
 /// The sign bit of a single.
 const SIGN: u32 = 1 << 31;
 
-/// Whether `v` is an infinity of either sign.
-fn is_inf<F: Format>(v: u64) -> bool {
-    matches!(
-        rsemu_float::classify::<F>(v),
-        Category::NegativeInfinity | Category::PositiveInfinity
-    )
-}
-
-/// Whether `v` is a zero of either sign.
-fn is_zero<F: Format>(v: u64) -> bool {
-    matches!(
-        rsemu_float::classify::<F>(v),
-        Category::NegativeZero | Category::PositiveZero
-    )
-}
-
 /// `FPNeg`: flip the sign bit, and nothing else.
 ///
 /// Not an arithmetic negation — it neither quietens a NaN nor raises an
@@ -457,60 +442,6 @@ pub fn mul_add64(addend: u64, op1: u64, op2: u64, env: Env) -> (u64, Flags) {
     mul_add_g::<B64>(addend, op1, op2, env)
 }
 
-/// `FPMulAdd` at either precision.
-fn mul_add_g<F: Format>(addend: u64, op1: u64, op2: u64, env: Env) -> (u64, Flags) {
-    let operands = [addend, op1, op2];
-    if let Some((nan, mut flags)) = process_nans3::<F>(operands, env) {
-        // This path bypasses fma, so account for FPUnpack on every operand
-        // here. A flushed multiplier is zero for the infinity override.
-        let [a, x, y] = operands.map(|v| flush_operand::<F>(v, env, &mut flags));
-        if rsemu_float::classify::<F>(a) == Category::QuietNan
-            && ((is_inf::<F>(x) && is_zero::<F>(y)) || (is_zero::<F>(x) && is_inf::<F>(y)))
-        {
-            return (default_nan::<F>(env), flags | Flags::INVALID);
-        }
-        return (nan, flags);
-    }
-    rsemu_float::fma::<F>(op1, op2, addend, env)
-}
-
-/// `FPProcessNaNs3`: which NaN a three-operand instruction returns, or `None`
-/// when no operand is a NaN and the caller should do arithmetic.
-fn process_nans3<F: Format>(ops: [u64; 3], env: Env) -> Option<(u64, Flags)> {
-    // Remember the first quiet NaN while looking for a signaling one.
-    let mut pick = None;
-    let mut flags = Flags::NONE;
-    for v in ops {
-        match rsemu_float::classify::<F>(v) {
-            Category::SignalingNan => {
-                pick = Some(v);
-                flags |= Flags::INVALID;
-                break;
-            }
-            Category::QuietNan if pick.is_none() => pick = Some(v),
-            _ => {}
-        }
-    }
-    let pick = pick?;
-    if env.nan.propagate == rsemu_float::Propagate::Default {
-        return Some((default_nan::<F>(env), flags));
-    }
-    // A propagated NaN always comes back quiet, sign and payload intact
-    // (IEEE 754-2019 §6.2.3).
-    Some((pick | F::QUIET, flags))
-}
-
-/// The environment's default NaN: `0x7FC0_0000` for a single and
-/// `0x7FF8_0000_0000_0000` for a double, with the sign the environment gives
-/// it.
-fn default_nan<F: Format>(env: Env) -> u64 {
-    if env.nan.default_sign {
-        F::QUIET_NAN | F::SIGN
-    } else {
-        F::QUIET_NAN
-    }
-}
-
 /// `FPCompare`: the four `FPSCR` condition bits a comparison writes.
 ///
 /// The four results are **not** the integer comparison's: *unordered* is
@@ -529,24 +460,6 @@ pub fn compare(a: u32, b: u32, signal_all: bool, env: Env) -> (u32, Flags) {
 #[must_use]
 pub fn compare64(a: u64, b: u64, signal_all: bool, env: Env) -> (u32, Flags) {
     compare_g::<B64>(a, b, signal_all, env)
-}
-
-/// `FPUnpack` applies FPSCR.FZ even when a comparison or a NaN result
-/// bypasses the arithmetic that usually reports the operand exceptions.
-fn flush_operand<F: Format>(v: u64, env: Env, flags: &mut Flags) -> u64 {
-    if env.subnormal_inputs.flushes()
-        && matches!(
-            rsemu_float::classify::<F>(v),
-            Category::NegativeSubnormal | Category::PositiveSubnormal
-        )
-    {
-        if env.subnormal_inputs.reports() {
-            *flags |= Flags::DENORMAL;
-        }
-        v & F::SIGN
-    } else {
-        v
-    }
 }
 
 /// `FPCompare` at either precision.

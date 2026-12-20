@@ -194,10 +194,13 @@ impl fmt::Display for Listed {
                         // listing has no configuration, and binutils does the
                         // same. `cond == 0b1111` is not VFP.
                         #[cfg(feature = "cpu-arm-aprofile-vfp")]
-                        if insn.raw >> 28 != 0xf
-                            && let Some(v) = super::vfpisa::decode(insn.raw)
-                        {
-                            return write!(f, "{}", v.display(insn.cond));
+                        if insn.raw >> 28 != 0xf {
+                            if let Some(v) = super::vfpisa::decode(insn.raw) {
+                                return write!(f, "{}", v.display(insn.cond));
+                            }
+                            if let Some(v) = super::vfpisa::Fused::decode(insn.raw) {
+                                return v.format(insn.cond, f);
+                            }
                         }
                         write!(f, "{insn}")
                     }

@@ -1366,10 +1366,13 @@ fn fmt_wide(
     let c = cond.name();
     let hw1 = d.raw >> 16;
     #[cfg(feature = "cpu-arm-aprofile-vfp")]
-    if d.raw >> 28 != 0xf
-        && let Some(v) = super::vfpisa::decode(d.raw)
-    {
-        return write!(f, "{}", v.display(cond));
+    if d.raw >> 28 != 0xf {
+        if let Some(v) = super::vfpisa::decode(d.raw) {
+            return write!(f, "{}", v.display(cond));
+        }
+        if let Some(v) = super::vfpisa::Fused::decode(d.raw) {
+            return v.format(cond, f);
+        }
     }
     match d.insn {
         Insn::DataProc {

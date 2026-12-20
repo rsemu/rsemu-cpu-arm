@@ -76,6 +76,8 @@ integer divide, short-descriptor translation and VFPv3-D32. Both A53
 presets also support the Armv8-A acquire/release instructions in A32
 and T32. LDA and STL transfer bytes, halfwords or words. LDAEX and
 STLEX use the exclusive monitor and also support doublewords.
+Both presets also implement scalar VFMA, VFMS, VFNMA and VFNMS for
+single and double precision. Other VFPv4 extensions remain unadvertised.
 The part reports its own MIDR and the implemented feature subset.
 AArch64 transitions, EL2, EL3, LPAE and Advanced SIMD are outside it.
 CP14 supports AArch32 debug identification reads for kernel discovery.

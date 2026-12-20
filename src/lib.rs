@@ -96,6 +96,9 @@ pub mod trace;
 #[cfg(any(feature = "cpu-arm-aprofile", feature = "cpu-arm-v7m"))]
 pub mod t32;
 
+#[cfg(any(feature = "cpu-arm-aprofile-vfp", feature = "cpu-arm-v7m-fp"))]
+mod fma32;
+
 #[cfg(any(feature = "cpu-arm-a64", feature = "cpu-arm-aprofile-neon"))]
 pub mod simd_int;
 

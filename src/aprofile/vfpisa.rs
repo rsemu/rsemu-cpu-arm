@@ -403,6 +403,59 @@ pub fn decode(w: u32) -> Option<VfpInsn> {
     }
 }
 
+/// VFPv4 scalar VFMA, VFMS, VFNMA and VFNMS (DDI 0406C
+/// A8.8.317–.318). Separate from the public VFPv3 decoder, whose
+/// callers must still see these as unavailable on older parts.
+#[derive(Clone, Copy)]
+pub(super) struct Fused {
+    pub(super) dp: bool,
+    pub(super) d: u8,
+    pub(super) n: u8,
+    pub(super) m: u8,
+    pub(super) negate_addend: bool,
+    pub(super) subtract: bool,
+}
+
+impl Fused {
+    pub(super) fn decode(w: u32) -> Option<Self> {
+        if w & 0x0f00_0e10 != 0x0e00_0a00 {
+            return None;
+        }
+        let negate_addend = match field(w, 23, 20) & 0xb {
+            9 => true,
+            10 => false,
+            _ => return None,
+        };
+        let dp = bit(w, 8);
+        Some(Self {
+            dp,
+            d: reg_d(w, dp),
+            n: reg_n(w, dp),
+            m: reg_m(w, dp),
+            negate_addend,
+            subtract: bit(w, 6),
+        })
+    }
+
+    pub(super) fn format(self, cond: Cond, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match (self.negate_addend, self.subtract) {
+            (false, false) => "VFMA",
+            (false, true) => "VFMS",
+            (true, true) => "VFNMA",
+            (true, false) => "VFNMS",
+        };
+        let r = |index| R(self.dp, index);
+        write!(
+            f,
+            "{name}{cond}{} {}, {}, {}",
+            ty(self.dp),
+            r(self.d),
+            r(self.n),
+            r(self.m)
+        )
+    }
+}
+
 /// The destination register at a precision: `Vd:D` or `D:Vd`.
 const fn reg_d(w: u32, dp: bool) -> u8 {
     reg(field(w, 15, 12), (w >> 22) & 1, dp)
