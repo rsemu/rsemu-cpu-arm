@@ -11,6 +11,18 @@ use crate::simd_int as lane;
 use rsemu_core::value::{Endian, Width};
 
 enum Operation {
+    Widen {
+        m: u8,
+        size: u32,
+        shift: u32,
+        signed: bool,
+    },
+    Narrow {
+        m: u8,
+        size: u32,
+        shift: u32,
+        round: bool,
+    },
     Reverse {
         m: u8,
         size: u32,
@@ -287,6 +299,53 @@ fn core_transfer(word: u32, thumb: bool) -> Option<Vector> {
     })
 }
 
+/// DDI 0406C A7-12 and A7-13. VMOVL is VSHLL with a zero shift.
+/// The maximum shift and VMOVN have separate encodings. A narrowing
+/// shift uses bit 6 for rounding and can target an odd D register.
+fn resize(word: u32, d: u8, m: u8, u: bool, special: bool) -> Option<Vector> {
+    let op = (word >> 8) & 15;
+    let (size, shift) = if special {
+        let size = (word >> 18) & 3;
+        if size == 3 {
+            return None;
+        }
+        (size, if op == 3 { 8 << size } else { 0 })
+    } else {
+        let imm = (word >> 16) & 63;
+        let size = imm.ilog2() - 3;
+        (
+            size,
+            if op == 10 {
+                imm - (8 << size)
+            } else {
+                (16 << size) - imm
+            },
+        )
+    };
+    let (regs, operation) = match op {
+        3 | 10 if d & 1 == 0 && word & 64 == 0 => (
+            2,
+            Operation::Widen {
+                m,
+                size,
+                shift,
+                signed: !u,
+            },
+        ),
+        2 | 8 if m & 1 == 0 && (special || !u) => (
+            1,
+            Operation::Narrow {
+                m,
+                size,
+                shift,
+                round: word & 64 != 0,
+            },
+        ),
+        _ => return None,
+    };
+    Some(Vector { d, regs, operation })
+}
+
 fn decode(word: u32, thumb: bool) -> Option<Vector> {
     if word >> 28 != 15 && word & 0x0f00_0f1f == 0x0e00_0b10 {
         return core_transfer(word, thumb);
@@ -314,6 +373,10 @@ fn decode(word: u32, thumb: bool) -> Option<Vector> {
             regs: 1,
             operation: Operation::Table { n, m, len, keep: q },
         });
+    }
+    let shift = word & 0x0080_0090 == 0x0080_0010 && word & 0x0038_0000 != 0;
+    if (special && u && word & 0x0003_0ec0 == 0x0002_0200) || (shift && word & 0x0d00 == 0x0800) {
+        return resize(word, d, m, u, special);
     }
     if q && d & 1 != 0 {
         return None;
@@ -387,6 +450,43 @@ impl Exec<'_> {
             return Ok(());
         }
         match operation {
+            Operation::Widen {
+                m,
+                size,
+                shift,
+                signed,
+            } => {
+                let v = &mut self.state.vfp;
+                let src = u128::from(v.d(m));
+                let mut result = 0;
+                for i in 0..(8 >> size) {
+                    let x = lane::elem(src, size, i);
+                    let value = if signed {
+                        lane::sext(x, size) as u64
+                    } else {
+                        x
+                    };
+                    result = lane::set_elem(result, size + 1, i, value << shift);
+                }
+                v.set_d(d, result as u64);
+                v.set_d(d + 1, (result >> 64) as u64);
+            }
+            Operation::Narrow {
+                m,
+                size,
+                shift,
+                round,
+            } => {
+                let v = &mut self.state.vfp;
+                let src = u128::from(v.d(m)) | (u128::from(v.d(m + 1)) << 64);
+                let mut result = 0;
+                let bias = if round { 1 << (shift - 1) } else { 0 };
+                for i in 0..(8 >> size) {
+                    let x = lane::elem(src, size + 1, i);
+                    result = lane::set_elem(result, size, i, x.wrapping_add(bias) >> shift);
+                }
+                v.set_d(d, result as u64);
+            }
             Operation::Reverse { m, size, group } => {
                 let v = &mut self.state.vfp;
                 for i in 0..regs {

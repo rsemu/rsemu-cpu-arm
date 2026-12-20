@@ -209,6 +209,11 @@ fn unsupported_or_invalid_operations_remain_undefined() {
         0xf302_0a44, // VPMAX with Q registers
         0xf231_0b12, // VPADD with 64-bit lanes
         0xf331_0a12, // VPMIN with 64-bit lanes
+        0xf288_1a11, // VMOVL odd Q destination
+        0xf3be_0301, // VSHLL.64
+        0xf288_0a51, // VSHLL reserved bit 6
+        0xf3b2_1201, // VMOVN odd Q source
+        0xf288_1851, // VRSHRN odd Q source
         0xf302_0954, // vmul.p8
         0xf202_0d44, // vadd.f32
         0xf3b0_0043, // VREV64.8 odd Q source
@@ -542,6 +547,68 @@ fn pairwise_integer_ops_reduce_each_source_before_concatenation() {
     cpu.set_vfp(v);
     cpu.run_budget(100);
     v.set_d(31, 0x9280_7fff_8082_7eff);
+    assert_eq!(cpu.mode(), Mode::USER);
+    assert_eq!(cpu.vfp().unwrap(), v);
+}
+
+#[test]
+fn widening_and_narrowing_read_both_halves_before_writeback() {
+    // The destination overlaps a source in each case. Narrowing rounds
+    // before truncation, so an all-ones input can produce zero.
+    let wide = [
+        (0xf288_0a11, 0xff80_007f_ffff_0001_fffe_0002_0024_0000u128), // vmovl.s8 q0,d1
+        (0xf388_0a11, 0x0080_007f_00ff_0001_00fe_0002_0024_0000),     // vmovl.u8
+        (0xf38f_0a11, 0x4000_3f80_7f80_0080_7f00_0100_1200_0000),     // vshll.u8 #7
+        (0xf294_0a11, 0xfff8_07f0_ffff_f010_ffff_e020_0002_4000),     // vshll.s16 #4
+        (0xf3b6_0301, 0x807f_0000_ff01_0000_fe02_0000_2400_0000),     // vshll.i16 #16
+        (0xf2a0_0a11, 0xffff_ffff_807f_ff01_ffff_ffff_fe02_2400),     // vmovl.s32
+        (0xf3ba_0301, 0x807f_ff01_0000_0000_fe02_2400_0000_0000),     // vshll.i32 #32
+    ];
+    let narrow = [
+        (0xf3b2_1200, 0x7f01_0200_fe80_ffff), // vmovn.i16 d1,q0
+        (0xf288_1810, 0x80ff_fe24_ffff_ff7f), // vshrn.i16 #8
+        (0xf288_1850, 0x80ff_fe24_0000_0080), // vrshrn.i16 #8
+        (0xf29c_1810, 0xfff0_2240_eff8_f7ff), // vshrn.i32 #4
+        (0xf2a0_1850, 0x807f_ff02_fffe_ff81), // vrshrn.i64 #32
+    ];
+    let mut code = arm(&wide.map(|(op, _)| op));
+    code.extend(arm(&narrow.map(|(op, _)| op)));
+    let cpu = user(&code).cpu;
+    let mut input = cpu.vfp().unwrap();
+    input.set_d(0, 0xfffe_ff80_ffff_7fff);
+    input.set_d(1, 0x807f_ff01_fe02_2400);
+    for (op, result) in wide {
+        cpu.set_vfp(input);
+        cpu.step();
+        let mut expected = input;
+        expected.set_d(0, result as u64);
+        expected.set_d(1, (result >> 64) as u64);
+        assert_eq!(cpu.vfp().unwrap(), expected, "{op:08x}");
+        assert_eq!(cpu.mode(), Mode::USER);
+    }
+    for (op, result) in narrow {
+        cpu.set_vfp(input);
+        cpu.step();
+        let mut expected = input;
+        expected.set_d(1, result);
+        assert_eq!(cpu.vfp().unwrap(), expected, "{op:08x}");
+        assert_eq!(cpu.mode(), Mode::USER);
+    }
+}
+
+#[test]
+fn thumb2_widen_then_narrow_high_registers() {
+    let cpu = user(&thumb(&[
+        0xffd0, 0xea3f, // vmovl.u16 q15,d31
+        0xfff6, 0xf22e, // vmovn.i32 d31,q15
+        0xe7fe,
+    ]))
+    .cpu;
+    let mut v = cpu.vfp().unwrap();
+    v.set_d(31, 0x89ab_cdef_8765_4321);
+    cpu.set_vfp(v);
+    cpu.run_budget(100);
+    v.set_d(30, 0x0000_8765_0000_4321);
     assert_eq!(cpu.mode(), Mode::USER);
     assert_eq!(cpu.vfp().unwrap(), v);
 }
