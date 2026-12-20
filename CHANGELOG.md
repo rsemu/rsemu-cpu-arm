@@ -10,6 +10,15 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.4.11](https://github.com/rsemu/rsemu-cpu-arm/compare/v0.4.10...v0.4.11) - 2026-12-20
+
+### Added
+
+- *(cpu-arm)* translate ARM and Thumb-1 integer and media blocks
+
+### Other
+
+- *(cpu-arm)* share 32-bit integer IR operations across profiles
 ## [0.4.10](https://github.com/rsemu/rsemu-cpu-arm/compare/v0.4.9...v0.4.10) - 2026-12-20
 
 ### Other
