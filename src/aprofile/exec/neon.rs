@@ -11,6 +11,11 @@ use crate::simd_int as lane;
 use rsemu_core::value::{Endian, Width};
 
 enum Operation {
+    Reverse {
+        m: u8,
+        size: u32,
+        group: u32,
+    },
     Broadcast {
         m: u8,
         size: u32,
@@ -302,6 +307,15 @@ fn decode(word: u32, thumb: bool) -> Option<Vector> {
             return None;
         }
         Operation::Extract { n, m, offset }
+    } else if special && word & 0x30e00 == 0 {
+        // DDI 0406C table A7-13, VREV16, VREV32 and VREV64. The
+        // element must be smaller than its containing group.
+        let size = (word >> 18) & 3;
+        let group = 3 - ((word >> 7) & 3);
+        if size >= group || (q && m & 1 != 0) {
+            return None;
+        }
+        Operation::Reverse { m, size, group }
     } else if special && word & 0xf80 == 0xc00 {
         // A8.8.313 VDUP (scalar). The low set bit in imm4 selects
         // the element width and its upper bits select the source lane.
@@ -352,6 +366,12 @@ impl Exec<'_> {
             return Ok(());
         }
         match operation {
+            Operation::Reverse { m, size, group } => {
+                let v = &mut self.state.vfp;
+                for i in 0..regs {
+                    v.set_d(d + i, lane::rev_within(v.d(m + i), size, group));
+                }
+            }
             Operation::Broadcast { m, size, index } => {
                 let scalar = lane::elem(u128::from(self.state.vfp.d(m)), size, index);
                 let value = lane::replicate(scalar, size);

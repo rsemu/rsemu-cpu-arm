@@ -207,7 +207,11 @@ fn unsupported_or_invalid_operations_remain_undefined() {
         0xee22_4bd0, // reserved scalar size
         0xf302_0954, // vmul.p8
         0xf202_0d44, // vadd.f32
-        0xf3b0_0042, // vrev64.8
+        0xf3b0_0043, // VREV64.8 odd Q source
+        0xf3b4_0101, // VREV16.16 elements fill their group
+        0xf3b8_0081, // VREV32.32 elements fill their group
+        0xf3bc_0001, // VREV64.64 elements fill their group
+        0xf3b0_0181, // reserved VREV group
         0xf200_1840, // odd Q destination
         0xf201_0840, // odd Q source
         0xf280_0f71, // unallocated modified immediate
@@ -457,4 +461,45 @@ fn thumb2_tables_and_scalar_duplication() {
     assert_eq!(v.d(3), v.d(2));
     assert_eq!(v.d(0), 0x0203_0203_0203_0203);
     assert_eq!(v.d(1).to_le_bytes(), [3, 2, 3, 2, 3, 0, 7, 8]);
+}
+
+#[test]
+fn reversals_preserve_element_order_within_each_lane() {
+    let cases = [
+        (0xf3b0_0001, 0xefcd_ab89_6745_2301), // vrev64.8 d0,d1
+        (0xf3b4_0001, 0xcdef_89ab_4567_0123), // vrev64.16
+        (0xf3b8_0001, 0x89ab_cdef_0123_4567), // vrev64.32
+        (0xf3b0_0081, 0x6745_2301_efcd_ab89), // vrev32.8
+        (0xf3b4_0081, 0x4567_0123_cdef_89ab), // vrev32.16
+        (0xf3b0_0101, 0x2301_6745_ab89_efcd), // vrev16.8
+    ];
+    let cpu = user(&arm(&cases.map(|(op, _)| op))).cpu;
+    let mut v = cpu.vfp().unwrap();
+    v.set_d(1, 0x0123_4567_89ab_cdef);
+    cpu.set_vfp(v);
+    for (op, expected) in cases {
+        cpu.step();
+        v.set_d(0, expected);
+        assert_eq!(cpu.vfp().unwrap(), v, "{op:08x}");
+        assert_eq!(cpu.mode(), Mode::USER);
+    }
+}
+
+#[test]
+fn thumb2_reversals_can_update_a_high_q_in_place() {
+    let cpu = user(&thumb(&[
+        0xfff0, 0xe06c, // vrev64.8 q15,q14
+        0xfff0, 0xe16e, // vrev16.8 q15,q15
+        0xe7fe,
+    ]))
+    .cpu;
+    let mut v = cpu.vfp().unwrap();
+    v.set_d(28, 0x0123_4567_89ab_cdef);
+    v.set_d(29, 0xabcd_efab_cdef_abcd);
+    cpu.set_vfp(v);
+    cpu.run_budget(100);
+    v.set_d(30, 0xcdef_89ab_4567_0123);
+    v.set_d(31, 0xabcd_cdef_efab_abcd);
+    assert_eq!(cpu.mode(), Mode::USER);
+    assert_eq!(cpu.vfp().unwrap(), v);
 }

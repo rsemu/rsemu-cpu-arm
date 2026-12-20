@@ -231,3 +231,30 @@ pub(crate) const fn expand_int_imm(op: bool, cmode: u32, imm8: u32) -> Option<u6
     };
     Some(value)
 }
+
+/// Reverse the order of the `esize`-wide elements inside each `group`-wide
+/// container.
+///
+/// `REV64`, `REV32` and `REV16` are one rule with two widths: reverse the
+/// elements within a container. Writing it once is what keeps `REV16 V0.16B`
+/// from being three near-identical loops.
+#[must_use]
+pub const fn rev_within(value: u64, esize: u32, group: u32) -> u64 {
+    let ebits = 8u32 << esize;
+    let per = (8u32 << group) / ebits;
+    let mut out = 0u64;
+    let mut i = 0u32;
+    while i * ebits < 64 {
+        let slot = i % per;
+        let base = i - slot;
+        let src = base + (per - 1 - slot);
+        let e = if ebits >= 64 {
+            value
+        } else {
+            (value >> (src * ebits)) & ((1u64 << ebits) - 1)
+        };
+        out |= e << (i * ebits);
+        i += 1;
+    }
+    out
+}
