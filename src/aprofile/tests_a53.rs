@@ -210,3 +210,13 @@ fn jit_hot_loop_takes_the_same_timer_irq_as_interpretation() {
     assert_eq!(translated.reg(10), 42);
     assert!(translated.jit_stats().unwrap().translated > 0);
 }
+
+#[test]
+fn system_names_follow_the_published_discriminants() {
+    assert_eq!(System::Arm1176 as usize, 3);
+    for (id, name) in System::NAMES.iter().enumerate() {
+        let system = System::parse(name).unwrap();
+        assert_eq!(system as usize, id);
+        assert_eq!(system.as_str(), *name);
+    }
+}

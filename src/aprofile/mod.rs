@@ -1042,8 +1042,6 @@ pub enum System {
     /// MPCore registers. What `cpu = "cortex-a9"` gets unless the machine
     /// says otherwise. See [`cp15v7`].
     CortexA9,
-    /// The Cortex-A53 AArch32 subset, including the Generic Timer.
-    CortexA53A32,
     /// An ARM1176JZF-S CP15: the VMSAv6 MMU — the ARMv6 page-table format
     /// (`SCTLR.XP` set), which is the VMSAv7 short-descriptor format, and the
     /// backwards-compatible one with subpage permissions (`XP` clear) — the
@@ -1052,6 +1050,8 @@ pub enum System {
     /// and the part's identification registers. What
     /// `cpu = "arm1176jzf-s"` gets. Built on [`cp15v7::Cp15v7`].
     Arm1176,
+    /// The Cortex-A53 AArch32 subset, including the Generic Timer.
+    CortexA53A32,
 }
 
 impl System {
