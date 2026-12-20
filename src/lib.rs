@@ -99,6 +99,9 @@ pub mod t32;
 #[cfg(any(feature = "cpu-arm-v7m-lift", feature = "cpu-arm-aprofile-lift"))]
 mod lift32;
 
+#[cfg(feature = "cpu-arm-a64")]
+mod generic_timer;
+
 /// Register every Arm core this build has with a
 /// [`Catalog`](rsemu_core::machine::Catalog), under the family key `cpu-arm`: its
 /// classes, bindings, schemas and snapshot migrations (`docs/split/design.md`
