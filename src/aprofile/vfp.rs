@@ -32,7 +32,8 @@
 //!   no exception trapping, double and single precision at VFPv3 level, and
 //!   thirty-two 64-bit registers.
 //! * `MVFR1` is `0x01000011`, **not** the A9's `0x01111111`. The part has
-//!   NEON; this core does not implement it. DDI 0406C's `MVFR1` description gives the
+//!   full NEON. The optional integer subset lacks complete instruction
+//!   groups. DDI 0406C's `MVFR1` description gives the
 //!   fields: `[3:0]` FtZ = 1 (denormals are handled, not only flushed),
 //!   `[7:4]` D_NaN = 1 (NaN payloads propagate), `[27:24]` VFP HPFP = 1
 //!   (`VCVTB`/`VCVTT`), and the four Advanced SIMD fields — load/store,

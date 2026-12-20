@@ -1,0 +1,329 @@
+//! Optional AArch32 integer Advanced SIMD subset. Arm DDI 0406C A7.4,
+//! A7.7, A8.8 and B1.11.1. A32 and T32 use different prefixes and
+//! positions for U. They agree on the remaining 24 bits.
+//!
+//! A Q operand names an even/odd pair of VFP D registers. Every operation
+//! here acts within each D independently, so reading the sources before
+//! writing each half handles overlapping operands too.
+
+use super::{AccessKind, Ex, Exec, psr};
+use crate::simd_int as lane;
+use rsemu_core::value::{Endian, Width};
+
+enum Operation {
+    Register {
+        op: Binary,
+        n: u8,
+        m: u8,
+        size: u32,
+    },
+    Immediate {
+        op: Immediate,
+        value: u64,
+    },
+    Memory {
+        load: bool,
+        rn: u8,
+        rm: u8,
+        size: u32,
+        alignment: u32,
+    },
+}
+
+struct Vector {
+    d: u8,
+    regs: u8,
+    operation: Operation,
+}
+
+enum Immediate {
+    Move,
+    Or,
+    Clear,
+}
+
+#[derive(Clone, Copy)]
+enum Binary {
+    And,
+    Bic,
+    Orr,
+    Orn,
+    Eor,
+    Bsl,
+    Bit,
+    Bif,
+    Add,
+    Sub,
+    Mul,
+    Mla,
+    Mls,
+    Eq,
+    Test,
+    Sge,
+    Sgt,
+    Uge,
+    Ugt,
+    Smax,
+    Smin,
+    Umax,
+    Umin,
+}
+
+impl Binary {
+    /// Table A7-9. Size selects the operation for the logical group.
+    /// Only integer add/subtract accept 64-bit elements in this subset.
+    fn decode(a: u32, b: bool, u: bool, size: u32) -> Option<Self> {
+        use Binary::*;
+        Some(match (a, b, u) {
+            (1, true, false) => [And, Bic, Orr, Orn][size as usize],
+            (1, true, true) => [Eor, Bsl, Bit, Bif][size as usize],
+            (8, false, false) => Add,
+            (8, false, true) => Sub,
+            _ if size == 3 => return None,
+            (3, false, false) => Sgt,
+            (3, false, true) => Ugt,
+            (3, true, false) => Sge,
+            (3, true, true) => Uge,
+            (6, false, false) => Smax,
+            (6, false, true) => Umax,
+            (6, true, false) => Smin,
+            (6, true, true) => Umin,
+            (8, true, false) => Test,
+            (8, true, true) => Eq,
+            (9, false, false) => Mla,
+            (9, false, true) => Mls,
+            (9, true, false) => Mul,
+            _ => return None,
+        })
+    }
+
+    fn apply(&self, size: u32, d: u64, n: u64, m: u64) -> u64 {
+        use Binary::*;
+        let binary: fn(u32, u64, u64) -> u64 = match self {
+            And => return n & m,
+            Bic => return n & !m,
+            Orr => return n | m,
+            Orn => return n | !m,
+            Eor => return n ^ m,
+            Bsl => return (n & d) | (m & !d),
+            Bit => return (n & m) | (d & !m),
+            Bif => return (n & !m) | (d & m),
+            Add => lane::add,
+            Sub => lane::sub,
+            Mul | Mla | Mls => lane::mul,
+            Eq => lane::cmeq,
+            Test => lane::cmtst,
+            Sge => lane::cmge,
+            Sgt => lane::cmgt,
+            Uge => lane::cmhs,
+            Ugt => lane::cmhi,
+            Smax => lane::smax,
+            Smin => lane::smin,
+            Umax => lane::umax,
+            Umin => lane::umin,
+        };
+        let mut result = 0;
+        for index in 0..(8 >> size) {
+            let elem = |word| lane::elem(u128::from(word), size, index);
+            let value = binary(size, elem(n), elem(m));
+            let value = match self {
+                Mla => lane::add(size, elem(d), value),
+                Mls => lane::sub(size, elem(d), value),
+                _ => value,
+            };
+            result = lane::set_elem(result, size, index, value);
+        }
+        result as u64
+    }
+}
+
+/// Table A7-14 and AdvSIMDExpandImm. A zero immediate with a shift or
+/// inserted low ones is UNPREDICTABLE. Choose Undefined consistently.
+fn immediate(word: u32, u: bool) -> Option<Operation> {
+    let cmode = (word >> 8) & 15;
+    let op = word & 32 != 0;
+    let imm = (u32::from(u) << 7) | ((word >> 12) & 0x70) | (word & 15);
+    if imm == 0 && !matches!(cmode, 0 | 1 | 8 | 9 | 14 | 15) {
+        return None;
+    }
+    let value = if cmode == 15 && !op {
+        lane::replicate(super::super::vfp::expand_imm(imm as u8, false), 2)
+    } else {
+        lane::expand_int_imm(op, cmode, imm)?
+    };
+    let (op, value) = match (op, cmode < 12 && cmode & 1 != 0) {
+        (false, true) => (Immediate::Or, value),
+        (true, true) => (Immediate::Clear, value),
+        (true, false) if cmode != 14 => (Immediate::Move, !value),
+        _ => (Immediate::Move, value),
+    };
+    Some(Operation::Immediate { op, value })
+}
+
+/// A8.8 VLD1 / VST1 multiple single elements. Reject reserved alignment
+/// requests, an invalid base or a register list extending past D31.
+fn memory(word: u32, d: u8) -> Option<Vector> {
+    let rn = ((word >> 16) & 15) as u8;
+    let align = (word >> 4) & 3;
+    let regs = match (word >> 8) & 15 {
+        7 if align <= 1 => 1,
+        10 if align <= 2 => 2,
+        6 if align <= 1 => 3,
+        2 => 4,
+        _ => return None,
+    };
+    if rn == 15 || d + regs > 32 {
+        return None;
+    }
+    Some(Vector {
+        d,
+        regs,
+        operation: Operation::Memory {
+            load: word & (1 << 21) != 0,
+            rn,
+            rm: (word & 15) as u8,
+            size: (word >> 6) & 3,
+            alignment: if align == 0 { 1 } else { 4 << align },
+        },
+    })
+}
+
+fn decode(word: u32, thumb: bool) -> Option<Vector> {
+    let d = (((word >> 12) & 15) | ((word >> 18) & 16)) as u8;
+    let u = match (thumb, word >> 24) {
+        (true, 0xf9) | (false, 0xf4) if word & 0x0090_0000 == 0 => return memory(word, d),
+        (true, 0xef) | (false, 0xf2) => false,
+        (true, 0xff) | (false, 0xf3) => true,
+        _ => return None,
+    };
+    let q = word & 64 != 0;
+    if q && d & 1 != 0 {
+        return None;
+    }
+    let operation = if word & (1 << 23) == 0 {
+        let n = (((word >> 16) & 15) | ((word >> 3) & 16)) as u8;
+        let m = ((word & 15) | ((word >> 1) & 16)) as u8;
+        if q && (n | m) & 1 != 0 {
+            return None;
+        }
+        let size = (word >> 20) & 3;
+        let op = Binary::decode((word >> 8) & 15, word & 16 != 0, u, size)?;
+        Operation::Register { op, n, m, size }
+    } else if word & 0x0038_0090 == 0x10 {
+        immediate(word, u)?
+    } else {
+        return None;
+    };
+    Some(Vector {
+        d,
+        regs: if q { 2 } else { 1 },
+        operation,
+    })
+}
+
+impl Exec<'_> {
+    pub(super) fn execute_neon(&mut self, word: u32) -> Ex {
+        let Some(Vector { d, regs, operation }) = decode(word, self.flag(psr::T)) else {
+            self.undefined_instruction();
+            return Ok(());
+        };
+        // B1.11.1 CheckAdvSIMDEnabled. CP10 and CP11 must agree.
+        // Treat D32DIS without ASEDIS (UNPREDICTABLE) as disabled.
+        let cpacr = self.regime.cp_access;
+        let access = (cpacr >> 20) & 15;
+        if !(access == 15 || (access == 5 && self.privileged()))
+            || cpacr >> 30 != 0
+            || !self.state.vfp.enabled()
+        {
+            self.fp_access_denied();
+            return Ok(());
+        }
+        match operation {
+            Operation::Immediate { op, value } => {
+                for i in d..d + regs {
+                    let old = self.state.vfp.d(i);
+                    self.state.vfp.set_d(
+                        i,
+                        match op {
+                            Immediate::Move => value,
+                            Immediate::Or => old | value,
+                            Immediate::Clear => old & !value,
+                        },
+                    );
+                }
+            }
+            Operation::Register { op, n, m, size } => {
+                let v = &mut self.state.vfp;
+                for i in 0..regs {
+                    v.set_d(d + i, op.apply(size, v.d(d + i), v.d(n + i), v.d(m + i)));
+                }
+            }
+            Operation::Memory {
+                load,
+                rn,
+                rm,
+                size,
+                alignment,
+            } => {
+                let base = self.reg(rn);
+                Self::require_alignment(
+                    base,
+                    alignment,
+                    if load {
+                        AccessKind::Read
+                    } else {
+                        AccessKind::Write
+                    },
+                )?;
+                for i in 0..regs {
+                    self.neon_transfer_d(load, d + i, base.wrapping_add(u32::from(i) * 8), size)?;
+                }
+                if rm != 15 {
+                    let delta = if rm == 13 {
+                        u32::from(regs) * 8
+                    } else {
+                        self.reg(rm)
+                    };
+                    self.set_reg(rn, base.wrapping_add(delta));
+                }
+                if load {
+                    self.cycle(1);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Each element uses the CPU's ordinary MemU path. A 64-bit element
+    /// uses two words in the current data byte order (including SETEND).
+    fn neon_transfer_d(&mut self, load: bool, d: u8, base: u32, size: u32) -> Ex {
+        let width = match size {
+            0 => Width::U8,
+            1 => Width::U16,
+            _ => Width::U32,
+        };
+        let big = (self.cfg.endian == Endian::Big) != self.data_big_endian();
+        let privileged = self.privileged();
+        let part = size.min(2);
+        let mut value = u128::from(self.state.vfp.d(d));
+        for i in 0..(8 >> part) {
+            let address = base.wrapping_add(i << part);
+            let index = if size == 3 && big { i ^ 1 } else { i };
+            if load {
+                let x = self.load_unaligned(address, width, privileged)?;
+                value = lane::set_elem(value, part, index, u64::from(x));
+            } else {
+                self.store_unaligned(
+                    address,
+                    width,
+                    lane::elem(value, part, index) as u32,
+                    privileged,
+                )?;
+            }
+        }
+        if load {
+            self.state.vfp.set_d(d, value as u64);
+        }
+        Ok(())
+    }
+}

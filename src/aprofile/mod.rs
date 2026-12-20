@@ -29,7 +29,9 @@
 //! The Cortex-A53 AArch32 option ([`Config::CORTEX_A53_A32`]) runs
 //! the ARMv7-A instruction subset, hardware divide and a [Generic Timer](timer).
 //! Cores sharing a cluster in one machine exchange SEV and broadcast
-//! TLB maintenance. AArch64 is a separate CPU class.
+//! TLB maintenance. With `cpu-arm-aprofile-neon`, the opt-in
+//! `cortex-a53-a32-simd` preset adds an A32/T32 integer SIMD subset.
+//! AArch64 is a separate CPU class.
 //!
 //! Between the two sits the ARM1176JZF-S ([`Config::ARM1176JZFS`],
 //! `cpu = "arm1176jzf-s"`), the core of the BCM2835: ARMv6KZ — the media
@@ -52,7 +54,7 @@
 //! ARM926EJ-S is bit-for-bit what it was and a feature probe on it still
 //! traps. `tests/conformance/ledgers/cpu-arm-aprofile-a32.txt` lists what is
 //! deliberately absent (`SMC` executes as Undefined; Monitor mode, a global
-//! exclusive monitor, ThumbEE and Advanced SIMD are elsewhere or later).
+//! exclusive monitor, ThumbEE and complete Advanced SIMD are outside it).
 //!
 //! # Translated execution
 //!
@@ -734,6 +736,19 @@ pub struct Config {
 }
 
 impl Config {
+    /// Keep CPACR, VFP storage and execution in agreement even for
+    /// hand-assembled configurations passed to the infallible constructor.
+    fn supports_integer_simd(&self) -> bool {
+        #[cfg(feature = "cpu-arm-aprofile-neon")]
+        {
+            self.system == System::CortexA53A32 && self.arch == Arch::CORTEX_A53_A32_SIMD
+        }
+        #[cfg(not(feature = "cpu-arm-aprofile-neon"))]
+        {
+            false
+        }
+    }
+
     /// An ARM926EJ-S **macrocell**: little-endian, low vectors, no alignment
     /// faults, `STR pc` storing the instruction's address plus eight, and no
     /// system coprocessor.
@@ -791,6 +806,14 @@ impl Config {
         system: System::CortexA53A32,
         arch: Arch::CORTEX_A53_A32,
         ..Config::ARM926EJS
+    };
+
+    /// The AArch32 Cortex-A53 with an integer Advanced SIMD subset.
+    /// The normal `CORTEX_A53_A32` preset is unchanged in the same build.
+    #[cfg(feature = "cpu-arm-aprofile-neon")]
+    pub const CORTEX_A53_A32_SIMD: Config = Config {
+        arch: Arch::CORTEX_A53_A32_SIMD,
+        ..Self::CORTEX_A53_A32
     };
 
     /// An ARM1176JZF-S: ARMv6KZ with its CP15 — the VMSAv6 MMU in both its
@@ -1310,13 +1333,12 @@ impl Arm {
     /// [`try_new`](Arm::try_new) is the constructor that refuses instead, and
     /// is what a machine file reaches (`ROADMAP.md` §6.1.1).
     #[must_use]
-    pub fn new(cfg: Config) -> Arm {
+    pub fn new(mut cfg: Config) -> Arm {
         #[cfg(not(feature = "cpu-arm-aprofile-vfp"))]
-        let cfg = {
-            let mut cfg = cfg;
+        {
             cfg.arch.ext.vfp = None;
-            cfg
-        };
+        }
+        cfg.arch.ext.neon = cfg.supports_integer_simd();
         let lines = Arc::new(Lines::default());
         let cp15 = match cfg.system {
             System::None => None,
@@ -1421,8 +1443,8 @@ impl Arm {
     /// # Errors
     ///
     /// [`Error::Property`] naming the missing Cargo feature when the part has
-    /// VFP and `cpu-arm-aprofile-vfp` is off, and when it claims Advanced
-    /// SIMD, which no build of this core implements. A preset that silently
+    /// VFP and `cpu-arm-aprofile-vfp` is off, or an unsupported request for
+    /// Advanced SIMD. A preset that silently
     /// lost its FPU would boot a hard-float guest into an Undefined
     /// Instruction exception on its first `VMSR` (`ROADMAP.md` §6.1.1).
     pub fn try_new(cfg: Config) -> Result<Arm> {
@@ -1433,10 +1455,9 @@ impl Arm {
                     .into(),
             ));
         }
-        if cfg.arch.ext.neon {
+        if cfg.arch.ext.neon && !cfg.supports_integer_simd() {
             return Err(Error::Property(
-                "this ARM part claims Advanced SIMD (NEON), which the A-profile core \
-                 does not implement"
+                "integer SIMD requires cpu-arm-aprofile-neon and cortex-a53-a32-simd with its CP15"
                     .into(),
             ));
         }
@@ -1522,7 +1543,11 @@ impl Arm {
         // A Cortex-A9 or an ARM1176 without its CP15 is not a part anyone
         // built, so naming the part brings the coprocessor; `cp15 = "none"`
         // still removes it.
-        let default_system = match part {
+        let family = match part {
+            "cortex-a53-a32-simd" => "cortex-a53-a32",
+            _ => part,
+        };
+        let default_system = match family {
             "cortex-a9" => "cortex-a9",
             "cortex-a53-a32" => "cortex-a53-a32",
             "arm1176jzf-s" => "arm1176",
@@ -1569,7 +1594,7 @@ impl Arm {
             System::Arm1176 => Some("arm1176jzf-s"),
         };
         if let Some(own) = own
-            && own != part
+            && own != family
         {
             return Err(Error::Property(alloc::format!(
                 "cp15 = \"{}\" needs cpu = \"{own}\"",
@@ -2438,7 +2463,14 @@ impl Arm {
 
 /// Every name the `cpu` property accepts: the part whose architecture the
 /// core implements.
-pub const PARTS: &[&str] = &["arm926ejs", "cortex-a9", "arm1176jzf-s", "cortex-a53-a32"];
+pub const PARTS: &[&str] = &[
+    "arm926ejs",
+    "cortex-a9",
+    "arm1176jzf-s",
+    "cortex-a53-a32",
+    #[cfg(feature = "cpu-arm-aprofile-neon")]
+    "cortex-a53-a32-simd",
+];
 
 /// The architecture a part name selects. `or_enum` has already rejected
 /// anything not in [`PARTS`].
@@ -2446,6 +2478,8 @@ fn part_arch(part: &str) -> Arch {
     match part {
         "cortex-a9" => Arch::CORTEX_A9,
         "cortex-a53-a32" => Arch::CORTEX_A53_A32,
+        #[cfg(feature = "cpu-arm-aprofile-neon")]
+        "cortex-a53-a32-simd" => Arch::CORTEX_A53_A32_SIMD,
         "arm1176jzf-s" => Arch::ARM1176JZFS,
         _ => Arch::V5TE,
     }
@@ -2538,7 +2572,7 @@ pub static CLASS: DeviceClass = DeviceClass {
             name: "cpu",
             kind: ValueKind::Str,
             required: false,
-            summary: "which part's architecture: `arm926ejs` (ARMv5TE), `cortex-a9` (ARMv7-A), `arm1176jzf-s` (ARMv6KZ) or `cortex-a53-a32`",
+            summary: "which part's architecture: `arm926ejs` (ARMv5TE), `cortex-a9` (ARMv7-A), `arm1176jzf-s` (ARMv6KZ), `cortex-a53-a32` or optional `cortex-a53-a32-simd`",
         },
         PropertySpec {
             name: "store-pc-offset",

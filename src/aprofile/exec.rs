@@ -115,6 +115,8 @@ use crate::t32::ItState;
 #[cfg(feature = "cpu-arm-aprofile-lift")]
 #[path = "engine.rs"]
 pub(super) mod engine;
+#[cfg(feature = "cpu-arm-aprofile-neon")]
+mod neon;
 /// The VFP executor: a child module, so it can reach this one's load/store
 /// path rather than growing a second one.
 #[cfg(feature = "cpu-arm-aprofile-vfp")]
@@ -2378,6 +2380,12 @@ impl<'a> Exec<'a> {
                 ..
             } => self.coprocessor_transfer(cp, load, long, crd, rn, index, up, offset),
             Insn::Undefined => {
+                // A7.4 and A7.7 occupy spaces reserved by the base A32
+                // and T32 decoders. Only the enabled part may claim them.
+                #[cfg(feature = "cpu-arm-aprofile-neon")]
+                if self.cfg.arch.ext.neon {
+                    return self.execute_neon(decoded.raw);
+                }
                 self.undefined_instruction();
                 Ok(())
             }

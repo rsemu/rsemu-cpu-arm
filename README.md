@@ -87,6 +87,29 @@ interrupt controller. Set a distinct `cpu-id` on each sibling.
 Cores in the same machine and `cluster-id` exchange SEV events and
 inner-shareable TLB invalidations.
 
+### Optional AArch32 integer SIMD
+
+Enable `cpu-arm-aprofile-neon` and select `cpu = "cortex-a53-a32-simd"`
+on `cpu.arm` or use `Config::CORTEX_A53_A32_SIMD`. This preset requires
+its own CP15. The normal A53, A9 and ARM1176 presets keep their existing
+behavior. SIMD shares the VFP register file and snapshot layout. Access
+requires CPACR permissions for CP10 and CP11, both disable bits clear
+and FPEXC.EN set. Both translated engines use interpreter fallback.
+
+The subset follows Arm DDI 0406C A7.4, A7.7, A8.8 and B1.11.1 for A32
+and T32. It handles these forms.
+
+- Three-register logical operations, including bit selection and insertion.
+- Integer VADD, VSUB, VMUL, VMLA, VMLS, VCEQ, VCGE, VCGT, VTST, VMAX and
+  VMIN. Only VADD and VSUB accept 64-bit integer elements.
+- VMOV, VMVN, VORR and VBIC with modified immediates.
+- VLD1 and VST1 of one to four consecutive D registers with optional
+  post-indexing, including alignment and memory faults.
+
+Other Advanced SIMD operations, including vector floating-point arithmetic
+and saturating operations, raise Undefined. MVFR1 keeps all Advanced SIMD
+fields clear because the preset lacks complete NEON instruction groups.
+
 ## Developing
 
 Clone [rsemu-dev](https://github.com/rsemu/rsemu-dev) and run these commands

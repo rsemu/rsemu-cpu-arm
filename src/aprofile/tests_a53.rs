@@ -120,7 +120,7 @@ fn counters_and_full_width_compare_values_use_pair_transfers() {
     }
 }
 
-fn snapshot(cpu: &Arm) -> Vec<u8> {
+pub(super) fn snapshot(cpu: &Arm) -> Vec<u8> {
     let mut shape = MachineShape::new();
     shape.add_device("cpu", CLASS.name).unwrap();
     let mut writer = StateWriter::new(shape);
@@ -131,7 +131,7 @@ fn snapshot(cpu: &Arm) -> Vec<u8> {
     writer.to_vec().unwrap()
 }
 
-fn restore(cpu: &Arm, bytes: &[u8]) {
+pub(super) fn restore(cpu: &Arm, bytes: &[u8]) {
     let reader = StateReader::new(bytes).unwrap();
     let chunk = reader
         .load("cpu", CLASS.name, CLASS.version, &Migrations::new())
