@@ -96,13 +96,14 @@ behavior. SIMD shares the VFP register file and snapshot layout. Access
 requires CPACR permissions for CP10 and CP11, both disable bits clear
 and FPEXC.EN set. Both translated engines use interpreter fallback.
 
-The subset follows Arm DDI 0406C A7.4, A7.7, A8.8 and B1.11.1 for A32
+The subset follows Arm DDI 0406C A7.4, A7.7, A7.8, A8.8 and B1.11.1 for A32
 and T32. It handles these forms.
 
 - Three-register logical operations, including bit selection and insertion.
 - Integer VADD, VSUB, VMUL, VMLA, VMLS, VCEQ, VCGE, VCGT, VTST, VMAX and
   VMIN. Only VADD and VSUB accept 64-bit integer elements.
 - VMOV, VMVN, VORR and VBIC with modified immediates.
+- VDUP from a core register and VMOV between core registers and lanes.
 - VLD1 and VST1 of one to four consecutive D registers with optional
   post-indexing, including alignment and memory faults.
 

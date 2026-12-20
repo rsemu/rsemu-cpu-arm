@@ -1,5 +1,5 @@
 //! Optional AArch32 integer Advanced SIMD subset. Arm DDI 0406C A7.4,
-//! A7.7, A8.8 and B1.11.1. A32 and T32 use different prefixes and
+//! A7.7, A7.8, A8.8 and B1.11.1. A32 and T32 use different prefixes and
 //! positions for U. They agree on the remaining 24 bits.
 //!
 //! A Q operand names an even/odd pair of VFP D registers. Every operation
@@ -11,6 +11,17 @@ use crate::simd_int as lane;
 use rsemu_core::value::{Endian, Width};
 
 enum Operation {
+    Duplicate {
+        rt: u8,
+        size: u32,
+    },
+    Scalar {
+        rt: u8,
+        size: u32,
+        index: u32,
+        to_core: bool,
+        unsigned: bool,
+    },
     Register {
         op: Binary,
         n: u8,
@@ -188,7 +199,59 @@ fn memory(word: u32, d: u8) -> Option<Vector> {
     })
 }
 
+/// DDI 0406C A7.8 and A8.8.314, .341, .342. VDUP uses bit 21
+/// for Q. VMOV uses it as the high bit of the lane index.
+fn core_transfer(word: u32, thumb: bool) -> Option<Vector> {
+    let rt = ((word >> 12) & 15) as u8;
+    if rt == 15 || (thumb && rt == 13) {
+        return None;
+    }
+    let d = (((word >> 16) & 15) | ((word >> 3) & 16)) as u8;
+    let to_core = word & (1 << 20) != 0;
+    let u = word & (1 << 23) != 0;
+    let byte = word & (1 << 22) != 0;
+    let q = word & (1 << 21) != 0;
+    let opc2 = (word >> 5) & 3;
+    if !to_core && u {
+        if q && d & 1 != 0 {
+            return None;
+        }
+        let size = match (byte, opc2) {
+            (true, 0) => 0,
+            (false, 1) => 1,
+            (false, 0) => 2,
+            _ => return None,
+        };
+        return Some(Vector {
+            d,
+            regs: if q { 2 } else { 1 },
+            operation: Operation::Duplicate { rt, size },
+        });
+    }
+    let index = (u32::from(q) << 2) | opc2;
+    let (size, index) = match (byte, opc2 & 1) {
+        (true, _) => (0, index),
+        (false, 1) => (1, index >> 1),
+        // Word transfers are handled by VFP and the rest are reserved.
+        _ => return None,
+    };
+    Some(Vector {
+        d,
+        regs: 1,
+        operation: Operation::Scalar {
+            rt,
+            size,
+            index,
+            to_core,
+            unsigned: u,
+        },
+    })
+}
+
 fn decode(word: u32, thumb: bool) -> Option<Vector> {
+    if word >> 28 != 15 && word & 0x0f00_0f1f == 0x0e00_0b10 {
+        return core_transfer(word, thumb);
+    }
     let d = (((word >> 12) & 15) | ((word >> 18) & 16)) as u8;
     let u = match (thumb, word >> 24) {
         (true, 0xf9) | (false, 0xf4) if word & 0x0090_0000 == 0 => return memory(word, d),
@@ -239,6 +302,35 @@ impl Exec<'_> {
             return Ok(());
         }
         match operation {
+            Operation::Duplicate { rt, size } => {
+                let value = lane::replicate(u64::from(self.reg(rt)), size);
+                for i in d..d + regs {
+                    self.state.vfp.set_d(i, value);
+                }
+            }
+            Operation::Scalar {
+                rt,
+                size,
+                index,
+                to_core,
+                unsigned,
+            } => {
+                let old = u128::from(self.state.vfp.d(d));
+                if to_core {
+                    let value = lane::elem(old, size, index);
+                    self.set_reg(
+                        rt,
+                        if unsigned {
+                            value as u32
+                        } else {
+                            lane::sext(value, size) as u32
+                        },
+                    );
+                } else {
+                    let value = lane::set_elem(old, size, index, u64::from(self.reg(rt)));
+                    self.state.vfp.set_d(d, value as u64);
+                }
+            }
             Operation::Immediate { op, value } => {
                 for i in d..d + regs {
                     let old = self.state.vfp.d(i);

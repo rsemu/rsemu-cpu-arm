@@ -195,6 +195,11 @@ fn alignment_and_bus_faults_preserve_the_base() {
 #[test]
 fn unsupported_or_invalid_operations_remain_undefined() {
     let words = [
+        0xeeef_0b90, // VDUP odd Q destination
+        0xeeee_0bb0, // VDUP invalid element width
+        0xee6f_fbf0, // VMOV with R15
+        0xee9f_0b90, // unsigned VMOV.32 is reserved
+        0xee22_4bd0, // reserved scalar size
         0xf302_0954, // vmul.p8
         0xf202_0d44, // vadd.f32
         0xf3b0_0042, // vrev64.8
@@ -282,5 +287,69 @@ fn translated_alu_falls_back_on_vector_operations() {
     let expected = run(Engine::Interp);
     for engine in [Engine::Jit, Engine::JitHost] {
         assert_eq!(run(engine), expected);
+    }
+}
+
+#[test]
+fn duplicate_and_scalar_moves_preserve_other_lanes_and_extend_by_signedness() {
+    let cpu = user(&arm(&[
+        0xeeee_0b90, // vdup.8 q15,r0
+        0xee81_1bb0, // vdup.16 d17,r1
+        0xee83_2b10, // vdup.32 d3,r2
+        0xee6f_3bf0, // vmov.8 d31[7],r3
+        0xee22_4bb0, // vmov.16 d18[2],r4
+        0xeeff_5bf0, // vmov.u8 r5,d31[7]
+        0xee7f_6bf0, // vmov.s8 r6,d31[7]
+        0xeeb2_7bb0, // vmov.u16 r7,d18[2]
+        0xee32_8bb0, // vmov.s16 r8,d18[2]
+        0xee33_9b10, // vmov.32 r9,d3[1] through VFP
+        0x0eee_3b90, // vdupeq.8 q15,r3 (skipped)
+        0xeaff_fffe,
+    ]))
+    .cpu;
+    for (n, value) in [0x1234_56ab, 0xabcd_5478, 0x1234_5678, 0x88, 0xffff_8037]
+        .into_iter()
+        .enumerate()
+    {
+        cpu.set_reg(n as u8, value);
+    }
+    cpu.run_budget(120);
+    assert_eq!(cpu.mode(), Mode::USER);
+    let v = cpu.vfp().unwrap();
+    assert_eq!(v.d(30), 0xabab_abab_abab_abab);
+    assert_eq!(v.d(31), 0x88ab_abab_abab_abab);
+    assert_eq!(v.d(17), 0x5478_5478_5478_5478);
+    assert_eq!(v.d(18), 0x0000_8037_0000_0000);
+    assert_eq!(v.d(3), 0x1234_5678_1234_5678);
+    assert_eq!(cpu.reg(5), 0x88);
+    assert_eq!(cpu.reg(6), 0xffff_ff88);
+    assert_eq!(cpu.reg(7), 0x8037);
+    assert_eq!(cpu.reg(8), 0xffff_8037);
+    assert_eq!(cpu.reg(9), 0x1234_5678);
+}
+
+#[test]
+fn t32_core_transfers_and_disabled_unit() {
+    let code = thumb(&[
+        0xeeee, 0x1b90, // vdup.8 q15,r1
+        0xee0f, 0x2bf0, // vmov.16 d31[1],r2
+        0xee5f, 0x3bd0, // vmov.s8 r3,d31[2]
+        0xee9f, 0x4bf0, // vmov.u16 r4,d31[1]
+        0xe7fe,
+    ]);
+    let cpu = user(&code).cpu;
+    cpu.set_reg(1, 0x22);
+    cpu.set_reg(2, 0x10ff);
+    cpu.run_budget(100);
+    assert_eq!(cpu.mode(), Mode::USER);
+    assert_eq!(cpu.vfp().unwrap().d(31), 0x2222_2222_10ff_2222);
+    assert_eq!(cpu.reg(3), u32::MAX);
+    assert_eq!(cpu.reg(4), 0x10ff);
+
+    for cpacr in [0, 0x80f0_0000] {
+        let off = user(&code).cpu;
+        off.cp15v7().unwrap().set_cpacr(cpacr);
+        off.run_budget(100);
+        assert_eq!(off.mode(), Mode::UNDEFINED);
     }
 }

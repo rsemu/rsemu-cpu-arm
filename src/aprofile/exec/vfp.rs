@@ -85,6 +85,12 @@ impl Exec<'_> {
             return Ok(());
         };
         let Some(insn) = vfpisa::decode(word) else {
+            // A7.8 shares the CP11 window. The 32-bit VMOV lane form
+            // already belongs to VFP. Narrow VMOV and VDUP need SIMD.
+            #[cfg(feature = "cpu-arm-aprofile-neon")]
+            if self.cfg.arch.ext.neon {
+                return self.execute_neon(word);
+            }
             self.undefined_instruction();
             return Ok(());
         };
