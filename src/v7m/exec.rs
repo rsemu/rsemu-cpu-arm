@@ -20,8 +20,9 @@
 //! cases — `LDR` is 2, `STR` is 2, a taken branch is 3, `LDM` of *n*
 //! registers is *n* + 1 — without pretending to model the pipeline. What is
 //! **not** modelled: the prefetch unit's speculative fetches (we fetch
-//! exactly what we execute), branch prediction, wait states, and the M7's
-//! caches and dual issue.
+//! exactly what we execute), branch prediction, and the M7's caches and
+//! dual issue. A memory target may add wait states through the scheduler's
+//! per-access bus stall.
 //!
 //! # `PC` reads as the instruction plus four
 //!
@@ -1669,7 +1670,7 @@ impl<'a> Exec<'a> {
         }
     }
 
-    /// Tell the cursor where this core has got to, immediately before a data
+    /// Tell the cursor where this core has got to, immediately before an
     /// access leaves for the address space.
     ///
     /// Without it a lazily advanced device answers every access of a quantum
@@ -1679,8 +1680,7 @@ impl<'a> Exec<'a> {
     /// (`HAL_PWREx_ControlVoltageScaling`), and gave up. Publishing also
     /// lets a device's own event land at its tick rather than at the next
     /// quantum: crossing the cursor's deadline catches every such device up
-    /// (`TickCursor::set`). Instruction fetches do not publish; a loop that
-    /// touches no data cannot observe the difference.
+    /// (`TickCursor::set`). Only fetches a device might answer need this.
     #[inline]
     fn publish_position(&self) {
         if let Some((cursor, offset)) = self.live {
@@ -2065,8 +2065,20 @@ impl<'a> Exec<'a> {
         } else {
             None
         };
-        read.unwrap_or_else(|| self.data_read(addr, Width::U32, self.attrs))
-            .ok()
+        let read = read.unwrap_or_else(|| {
+            if let Some(span) = self.caches.data.load_span(self.space, u64::from(addr))
+                && let Some(value) = span.read_value(0, Width::U32)
+            {
+                return Ok(value);
+            }
+            // A vector in flash can stall just like an LDR. Charge it here
+            // so consecutive vector reads each see their own start tick.
+            self.publish_position();
+            let read = self.data_read(addr, Width::U32, self.attrs);
+            self.stalled();
+            read
+        });
+        read.ok()
             .map(|v| self.to_cpu_order(addr, Width::U32, v as u32))
     }
 
@@ -3120,12 +3132,20 @@ impl<'a> Exec<'a> {
         if self.idle.recording() && !self.space.steady_fetch(u64::from(addr), Width::U16) {
             self.idle.taint();
         }
-        let read = self
+        // Keep ReadCache's plain-memory path free of cursor updates. A
+        // device, though, needs the current tick to add a wait state to
+        // this halfword, even if the last data access was many cycles ago.
+        let at = u64::from(addr);
+        if let Some(span) = self
             .caches
             .fetches
-            .read(self.space, u64::from(addr), Width::U16, attrs);
-        // A device that answers a fetch may stall it as it stalls a load;
-        // plain memory never comes here.
+            .span_at(self.space, at, attrs.read_perm())
+            && let Some(value) = span.read_value(at & (ReadCache::PAGE - 1), Width::U16)
+        {
+            return Ok(value as u16);
+        }
+        self.publish_position();
+        let read = self.space.read(at, Width::U16, attrs);
         self.stalled();
         match read {
             Ok(v) => Ok(v as u16),

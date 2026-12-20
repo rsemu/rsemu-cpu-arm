@@ -1894,6 +1894,52 @@ fn a_scheduled_budget_publishes_the_cores_position_on_each_data_access() {
 }
 
 #[test]
+fn a_device_can_hold_each_vector_read_and_instruction_halfword_for_one_tick() {
+    // A target holds the bus until one tick past the position published
+    // for *this* access. A stale position makes so short a wait disappear.
+    #[derive(Debug)]
+    struct Flash(TickCursor);
+
+    impl MemOps for Flash {
+        fn read(&self, offset: u64, dst: &mut [u8], attrs: MemAttrs) -> MemResult {
+            const IMAGE: [u8; 24] = [
+                0, 0x10, 0, 0, 9, 0, 0, 0, // reset vectors
+                1, 0x20, 2, 0x21, // MOVS r0, #1; MOVS r1, #2
+                0xbf, 0xf3, 0x5f, 0x8f, // DMB SY
+                0, 0x48, 0xfe, 0xe7, // LDR r0, [pc, #0]; B .
+                0x78, 0x56, 0x34, 0x12,
+            ];
+            let start = offset as usize;
+            dst.copy_from_slice(&IMAGE[start..start + dst.len()]);
+            if !attrs.debug {
+                self.0.stall_until(self.0.get() + 1);
+            }
+            Ok(())
+        }
+
+        fn write(&self, _: u64, _: &[u8], _: MemAttrs) -> MemResult {
+            unreachable!()
+        }
+    }
+
+    let cursor = TickCursor::new();
+    let space = AddressSpace::new("mem", 32);
+    let flash = Region::io("flash", 24, Arc::new(Flash(cursor.clone())));
+    space.topology().map(flash, 0).unwrap();
+    let cpu = ArmV7m::new(Config::CORTEX_M4);
+    cpu.attach_space(Arc::new(space));
+    cpu.attach_cursor(&cursor);
+    // Reset (2), four instructions and one load (5), plus two vector
+    // reads, five fetched halfwords and one data read (8 waits).
+    assert_eq!(cpu.run_budget(15), 15);
+    assert_eq!(cpu.pc(), 18);
+    assert_eq!(cpu.reg(0), 0x1234_5678);
+    assert_eq!(cpu.cycle_debt(), 0);
+    assert_eq!(cursor.get(), 14);
+    assert_eq!(cursor.take_stall(), 0);
+}
+
+#[test]
 fn primask_and_basepri_hold_an_interrupt_off() {
     let h = Harness::m4(&[0xb672, 0xbf00, 0xb662, 0xbf00]); // CPSID i ; NOP ; CPSIE i ; NOP
     h.set_word(16 * 4, 0x301);
