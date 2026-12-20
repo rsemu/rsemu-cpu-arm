@@ -10,6 +10,11 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.4.8](https://github.com/rsemu/rsemu-cpu-arm/compare/v0.4.7...v0.4.8) - 2026-12-20
+
+### Added
+
+- *(cpu-arm)* service selected Thumb self-branches within a scheduler budget
 ## [0.4.7](https://github.com/rsemu/rsemu-cpu-arm/compare/v0.4.6...v0.4.7) - 2026-12-20
 
 ### Added
