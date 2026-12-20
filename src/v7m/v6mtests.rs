@@ -18,7 +18,7 @@ use rsemu_core::state::{MachineShape, Migrations, StateReader, StateWriter};
 use super::isa::{Insn, decode, decode_for};
 use super::sys::{Exception, ccr, control, exc_return, fsr, shcsr};
 use super::v6m::{CPUID_CORTEX_M0, CPUID_CORTEX_M0PLUS, CPUID_SC000, permits_32};
-use super::{Arch, ArmV7m, Config, xpsr};
+use super::{Arch, ArmV7m, Config, Engine, xpsr};
 
 // ---------------------------------------------------------------------------
 // Harness
@@ -47,6 +47,10 @@ struct Harness {
 
 impl Harness {
     fn new(cfg: Config, code: &[u16]) -> Harness {
+        Self::with_engine(cfg, code, Engine::Interp)
+    }
+
+    fn with_engine(cfg: Config, code: &[u16], engine: Engine) -> Harness {
         let ram = Arc::new(RamStore::new(RAM));
         ram.write_at(0, &STACK.to_le_bytes()).unwrap();
         ram.write_at(4, &(ENTRY | 1).to_le_bytes()).unwrap();
@@ -64,7 +68,7 @@ impl Harness {
             .topology()
             .map(Region::ram("ram", Arc::clone(&ram)), 0)
             .unwrap();
-        let cpu = Arc::new(ArmV7m::new(cfg));
+        let cpu = Arc::new(ArmV7m::new(cfg).with_engine(engine));
         cpu.attach_space(Arc::new(space));
         cpu.step();
         // Somewhere harmless for every load/store/divide below to point at.
@@ -242,6 +246,8 @@ fn from_props_names_every_v6m_part() {
         assert!(cpu.config().is_v6m(), "{name}");
         assert_eq!(cpu.config().cpuid, cpuid, "{name}");
         assert_eq!(cpu.config().priority_bits, 2, "{name}");
+        assert_eq!(cpu.config().irq_lines, 32, "{name}");
+        assert_eq!(cpu.config().mul_cycles, 1, "{name}");
     }
     // A board that knows its SC000's real CPUID says so.
     let props = Props::new()
@@ -249,6 +255,32 @@ fn from_props_names_every_v6m_part() {
         .with("cpuid", Value::from(0x4100_0000u64 | 0x000c_1234));
     let cpu = ArmV7m::from_props(&props).unwrap();
     assert_eq!(cpu.config().cpuid, 0x410c_1234);
+}
+
+/// The integration options observed on ST31H320 silicon, as recorded in
+/// rsemu-dev-secure's platform page and board probe.
+fn st31_config() -> Config {
+    let props = Props::new()
+        .with("part", Value::from("sc000"))
+        .with("irq-lines", Value::from(9u64))
+        .with("mul-cycles", Value::from(32u64));
+    ArmV7m::from_props(&props).unwrap().config()
+}
+
+#[test]
+fn invalid_integration_options_are_rejected() {
+    for (part, name, value) in [
+        ("sc000", "irq-lines", 0u64),
+        ("cortex-m0", "irq-lines", 33),
+        ("sc000", "mul-cycles", 16),
+        ("cortex-m4", "mul-cycles", 32),
+        ("cortex-m4", "irq-lines", 9),
+    ] {
+        let props = Props::new()
+            .with("part", Value::from(part))
+            .with(name, Value::from(value));
+        assert!(ArmV7m::from_props(&props).is_err(), "{part} {name}={value}");
+    }
 }
 
 #[test]
@@ -734,6 +766,63 @@ fn cmsis_priority_discovery_finds_two_bits() {
 }
 
 #[test]
+fn nvic_only_exposes_implemented_lines() {
+    // The NVIC numbers the external inputs from zero. The internal bitmaps
+    // start at exception 16, so IRQ16 crosses a word boundary.
+    for count in 1..=32 {
+        let mut cfg = Config::CORTEX_M0;
+        cfg.irq_lines = count;
+        let h = Harness::new(cfg, &[PARK]);
+        let mask = u32::MAX >> (32 - count);
+        for (set, clear) in [(0xe000_e100, 0xe000_e180), (0xe000_e200, 0xe000_e280)] {
+            h.ppb_write(set, u32::MAX);
+            assert_eq!(h.ppb_read(set), mask);
+            assert_eq!(h.ppb_read(clear), mask);
+            h.ppb_write(clear, !mask);
+            assert_eq!(h.ppb_read(set), mask);
+            h.ppb_write(clear, u32::MAX);
+            assert_eq!(h.ppb_read(set), 0);
+        }
+    }
+
+    let h = Harness::new(st31_config(), &[PARK]);
+    for (addr, expected) in [
+        (0xe000_e100, 0x1ff),
+        (0xe000_e400, 0xc0c0_c0c0),
+        (0xe000_e408, 0xc0),
+        (0xe000_e40c, 0),
+    ] {
+        h.ppb_write(addr, u32::MAX);
+        assert_eq!(h.ppb_read(addr), expected);
+    }
+    h.ppb_write(0xe000_e200, !0xff);
+    assert_eq!(h.ppb_read(0xe000_e200), 1 << 8);
+    assert_eq!(h.ppb_read(0xe000_ed04) >> 12, 24);
+    h.cpu.step();
+    assert_eq!(h.cpu.current_exception(), Exception(24));
+}
+
+#[test]
+fn absent_inputs_cannot_pend_or_wake_wfe() {
+    let h = Harness::new(st31_config(), &[0xbf20, PARK]); // WFE
+    h.ppb_write(0xe000_ed10, 1 << 4); // SEVONPEND
+    h.cpu.step();
+    assert!(h.cpu.is_asleep());
+    for irq in [9, 31, 32, 239, u16::MAX] {
+        h.cpu.pend_irq(irq);
+        h.cpu.set_irq(irq, true);
+        assert!(!h.cpu.irq_asserted(irq));
+    }
+    h.steps(2);
+    assert!(h.cpu.is_asleep());
+    assert_eq!(h.ppb_read(0xe000_e200), 0);
+    h.ppb_write(0xe000_e100, 1 << 8);
+    h.cpu.set_irq(8, true);
+    h.cpu.step();
+    assert_eq!(h.cpu.current_exception(), Exception(24));
+}
+
+#[test]
 fn the_v6m_register_subset() {
     let h = Harness::m0(&[PARK]);
     // 32 interrupts: one word of each NVIC bitmap.
@@ -1130,6 +1219,51 @@ fn icsr_vectactive_reports_the_running_exception() {
 }
 
 #[test]
+fn small_multiplier_charges_systick_and_carries_debt_across_a_snapshot() {
+    const MULS: u16 = 0x4350; // MULS r0, r2, r0
+    for cfg in [Config::CORTEX_M0, Config::SC000, Config::CORTEX_M4] {
+        assert_eq!(Harness::new(cfg, &[MULS]).cpu.step(), 1);
+    }
+    let code = [MULS, MULS, PARK];
+    let h = Harness::new(st31_config(), &code);
+    h.cpu.set_reg(0, 7);
+    h.ppb_write(0xe000_e014, 99); // SysTick reload, period 100 clocks
+    h.ppb_write(0xe000_e010, 5); // ENABLE | CLKSOURCE
+    let before = h.cpu.cycles();
+    assert_eq!(h.cpu.run_budget(1), 1);
+    assert_eq!(h.cpu.cycles() - before, 32);
+    assert_eq!(h.cpu.cycle_debt(), 31);
+    assert_eq!(h.cpu.reg(0), 21);
+    assert_eq!(h.ppb_read(0xe000_e018), 68);
+    h.ppb_write(0xe000_e408, u32::MAX);
+    h.cpu.set_irq(8, true);
+    let saved = snapshot(&h.cpu);
+    // One uninterrupted budget on the interpreter, then the same time
+    // split across two budgets on each engine after a restore.
+    assert_eq!(h.cpu.run_budget(63), 63);
+    let expected = snapshot(&h.cpu);
+    for engine in [
+        Engine::Interp,
+        #[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
+        Engine::Jit,
+        #[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
+        Engine::JitHost,
+    ] {
+        let fresh = Harness::with_engine(st31_config(), &code, engine);
+        restore(&fresh.cpu, &saved);
+        assert_eq!(snapshot(&fresh.cpu), saved);
+        assert_eq!(fresh.cpu.run_budget(31), 31);
+        assert_eq!(fresh.cpu.pc(), ENTRY + 2);
+        assert_eq!(fresh.cpu.run_budget(32), 32);
+        assert_eq!(fresh.cpu.reg(0), 63);
+        assert_eq!(fresh.cpu.pc(), ENTRY + 4);
+        assert_eq!(fresh.ppb_read(0xe000_e018), 36);
+        assert_eq!(fresh.ppb_read(0xe000_e200), 1 << 8);
+        assert_eq!(snapshot(&fresh.cpu), expected, "{engine:?}");
+    }
+}
+
+#[test]
 fn bl_and_the_system_instructions_take_cortex_m0_cycles() {
     // BL is 4 on a Cortex-M0 (TRM Table 3-1) and 3 in the shared model.
     let m0 = Harness::m0(&code(&[0xf000_f800, u32::from(PARK)]));
@@ -1186,6 +1320,27 @@ fn restore(cpu: &ArmV7m, bytes: &[u8]) {
         .load("cpu", super::CLASS.name, super::CLASS.version, &migrations)
         .unwrap();
     Device::load(cpu, &mut chunk.reader()).unwrap();
+}
+
+#[test]
+fn restoring_a_full_nvic_never_reintroduces_absent_interrupts() {
+    let full = Harness::sc000(&[PARK]);
+    full.ppb_write(0xe000_e100, u32::MAX);
+    full.ppb_write(0xe000_e200, !0x1ff);
+    full.ppb_write(0xe000_e408, u32::MAX);
+    full.cpu.set_irq(9, true);
+
+    let h = Harness::new(st31_config(), &[PARK]);
+    restore(&h.cpu, &snapshot(&full.cpu));
+    assert!(!h.cpu.irq_asserted(9));
+    assert_eq!(h.ppb_read(0xe000_e100), 0x1ff);
+    assert_eq!(h.ppb_read(0xe000_e408), 0xc0);
+    h.cpu.step();
+    assert_eq!(h.cpu.current_exception(), Exception::THREAD);
+    h.cpu.request_reset();
+    h.cpu.step();
+    h.ppb_write(0xe000_e100, u32::MAX);
+    assert_eq!(h.ppb_read(0xe000_e100), 0x1ff);
 }
 
 #[test]

@@ -48,7 +48,7 @@
 //! `DSB` and `ISB` — so everything else is UNDEFINED, and the exception model
 //! is v6-M's: HardFault for every fault, no fault status registers, two
 //! priority bits, `PRIMASK` the only mask, a read-only `CCR` that makes every
-//! unaligned access fault, 32 interrupts, an optional `VTOR`, PMSAv6 where
+//! unaligned access fault, up to 32 interrupts, an optional `VTOR`, PMSAv6 where
 //! the part has an MPU, and no bit-band. `v6m`'s documentation has the whole
 //! list. It too keys off [`Config::arch`], and a v7-M part is unchanged by it.
 //!
@@ -772,6 +772,13 @@ pub struct Config {
     /// ARMv6-M fixes it at two (DDI 0419E B1.5.4), and [`ArmV7m::new`]
     /// holds an ARMv6-M configuration to that.
     pub priority_bits: u8,
+    /// How many external interrupt lines the NVIC implements, starting at
+    /// IRQ0. ARMv6-M integrates 1–32 (default 32). Other parts here have
+    /// all [`IRQ_LINES`] inputs.
+    pub irq_lines: u8,
+    /// Cycles for `MULS`. ARMv6-M can use a 32-cycle multiplier (Cortex-M0
+    /// TRM, Table 3-1). All presets default to the single-cycle multiplier.
+    pub mul_cycles: u8,
     /// Whether this part has the bit-band alias windows.
     ///
     /// Cortex-M3 and Cortex-M4 do; Cortex-M7, Cortex-M33 and the ARMv6-M
@@ -852,6 +859,8 @@ impl Config {
         ext: Extensions::CORTEX_M4,
         cpuid: CPUID_CORTEX_M4,
         priority_bits: 3,
+        irq_lines: IRQ_LINES as u8,
+        mul_cycles: 1,
         bit_band: true,
         arch: Arch::V7m,
         reset_vtor: 0,
@@ -977,6 +986,8 @@ impl Config {
         ext: Extensions::CORTEX_M0,
         cpuid: CPUID_CORTEX_M0,
         priority_bits: 2,
+        irq_lines: 32,
+        mul_cycles: 1,
         bit_band: false,
         arch: Arch::V6m,
         reset_vtor: 0,
@@ -1397,6 +1408,9 @@ const IRQ_WORDS: usize = Exception::COUNT / 32;
 /// instead and does not appear here at all.
 #[derive(Debug)]
 pub struct Lines {
+    /// Filter absent inputs before they can wake a sleeper or become
+    /// pending through either the ordinary or idle-skip path.
+    irq_lines: u8,
     level: [AtomicU32; IRQ_WORDS],
     nmi: AtomicBool,
     reset: AtomicBool,
@@ -1473,6 +1487,7 @@ struct Held {
 impl Default for Lines {
     fn default() -> Lines {
         Lines {
+            irq_lines: IRQ_LINES as u8,
             level: [const { AtomicU32::new(0) }; IRQ_WORDS],
             nmi: AtomicBool::new(false),
             reset: AtomicBool::new(false),
@@ -1654,7 +1669,7 @@ impl Lines {
 
     fn set(&self, irq: u16, asserted: bool) {
         let n = usize::from(irq);
-        if n >= Exception::COUNT - 16 {
+        if n >= usize::from(self.irq_lines) {
             return;
         }
         let bit = 1u32 << (n % 32);
@@ -1678,7 +1693,7 @@ impl Lines {
 
     fn get(&self, irq: u16) -> bool {
         let n = usize::from(irq);
-        n < Exception::COUNT - 16
+        n < usize::from(self.irq_lines)
             && self.level[n / 32].load(Ordering::Acquire) & (1 << (n % 32)) != 0
     }
 
@@ -1722,9 +1737,9 @@ impl Lines {
 /// How many external interrupts a `wire` statement may name.
 ///
 /// Sixteen of the 256 exception numbers are the system exceptions, so 240 is
-/// what is left — the most a Cortex-M4 or M7 implements. A real part wires far
-/// fewer; naming one this core has no vector for is a machine-file error, not
-/// a silent no-op.
+/// what is left — the most a Cortex-M4 or M7 implements. The shared port bank
+/// accepts all 240 names. An ARMv6-M part ignores inputs at or above
+/// [`Config::irq_lines`].
 pub const IRQ_LINES: u32 = (Exception::COUNT - 16) as u32;
 
 /// The pins the machine layer has taken, keeping the strong reference.
@@ -2169,6 +2184,8 @@ impl ArmV7m {
                     ..cfg.ext
                 },
                 priority_bits: 2,
+                irq_lines: cfg.irq_lines.clamp(1, 32),
+                mul_cycles: if cfg.mul_cycles == 32 { 32 } else { 1 },
                 bit_band: false,
                 // No coprocessor instruction exists on ARMv6-M to reach one.
                 coprocessors: 0,
@@ -2176,11 +2193,18 @@ impl ArmV7m {
                 ..cfg
             }
         } else {
-            cfg
+            Config {
+                irq_lines: IRQ_LINES as u8,
+                mul_cycles: 1,
+                ..cfg
+            }
         };
         ArmV7m {
             cfg,
-            lines: Arc::new(Lines::default()),
+            lines: Arc::new(Lines {
+                irq_lines: cfg.irq_lines,
+                ..Lines::default()
+            }),
             pins: sync::Mutex::with_rank(LockRank::DEVICE, Pins::default()),
             outs: Outputs::new(),
             session: sync::Mutex::with_rank(
@@ -2300,8 +2324,7 @@ impl ArmV7m {
                 coprocessors |= 1 << n;
             }
         }
-        r.finish()?;
-        let base = match part {
+        let mut base = match part {
             #[cfg(feature = "cpu-arm-v6m")]
             "cortex-m0" => Config::CORTEX_M0,
             #[cfg(feature = "cpu-arm-v6m")]
@@ -2326,6 +2349,22 @@ impl ArmV7m {
             // `require_enum` has already rejected anything else.
             _ => Config::CORTEX_M4,
         };
+        if props.contains("irq-lines") || props.contains("mul-cycles") {
+            if !base.is_v6m() {
+                return Err(Error::Property(alloc::format!(
+                    "properties `irq-lines` and `mul-cycles` require an ARMv6-M part ({part} here)"
+                )));
+            }
+            base.irq_lines = r.or_range("irq-lines", u64::from(base.irq_lines), 1..=32)? as u8;
+            base.mul_cycles = r.or_range("mul-cycles", u64::from(base.mul_cycles), 1..=32)? as u8;
+            if !matches!(base.mul_cycles, 1 | 32) {
+                return Err(Error::Property(alloc::format!(
+                    "property `mul-cycles`: expected 1 or 32, got {}",
+                    base.mul_cycles
+                )));
+            }
+        }
+        r.finish()?;
         if u64::from(base.vtor_mask) & vtor != vtor {
             // Not silently rounded: a vector table the core would then read
             // from somewhere other than where the board file said is a
@@ -2995,7 +3034,7 @@ impl ArmV7m {
     /// This is the edge-triggered path: the bit stays pending until the
     /// handler is entered or software clears it, and nothing re-asserts it.
     pub fn pend_irq(&self, irq: u16) {
-        if usize::from(irq) + 16 < Exception::COUNT {
+        if irq < u16::from(self.cfg.irq_lines) {
             let state = &mut self.session.lock().state;
             // As the write would: with `SCR.SEVONPEND`, an exception that
             // becomes pending is an event (DDI 0403E B1.5.18) — with both
@@ -4011,6 +4050,18 @@ pub static CLASS: DeviceClass = DeviceClass {
             summary: "how many NVIC priority bits are implemented (1-8; 0 keeps the part default)",
         },
         PropertySpec {
+            name: "irq-lines",
+            kind: ValueKind::Uint,
+            required: false,
+            summary: "ARMv6-M external interrupts implemented by the NVIC, starting at IRQ0 (1-32, default 32)",
+        },
+        PropertySpec {
+            name: "mul-cycles",
+            kind: ValueKind::Uint,
+            required: false,
+            summary: "ARMv6-M multiplier timing in cycles per MULS (1 or 32, default 1)",
+        },
+        PropertySpec {
             name: "dsp",
             kind: ValueKind::Bool,
             required: false,
@@ -4490,6 +4541,17 @@ impl Device for ArmV7m {
         for word in &mut lines {
             *word = r.read_u32()?;
         }
+        // Snapshots retain the full-size arrays. In particular a snapshot
+        // from before `irq-lines` may have latched inputs the part lacks.
+        for irq in usize::from(self.cfg.irq_lines)..IRQ_LINES as usize {
+            lines[irq / 32] &= !(1 << (irq % 32));
+            let n = irq + 16;
+            let exc = Exception(n as u16);
+            Sys::set(&mut state.sys.enable, exc, false);
+            Sys::set(&mut state.sys.pending, exc, false);
+            Sys::set(&mut state.sys.active, exc, false);
+            state.sys.priority[n] = 0;
+        }
         let nmi = r.read_bool()?;
         let reset = r.remaining() > 0 && r.read_bool()?;
         state.wfe = r.remaining() > 0 && r.read_bool()?;
@@ -4926,6 +4988,8 @@ pub fn schema() -> rsemu_core::machine::validate::ClassSchema {
         .prop(PropSchema::new("part", ValueKind::Str).values(PARTS))
         .prop(PropSchema::new("big-endian", ValueKind::Bool))
         .prop(PropSchema::new("priority-bits", ValueKind::Uint).range(0, 8))
+        .prop(PropSchema::new("irq-lines", ValueKind::Uint).range(1, 32))
+        .prop(PropSchema::new("mul-cycles", ValueKind::Uint).range(1, 32))
         .prop(PropSchema::new("dsp", ValueKind::Bool))
         .prop(PropSchema::new("mpu", ValueKind::Bool))
         .prop(PropSchema::new("bit-band", ValueKind::Bool))

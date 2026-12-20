@@ -435,6 +435,9 @@ pub const SYST_CALIB_UNKNOWN: u32 = (1 << 31) | (1 << 30);
 #[derive(Debug, Clone)]
 #[doc(hidden)]
 pub struct Sys {
+    /// Number of implemented external interrupts ([`super::Config::irq_lines`]).
+    /// The bitmaps retain the same width across parts and snapshots.
+    pub irq_lines: u8,
     /// One bit per exception: the handler may be taken.
     ///
     /// System exceptions that cannot be disabled read as enabled here so that
@@ -1045,6 +1048,7 @@ impl Sys {
     #[must_use]
     pub fn new(cpuid: u32, priority_bits: u8, mpu_regions: u8) -> Sys {
         let mut sys = Sys {
+            irq_lines: super::IRQ_LINES as u8,
             enable: [0; WORDS],
             pending: [0; WORDS],
             active: [0; WORDS],
@@ -1239,6 +1243,13 @@ impl Sys {
         }
     }
 
+    /// IRQ0 is exception 16. The system exceptions have their own enables
+    /// and priorities regardless of how many external lines are present.
+    #[inline]
+    fn exception_count(&self) -> usize {
+        16 + usize::from(self.irq_lines.min(super::IRQ_LINES as u8))
+    }
+
     /// Read one exception's bit out of a bitmap.
     #[inline]
     pub(super) fn get(map: &[u32; WORDS], e: Exception) -> bool {
@@ -1275,7 +1286,9 @@ impl Sys {
 
     /// Enable or disable an exception.
     pub fn set_enable(&mut self, e: Exception, on: bool) {
-        Sys::set(&mut self.enable, e, on);
+        if usize::from(e.0) < self.exception_count() {
+            Sys::set(&mut self.enable, e, on);
+        }
     }
 
     /// Whether the exception is waiting to run.
@@ -1286,7 +1299,9 @@ impl Sys {
 
     /// Make an exception pending, or take that back.
     pub fn set_pending(&mut self, e: Exception, on: bool) {
-        Sys::set(&mut self.pending, e, on);
+        if usize::from(e.0) < self.exception_count() {
+            Sys::set(&mut self.pending, e, on);
+        }
     }
 
     /// Whether the exception's handler is on the stack.
@@ -1297,7 +1312,9 @@ impl Sys {
 
     /// Mark an exception's handler active or finished.
     pub fn set_active(&mut self, e: Exception, on: bool) {
-        Sys::set(&mut self.active, e, on);
+        if usize::from(e.0) < self.exception_count() {
+            Sys::set(&mut self.active, e, on);
+        }
     }
 
     /// Whether any exception at all is active.
@@ -1690,7 +1707,7 @@ impl Sys {
                 let mut v = 0;
                 for k in 0..4 {
                     let n = (first + k) as usize;
-                    if n < Exception::COUNT {
+                    if n < self.exception_count() {
                         v |= u32::from(self.priority[n]) << (8 * k);
                     }
                 }
@@ -1811,7 +1828,7 @@ impl Sys {
                 let first = 16 + (word - 0xe000_e400);
                 for k in 0..4 {
                     let n = (first + k) as usize;
-                    if n < Exception::COUNT {
+                    if n < self.exception_count() {
                         self.priority[n] = self.quantize_priority((value >> (8 * k)) as u8);
                     }
                 }
@@ -2013,7 +2030,7 @@ impl Sys {
         let mut v = 0u32;
         for k in 0..32u32 {
             let n = (first + k) as usize;
-            if n < Exception::COUNT && map[n / 32] & (1 << (n % 32)) != 0 {
+            if n < self.exception_count() && map[n / 32] & (1 << (n % 32)) != 0 {
                 v |= 1 << k;
             }
         }
@@ -2035,12 +2052,9 @@ impl Sys {
                 continue;
             }
             let e = Exception((first + k) as u16);
-            if usize::from(e.0) >= Exception::COUNT {
-                continue;
-            }
             match which {
-                Bitmap::Enable => Sys::set(&mut self.enable, e, on),
-                Bitmap::Pending => Sys::set(&mut self.pending, e, on),
+                Bitmap::Enable => self.set_enable(e, on),
+                Bitmap::Pending => self.set_pending(e, on),
             }
         }
     }

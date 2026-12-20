@@ -363,6 +363,7 @@ impl State {
             Some(l1) => sys.with_l1(l1),
             None => sys,
         };
+        sys.irq_lines = cfg.irq_lines;
         sys.vtor_mask = cfg.vtor_mask;
         sys.vtor = cfg.reset_vtor & cfg.vtor_mask;
         sys.syst_calib = cfg.syst_calib;
@@ -4117,7 +4118,7 @@ impl<'a> Exec<'a> {
                     self.state.it_advance();
                 }
                 if passed && self.cfg.is_v6m() {
-                    self.cycle(v6m_extra_cycles(insn));
+                    self.cycle(v6m_extra_cycles(insn, self.cfg.mul_cycles));
                 }
                 if !self.branched {
                     self.state.r[15] = pc.wrapping_add(width);
@@ -5462,9 +5463,11 @@ impl<'a> Exec<'a> {
 /// than 3, `POP {.., PC}` is 4 + *N* rather than 3 + *N*, and `MRS`, `MSR`,
 /// `DMB`, `DSB` and `ISB` are 4 rather than 1, and `WFE` and `WFI` are 2
 /// rather than 1 — not counting the time spent asleep, which the step
-/// charges separately.
-const fn v6m_extra_cycles(insn: Insn) -> u64 {
+/// charges separately. The optional small multiplier takes 32 cycles
+/// including the one already charged for the instruction.
+const fn v6m_extra_cycles(insn: Insn, mul_cycles: u8) -> u64 {
     match insn {
+        Insn::Mul { .. } => (mul_cycles - 1) as u64,
         Insn::BranchLink { .. } => 1,
         Insn::LoadStoreMultiple {
             load: true, list, ..

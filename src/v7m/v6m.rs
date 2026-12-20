@@ -49,7 +49,7 @@
 //! | Exception return | the three integer `EXC_RETURN` values; anything else is a HardFault. The stacked `xPSR` restores `N`, `Z`, `C`, `V`, `T` and, on a return to Handler mode, `IPSR[5:0]`, and nothing else; a return to Thread mode sets `IPSR` to zero whatever the frame says (B1.5.8 `PopStack`) |
 //! | Nested return to Thread mode | follows the SC000 and deactivates all handlers. B1.5.8 leaves a return to Thread mode with another exception active UNPREDICTABLE |
 //! | Alignment | `CCR` is read-only with `UNALIGN_TRP` and `STKALIGN` reading one: every unaligned halfword or word access faults, every frame is 8-byte aligned (B3.2.8) |
-//! | NVIC | one word each of `ISER`/`ICER`/`ISPR`/`ICPR` — 32 interrupts — and `IPR0`–`IPR7`; no `IABR`, no `STIR`, no `ICTR` (B3.4.2) |
+//! | NVIC | up to 32 interrupts (`irq-lines`), one word each of `ISER`/`ICER`/`ISPR`/`ICPR` and up to `IPR0`–`IPR7`. Absent lines read as zero and ignore writes. No `IABR`, `STIR` or `ICTR` (B3.4.2) |
 //! | SCB | `CPUID`, `ICSR` (no `RETTOBASE`; `ISRPENDING` is debug-only and reads zero), `VTOR` if the part has one, `AIRCR` (no `PRIGROUP`), `SCR`, `CCR`, `SHPR2` (SVCall) and `SHPR3` (PendSV, SysTick), `SHCSR.SVCALLPENDED` (B3.2.2) |
 //! | MPU | PMSAv6 where the part has one: `TYPE`, `CTRL`, `RNR`, `RBAR` (`ADDR` is bits `[31:8]`), `RASR`; no alias registers (B3.5.2) |
 //! | PPB | unprivileged access is a HardFault and the access is not made (B3.1.1) |
@@ -67,15 +67,17 @@
 //! 4 + *N*, `MRS`, `MSR`, `DMB`, `DSB`, `ISB` are 4, and `WFE`, `WFI` are 2
 //! (not counting the sleep). The Cortex-M0+'s two-stage pipeline (a taken
 //! branch is 2, Cortex-M0+ TRM Table 3-1) is **not** modelled separately: an
-//! M0+ runs the M0's figures. `MULS` is charged as the fast single-cycle
-//! multiplier.
+//! M0+ runs the M0's figures. `MULS` takes one cycle by default. A board
+//! with the small multiplier selects `mul-cycles = 32`. This and
+//! `irq-lines = 9` match the SC000 measurements documented in
+//! `rsemu-dev-secure/docs/platforms/st31h320.md`.
 //!
 //! # Not modelled, stated plainly
 //!
 //! - SysTick is always present; the architecture and both TRMs make it an
 //!   implementation option.
-//! - The `irq` port bank still offers 240 lines; a line above 31 can be
-//!   wired but never taken, because its enable bit does not exist.
+//! - The shared `irq` port bank still offers 240 lines. An unimplemented
+//!   line can be wired but has no effect.
 //! - The SC000's anti-tampering features and its IMPLEMENTATION DEFINED
 //!   `SFCR` at `0xE000EF90` (named by CMSIS) read as zero: their description
 //!   is under a SecurCore NDA.
@@ -226,6 +228,7 @@ impl Sys {
     #[must_use]
     pub fn with_v6m(mut self) -> Sys {
         self.v6m = true;
+        self.irq_lines = 32;
         self.priority_bits = 2;
         self.ccr = ccr::STKALIGN | ccr::UNALIGN_TRP;
         self

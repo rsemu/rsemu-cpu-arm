@@ -179,7 +179,10 @@ secondary reference for the exception model.
   fault is a HardFault (the configurable faults' enables do not exist, so the
   interpreter's escalation path does it), `CCR` is read-only with
   `UNALIGN_TRP` set, priorities are two bits, and the SCB/NVIC/MPU maps are
-  the v6-M subsets. The SC000's TRM is not public, so its preset is partly
+  the v6-M subsets. A board can select 1–32 external interrupts with
+  `irq-lines` (default 32) and the small multiplier with `mul-cycles = 32`
+  (default 1). The ST31H320's SC000 uses nine lines and the small multiplier.
+  The SC000's TRM is not public, so its preset is partly
   unverified and says so. `src/cpu/arm/v7m/v6m.rs`'s documentation is the
   precise statement, `tests/conformance/ledgers/cpu-arm-v6m.txt` the list of
   what is absent.

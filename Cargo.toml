@@ -214,7 +214,8 @@ cpu-arm-aprofile-vfp = ["cpu-arm-aprofile", "rsemu-float", "rsemu-float/float"]
 # CBZ/CBNZ and IT, plus 32-bit BL, MSR, MRS, DMB, DSB and ISB, with every other
 # encoding UNDEFINED -- and the v6-M system model: HardFault for every fault
 # and no fault status registers, two priority bits and no priority grouping,
-# 32 external interrupts, the v6-M SCB subset (CCR read-only with
+# up to 32 external interrupts (`irq-lines`), a 1- or 32-cycle multiplier
+# (`mul-cycles`), the v6-M SCB subset (CCR read-only with
 # UNALIGN_TRP and STKALIGN fixed at one, so every unaligned access faults),
 # optional VTOR, optional unprivileged execution, the PMSAv6 MPU on the parts
 # that have one, PRIMASK as the only mask register, and no bit-band. A v7-M
