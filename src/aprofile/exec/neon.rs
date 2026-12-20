@@ -6,11 +6,17 @@
 //! spanning halves read their inputs before writing either register.
 //! The other operations act on each D independently.
 
+use super::super::vfp::VfpRegs;
 use super::{AccessKind, Ex, Exec, psr};
 use crate::simd_int as lane;
 use rsemu_core::value::{Endian, Width};
 
 enum Operation {
+    Permute {
+        op: Permutation,
+        m: u8,
+        size: u32,
+    },
     Widen {
         m: u8,
         size: u32,
@@ -72,6 +78,36 @@ struct Vector {
     d: u8,
     regs: u8,
     operation: Operation,
+}
+
+enum Permutation {
+    Swap,
+    Transpose,
+    Unzip,
+    Zip,
+}
+
+impl Permutation {
+    /// DDI 0406C A8.8.418, .420, .422 and .423. Treat a pair of D or
+    /// Q registers as one sequence of lanes. VTRN exchanges adjacent
+    /// odd and even lanes across registers. VZIP interleaves the two
+    /// inputs, and VUZP takes alternating elements of the sequence.
+    fn apply(self, input: [u128; 2], size: u32, regs: u8) -> [u128; 2] {
+        let n = (8 * u32::from(regs)) >> size;
+        let mut out = [0; 2];
+        for i in 0..2 * n {
+            let src = match self {
+                Self::Swap => i ^ n,
+                Self::Transpose => (i & 1) * n + ((i % n) & !1) + i / n,
+                Self::Unzip => 2 * (i % n) + i / n,
+                Self::Zip => (i & 1) * n + i / 2,
+            };
+            let value = lane::elem(input[(src / n) as usize], size, src % n);
+            let dest = &mut out[(i / n) as usize];
+            *dest = lane::set_elem(*dest, size, i % n, value);
+        }
+        out
+    }
 }
 
 enum Immediate {
@@ -470,6 +506,19 @@ fn decode(word: u32, thumb: bool) -> Option<Vector> {
             return None;
         }
         Operation::Reverse { m, size, group }
+    } else if special && word & 0x0003_0e00 == 0x0002_0000 {
+        let size = (word >> 18) & 3;
+        if size == 3 || (q && m & 1 != 0) {
+            return None;
+        }
+        let op = match (word >> 7) & 3 {
+            0 if size == 0 => Permutation::Swap,
+            1 => Permutation::Transpose,
+            2 if q || size != 2 => Permutation::Unzip,
+            3 if q || size != 2 => Permutation::Zip,
+            _ => return None,
+        };
+        Operation::Permute { op, m, size }
     } else if special && word & 0xf80 == 0xc00 {
         // A8.8.313 VDUP (scalar). The low set bit in imm4 selects
         // the element width and its upper bits select the source lane.
@@ -505,6 +554,22 @@ fn decode(word: u32, thumb: bool) -> Option<Vector> {
     })
 }
 
+fn read_vector(v: &VfpRegs, reg: u8, regs: u8) -> u128 {
+    let lo = u128::from(v.d(reg));
+    if regs == 1 {
+        lo
+    } else {
+        lo | (u128::from(v.d(reg + 1)) << 64)
+    }
+}
+
+fn write_vector(v: &mut VfpRegs, reg: u8, regs: u8, x: u128) {
+    v.set_d(reg, x as u64);
+    if regs == 2 {
+        v.set_d(reg + 1, (x >> 64) as u64);
+    }
+}
+
 impl Exec<'_> {
     pub(super) fn execute_neon(&mut self, word: u32) -> Ex {
         let Some(Vector { d, regs, operation }) = decode(word, self.flag(psr::T)) else {
@@ -523,6 +588,19 @@ impl Exec<'_> {
             return Ok(());
         }
         match operation {
+            Operation::Permute { op, m, size } => {
+                let v = &mut self.state.vfp;
+                let read = |reg| read_vector(v, reg, regs);
+                // For d == m the architecture leaves the result UNKNOWN.
+                let values = if d == m {
+                    [0; 2]
+                } else {
+                    op.apply([read(d), read(m)], size, regs)
+                };
+                for (reg, x) in [d, m].into_iter().zip(values) {
+                    write_vector(v, reg, regs, x);
+                }
+            }
             Operation::Widen {
                 m,
                 size,
@@ -541,8 +619,7 @@ impl Exec<'_> {
                     };
                     result = lane::set_elem(result, size + 1, i, value << shift);
                 }
-                v.set_d(d, result as u64);
-                v.set_d(d + 1, (result >> 64) as u64);
+                write_vector(v, d, 2, result);
             }
             Operation::Narrow {
                 m,
@@ -551,7 +628,7 @@ impl Exec<'_> {
                 round,
             } => {
                 let v = &mut self.state.vfp;
-                let src = u128::from(v.d(m)) | (u128::from(v.d(m + 1)) << 64);
+                let src = read_vector(v, m, 2);
                 let mut result = 0;
                 let bias = if round { 1 << (shift - 1) } else { 0 };
                 for i in 0..(8 >> size) {
@@ -586,24 +663,14 @@ impl Exec<'_> {
             }
             Operation::Extract { n, m, offset } => {
                 let v = &mut self.state.vfp;
-                let read = |reg| {
-                    let lo = u128::from(v.d(reg));
-                    if regs == 1 {
-                        lo
-                    } else {
-                        lo | (u128::from(v.d(reg + 1)) << 64)
-                    }
-                };
+                let read = |reg| read_vector(v, reg, regs);
                 let result = if offset == 0 {
                     read(n)
                 } else {
                     let shift = offset * 8;
                     (read(n) >> shift) | (read(m) << (u32::from(regs) * 64 - shift))
                 };
-                v.set_d(d, result as u64);
-                if regs == 2 {
-                    v.set_d(d + 1, (result >> 64) as u64);
-                }
+                write_vector(v, d, regs, result);
             }
             Operation::Duplicate { rt, size } => {
                 let value = lane::replicate(u64::from(self.reg(rt)), size);

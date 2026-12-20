@@ -217,6 +217,11 @@ fn unsupported_or_invalid_operations_remain_undefined() {
         0xf288_0a51, // VSHLL reserved bit 6
         0xf3b2_1201, // VMOVN odd Q source
         0xf288_1851, // VRSHRN odd Q source
+        0xf3b6_0001, // VSWP size field must be zero
+        0xf3ba_0101, // VUZP.32 on D
+        0xf3ba_0181, // VZIP.32 on D
+        0xf3be_0081, // VTRN.64
+        0xf3b2_0141, // VUZP odd Q source
         0xf302_0954, // vmul.p8
         0xf202_0d44, // vadd.f32
         0xf3b0_0043, // VREV64.8 odd Q source
@@ -752,4 +757,90 @@ fn structure_fault_reports_first_unmapped_element_without_writeback() {
     assert_eq!(cpu.mode(), Mode::ABORT);
     assert_eq!(cpu.reg(1), base);
     assert_eq!(cpu.cp15v7().unwrap().data_fault().1, RAM_SIZE as u32);
+}
+
+#[test]
+fn permutations_write_both_d_registers_in_lane_order() {
+    let cases = [
+        (
+            0xf3b2_0001,
+            [8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7],
+        ), // vswp d0,d1
+        (
+            0xf3b2_0081,
+            [0, 8, 2, 10, 4, 12, 6, 14, 1, 9, 3, 11, 5, 13, 7, 15],
+        ), // vtrn.8
+        (
+            0xf3b6_0081,
+            [0, 1, 8, 9, 4, 5, 12, 13, 2, 3, 10, 11, 6, 7, 14, 15],
+        ), // vtrn.16
+        (
+            0xf3ba_0081,
+            [0, 1, 2, 3, 8, 9, 10, 11, 4, 5, 6, 7, 12, 13, 14, 15],
+        ), // vtrn.32
+        (
+            0xf3b2_0101,
+            [0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15],
+        ), // vuzp.8
+        (
+            0xf3b2_0181,
+            [0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15],
+        ), // vzip.8
+        (
+            0xf3b6_0101,
+            [0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15],
+        ), // vuzp.16
+        (
+            0xf3b6_0181,
+            [0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14, 15],
+        ), // vzip.16
+    ];
+    let cpu = user(&arm(&cases.map(|(word, _)| word))).cpu;
+    let mut before = cpu.vfp().unwrap();
+    before.set_d(0, 0x0706_0504_0302_0100);
+    before.set_d(1, 0x0f0e_0d0c_0b0a_0908);
+    for (word, bytes) in cases {
+        cpu.set_vfp(before);
+        cpu.step();
+        let mut expected = before;
+        expected.set_d(0, u64::from_le_bytes(bytes[..8].try_into().unwrap()));
+        expected.set_d(1, u64::from_le_bytes(bytes[8..].try_into().unwrap()));
+        assert_eq!(cpu.mode(), Mode::USER);
+        assert_eq!(cpu.vfp().unwrap(), expected, "{word:08x}");
+    }
+}
+
+#[test]
+fn thumb2_permutations_cross_d_register_boundaries_in_q_registers() {
+    let cpu = user(&thumb(&[
+        0xfffa, 0xc1ee, // vzip.32 q14,q15
+        0xfffa, 0xc16e, // vuzp.32 q14,q15
+        0xfff6, 0xc0ee, // vtrn.16 q14,q15
+        0xfff2, 0xc06e, // vswp q14,q15
+        0xe7fe,
+    ]))
+    .cpu;
+    let mut v = cpu.vfp().unwrap();
+    v.set_d(28, 0x0003_0002_0001_0000);
+    v.set_d(29, 0x0007_0006_0005_0004);
+    v.set_d(30, 0x000b_000a_0009_0008);
+    v.set_d(31, 0x000f_000e_000d_000c);
+    cpu.set_vfp(v);
+    cpu.step();
+    cpu.step();
+    cpu.step();
+    let zipped = cpu.vfp().unwrap();
+    assert_eq!(zipped.d(28), 0x0009_0008_0001_0000);
+    assert_eq!(zipped.d(29), 0x000b_000a_0003_0002);
+    assert_eq!(zipped.d(30), 0x000d_000c_0005_0004);
+    assert_eq!(zipped.d(31), 0x000f_000e_0007_0006);
+    cpu.step();
+    assert_eq!(cpu.vfp().unwrap(), v);
+    cpu.run_budget(60);
+    v.set_d(28, 0x000b_0003_0009_0001);
+    v.set_d(29, 0x000f_0007_000d_0005);
+    v.set_d(30, 0x000a_0002_0008_0000);
+    v.set_d(31, 0x000e_0006_000c_0004);
+    assert_eq!(cpu.vfp().unwrap(), v);
+    assert_eq!(cpu.mode(), Mode::USER);
 }

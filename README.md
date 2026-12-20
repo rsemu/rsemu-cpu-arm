@@ -109,6 +109,7 @@ and T32. It handles these forms.
 - VDUP from a core register or vector lane, and VMOV between a core register and a lane.
 - Byte table lookups (VTBL and VTBX) and extraction (VEXT) across vectors.
 - VREV16, VREV32 and VREV64 within each D or Q register.
+- VSWP, VTRN, VZIP and VUZP on D and Q registers.
 - Integer VPADD, VPMIN and VPMAX on pairs of 8, 16 or 32-bit lanes.
 - VMOVL, VMOVN, VSHLL, VSHRN and VRSHRN, including full-width shifts.
 - VLD1–VLD4 into a single lane or all lanes, and VST1–VST4 from one lane.
