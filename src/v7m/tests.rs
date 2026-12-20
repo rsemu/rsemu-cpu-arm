@@ -1894,6 +1894,158 @@ fn a_scheduled_budget_publishes_the_cores_position_on_each_data_access() {
 }
 
 #[test]
+fn self_branch_services_share_one_budget_and_cursor() {
+    // B . ; MOVS r0,#7 ; B . ; LDR r2,[r1] ; B .
+    let h = Harness::m4(&[0xe7fe, 0x2007, 0xe7fe, 0x680a, 0xe7fe]);
+    h.cpu.set_reg(1, SRAM);
+    let cursor = TickCursor::new();
+    h.cpu.attach_cursor(&cursor);
+    let before = h.cpu.cycles();
+    let mut visits = Vec::new();
+    let used = h.cpu.run_budget_with_self_branch(
+        12,
+        |pc| pc < ENTRY + 8,
+        |pc| {
+            // The lock is released and the preceding branch fully charged.
+            assert_eq!(h.cpu.pc(), pc);
+            visits.push((pc, h.cpu.cycles() - before, cursor.get(), h.cpu.reg(0)));
+            h.cpu.set_pc(pc + 2);
+        },
+    );
+    assert_eq!(visits, [(ENTRY, 3, 3, 0), (ENTRY + 4, 7, 7, 7)]);
+    assert_eq!(cursor.get(), 9, "the LDR kept the original time base");
+    assert_eq!(h.cpu.pc(), ENTRY + 8, "the final B . was left alone");
+    assert_eq!(used, 12);
+    assert_eq!(h.cpu.cycles() - before, used);
+    assert_eq!(h.cpu.cycle_debt(), 0);
+}
+
+#[test]
+fn a_conditional_branch_to_itself_is_not_a_service_point() {
+    let h = Harness::m4(&[0x2000, 0xd0fe]); // MOVS r0,#0 ; BEQ .
+    let used = h.cpu.run_budget_with_self_branch(
+        10,
+        |_| true,
+        |_| panic!("only the unconditional 16-bit B . is a service point"),
+    );
+    assert_eq!(used, 10);
+    assert_eq!(h.cpu.pc(), ENTRY + 2);
+}
+
+#[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
+#[test]
+fn a_translated_core_can_resume_after_a_self_branch_service_rewrites_code() {
+    let h = Harness::m4(&[0x2001, 0xe7fe]); // MOVS r0,#1 ; B .
+    let cpu = ArmV7m::new(Config::CORTEX_M4).with_engine(Engine::Jit);
+    cpu.attach_space(h.cpu.space().unwrap());
+    assert_eq!(cpu.run_budget(300), 300);
+    assert_eq!(cpu.reg(0), 1);
+    assert_eq!(cpu.pc(), ENTRY + 2);
+    let used = cpu.run_budget_with_self_branch(
+        3,
+        |pc| pc == ENTRY + 2,
+        |_| {
+            h.set_word(ENTRY, 0xe7fe_2002); // MOVS r0,#2 ; B .
+            cpu.set_pc(ENTRY);
+        },
+    );
+    assert_eq!(used, 3);
+    assert_eq!(cpu.pc(), ENTRY);
+    assert_eq!(cpu.run_budget(300), 300);
+    assert_eq!(cpu.reg(0), 2);
+}
+
+#[test]
+fn self_branch_services_charge_the_last_branch_once_across_budgets() {
+    let h = Harness::m4(&[0xe7fe, 0xe7fe, 0xe7fe]);
+    let before = h.cpu.cycles();
+    let mut calls = 0;
+    for tick in 1u64..=6 {
+        let used = h.cpu.run_budget_with_self_branch(
+            1,
+            |_| true,
+            |pc| {
+                calls += 1;
+                h.cpu.set_pc(pc + 2);
+            },
+        );
+        assert_eq!(used, 1);
+        assert_eq!(calls, tick.div_ceil(3));
+        assert_eq!(h.cpu.cycles() - before, tick + h.cpu.cycle_debt());
+    }
+    assert_eq!(h.cpu.pc(), ENTRY + 4);
+    assert_eq!(h.cpu.run_budget(3), 3);
+    assert_eq!(h.cpu.pc(), ENTRY + 4, "a plain budget has no hook");
+}
+
+#[test]
+fn a_waiting_self_branch_can_take_and_return_from_an_interrupt() {
+    for idle in [false, true] {
+        let h = Harness::m4(&[0xe7fe, 0xe7fe]);
+        h.cpu.set_idle_skip(idle);
+        h.set_word(16 * 4, 0x301);
+        h.set_word(0x300, 0x4770_3401); // ADDS r4,#1 ; BX lr
+        h.cpu.with_sys(|s| s.set_enable(Exception::IRQ0, true));
+        let mut calls = 0;
+        let used = h.cpu.run_budget_with_self_branch(
+            200,
+            |_| true,
+            |_| {
+                calls += 1;
+                h.cpu.pend_irq(0);
+                // PC unchanged: wait until the next budget.
+            },
+        );
+        assert_eq!(used, 200);
+        assert_eq!(calls, 1);
+        assert_eq!(h.cpu.reg(4), 1);
+        assert_eq!(h.cpu.current_exception(), Exception::THREAD);
+        assert_eq!(h.cpu.pc(), ENTRY);
+        let used =
+            h.cpu
+                .run_budget_with_self_branch(6, |pc| pc == ENTRY, |pc| h.cpu.set_pc(pc + 2));
+        assert_eq!(used, 6);
+        assert_eq!(h.cpu.pc(), ENTRY + 2);
+    }
+}
+
+#[test]
+fn a_self_branch_service_can_end_the_scheduled_round() {
+    use alloc::boxed::Box;
+    use rsemu_core::clock::{ClockForest, Rational};
+    use rsemu_core::sched::{Runnable, Scheduler, TurnEnder};
+
+    struct Board(Arc<ArmV7m>, TurnEnder);
+    impl Runnable for Board {
+        fn run(&mut self, budget: Budget) -> Consumed {
+            Consumed::new(self.0.run_budget_with_self_branch(
+                budget.ticks,
+                |pc| pc == ENTRY,
+                |pc| {
+                    self.0.set_pc(pc + 2);
+                    assert!(self.1.end_executing());
+                },
+            ))
+        }
+    }
+
+    let h = Harness::m4(&[0xe7fe, 0x2007, 0xe7fe]);
+    let mut clocks = ClockForest::new();
+    let domain = clocks
+        .add_oscillator("cpu", Rational::new(27_500_000, 1).unwrap())
+        .unwrap();
+    let mut scheduler = Scheduler::new(clocks, Default::default());
+    let board = Board(Arc::clone(&h.cpu), scheduler.turn_ender());
+    let id = scheduler.add_runnable(domain, Box::new(board));
+    h.cpu.attach_cursor(&scheduler.runnable_cursor(id).unwrap());
+    assert_eq!(scheduler.run_quantum().unwrap().consumed, [(id, 3)]);
+    assert_eq!(h.cpu.pc(), ENTRY + 2);
+    assert_eq!(h.cpu.reg(0), 0);
+    scheduler.run_quantum().unwrap();
+    assert_eq!(h.cpu.reg(0), 7);
+}
+
+#[test]
 fn a_device_can_hold_each_vector_read_and_instruction_halfword_for_one_tick() {
     // A target holds the bus until one tick past the position published
     // for *this* access. A stale position makes so short a wait disappear.

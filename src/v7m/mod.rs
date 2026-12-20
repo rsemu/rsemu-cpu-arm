@@ -2010,6 +2010,21 @@ impl Paused {
     };
 }
 
+/// A board's opt-in service points for one budget. Only the address
+/// filter runs under the session lock.
+struct BranchHook<'a> {
+    watch: BranchWatch,
+    handle: &'a mut dyn FnMut(u32),
+}
+
+struct BranchWatch {
+    matches: fn(u32) -> bool,
+    /// An entry still waiting for a device. Leave the spin to the guest.
+    waiting: Option<u32>,
+    /// The stretch's allowance before the branch stopped it.
+    resume: Option<u64>,
+}
+
 /// Everything the interpreter mutates, behind one lock.
 struct Session {
     state: State,
@@ -3080,7 +3095,14 @@ impl ArmV7m {
     fn step_tracked(&self) -> (u64, bool) {
         let mut used = 0;
         let mut sampled = 0;
-        let paused = self.run_stretch(&mut self.session.lock(), &mut 1, &mut used, 0, &mut sampled);
+        let paused = self.run_stretch(
+            &mut self.session.lock(),
+            &mut 1,
+            &mut used,
+            0,
+            &mut sampled,
+            None,
+        );
         if paused.flush {
             self.outs.flush();
         }
@@ -3109,7 +3131,7 @@ impl ArmV7m {
     /// call back into this core (the reset controller `sysresetreq` reaches
     /// does exactly that), which is the re-entrancy contract and the reason
     /// the lock cannot simply be held across the flush.
-    fn run_steps(&self, mut allowance: u64) -> (u64, u64) {
+    fn run_steps(&self, mut allowance: u64, mut hook: Option<BranchHook<'_>>) -> (u64, u64) {
         let mut used = 0u64;
         let mut session = self.session.lock();
         // When a skip was last refused, and for how long not to ask again
@@ -3127,11 +3149,32 @@ impl ArmV7m {
                 &mut used,
                 ask_from,
                 &mut sampled,
+                hook.as_mut().map(|h| &mut h.watch),
             );
-            if paused.flush {
+            // A self-branch only interrupted the stretch. Resume with the
+            // same accounting, including any earlier stop a device set.
+            let branch = hook.as_mut().and_then(|h| {
+                allowance = h.watch.resume.take()?;
+                Some(h)
+            });
+            if paused.flush || branch.is_some() {
+                let pc = session.state.r[15];
                 drop(session);
-                self.outs.flush();
-                session = self.session.lock();
+                if paused.flush {
+                    self.outs.flush();
+                }
+                if let Some(h) = branch {
+                    (h.handle)(pc);
+                    session = self.session.lock();
+                    if session.state.r[15] == pc {
+                        h.watch.waiting = Some(pc);
+                    }
+                    // Board code may have changed registers or memory.
+                    session.idle.restart();
+                    session.idle_deadline = None;
+                } else {
+                    session = self.session.lock();
+                }
                 // An output is another device's input, and `txev` is
                 // another core's: if that core is coupled and has yet to
                 // take its turn, this one's ends here
@@ -3241,6 +3284,7 @@ impl ArmV7m {
         used: &mut u64,
         ask_from: u64,
         sampled: &mut u32,
+        watch: Option<&mut BranchWatch>,
     ) -> Paused {
         if session.space.is_none() {
             // Nowhere to run, so the step is refused — but not before it
@@ -3282,6 +3326,12 @@ impl ArmV7m {
         #[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
         let mut jit = match self.engine {
             Engine::Interp => None,
+            _ if watch.is_some() => {
+                // Interpreted stores and the handler can both write code
+                // without going through the translator's dirty-page log.
+                *jit = None;
+                None
+            }
             engine => Some(jit.get_or_insert_with(|| {
                 alloc::boxed::Box::new(engine::Runtime::new(
                     engine,
@@ -3299,6 +3349,7 @@ impl ArmV7m {
             .with_coprocessors(coprocessors)
             .with_live(live)
             .with_stops(stops.as_ref(), *allowance, *used)
+            .with_branch_watch(watch)
             .with_exits(ExitMask::from_bits(self.exits.load(Ordering::Relaxed)));
         // The inputs as last sampled, and the write count they were sampled
         // at ([`Lines::version`]). Sampled again whenever the count has
@@ -3722,7 +3773,7 @@ impl ArmV7m {
             session.spin.refresh();
             session.idle.restart();
         }
-        self.run_steps(budget).0
+        self.run_steps(budget, None).0
     }
 
     /// Run a scheduler budget, reporting exactly what was consumed — never
@@ -3737,6 +3788,47 @@ impl ArmV7m {
     /// cycle count and its domain's tick count in step over any number of
     /// quanta while never letting a single one overrun.
     pub fn run_budget(&self, ticks: u64) -> u64 {
+        self.run_budget_inner(ticks, None)
+    }
+
+    /// Run a scheduler budget with board services at selected Thumb
+    /// `B .` instructions (the 16-bit encoding `0xe7fe`).
+    ///
+    /// `matches` is a pure address filter called under the core lock.
+    /// After a matching branch executes, `handle` receives its address
+    /// with the lock released and the cursor at the branch's completion.
+    /// It can inspect or update registers and memory, including setting
+    /// the PC to resume guest execution. It must not recursively run the
+    /// core. A service adds no cycles beyond the branch and its fetch.
+    ///
+    /// Leaving the PC unchanged lets the loop wait for an interrupt or
+    /// device. The most recent such address is ignored for the rest of
+    /// this call. Interrupts are sampled again before execution resumes.
+    ///
+    /// This call uses the interpreter and drops cached translations. It keeps
+    /// the cursor, event stops and cycle debt of one [`Self::run_budget`]
+    /// call across any number of services. No hook survives the call.
+    pub fn run_budget_with_self_branch(
+        &self,
+        ticks: u64,
+        matches: fn(u32) -> bool,
+        mut handle: impl FnMut(u32),
+    ) -> u64 {
+        let watch = BranchWatch {
+            matches,
+            waiting: None,
+            resume: None,
+        };
+        self.run_budget_inner(
+            ticks,
+            Some(BranchHook {
+                watch,
+                handle: &mut handle,
+            }),
+        )
+    }
+
+    fn run_budget_inner(&self, ticks: u64, hook: Option<BranchHook<'_>>) -> u64 {
         let owed = {
             let mut session = self.session.lock();
             // Once per scheduler round, which is the granularity a change of
@@ -3772,7 +3864,7 @@ impl ArmV7m {
         // core reached took on an event inside the budget: the core stopped
         // there, and reports that much — never the whole budget — so the
         // scheduler can end the round on the event (`run_stretch`).
-        let (used, allowance) = self.run_steps(ticks - owed);
+        let (used, allowance) = self.run_steps(ticks - owed, hook);
         let mut session = self.session.lock();
         session.live_offset = None;
         session.stops = None;
@@ -3808,7 +3900,7 @@ impl ArmV7m {
             self.session.lock().state.debt = owed - ticks;
             return Run::completed(Consumed::new(ticks));
         }
-        let (used, allowance) = self.run_steps(ticks - owed);
+        let (used, allowance) = self.run_steps(ticks - owed, None);
         let mut session = self.session.lock();
         if let Some(exit) = session.exit.take() {
             let total = owed + used;

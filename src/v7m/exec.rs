@@ -68,7 +68,7 @@ use super::sys::{
     Access, BitBand, DWT_PCSR, Exception, Sys, WORDS, bit_band_target, ccr, control,
     default_map_xn, exc_return, fsr, in_ppb, in_vendor_ppb, scr,
 };
-use super::{Config, xpsr};
+use super::{BranchWatch, Config, xpsr};
 
 /// The System Control Space, privileged-only on ARMv7-M but for `STIR`
 /// (DDI 0403E B3.2).
@@ -1012,6 +1012,8 @@ pub(super) struct Exec<'a> {
     /// [`Exec::take_trap`] — so an empty mask costs the instruction loop
     /// nothing.
     exits: ExitMask,
+    /// A board hook checked only on the 16-bit `B .` encoding.
+    branch_watch: Option<&'a mut BranchWatch>,
     /// The exit a step raised, for the stretch's caller to collect
     /// ([`Exec::take_exit`]).
     exit: Option<Exit>,
@@ -1402,6 +1404,7 @@ impl<'a> Exec<'a> {
             #[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
             barrier: false,
             exits: ExitMask::NONE,
+            branch_watch: None,
             exit: None,
         }
     }
@@ -1410,6 +1413,11 @@ impl<'a> Exec<'a> {
     /// (`core::exec`'s level-3 seam).
     pub(super) fn with_exits(mut self, exits: ExitMask) -> Exec<'a> {
         self.exits = exits;
+        self
+    }
+
+    pub(super) fn with_branch_watch(mut self, watch: Option<&'a mut BranchWatch>) -> Exec<'a> {
+        self.branch_watch = watch;
         self
     }
 
@@ -4111,7 +4119,11 @@ impl<'a> Exec<'a> {
         {
             self.stkof = false;
         }
-        let outcome = if passed { self.execute(insn) } else { Ok(true) };
+        let outcome = if passed {
+            self.execute(insn, first)
+        } else {
+            Ok(true)
+        };
         // An `SP` write the limit refused, turned into the synchronous fault
         // the instruction owes (`super::v8m`).
         #[cfg(feature = "cpu-arm-v8m")]
@@ -4165,7 +4177,7 @@ impl<'a> Exec<'a> {
     /// masks, sleep and outputs alone can answer true. A new instruction
     /// defaults to asking for arbitration again.
     #[inline(always)]
-    fn execute(&mut self, insn: Insn) -> Ex<bool> {
+    fn execute(&mut self, insn: Insn, first: u16) -> Ex<bool> {
         match insn {
             Insn::DataProc {
                 op,
@@ -4177,6 +4189,17 @@ impl<'a> Exec<'a> {
             Insn::Branch { offset, .. } => {
                 let target = self.state.r[15].wrapping_add(offset as u32);
                 self.branch_write_pc(target);
+                if first == 0xe7fe
+                    && let Some(watch) = self.branch_watch.as_mut()
+                    && watch.waiting != Some(target)
+                    && (watch.matches)(target)
+                {
+                    // Use the same budget guard as raise_exit. Only this
+                    // stretch ends, so keep the allowance for run_steps.
+                    watch.resume = Some(self.room);
+                    self.room = 0;
+                    self.publish_position();
+                }
                 Ok(true)
             }
             Insn::LoadStore { .. } => self.load_store(insn),
