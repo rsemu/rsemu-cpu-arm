@@ -65,7 +65,7 @@ use super::isa::{
     Operand, SatQOp, Shift, ShiftType, Size, decode_for, is_32bit,
 };
 use super::sys::{
-    Access, BitBand, DWT_PCSR, Exception, Sys, WORDS, bit_band_target, ccr, control,
+    Access, BitBand, DWT_PCSR, Exception, SYST_CSR, Sys, WORDS, bit_band_target, ccr, control,
     default_map_xn, exc_return, fsr, in_ppb, in_vendor_ppb, scr,
 };
 use super::{BranchWatch, Config, xpsr};
@@ -952,6 +952,9 @@ pub(super) struct Exec<'a> {
     it_settled: bool,
     /// Cycles this step has charged.
     used: u64,
+    /// Of `used`, cycles already applied to the counters at a SysTick
+    /// control read. Cleared by the step's epilogue.
+    counted: u64,
     /// The coprocessors on `CP0`-`CP7` (`super::coproc`). Wiring, borrowed
     /// from the session like `spin`.
     coprocessors: &'a Coprocessors,
@@ -1387,6 +1390,7 @@ impl<'a> Exec<'a> {
             branched: false,
             it_settled: false,
             used: 0,
+            counted: 0,
             coprocessors: &NO_COPROCESSORS,
             sev: false,
             #[cfg(feature = "cpu-arm-v8m")]
@@ -1932,9 +1936,11 @@ impl<'a> Exec<'a> {
     /// one after another were being paid for every instruction.
     #[inline]
     fn tick_time(&mut self) {
+        let counted = ::core::mem::take(&mut self.counted);
         if self.state.sys.counters_off() {
             return;
         }
+        let ticks = self.used - counted;
         // A processor-clocked SysTick between wraps needs just the
         // subtraction in `Sys::tick_systick`. There is no reference phase
         // to advance unless the other bank is counting it. Keep reloads,
@@ -1945,24 +1951,19 @@ impl<'a> Exec<'a> {
         #[cfg(not(feature = "cpu-arm-v8m"))]
         let other = false;
         let cur = sys.syst_cvr & 0x00ff_ffff;
-        if sys.syst_csr & 0b101 == 0b101
-            && !other
-            && sys.syst_rvr != 0
-            && self.used < u64::from(cur)
-            && self.used != 0
-        {
-            sys.syst_cvr = cur - self.used as u32;
-            sys.tick_cyccnt(self.used);
+        if sys.syst_csr & 0b101 == 0b101 && !other && sys.syst_rvr != 0 && ticks < u64::from(cur) {
+            sys.syst_cvr = cur - ticks as u32;
+            sys.tick_cyccnt(ticks);
             return;
         }
-        self.tick_counters();
+        self.tick_counters(ticks);
     }
 
     /// [`Exec::tick_time`] with a counter running.
     #[inline(never)]
-    fn tick_counters(&mut self) {
-        self.state.sys.tick_cyccnt(self.used);
-        if self.state.sys.tick_systick(self.used) && self.state.sys.syst_csr & 0b10 != 0 {
+    fn tick_counters(&mut self, ticks: u64) {
+        self.state.sys.tick_cyccnt(ticks);
+        if self.state.sys.tick_systick(ticks) && self.state.sys.syst_csr & 0b10 != 0 {
             #[cfg(feature = "cpu-arm-v8m")]
             let secure = !self.state.ns;
             #[cfg(not(feature = "cpu-arm-v8m"))]
@@ -1971,12 +1972,12 @@ impl<'a> Exec<'a> {
         }
         // The other security state's timer, on a part with two.
         #[cfg(feature = "cpu-arm-v8m")]
-        if self.state.sys.bank.syst_csr & 1 != 0 && self.state.sys.tick_other_systick(self.used) {
+        if self.state.sys.bank.syst_csr & 1 != 0 && self.state.sys.tick_other_systick(ticks) {
             let secure = self.state.ns;
             self.pend_systick(secure);
         }
         // Both timers have counted the reference's edges in this span.
-        self.state.sys.advance_systick_reference(self.used);
+        self.state.sys.advance_systick_reference(ticks);
     }
 
     /// Pend the SysTick exception of the timer that just wrapped.
@@ -3011,6 +3012,18 @@ impl<'a> Exec<'a> {
     /// byte-addressable priority registers need and what the architecture
     /// permits for them (DDI 0403 B3.2.3).
     fn read_ppb(&mut self, addr: u32, bytes: u32) -> Ex<u32> {
+        // COUNTFLAG reports a wrap since the last read, then clears
+        // (DDI 0403E B3.3.3). Sample at the data transfer, including
+        // the clocks already charged by this load. Exception entry still
+        // waits for the instruction boundary. Any later transfers in the
+        // same instruction have their own clocks left for the epilogue.
+        let csr = addr & !3 == SYST_CSR;
+        #[cfg(feature = "cpu-arm-v8m")]
+        let csr = csr || (self.state.sys.tz && !self.state.ns && addr & !3 == SYST_CSR + 0x2_0000);
+        if csr && !self.attrs.debug && !self.state.sys.counters_off() {
+            self.tick_time();
+            self.counted = self.used;
+        }
         // `DWT_PCSR` is the one register in the block whose value is not in
         // `Sys`: it samples the program counter, and the only thing that
         // knows the program counter is the core. Sampling profilers read it

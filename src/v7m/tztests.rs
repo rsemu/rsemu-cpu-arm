@@ -513,6 +513,30 @@ fn bfhfnmins_moves_busfault_and_opens_its_status() {
 }
 
 #[test]
+fn a_systick_alias_load_samples_both_clocks_and_clears_only_the_selected_flag() {
+    let h = Harness::m33();
+    h.set_word(S_PARK, 0xe7fe_680a); // LDR r2,[r1]; B .
+    h.go(S_PARK);
+    h.cpu.set_reg(1, 0xe002_e010); // Non-secure SYST_CSR
+    h.cpu.with_sys(|sys| {
+        sys.syst_rvr = 99;
+        sys.syst_cvr = 2;
+        sys.syst_csr = 5;
+        sys.bank.syst_rvr = 99;
+        sys.bank.syst_cvr = 2;
+        sys.bank.syst_csr = 5;
+    });
+    assert_eq!(h.cpu.step(), 2);
+    assert_eq!(h.cpu.reg(2), 5 | (1 << 16));
+    h.cpu.with_sys(|sys| {
+        assert_eq!(sys.syst_cvr, 0);
+        assert_eq!(sys.bank.syst_cvr, 0);
+        assert_eq!(sys.syst_csr, 5 | (1 << 16));
+        assert_eq!(sys.bank.syst_csr, 5);
+    });
+}
+
+#[test]
 fn each_state_has_its_own_systick() {
     let h = Harness::m33();
     h.cpu.with_sys(|s| {

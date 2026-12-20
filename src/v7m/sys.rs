@@ -419,6 +419,9 @@ pub const CPUID_CORTEX_M7: u32 = 0x411f_c271;
 /// [`Config::cpuid`](super::Config::cpuid) or the `cpuid` property.
 pub const CPUID_SC300: u32 = 0x410f_0000;
 
+/// SysTick control and status. A read clears COUNTFLAG.
+pub(super) const SYST_CSR: u32 = 0xe000_e010;
+
 /// The default `SYST_CALIB`: `NOREF` and `SKEW` set, `TENMS` zero.
 ///
 /// The register is not the core's to decide: the Cortex-M TRMs drive it from
@@ -1683,7 +1686,7 @@ impl Sys {
         }
         Some(match word {
             // SysTick.
-            0xe000_e010 => {
+            SYST_CSR => {
                 let v = self.syst_csr;
                 if !debug {
                     // COUNTFLAG reads as one once and then clears.
@@ -1806,7 +1809,7 @@ impl Sys {
             return true;
         }
         match word {
-            0xe000_e010 => {
+            SYST_CSR => {
                 // COUNTFLAG is read-only.
                 self.syst_csr = (self.syst_csr & (1 << 16)) | (value & 0x7);
             }

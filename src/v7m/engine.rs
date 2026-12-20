@@ -169,7 +169,7 @@ use rsemu_jit::{
 use super::exec::{Exec, MpuKey, Pends, Trap, pend_bits, sevonpend_armed};
 use super::isa::{Insn, decode_for, is_32bit};
 use super::lift::{self, Features};
-use super::sys::Exception;
+use super::sys::{Exception, SYST_CSR};
 use super::{Arch, Engine, Extensions, Lines, xpsr};
 
 /// How many blocks one call to [`advance`] may run.
@@ -1847,6 +1847,13 @@ impl<'h, 'e> Host<'h, 'e> {
     fn settle_for(&mut self, addr: u32) {
         if addr >> 20 == 0xe00 {
             self.settle();
+            // A read of SYST_CSR advances the timer through the load.
+            // It can pend SysTick before close() samples the old pending
+            // set, so leave for arbitration at the next boundary. Only
+            // ARMv7-M lifts blocks here. The v8-M alias is interpreted.
+            if addr & !3 == SYST_CSR {
+                self.leave = true;
+            }
         } else {
             self.begin();
         }

@@ -2464,6 +2464,96 @@ fn the_architectural_priorities_are_negative_and_fixed() {
 }
 
 #[test]
+fn a_systick_wrap_during_a_csr_load_is_seen_before_the_handler() {
+    let engines = [
+        Engine::Interp,
+        #[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
+        Engine::Jit,
+        #[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
+        Engine::JitHost,
+    ];
+    for engine in engines {
+        for until_wrap in 1..=3 {
+            // Thread polls COUNTFLAG: LDR r2,[r1]; LSRS r2,#16; BEQ back;
+            // MOVS r5,#1; B .  Its load takes two clocks.
+            let h = Harness::m4(&[0x680a, 0x0c12, 0xd0fc, 0x2501, 0xe7fe]);
+            h.set_word(15 * 4, 0x301);
+            h.set_word(0x300, 0x3601_680c); // LDR r4,[r1]; ADDS r6,#1
+            h.set_word(0x304, 0xbf00_4770); // BX lr
+            let cpu = ArmV7m::new(Config::CORTEX_M4).with_engine(engine);
+            cpu.attach_space(h.cpu.space().unwrap());
+            cpu.step(); // reset
+            cpu.set_reg(1, 0xe000_e010);
+            cpu.with_sys(|sys| {
+                sys.syst_rvr = 99;
+                sys.syst_cvr = until_wrap;
+                sys.syst_csr = 7; // processor clock, TICKINT, enabled
+            });
+            // Exactly one wrap. On the following clock the flag belongs
+            // to the handler. Either way the interrupt must be delivered.
+            assert_eq!(cpu.run_budget(60), 60);
+            let thread = u32::from(until_wrap <= 2);
+            assert_eq!(cpu.reg(6), 1, "handler count, {engine:?}");
+            assert_eq!(
+                cpu.reg(5),
+                thread,
+                "thread, wrap at {until_wrap}, {engine:?}"
+            );
+            assert_eq!(cpu.reg(4), 7 | ((1 - thread) << 16), "handler, {engine:?}");
+            assert_eq!(cpu.current_exception(), Exception::THREAD);
+        }
+    }
+}
+
+#[test]
+fn a_systick_csr_load_charges_each_clock_once() {
+    let h = Harness::m4(&[0x680a]); // LDR r2,[r1]
+    h.cpu.set_reg(1, 0xe000_e010);
+    h.cpu.with_sys(|sys| {
+        sys.syst_rvr = 99;
+        sys.syst_cvr = 1;
+        sys.syst_csr = 3; // reference clock, TICKINT, enabled
+        sys.systick_ref_div = 8;
+        sys.systick_ref_phase = 6;
+        sys.demcr = DEMCR_TRCENA;
+        sys.dwt_ctrl = DWT_CTRL_CYCCNTENA;
+    });
+    assert_eq!(h.cpu.step(), 2);
+    assert_eq!(h.cpu.reg(2), 3 | (1 << 16));
+    assert_eq!(h.cpu.current_exception(), Exception::THREAD);
+    h.cpu.with_sys(|sys| {
+        assert_eq!(sys.dwt_cyccnt, 2);
+        assert_eq!(sys.systick_ref_phase, 0);
+        assert_eq!(sys.syst_cvr, 0);
+        assert_eq!(sys.syst_csr, 3);
+        assert!(sys.is_pending(Exception::SYSTICK));
+    });
+    h.cpu.step();
+    assert_eq!(h.cpu.current_exception(), Exception::SYSTICK);
+}
+
+#[test]
+fn a_systick_csr_load_samples_its_own_transfer_within_an_ldm() {
+    for until_wrap in 1..=3 {
+        let h = Harness::m4(&[0xc90c]); // LDMIA r1!,{r2,r3}
+        h.cpu.set_reg(1, 0xe000_e010);
+        h.cpu.with_sys(|sys| {
+            sys.syst_rvr = 99;
+            sys.syst_cvr = until_wrap;
+            sys.syst_csr = 5; // processor clock, no interrupt
+        });
+        assert_eq!(h.cpu.step(), 3);
+        // The second transfer is after the CSR read. A wrap on its
+        // clock must leave COUNTFLAG set for the next reader.
+        let early = u32::from(until_wrap <= 2);
+        assert_eq!(h.cpu.reg(2), 5 | (early << 16));
+        assert_eq!(h.cpu.reg(3), 99);
+        assert_eq!(h.word(0xe000_e018), (100 + until_wrap - 3) % 100);
+        assert_eq!(h.word(0xe000_e010), 5 | ((1 - early) << 16));
+    }
+}
+
+#[test]
 fn systick_counts_down_and_reloads() {
     let mut sys = Sys::new(CPUID_CORTEX_M4, 8, 8);
     sys.syst_rvr = 4;
