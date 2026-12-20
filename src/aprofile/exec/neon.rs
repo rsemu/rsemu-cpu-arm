@@ -99,6 +99,7 @@ enum Binary {
     Smin,
     Umax,
     Umin,
+    Pairwise(fn(u32, u64, u64) -> u64),
 }
 
 impl Binary {
@@ -125,6 +126,11 @@ impl Binary {
             (9, false, false) => Mla,
             (9, false, true) => Mls,
             (9, true, false) => Mul,
+            (10, false, false) => Pairwise(lane::smax),
+            (10, false, true) => Pairwise(lane::umax),
+            (10, true, false) => Pairwise(lane::smin),
+            (10, true, true) => Pairwise(lane::umin),
+            (11, true, false) => Pairwise(lane::add),
             _ => return None,
         })
     }
@@ -153,6 +159,18 @@ impl Binary {
             Smin => lane::smin,
             Umax => lane::umax,
             Umin => lane::umin,
+            Pairwise(op) => {
+                // A8.8.362 and A8.8.365. Pair adjacent lanes of Dn,
+                // then of Dm. Read both before the destination changes.
+                let source = u128::from(n) | (u128::from(m) << 64);
+                let mut result = 0;
+                for index in 0..(8 >> size) {
+                    let a = lane::elem(source, size, 2 * index);
+                    let b = lane::elem(source, size, 2 * index + 1);
+                    result = lane::set_elem(result, size, index, op(size, a, b));
+                }
+                return result as u64;
+            }
         };
         let mut result = 0;
         for index in 0..(8 >> size) {
@@ -335,6 +353,9 @@ fn decode(word: u32, thumb: bool) -> Option<Vector> {
         }
         let size = (word >> 20) & 3;
         let op = Binary::decode((word >> 8) & 15, word & 16 != 0, u, size)?;
+        if q && matches!(op, Binary::Pairwise(_)) {
+            return None;
+        }
         Operation::Register { op, n, m, size }
     } else if word & 0x0038_0090 == 0x10 {
         immediate(word, u)?

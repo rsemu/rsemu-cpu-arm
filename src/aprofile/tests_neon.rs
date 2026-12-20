@@ -205,6 +205,10 @@ fn unsupported_or_invalid_operations_remain_undefined() {
         0xee6f_fbf0, // VMOV with R15
         0xee9f_0b90, // unsigned VMOV.32 is reserved
         0xee22_4bd0, // reserved scalar size
+        0xf202_0b54, // VPADD with Q registers
+        0xf302_0a44, // VPMAX with Q registers
+        0xf231_0b12, // VPADD with 64-bit lanes
+        0xf331_0a12, // VPMIN with 64-bit lanes
         0xf302_0954, // vmul.p8
         0xf202_0d44, // vadd.f32
         0xf3b0_0043, // VREV64.8 odd Q source
@@ -500,6 +504,44 @@ fn thumb2_reversals_can_update_a_high_q_in_place() {
     cpu.run_budget(100);
     v.set_d(30, 0xcdef_89ab_4567_0123);
     v.set_d(31, 0xabcd_cdef_efab_abcd);
+    assert_eq!(cpu.mode(), Mode::USER);
+    assert_eq!(cpu.vfp().unwrap(), v);
+}
+
+#[test]
+fn pairwise_integer_ops_reduce_each_source_before_concatenation() {
+    let cases = [
+        (0xf201_0b12, 0x9181_7e00_03ff_fd80), // vpadd.i8 d0,d1,d2
+        (0xf211_0b12, 0x9280_7fff_8082_7eff), // vpadd.i16
+        (0xf221_0b12, 0x1100_0180_0001_ff80), // vpadd.i32
+        (0xf301_0a02, 0x907f_feff_0280_ff80), // vpmax.u8
+        (0xf301_0a12, 0x0102_8001_017f_fe00), // vpmin.u8
+        (0xf201_0a02, 0x017f_fe01_027f_ff00), // vpmax.s8
+        (0xf201_0a12, 0x9002_80ff_0180_fe80), // vpmin.s8
+    ];
+    let cpu = user(&arm(&cases.map(|(op, _)| op))).cpu;
+    let mut v = cpu.vfp().unwrap();
+    v.set_d(1, 0x0102_7f80_feff_8000);
+    v.set_d(2, 0x9001_027f_80fe_ff01);
+    cpu.set_vfp(v);
+    for (op, expected) in cases {
+        cpu.step();
+        v.set_d(0, expected);
+        assert_eq!(cpu.vfp().unwrap(), v, "{op:08x}");
+        assert_eq!(cpu.mode(), Mode::USER);
+    }
+
+    let cpu = user(&thumb(&[
+        0xef5e, 0xfbbf, // vpadd.i16 d31,d30,d31
+        0xe7fe,
+    ]))
+    .cpu;
+    let mut v = cpu.vfp().unwrap();
+    v.set_d(30, 0x0102_7f80_feff_8000);
+    v.set_d(31, 0x9001_027f_80fe_ff01);
+    cpu.set_vfp(v);
+    cpu.run_budget(100);
+    v.set_d(31, 0x9280_7fff_8082_7eff);
     assert_eq!(cpu.mode(), Mode::USER);
     assert_eq!(cpu.vfp().unwrap(), v);
 }
