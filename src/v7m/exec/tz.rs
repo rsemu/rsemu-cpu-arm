@@ -911,7 +911,11 @@ impl Exec<'_> {
     /// stack (`PushStack`), then enter the handler in the state it targets
     /// (`ExceptionTaken`).
     pub(super) fn tz_entry(&mut self, exc: Exception, to_secure: bool, return_address: u32) {
-        self.exc.count(u32::from(exc.0));
+        #[cfg(feature = "cpu-arm-v7m-observe")]
+        {
+            self.instruction_data = false;
+        }
+        self.count_exception(exc);
         self.state.asleep = false;
         self.spin.interrupt();
         if ::core::mem::take(&mut self.svc_entry) {
@@ -1117,7 +1121,7 @@ impl Exec<'_> {
 
     /// DDI 0553 `TailChain`.
     fn tail_chain(&mut self, exc: Exception, secure: bool, exc_ret: u32) {
-        self.exc.count(u32::from(exc.0));
+        self.count_exception(exc);
         self.idle.taint();
         self.state.r[14] = if self.fp_present() {
             exc_ret

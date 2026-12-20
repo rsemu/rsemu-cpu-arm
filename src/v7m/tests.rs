@@ -5666,3 +5666,6 @@ fn the_engine_property_never_picks_an_engine_slower_than_the_interpreter() {
     assert_eq!(Engine::Jit.effective(), Engine::Interp);
     assert_eq!(Engine::Interp.effective(), Engine::Interp);
 }
+
+#[cfg(feature = "cpu-arm-v7m-observe")]
+mod observe;

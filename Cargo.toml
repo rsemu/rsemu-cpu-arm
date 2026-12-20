@@ -243,6 +243,10 @@ cpu-arm-v6m = ["cpu-arm-v7m"]
 # Adds no dependencies and is `no_std + alloc`.
 cpu-arm-v7m = []
 
+# Optional instruction, exception and data observations for M-profile
+# board integrity monitors. Compiles out of the usual interpreter.
+cpu-arm-v7m-observe = ["cpu-arm-v7m"]
+
 # The FPv4-SP / FPv5-SP floating-point extension for `cpu-arm-v7m`
 # (src/cpu/arm/v7m/fp.rs and fpisa.rs): `S0`-`S31`, `FPSCR`, the whole
 # single-precision instruction set a Cortex-M4F executes -- VABS VADD VCMP(E)

@@ -189,6 +189,9 @@
 pub mod cache;
 pub mod coproc;
 pub mod isa;
+#[cfg(feature = "cpu-arm-v7m-observe")]
+#[cfg_attr(docsrs, doc(cfg(feature = "cpu-arm-v7m-observe")))]
+pub mod observe;
 pub mod sys;
 
 #[cfg(feature = "cpu-arm-v7m-fp")]
@@ -2093,6 +2096,8 @@ struct Session {
     /// What is attached to `CP0`-`CP7` ([`coproc`]). Wiring: a snapshot
     /// restore keeps it, and the coprocessor's state is its own device's.
     coprocessors: exec::Coprocessors,
+    #[cfg(feature = "cpu-arm-v7m-observe")]
+    observer: Option<Arc<dyn observe::Observer>>,
     /// The translated engine's runtime, on a core whose [`Engine`] is not
     /// the interpreter: built on first use, and **derived state** — in no
     /// snapshot, and dropped by a reset, a snapshot load and a new address
@@ -2239,6 +2244,8 @@ impl ArmV7m {
                     idle_deadline: None,
                     requester: cfg.requester,
                     coprocessors: [const { None }; coproc::COPROCESSORS],
+                    #[cfg(feature = "cpu-arm-v7m-observe")]
+                    observer: None,
                     #[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
                     jit: None,
                     exit: None,
@@ -3316,6 +3323,8 @@ impl ArmV7m {
             idle_deadline: _,
             requester,
             coprocessors,
+            #[cfg(feature = "cpu-arm-v7m-observe")]
+            observer,
             #[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
             jit,
             exit,
@@ -3326,6 +3335,8 @@ impl ArmV7m {
         #[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
         let mut jit = match self.engine {
             Engine::Interp => None,
+            #[cfg(feature = "cpu-arm-v7m-observe")]
+            _ if observer.is_some() => None,
             _ if watch.is_some() => {
                 // Interpreted stores and the handler can both write code
                 // without going through the translator's dirty-page log.
@@ -3351,6 +3362,8 @@ impl ArmV7m {
             .with_stops(stops.as_ref(), *allowance, *used)
             .with_branch_watch(watch)
             .with_exits(ExitMask::from_bits(self.exits.load(Ordering::Relaxed)));
+        #[cfg(feature = "cpu-arm-v7m-observe")]
+        exec.set_observer(observer.as_deref());
         // The inputs as last sampled, and the write count they were sampled
         // at ([`Lines::version`]). Sampled again whenever the count has
         // moved, in the order a step always has: `hold` first, and nothing
@@ -3661,6 +3674,12 @@ impl ArmV7m {
         max_cycles: u64,
     ) -> u64 {
         if !session.idle.enabled() || session.state.locked_up || session.state.reset_pending {
+            return 0;
+        }
+        // A repeated instruction can change a board's integrity state
+        // even if the core's registers and RAM stay identical.
+        #[cfg(feature = "cpu-arm-v7m-observe")]
+        if !session.state.asleep && session.observer.as_ref().is_some_and(|o| o.active()) {
             return 0;
         }
         // An interrupt the next step would take — a line that rose, a

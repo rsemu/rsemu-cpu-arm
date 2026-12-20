@@ -64,6 +64,8 @@ use super::isa::{
     BitfieldOp, Cond, DpOp, DualMulOp, ExtendOp, HalfMulOp, HintOp, Insn, MemOffset, MiscOp,
     Operand, SatQOp, Shift, ShiftType, Size, decode_for, is_32bit,
 };
+#[cfg(feature = "cpu-arm-v7m-observe")]
+use super::observe::{Event, Observer};
 use super::sys::{
     Access, BitBand, DWT_PCSR, Exception, SYST_CSR, Sys, WORDS, bit_band_target, ccr, control,
     default_map_xn, exc_return, fsr, in_ppb, in_vendor_ppb, scr,
@@ -1020,6 +1022,10 @@ pub(super) struct Exec<'a> {
     exits: ExitMask,
     /// A board hook checked only on the 16-bit `B .` encoding.
     branch_watch: Option<&'a mut BranchWatch>,
+    #[cfg(feature = "cpu-arm-v7m-observe")]
+    observer: Option<&'a dyn Observer>,
+    #[cfg(feature = "cpu-arm-v7m-observe")]
+    instruction_data: bool,
     /// The exit a step raised, for the stretch's caller to collect
     /// ([`Exec::take_exit`]).
     exit: Option<Exit>,
@@ -1413,6 +1419,10 @@ impl<'a> Exec<'a> {
             barrier: false,
             exits: ExitMask::NONE,
             branch_watch: None,
+            #[cfg(feature = "cpu-arm-v7m-observe")]
+            observer: None,
+            #[cfg(feature = "cpu-arm-v7m-observe")]
+            instruction_data: false,
             exit: None,
         }
     }
@@ -1427,6 +1437,35 @@ impl<'a> Exec<'a> {
     pub(super) fn with_branch_watch(mut self, watch: Option<&'a mut BranchWatch>) -> Exec<'a> {
         self.branch_watch = watch;
         self
+    }
+
+    #[cfg(feature = "cpu-arm-v7m-observe")]
+    pub(super) fn set_observer(&mut self, observer: Option<&'a dyn Observer>) {
+        self.observer = observer;
+    }
+
+    #[cfg(feature = "cpu-arm-v7m-observe")]
+    fn observe_data(&self, address: u32, bytes: u32, value: u32, write: bool) {
+        if self.instruction_data
+            && let Some(observer) = self.observer.filter(|o| o.active())
+        {
+            let width = width_of(bytes);
+            observer.observe(Event::Data {
+                exception: self.state.current_exception(),
+                address,
+                width,
+                value: value & width.mask() as u32,
+                write,
+            });
+        }
+    }
+
+    fn count_exception(&self, exception: Exception) {
+        self.exc.count(u32::from(exception.0));
+        #[cfg(feature = "cpu-arm-v7m-observe")]
+        if let Some(observer) = self.observer.filter(|o| o.active()) {
+            observer.observe(Event::Exception(exception));
+        }
     }
 
     /// The exit a step raised since the last call, if one did.
@@ -2431,6 +2470,14 @@ impl<'a> Exec<'a> {
     /// memory were a sixth of the load.
     #[inline(always)]
     fn load_mem(&mut self, addr: u32, bytes: u32, privileged: bool) -> Ex<u32> {
+        let value = self.load_value(addr, bytes, privileged)?;
+        #[cfg(feature = "cpu-arm-v7m-observe")]
+        self.observe_data(addr, bytes, value, false);
+        Ok(value)
+    }
+
+    #[inline(always)]
+    fn load_value(&mut self, addr: u32, bytes: u32, privileged: bool) -> Ex<u32> {
         if self.idle.recording() || !self.plain(addr, bytes, Access::Read, privileged) {
             return self.read_mem_checked(addr, bytes, privileged);
         }
@@ -2610,6 +2657,14 @@ impl<'a> Exec<'a> {
     /// instruction itself, as [`Exec::load_mem`] is for the load.
     #[inline(always)]
     fn store_mem(&mut self, addr: u32, bytes: u32, value: u32, privileged: bool) -> Ex {
+        self.store_value(addr, bytes, value, privileged)?;
+        #[cfg(feature = "cpu-arm-v7m-observe")]
+        self.observe_data(addr, bytes, value, true);
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn store_value(&mut self, addr: u32, bytes: u32, value: u32, privileged: bool) -> Ex {
         // A store of this core's ends any load streak, whether or not it
         // completes: a loop that got as far as issuing one is a loop that is
         // doing something (`core::spin`).
@@ -3428,6 +3483,10 @@ impl<'a> Exec<'a> {
 
     /// Push the exception frame and vector to a handler (DDI 0403 B1.5.6).
     fn exception_entry(&mut self, exc: Exception, return_address: u32) {
+        #[cfg(feature = "cpu-arm-v7m-observe")]
+        {
+            self.instruction_data = false;
+        }
         // Handler mode is privileged whatever Thread mode was: what an
         // enabled MPU lets the PE fetch may be about to change.
         self.fetch_range = NO_RANGE;
@@ -3610,7 +3669,7 @@ impl<'a> Exec<'a> {
         // that fails *after* the frame is pushed and `IPSR` written still
         // is, because the entry happened (`ExceptionTaken`, DDI 0403E.b
         // B1.5.6) and only the handler fetch did not.
-        self.exc.count(u32::from(exc.0));
+        self.count_exception(exc);
 
         // Handler mode, on the main stack, with `ITSTATE` cleared. The main
         // stack is *architecturally* current, not just in use:
@@ -3696,6 +3755,10 @@ impl<'a> Exec<'a> {
     /// Return from an exception (DDI 0403 B1.5.8), and with
     /// `SCR.SLEEPONEXIT` set, from the last handler straight back to sleep.
     fn exception_return(&mut self, magic: u32) -> Ex {
+        #[cfg(feature = "cpu-arm-v7m-observe")]
+        {
+            self.instruction_data = false;
+        }
         // And back, to whatever privilege the mode returned to has.
         self.fetch_range = NO_RANGE;
         #[cfg(feature = "cpu-arm-v8m")]
@@ -4014,7 +4077,7 @@ impl<'a> Exec<'a> {
         // The other half of the `exc` count (see `exception_entry`): a
         // tail-chained exception is taken — it gets `IPSR`, its vector and
         // its handler run — it only skips the stacking.
-        self.exc.count(u32::from(exc.0));
+        self.count_exception(exc);
         // A tail-chained exception was pending from outside the loop.
         self.idle.taint();
         self.state.sys.set_pending(exc, false);
@@ -4143,8 +4206,30 @@ impl<'a> Exec<'a> {
         {
             self.stkof = false;
         }
+        #[cfg(feature = "cpu-arm-v7m-observe")]
+        if let Some(observer) = self.observer.filter(|o| o.active()) {
+            observer.observe(Event::Instruction {
+                exception: self.state.current_exception(),
+                pc,
+                first,
+                second: wide.then_some(second),
+                conditional_branch: matches!(
+                    insn,
+                    Insn::Branch { cond: Some(_), .. } | Insn::Cbz { .. }
+                ),
+            });
+        }
         let outcome = if passed {
-            self.execute(insn, first)
+            #[cfg(feature = "cpu-arm-v7m-observe")]
+            {
+                self.instruction_data = true;
+            }
+            let result = self.execute(insn, first);
+            #[cfg(feature = "cpu-arm-v7m-observe")]
+            {
+                self.instruction_data = false;
+            }
+            result
         } else {
             Ok(true)
         };
