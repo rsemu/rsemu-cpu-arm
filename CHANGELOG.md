@@ -10,6 +10,11 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.4.10](https://github.com/rsemu/rsemu-cpu-arm/compare/v0.4.9...v0.4.10) - 2026-12-20
+
+### Other
+
+- *(cpu-arm)* reuse Cortex-M interrupt arbitration with SEVONPEND
 ## [0.4.9](https://github.com/rsemu/rsemu-cpu-arm/compare/v0.4.8...v0.4.9) - 2026-12-20
 
 ### Fixed
