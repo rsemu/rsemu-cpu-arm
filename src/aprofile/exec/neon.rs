@@ -65,13 +65,7 @@ enum Operation {
         op: Immediate,
         value: u64,
     },
-    Memory {
-        load: bool,
-        rn: u8,
-        rm: u8,
-        size: u32,
-        alignment: u32,
-    },
+    Memory(Memory),
 }
 
 struct Vector {
@@ -222,31 +216,110 @@ fn immediate(word: u32, u: bool) -> Option<Operation> {
     Some(Operation::Immediate { op, value })
 }
 
-/// A8.8 VLD1 / VST1 multiple single elements. Reject reserved alignment
-/// requests, an invalid base or a register list extending past D31.
+struct Memory {
+    load: bool,
+    rn: u8,
+    rm: u8,
+    size: u32,
+    alignment: u32,
+    transfer: Transfer,
+}
+
+#[derive(Clone, Copy)]
+enum Transfer {
+    Multiple,
+    Lane { index: u32, stride: u8 },
+    All { stride: u8 },
+}
+
 fn memory(word: u32, d: u8) -> Option<Vector> {
     let rn = ((word >> 16) & 15) as u8;
-    let align = (word >> 4) & 3;
-    let regs = match (word >> 8) & 15 {
-        7 if align <= 1 => 1,
-        10 if align <= 2 => 2,
-        6 if align <= 1 => 3,
-        2 => 4,
-        _ => return None,
+    let load = word & (1 << 21) != 0;
+    if rn == 15 {
+        return None;
+    }
+    let (regs, size, alignment, transfer) = if word & (1 << 23) == 0 {
+        // A8.8.320, .404 VLD1/VST1 multiple single elements.
+        let align = (word >> 4) & 3;
+        let regs = match (word >> 8) & 15 {
+            7 if align <= 1 => 1,
+            10 if align <= 2 => 2,
+            6 if align <= 1 => 3,
+            2 => 4,
+            _ => return None,
+        };
+        (
+            regs,
+            (word >> 6) & 3,
+            if align == 0 { 1 } else { 4 << align },
+            Transfer::Multiple,
+        )
+    } else {
+        let regs = ((word >> 8) & 3) as u8 + 1;
+        let size = (word >> 10) & 3;
+        let field = (word >> 4) & 15;
+        if size == 3 {
+            // A8.8.322, .325, .328, .331. VLD1 replicates a single read
+            // to one or two consecutive D registers. For VLD2/3/4 T sets
+            // the spacing between successive structure elements.
+            if !load {
+                return None;
+            }
+            let a = field & 1 != 0;
+            let (size, alignment) = match (regs, field >> 2, a) {
+                (4, 3, true) => (2, 16),
+                (_, 3, _) | (1, 0, true) | (3, _, true) => return None,
+                (4, 2, true) => (2, 8),
+                (_, size, true) => (size, u32::from(regs) << size),
+                (_, size, false) => (size, 1),
+            };
+            let stride = 1 + ((field >> 1) & 1) as u8;
+            (regs, size, alignment, Transfer::All { stride })
+        } else {
+            // A8.8.321, .324, .327, .330 and the corresponding VSTs.
+            // index_align encodes an index and, for halfwords and
+            // words with multiple elements, a register stride.
+            let index = field >> (size + 1);
+            let stride = if size > 0 && (field >> size) & 1 != 0 {
+                2
+            } else {
+                1
+            };
+            if regs == 1 && stride != 1 {
+                return None;
+            }
+            let align = field & if size == 2 { 3 } else { 1 };
+            let alignment = match (regs, size, align) {
+                (_, _, 0) => 1,
+                (1, 1, 1) => 2,
+                (1, 2, 3) => 4,
+                (2, _, 1) => 2 << size,
+                (4, 2, 1 | 2) => 4 << align,
+                (4, 0 | 1, 1) => 4 << size,
+                _ => return None,
+            };
+            (regs, size, alignment, Transfer::Lane { index, stride })
+        }
     };
-    if rn == 15 || d + regs > 32 {
+    let last = match transfer {
+        Transfer::Multiple => regs - 1,
+        Transfer::All { stride } if regs == 1 => stride - 1,
+        Transfer::All { stride } | Transfer::Lane { stride, .. } => (regs - 1) * stride,
+    };
+    if d + last >= 32 {
         return None;
     }
     Some(Vector {
         d,
         regs,
-        operation: Operation::Memory {
-            load: word & (1 << 21) != 0,
+        operation: Operation::Memory(Memory {
+            load,
             rn,
             rm: (word & 15) as u8,
-            size: (word >> 6) & 3,
-            alignment: if align == 0 { 1 } else { 4 << align },
-        },
+            size,
+            alignment,
+            transfer,
+        }),
     })
 }
 
@@ -352,7 +425,7 @@ fn decode(word: u32, thumb: bool) -> Option<Vector> {
     }
     let d = (((word >> 12) & 15) | ((word >> 18) & 16)) as u8;
     let u = match (thumb, word >> 24) {
-        (true, 0xf9) | (false, 0xf4) if word & 0x0090_0000 == 0 => return memory(word, d),
+        (true, 0xf9) | (false, 0xf4) if word & 0x0010_0000 == 0 => return memory(word, d),
         (true, 0xef) | (false, 0xf2) => false,
         (true, 0xff) | (false, 0xf3) => true,
         _ => return None,
@@ -580,38 +653,78 @@ impl Exec<'_> {
                     v.set_d(d + i, op.apply(size, v.d(d + i), v.d(n + i), v.d(m + i)));
                 }
             }
-            Operation::Memory {
-                load,
-                rn,
-                rm,
-                size,
-                alignment,
-            } => {
-                let base = self.reg(rn);
-                Self::require_alignment(
-                    base,
-                    alignment,
+            Operation::Memory(memory) => return self.neon_memory(memory, d, regs),
+        }
+        Ok(())
+    }
+
+    fn neon_memory(&mut self, memory: Memory, d: u8, regs: u8) -> Ex {
+        let Memory {
+            load,
+            rn,
+            rm,
+            size,
+            alignment,
+            transfer,
+        } = memory;
+        let base = self.reg(rn);
+        Self::require_alignment(
+            base,
+            alignment,
+            if load {
+                AccessKind::Read
+            } else {
+                AccessKind::Write
+            },
+        )?;
+        let width = match size {
+            0 => Width::U8,
+            1 => Width::U16,
+            _ => Width::U32,
+        };
+        let privileged = self.privileged();
+        for i in 0..regs {
+            let address = base.wrapping_add(u32::from(i) << size);
+            match transfer {
+                Transfer::Multiple => {
+                    self.neon_transfer_d(load, d + i, base.wrapping_add(u32::from(i) * 8), size)?
+                }
+                Transfer::Lane { stride, index } => {
+                    let reg = d + i * stride;
+                    let old = u128::from(self.state.vfp.d(reg));
                     if load {
-                        AccessKind::Read
+                        let x = self.load_unaligned(address, width, privileged)?;
+                        let value = lane::set_elem(old, size, index, u64::from(x));
+                        self.state.vfp.set_d(reg, value as u64);
                     } else {
-                        AccessKind::Write
-                    },
-                )?;
-                for i in 0..regs {
-                    self.neon_transfer_d(load, d + i, base.wrapping_add(u32::from(i) * 8), size)?;
+                        self.store_unaligned(
+                            address,
+                            width,
+                            lane::elem(old, size, index) as u32,
+                            privileged,
+                        )?;
+                    }
                 }
-                if rm != 15 {
-                    let delta = if rm == 13 {
-                        u32::from(regs) * 8
-                    } else {
-                        self.reg(rm)
-                    };
-                    self.set_reg(rn, base.wrapping_add(delta));
-                }
-                if load {
-                    self.cycle(1);
+                Transfer::All { stride } => {
+                    let x = self.load_unaligned(address, width, privileged)?;
+                    let value = lane::replicate(u64::from(x), size);
+                    self.state.vfp.set_d(d + i * stride, value);
+                    if regs == 1 && stride == 2 {
+                        self.state.vfp.set_d(d + 1, value);
+                    }
                 }
             }
+        }
+        if rm != 15 {
+            let delta = match (rm, transfer) {
+                (13, Transfer::Multiple) => u32::from(regs) * 8,
+                (13, _) => u32::from(regs) << size,
+                _ => self.reg(rm),
+            };
+            self.set_reg(rn, base.wrapping_add(delta));
+        }
+        if load {
+            self.cycle(1);
         }
         Ok(())
     }

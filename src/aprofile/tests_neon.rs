@@ -178,6 +178,9 @@ fn setend_reverses_each_element_and_register_index_preserves_data() {
 #[test]
 fn alignment_and_bus_faults_preserve_the_base() {
     for (instruction, base) in [
+        (0xf4a1_78bd, 0x10002),         // vld1.32 {d7[1]},[r1:32]!
+        (0xf4e1_8fdd, 0x10008),         // vld4.32 all lanes [r1:128]!
+        (0xf4e1_c9dd, 0x10004),         // vld2.32 {d28[1],d30[1]},[r1:64]!
         (0xf421_823d, 0x10010),         // vld1.8 {d8..d11},[r1:256]!
         (0xf401_c61d, 0x10003),         // vst1.8 {d12..d14},[r1:64]!
         (0xf421_870d, RAM_SIZE as u32), // vld1.8 {d8},[r1]!
@@ -224,6 +227,14 @@ fn unsupported_or_invalid_operations_remain_undefined() {
         0xf200_1840, // odd Q destination
         0xf201_0840, // odd Q source
         0xf280_0f71, // unallocated modified immediate
+        0xf4a1_701d, // VLD1.8 cannot request alignment
+        0xf4a1_742f, // VLD1.16 requests stride 2
+        0xf4a1_781f, // reserved VLD1.32 alignment
+        0xf4a1_0e1f, // VLD3 all lanes with alignment
+        0xf4a1_0fcf, // VLD4 all lanes with size 11, A clear
+        0xf4e1_fc2f, // VLD1 all lanes two registers from D31
+        0xf481_0c0f, // no all-lane store
+        0xf4e1_e9df, // VLD2.32 stride two starting at D30
         0xf421_872d, // invalid VLD1 alignment for one register
         0xf46f_8a0d, // PC base
         0xf461_fa0d, // D31 plus two
@@ -611,4 +622,134 @@ fn thumb2_widen_then_narrow_high_registers() {
     v.set_d(30, 0x0000_8765_0000_4321);
     assert_eq!(cpu.mode(), Mode::USER);
     assert_eq!(cpu.vfp().unwrap(), v);
+}
+
+#[test]
+fn single_lane_transfers_preserve_other_bytes_and_apply_setend() {
+    let m = user(&arm(&[
+        0xf101_0200, // setend be
+        0xf4a1_70ad, // vld1.8 {d7[5]},[r1]!
+        0xf4a1_7403, // vld1.16 {d7[0]},[r1],r3
+        0xf4a1_788f, // vld1.32 {d7[1]},[r1]
+        0xf482_788d, // vst1.32 {d7[1]},[r2]!
+        0xf482_70a3, // vst1.8 {d7[5]},[r2],r3
+        0xeaff_fffe,
+    ]));
+    let cpu = &m.cpu;
+    cpu.set_reg(1, 0x8000);
+    cpu.set_reg(2, 0x8010);
+    cpu.set_reg(3, 2);
+    m.space
+        .write_bytes(0x8000, &[0, 1, 2, 3, 4, 5, 6], MemAttrs::DEBUG)
+        .unwrap();
+    let mut v = cpu.vfp().unwrap();
+    v.set_d(7, u64::MAX);
+    cpu.set_vfp(v);
+    cpu.step();
+    cpu.step();
+    assert_eq!(cpu.vfp().unwrap().d(7), 0xffff_00ff_ffff_ffff);
+    cpu.run_budget(80);
+    assert_eq!(cpu.mode(), Mode::USER);
+    assert_eq!(cpu.reg(1), 0x8003);
+    assert_eq!(cpu.reg(2), 0x8016);
+    assert_eq!(cpu.vfp().unwrap().d(7), 0x0304_0506_ffff_0102);
+    assert_eq!(m.word(0x8010), 0x0605_0403);
+    assert_eq!(m.word(0x8014), 5);
+}
+
+#[test]
+fn all_lane_loads_advance_by_one_structure_and_respect_register_spacing() {
+    let m = user(&arm(&[
+        0xf4e1_1c6d, // vld1.16 {d17[],d18[]},[r1]!
+        0xf4a1_0d6d, // vld2.16 {d0[],d2[]},[r1]!
+        0xf4e1_0ead, // vld3.32 {d16[],d18[],d20[]},[r1]!
+        0xf4e1_8f0d, // vld4.8 {d24[],d25[],d26[],d27[]},[r1]!
+        0xeaff_fffe,
+    ]));
+    m.space
+        .write_bytes(0x8000, &(0..22).collect::<Vec<_>>(), MemAttrs::DEBUG)
+        .unwrap();
+    let cpu = &m.cpu;
+    cpu.set_reg(1, 0x8000);
+    cpu.step();
+    let v = cpu.vfp().unwrap();
+    assert_eq!(v.d(17), 0x0100_0100_0100_0100);
+    assert_eq!(v.d(17), v.d(18));
+    assert_eq!(cpu.reg(1), 0x8002);
+    cpu.run_budget(120);
+    assert_eq!(cpu.mode(), Mode::USER);
+    let v = cpu.vfp().unwrap();
+    assert_eq!(cpu.reg(1), 0x8016);
+    assert_eq!(v.d(0), 0x0302_0302_0302_0302);
+    assert_eq!(v.d(1), 0);
+    assert_eq!(v.d(2), 0x0504_0504_0504_0504);
+    assert_eq!(v.d(16), 0x0908_0706_0908_0706);
+    assert_eq!(v.d(17), 0x0100_0100_0100_0100);
+    assert_eq!(v.d(18), 0x0d0c_0b0a_0d0c_0b0a);
+    assert_eq!(v.d(20), 0x1110_0f0e_1110_0f0e);
+    for reg in 24..28 {
+        assert_eq!(v.d(reg).to_le_bytes(), [reg - 6; 8]);
+    }
+}
+
+#[test]
+fn lane_structure_transfers_support_high_registers_and_strides() {
+    for (code, expected) in [
+        (
+            thumb(&[
+                0xf9e1, 0xc9dd, // vld2.32 {d28[1],d30[1]},[r1:64]!
+                0xf9c2, 0xc9dd, // vst2.32 {d28[1],d30[1]},[r2:64]!
+                0xf9e1, 0xd2ed, // vld3.8 {d29[7],d30[7],d31[7]},[r1]!
+                0xf9c2, 0xd2ed, // vst3.8 {d29[7],d30[7],d31[7]},[r2]!
+                0xe7fe,
+            ]),
+            11u32,
+        ),
+        (
+            arm(&[
+                0xf4a1_17ad, // vld4.16 {d1[2],d3[2],d5[2],d7[2]},[r1]!
+                0xf482_17ad, // vst4.16 {d1[2],d3[2],d5[2],d7[2]},[r2]!
+                0xeaff_fffe,
+            ]),
+            8,
+        ),
+    ] {
+        let m = user(&code);
+        let bytes = (1..=expected as u8).collect::<Vec<_>>();
+        m.space
+            .write_bytes(0x8000, &bytes, MemAttrs::DEBUG)
+            .unwrap();
+        m.cpu.set_reg(1, 0x8000);
+        m.cpu.set_reg(2, 0x8010);
+        m.cpu.run_budget(120);
+        assert_eq!(m.cpu.mode(), Mode::USER);
+        assert_eq!(m.cpu.reg(1), 0x8000 + expected);
+        assert_eq!(m.cpu.reg(2), 0x8010 + expected);
+        let v = m.cpu.vfp().unwrap();
+        if expected == 11 {
+            assert_eq!(v.d(28), 0x0403_0201_0000_0000);
+            assert_eq!(v.d(30), 0x0a07_0605_0000_0000);
+            assert_eq!(v.d(31), 11 << 56);
+        } else {
+            assert_eq!(v.d(3), 0x0403_0000_0000);
+            assert_eq!(v.d(4), 0);
+            assert_eq!(v.d(7), 0x0807_0000_0000);
+        }
+        let mut result = alloc::vec![0;bytes.len()];
+        m.space
+            .read_bytes(0x8010, &mut result, MemAttrs::DEBUG)
+            .unwrap();
+        assert_eq!(result, bytes);
+    }
+}
+
+#[test]
+fn structure_fault_reports_first_unmapped_element_without_writeback() {
+    let cpu = user(&arm(&[0xf4a1_17ad])).cpu; // vld4.16 {d1[2],d3[2],d5[2],d7[2]},[r1]!
+    let base = RAM_SIZE as u32 - 4;
+    cpu.set_reg(1, base);
+    cpu.step();
+    assert_eq!(cpu.mode(), Mode::ABORT);
+    assert_eq!(cpu.reg(1), base);
+    assert_eq!(cpu.cp15v7().unwrap().data_fault().1, RAM_SIZE as u32);
 }
