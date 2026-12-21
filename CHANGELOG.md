@@ -10,6 +10,26 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.4.15](https://github.com/rsemu/rsemu-cpu-arm/compare/v0.4.14...v0.4.15) - 2026-12-21
+
+### Added
+
+- *(cpu-arm)* complete AArch32 Advanced SIMD and the Armv8 scalar floating point
+- *(cpu-arm)* execute A53 scalar fused multiply-add in AArch32
+- *(cpu-arm)* add AArch32 VSWP, VTRN, VUZP and VZIP
+- *(cpu-arm)* load and store AArch32 SIMD lanes and broadcast structures
+- *(cpu-arm)* widen and narrow AArch32 integer SIMD lanes
+- *(cpu-arm)* support AArch32 integer VPADD, VPMIN and VPMAX
+- *(cpu-arm)* execute AArch32 VREV on D and Q registers
+
+### Fixed
+
+- *(cpu-arm)* keep the sign of a NaN converted to an alternative half
+- *(cpu-arm)* implement AArch32 acquire and release transfers on Cortex-A53
+
+### Other
+
+- *(cpu-arm)* share the saturating and shifting lane helpers with AArch32
 ## [0.4.14](https://github.com/rsemu/rsemu-cpu-arm/compare/v0.4.13...v0.4.14) - 2026-12-20
 
 ### Added
