@@ -10,6 +10,11 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.4.16](https://github.com/rsemu/rsemu-cpu-arm/compare/v0.4.15...v0.4.16) - 2026-12-21
+
+### Added
+
+- *(cpu-arm)* let a consumer observe the A64 guest's loads and stores
 ## [0.4.15](https://github.com/rsemu/rsemu-cpu-arm/compare/v0.4.14...v0.4.15) - 2026-12-21
 
 ### Added
