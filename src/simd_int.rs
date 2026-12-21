@@ -258,3 +258,451 @@ pub const fn rev_within(value: u64, esize: u32, group: u32) -> u64 {
     }
     out
 }
+
+// ---------------------------------------------------------------------------
+// Integer element operations
+// ---------------------------------------------------------------------------
+
+/// Lanewise signed absolute difference.
+#[inline]
+#[must_use]
+pub const fn sabd(esize: u32, a: u64, b: u64) -> u64 {
+    let (x, y) = (sext(a, esize), sext(b, esize));
+    let d = if x >= y {
+        (x as i128) - (y as i128)
+    } else {
+        (y as i128) - (x as i128)
+    };
+    trunc(d as u64, esize)
+}
+
+/// Lanewise unsigned absolute difference.
+#[inline]
+#[must_use]
+pub const fn uabd(esize: u32, a: u64, b: u64) -> u64 {
+    trunc(a.abs_diff(b), esize)
+}
+
+/// Lanewise absolute value.
+#[inline]
+#[must_use]
+pub const fn abs(esize: u32, a: u64) -> u64 {
+    trunc(sext(a, esize).wrapping_abs() as u64, esize)
+}
+
+/// Lanewise negate.
+#[inline]
+#[must_use]
+pub const fn neg(esize: u32, a: u64) -> u64 {
+    trunc((a as i64).wrapping_neg() as u64, esize)
+}
+
+/// `SSHL`/`USHL`: shift by the *signed byte* in the low bits of the second
+/// operand — left when positive, right when negative.
+///
+/// One instruction covering both directions is why A64 has no vector shift
+/// right by a register: `USHL` with a negated amount is it. The shift amount
+/// is the low eight bits of the second operand read as a signed byte,
+/// whatever the element width.
+///
+/// The body is [`shift_reg`] with neither rounding nor saturation, because
+/// `SSHL`/`USHL` are the corner of one rule that `SRSHL` and `SQSHL` fill in
+/// — see [`shift_by`].
+#[inline]
+#[must_use]
+pub const fn shl_reg(esize: u32, a: u64, b: u64, signed: bool) -> u64 {
+    shift_reg(esize, a, b, signed, false, SatTo::Wrap).0
+}
+
+/// Count leading zeroes within an `esize`-wide element.
+#[inline]
+#[must_use]
+pub const fn clz(esize: u32, a: u64) -> u64 {
+    let bits = 8u32 << esize;
+    (trunc(a, esize).leading_zeros() - (64 - bits)) as u64
+}
+
+/// Count leading *sign* bits within an `esize`-wide element: the number of
+/// bits after the topmost one that equal it.
+///
+/// One less than `CLZ` of the value with its sign folded away, and that is
+/// the whole definition — `CLS` of zero is `bits - 1`, not `bits`.
+#[inline]
+#[must_use]
+pub const fn cls(esize: u32, a: u64) -> u64 {
+    let bits = 8u32 << esize;
+    let value = trunc(a, esize);
+    let folded = if (value >> (bits - 1)) & 1 == 1 {
+        trunc(!value, esize)
+    } else {
+        value
+    };
+    clz(esize, folded) - 1
+}
+
+/// Count the set bits of each byte of a value.
+#[must_use]
+pub const fn cnt_bytes(value: u64) -> u64 {
+    let mut out = 0u64;
+    let mut i = 0u32;
+    while i < 8 {
+        let byte = (value >> (i * 8)) & 0xff;
+        out |= (byte.count_ones() as u64) << (i * 8);
+        i += 1;
+    }
+    out
+}
+
+/// Reverse the bits of each byte of a value.
+#[must_use]
+pub const fn rbit_bytes(value: u64) -> u64 {
+    let mut out = 0u64;
+    let mut i = 0u32;
+    while i < 8 {
+        let byte = ((value >> (i * 8)) & 0xff) as u8;
+        out |= (byte.reverse_bits() as u64) << (i * 8);
+        i += 1;
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Saturation, and the flag that records it
+// ---------------------------------------------------------------------------
+
+/// Where a result is clamped, and to what signedness.
+///
+/// The A64 narrowing families differ only in this and in how they read their
+/// source: `SHRN` wraps, `SQSHRN` clamps to a signed range, and `SQSHRUN`
+/// reads a *signed* source and clamps to an unsigned one. Naming the bound
+/// rather than passing two booleans is what keeps `SQSHRUN` from being written
+/// as "unsigned, but signed".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SatTo {
+    /// No clamp: the low bits of the exact result, which is what `SHRN`,
+    /// `XTN`, `SSHL` and `USHL` do.
+    Wrap,
+    /// Clamp to `-2^(N-1) ..= 2^(N-1)-1`.
+    Signed,
+    /// Clamp to `0 ..= 2^N-1`.
+    Unsigned,
+}
+
+impl SatTo {
+    /// Clamp the exact result `x` into an `esize`-wide element, reporting
+    /// whether it was out of range.
+    ///
+    /// DDI 0487's `SatQ`, and the boolean is the whole reason every operation
+    /// below returns a pair: it is what sets `FPSR.QC`, and a guest reads `QC`
+    /// to learn that a lane it cannot otherwise see was clamped. Dropping the
+    /// bit would leave the flag exactly as dead as it was before this group
+    /// landed.
+    #[must_use]
+    pub const fn apply(self, x: i128, esize: u32) -> (u64, bool) {
+        let bits = 8u32 << esize;
+        match self {
+            SatTo::Wrap => (trunc(x as u64, esize), false),
+            SatTo::Signed => {
+                let max = (1i128 << (bits - 1)) - 1;
+                let min = -(1i128 << (bits - 1));
+                if x > max {
+                    (trunc(max as u64, esize), true)
+                } else if x < min {
+                    (trunc(min as u64, esize), true)
+                } else {
+                    (trunc(x as u64, esize), false)
+                }
+            }
+            SatTo::Unsigned => {
+                let max = (1i128 << bits) - 1;
+                if x > max {
+                    (trunc(max as u64, esize), true)
+                } else if x < 0 {
+                    (0, true)
+                } else {
+                    (trunc(x as u64, esize), false)
+                }
+            }
+        }
+    }
+}
+
+/// Read an `esize`-wide element as an unbounded integer.
+///
+/// `i128` rather than `i64` because that is what "unbounded" has to mean here:
+/// the sum of two doublewords, and the doubled product of two words, both
+/// leave 64 bits, and the value that does not fit is the whole subject of a
+/// saturating operation.
+#[inline]
+#[must_use]
+pub const fn value_of(x: u64, esize: u32, signed: bool) -> i128 {
+    if signed {
+        sext(x, esize) as i128
+    } else {
+        trunc(x, esize) as i128
+    }
+}
+
+/// `SQADD`: a signed add, clamped.
+#[inline]
+#[must_use]
+pub const fn sqadd(esize: u32, a: u64, b: u64) -> (u64, bool) {
+    SatTo::Signed.apply(value_of(a, esize, true) + value_of(b, esize, true), esize)
+}
+
+/// `UQADD`: an unsigned add, clamped.
+#[inline]
+#[must_use]
+pub const fn uqadd(esize: u32, a: u64, b: u64) -> (u64, bool) {
+    SatTo::Unsigned.apply(value_of(a, esize, false) + value_of(b, esize, false), esize)
+}
+
+/// `SQSUB`: a signed subtract, clamped.
+#[inline]
+#[must_use]
+pub const fn sqsub(esize: u32, a: u64, b: u64) -> (u64, bool) {
+    SatTo::Signed.apply(value_of(a, esize, true) - value_of(b, esize, true), esize)
+}
+
+/// `UQSUB`: an unsigned subtract, clamped — and the clamp at zero is the whole
+/// instruction, because an unsigned difference has nowhere else to go.
+#[inline]
+#[must_use]
+pub const fn uqsub(esize: u32, a: u64, b: u64) -> (u64, bool) {
+    SatTo::Unsigned.apply(value_of(a, esize, false) - value_of(b, esize, false), esize)
+}
+
+/// `SUQADD`: add an **unsigned** source to a **signed** accumulator, clamped
+/// signed.
+///
+/// The two operands are read with different signednesses, which is why this is
+/// not [`sqadd`] with its arguments swapped: `acc` is the destination
+/// register, read as signed, and `x` is `Vn`, read as unsigned.
+#[inline]
+#[must_use]
+pub const fn suqadd(esize: u32, acc: u64, x: u64) -> (u64, bool) {
+    SatTo::Signed.apply(
+        value_of(acc, esize, true) + value_of(x, esize, false),
+        esize,
+    )
+}
+
+/// `USQADD`: the mirror image — a **signed** source into an **unsigned**
+/// accumulator, clamped unsigned.
+#[inline]
+#[must_use]
+pub const fn usqadd(esize: u32, acc: u64, x: u64) -> (u64, bool) {
+    SatTo::Unsigned.apply(
+        value_of(acc, esize, false) + value_of(x, esize, true),
+        esize,
+    )
+}
+
+/// `SQABS`: absolute value, clamped.
+///
+/// It saturates at exactly one input — the most negative value, whose absolute
+/// value is one past the widest positive one — and that input is the only
+/// thing separating it from [`abs`].
+#[inline]
+#[must_use]
+pub const fn sqabs(esize: u32, a: u64) -> (u64, bool) {
+    let value = value_of(a, esize, true);
+    let magnitude = if value < 0 { -value } else { value };
+    SatTo::Signed.apply(magnitude, esize)
+}
+
+/// `SQNEG`: negate, clamped. Saturates at the same single input as [`sqabs`].
+#[inline]
+#[must_use]
+pub const fn sqneg(esize: u32, a: u64) -> (u64, bool) {
+    SatTo::Signed.apply(-value_of(a, esize, true), esize)
+}
+
+/// The shift-by-an-amount rule shared by eight instructions.
+///
+/// DDI 0487 states `SSHL`, `USHL`, `SRSHL`, `URSHL`, `SQSHL`, `UQSHL`,
+/// `SQRSHL` and `UQRSHL` as one piece of pseudocode with three switches, and
+/// they are one function here for the same reason: the rounding constant is
+/// added to the *unbounded* value before the shift, and the saturation applies
+/// to the *unbounded* result after it. Eight separate bodies is how the
+/// rounding ends up on the wrong side of the shift.
+///
+/// A negative `amount` is a shift right, which can neither overflow nor lose
+/// its sign, so the `to` bound only ever fires on a left shift.
+#[must_use]
+pub const fn shift_by(
+    esize: u32,
+    a: u64,
+    amount: i32,
+    signed: bool,
+    rounding: bool,
+    to: SatTo,
+) -> (u64, bool) {
+    let bits = 8i32 << esize;
+    let value = value_of(a, esize, signed);
+    if amount >= 0 {
+        if value == 0 {
+            return (0, false);
+        }
+        if amount >= bits {
+            // Every significant bit has left the element, so the exact result
+            // is out of range in whichever direction the value pointed.
+            return match to {
+                SatTo::Wrap => (0, false),
+                _ => to.apply(if value > 0 { i128::MAX } else { i128::MIN }, esize),
+            };
+        }
+        return to.apply(value << amount, esize);
+    }
+    // Clamped at 127 because a shift amount is a *signed byte* and can name
+    // -128, where `1 << (sh - 1)` would leave `i128`. The answer is the same
+    // at every amount past the element width: nothing survives the shift.
+    let sh = if amount <= -127 {
+        127u32
+    } else {
+        (-amount) as u32
+    };
+    let round = if rounding { 1i128 << (sh - 1) } else { 0 };
+    to.apply((value + round) >> sh, esize)
+}
+
+/// The same, taking the amount from the low signed byte of a second operand —
+/// which is how A64 spells it, whatever the element width.
+#[inline]
+#[must_use]
+pub const fn shift_reg(
+    esize: u32,
+    a: u64,
+    b: u64,
+    signed: bool,
+    rounding: bool,
+    to: SatTo,
+) -> (u64, bool) {
+    let amount = ((b & 0xff) as u8) as i8 as i32;
+    shift_by(esize, a, amount, signed, rounding, to)
+}
+
+/// `SHADD`/`UHADD`/`SRHADD`/`URHADD`/`SHSUB`/`UHSUB`: a sum or difference kept
+/// at the element width by shifting it right one place rather than by
+/// discarding the carry.
+///
+/// None of the six can leave the element's range, so **none of them touches
+/// `FPSR.QC`** — which is why this returns a plain value while everything else
+/// in this section returns a pair. `SRHADD`/`URHADD` are here for the
+/// rounding, not for a saturation they do not do.
+#[must_use]
+pub const fn halve(
+    esize: u32,
+    a: u64,
+    b: u64,
+    signed: bool,
+    rounding: bool,
+    subtract: bool,
+) -> u64 {
+    let x = value_of(a, esize, signed);
+    let y = value_of(b, esize, signed);
+    let exact = if subtract {
+        x - y
+    } else {
+        x + y + (rounding as i128)
+    };
+    trunc((exact >> 1) as u64, esize)
+}
+
+/// `ADDHN`/`RADDHN`/`SUBHN`/`RSUBHN`: a sum or difference of two elements
+/// twice as wide as the result, of which only the **top** half is kept.
+///
+/// `esize` is the **destination** width, so the arithmetic happens at
+/// `esize + 1` and the result is `sum<2N-1:N>` (DDI 0487, `ADDHN`'s operation
+/// pseudocode).
+///
+/// # Why no `signed` parameter
+///
+/// Because there is nothing for one to select. The sum of two `2N`-bit
+/// elements is the same bit pattern whether they are read as signed or
+/// unsigned — two's complement addition is the same operation — and the top
+/// `N` bits of that pattern are therefore the same too. The `U` bit of this
+/// encoding group, which everywhere else in it means *unsigned*, is the
+/// **rounding** bit here, which is the trap: an implementation that read `U`
+/// the way its neighbours do would compute `ADDHN` for `RADDHN` and be wrong
+/// by one half-ulp on exactly the inputs that round up.
+///
+/// It does not saturate — the top half of a sum cannot leave the destination's
+/// range, by construction — so it returns a plain value and never touches
+/// `FPSR.QC`.
+#[must_use]
+pub const fn add_narrow(esize: u32, a: u64, b: u64, rounding: bool, subtract: bool) -> u64 {
+    let wide = esize + 1;
+    let bits = 8u32 << esize;
+    let sum = if subtract {
+        sub(wide, a, b)
+    } else {
+        add(wide, a, b)
+    };
+    // The rounding constant is added at the *wide* width and is allowed to
+    // wrap there, which is what makes `RADDHN` of two maximal elements the
+    // architecture's answer rather than a widened one.
+    let rounded = if rounding {
+        add(wide, sum, 1u64 << (bits - 1))
+    } else {
+        sum
+    };
+    trunc(rounded >> bits, esize)
+}
+
+/// `SQDMULH`/`SQRDMULH`: the top half of a **doubled** signed product.
+///
+/// The doubling is what makes it saturate at all. `-2^(N-1)` times itself is
+/// `2^(2N-2)`; doubling that gives `2^(2N-1)`, whose top half is `2^(N-1)` —
+/// exactly one past the widest positive element. That single input pair is the
+/// whole difference between this and a plain multiply-returning-high, and it is
+/// the case a test has to contain.
+#[must_use]
+pub const fn sqdmulh(esize: u32, a: u64, b: u64, rounding: bool) -> (u64, bool) {
+    let bits = 8u32 << esize;
+    let doubled = 2 * value_of(a, esize, true) * value_of(b, esize, true);
+    let product = if rounding {
+        doubled + (1i128 << (bits - 1))
+    } else {
+        doubled
+    };
+    SatTo::Signed.apply(product >> bits, esize)
+}
+
+/// `SQDMULL`: a doubled signed product in an element twice as wide.
+///
+/// `esize` is the **source** width. The only input that saturates is the pair
+/// of most-negative values, for the same reason as [`sqdmulh`].
+#[inline]
+#[must_use]
+pub const fn sqdmull(esize: u32, a: u64, b: u64) -> (u64, bool) {
+    SatTo::Signed.apply(
+        2 * value_of(a, esize, true) * value_of(b, esize, true),
+        esize + 1,
+    )
+}
+
+/// The shift-right-and-narrow rule, from `SHRN` through `SQRSHRUN` — and the
+/// extract-narrows, which are this at `shift == 0`.
+///
+/// `esize` is the **destination** width and the source is one width wider,
+/// which is what "narrow" means here. `signed` says how the source is read and
+/// `to` says how the destination is bounded; the two are independent because
+/// `SQSHRUN` reads signed and writes unsigned.
+#[must_use]
+pub const fn shift_narrow(
+    esize: u32,
+    a: u64,
+    shift: u32,
+    signed: bool,
+    rounding: bool,
+    to: SatTo,
+) -> (u64, bool) {
+    let value = value_of(a, esize + 1, signed);
+    let round = if rounding && shift > 0 {
+        1i128 << (shift - 1)
+    } else {
+        0
+    };
+    to.apply((value + round) >> shift, esize)
+}
