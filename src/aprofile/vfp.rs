@@ -231,6 +231,26 @@ impl Default for VfpRegs {
 /// `FPSID` for a Cortex-A9 FPU (DDI 0408). See the module docs for the fields.
 pub const FPSID_CORTEX_A9: u32 = 0x4103_3094;
 
+/// `FPSID` of a Cortex-A53 (Cortex-A53 TRM, DDI 0500, table 11-8).
+pub const FPSID_CORTEX_A53: u32 = 0x4103_4034;
+
+/// `MVFR1` in AArch32 on an Armv8 part. With Advanced SIMD this is the
+/// Cortex-A53's `0x12111111` (DDI 0500, table 11-10). Without, only the
+/// floating-point fields remain: fused multiply-add, half precision to
+/// single and double, default NaN and flush-to-zero.
+#[must_use]
+pub const fn mvfr1_v8(simd: bool) -> u32 {
+    if simd { 0x1211_1111 } else { 0x1200_0011 }
+}
+
+/// `MVFR2` in AArch32 on an Armv8 part: the directed rounding, `VSEL`
+/// and `VMAXNM` group, and its Advanced SIMD counterpart (DDI 0500,
+/// table 11-11: `0x00000043`).
+#[must_use]
+pub const fn mvfr2_v8(simd: bool) -> u32 {
+    if simd { 0x43 } else { 0x40 }
+}
+
 /// `MVFR0` for VFPv3-D32 as a Cortex-A9 has it (DDI 0408).
 pub const MVFR0_VFPV3_D32: u32 = 0x1011_0222;
 
@@ -287,6 +307,8 @@ pub mod sysreg {
     pub const FPSID: u8 = 0b0000;
     /// `FPSCR`.
     pub const FPSCR: u8 = 0b0001;
+    /// `MVFR2`, an Armv8 register.
+    pub const MVFR2: u8 = 0b0101;
     /// `MVFR1`.
     pub const MVFR1: u8 = 0b0110;
     /// `MVFR0`.
@@ -316,6 +338,8 @@ pub mod fpscr {
     pub const C: u32 = 1 << 29;
     /// Overflow condition flag.
     pub const V: u32 = 1 << 28;
+    /// Cumulative saturation, set by Advanced SIMD.
+    pub const QC: u32 = 1 << 27;
     /// Alternative half-precision format for `VCVTB`/`VCVTT`.
     pub const AHP: u32 = 1 << 26;
     /// Default NaN mode.
@@ -677,6 +701,38 @@ pub fn single_to_half(value: u32, ahp: bool, env: Env) -> (u16, Flags) {
             }
             let v = v as u16;
             (v + (1 << 10), f | flags)
+        }
+    }
+}
+
+/// `FPConvert` from a double to a half in either format, rounded once.
+/// The alternative format follows [`single_to_half`].
+#[must_use]
+pub fn double_to_half(value: u64, ahp: bool, env: Env) -> (u16, Flags) {
+    let mut flags = Flags::NONE;
+    let value = flush_input(true, value, env, &mut flags);
+    let env = env.flush(false);
+    let sign = (value >> 48) as u16 & 0x8000;
+    if !ahp {
+        let (v, f) = rsemu_float::convert::<B64, B16>(value, env);
+        return (v as u16, f | flags);
+    }
+    match rsemu_float::classify::<B64>(value) {
+        Category::QuietNan | Category::SignalingNan => (sign, flags | Flags::INVALID),
+        Category::NegativeInfinity | Category::PositiveInfinity => {
+            (sign | 0x7fff, flags | Flags::INVALID)
+        }
+        _ => {
+            // Below 2^15 the formats agree. Above, round one binade down.
+            if value & !(1 << 63) < 0x40e0_0000_0000_0000 {
+                let (v, f) = rsemu_float::convert::<B64, B16>(value, env);
+                return (v as u16, f | flags);
+            }
+            let (v, f) = rsemu_float::convert::<B64, B16>(value - (1 << 52), env);
+            if f.contains(Flags::OVERFLOW) {
+                return (sign | 0x7fff, flags | Flags::INVALID);
+            }
+            (v as u16 + (1 << 10), f | flags)
         }
     }
 }

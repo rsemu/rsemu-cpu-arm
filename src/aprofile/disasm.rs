@@ -202,6 +202,10 @@ impl fmt::Display for Listed {
                                 return v.format(insn.cond, f);
                             }
                         }
+                        #[cfg(feature = "cpu-arm-aprofile-vfp")]
+                        if let Some(v) = super::vfpisa::V8::decode(insn.raw) {
+                            return v.format(insn.cond, f);
+                        }
                         write!(f, "{insn}")
                     }
                 }

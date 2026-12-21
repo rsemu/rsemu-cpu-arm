@@ -1374,6 +1374,10 @@ fn fmt_wide(
             return v.format(cond, f);
         }
     }
+    #[cfg(feature = "cpu-arm-aprofile-vfp")]
+    if let Some(v) = super::vfpisa::V8::decode(d.raw) {
+        return v.format(cond, f);
+    }
     match d.insn {
         Insn::DataProc {
             op,

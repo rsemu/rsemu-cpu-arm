@@ -206,11 +206,14 @@ cpu-arm-aprofile-lift = ["cpu-arm-aprofile", "jit"]
 # this feature, naming it, rather than quietly becoming a part without an FPU
 # (ROADMAP.md §6.1.1). The arithmetic is the crate's software IEEE-754
 # (`float`), so a guest FPU is bit-reproducible across hosts (ROADMAP.md §9.1).
-# A separate opt-in preset provides an integer Advanced SIMD subset.
+# A separate opt-in preset provides AArch32 Advanced SIMD.
 cpu-arm-aprofile-vfp = ["cpu-arm-aprofile", "rsemu-float", "rsemu-float/float"]
 
-# AArch32 integer SIMD subset for the cortex-a53-a32-simd preset only.
-# Shares the VFP register file and the A64 integer lane helpers.
+# AArch32 Advanced SIMD (NEON) for the cortex-a53-a32-simd preset only: the
+# integer, saturating, shifting, widening and single-precision vector
+# operations and the structure loads and stores, which is what a userspace
+# built for a Cortex-A53 expects to find. No Cryptographic Extension. Shares
+# the VFP register file and the A64 integer lane helpers.
 cpu-arm-aprofile-neon = ["cpu-arm-aprofile-vfp"]
 
 # ARMv6-M for `cpu-arm-v7m` -- the Cortex-M0, Cortex-M0+ and SecurCore SC000

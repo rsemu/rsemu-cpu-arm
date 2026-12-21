@@ -31,7 +31,8 @@
 //! loads and stores and a [Generic Timer](timer).
 //! Cores sharing a cluster in one machine exchange SEV and broadcast
 //! TLB maintenance. With `cpu-arm-aprofile-neon`, the opt-in
-//! `cortex-a53-a32-simd` preset adds an A32/T32 integer SIMD subset.
+//! `cortex-a53-a32-simd` preset adds A32/T32 Advanced SIMD without the
+//! Cryptographic Extension.
 //! AArch64 is a separate CPU class.
 //!
 //! Between the two sits the ARM1176JZF-S ([`Config::ARM1176JZFS`],
@@ -55,7 +56,7 @@
 //! ARM926EJ-S is bit-for-bit what it was and a feature probe on it still
 //! traps. `tests/conformance/ledgers/cpu-arm-aprofile-a32.txt` lists what is
 //! deliberately absent (`SMC` executes as Undefined; Monitor mode, a global
-//! exclusive monitor, ThumbEE and complete Advanced SIMD are outside it).
+//! exclusive monitor and ThumbEE are outside it).
 //!
 //! # Translated execution
 //!
@@ -809,7 +810,7 @@ impl Config {
         ..Config::ARM926EJS
     };
 
-    /// The AArch32 Cortex-A53 with an integer Advanced SIMD subset.
+    /// The AArch32 Cortex-A53 with Advanced SIMD.
     /// The normal `CORTEX_A53_A32` preset is unchanged in the same build.
     #[cfg(feature = "cpu-arm-aprofile-neon")]
     pub const CORTEX_A53_A32_SIMD: Config = Config {
@@ -1458,7 +1459,7 @@ impl Arm {
         }
         if cfg.arch.ext.neon && !cfg.supports_integer_simd() {
             return Err(Error::Property(
-                "integer SIMD requires cpu-arm-aprofile-neon and cortex-a53-a32-simd with its CP15"
+                "Advanced SIMD requires cpu-arm-aprofile-neon and cortex-a53-a32-simd with its CP15"
                     .into(),
             ));
         }

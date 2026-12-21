@@ -456,6 +456,191 @@ impl Fused {
     }
 }
 
+/// The Armv8 scalar additions (DDI 0487 F6.1: `VSEL`, `VMAXNM`,
+/// `VMINNM`, `VRINT*`, `VCVT{A,N,P,M}` and `VCVTB`/`VCVTT` on doubles).
+/// Kept apart from the public VFPv3 decoder for the reason [`Fused`] is.
+#[derive(Clone, Copy)]
+pub(super) enum V8 {
+    /// `VSEL<cc>`: `cc` is 0 for EQ, 1 for VS, 2 for GE and 3 for GT.
+    Select {
+        dp: bool,
+        d: u8,
+        n: u8,
+        m: u8,
+        cc: u8,
+    },
+    /// `VMAXNM` or `VMINNM`.
+    Extremum {
+        dp: bool,
+        d: u8,
+        n: u8,
+        m: u8,
+        min: bool,
+    },
+    /// `VRINTA/N/P/M`, with the two-bit `RM` field.
+    RoundDirected { dp: bool, d: u8, m: u8, rm: u8 },
+    /// `VCVTA/N/P/M` to a 32-bit integer in `Sd`.
+    ToIntDirected {
+        dp: bool,
+        d: u8,
+        m: u8,
+        rm: u8,
+        signed: bool,
+    },
+    /// `VRINTR`, `VRINTZ` or `VRINTX`.
+    Round { dp: bool, d: u8, m: u8, mode: Rint },
+    /// `VCVTB`/`VCVTT` between a half and a double. `d` is a double
+    /// register when widening and a single register otherwise.
+    HalfDouble {
+        d: u8,
+        m: u8,
+        to_half: bool,
+        top: bool,
+    },
+}
+
+/// The rounding of the conditional `VRINT` forms.
+#[derive(Clone, Copy)]
+pub(super) enum Rint {
+    /// `VRINTR`: the `FPSCR` mode.
+    Current,
+    /// `VRINTZ`: toward zero.
+    Zero,
+    /// `VRINTX`: the `FPSCR` mode, reporting Inexact.
+    Exact,
+}
+
+impl V8 {
+    pub(super) fn decode(w: u32) -> Option<Self> {
+        if w & 0x0f00_0e10 != 0x0e00_0a00 {
+            return None;
+        }
+        let dp = bit(w, 8);
+        let (d, n, m) = (reg_d(w, dp), reg_n(w, dp), reg_m(w, dp));
+        if w >> 28 != 0xf {
+            if w & 0x00b0_0040 != 0x00b0_0040 {
+                return None;
+            }
+            let round = |mode| Some(V8::Round { dp, d, m, mode });
+            return match (field(w, 19, 16), bit(w, 7)) {
+                (0b0010, top) if dp => Some(V8::HalfDouble {
+                    d,
+                    m: reg_m(w, false),
+                    to_half: false,
+                    top,
+                }),
+                (0b0011, top) if dp => Some(V8::HalfDouble {
+                    d: reg_d(w, false),
+                    m,
+                    to_half: true,
+                    top,
+                }),
+                (0b0110, false) => round(Rint::Current),
+                (0b0110, true) => round(Rint::Zero),
+                (0b0111, false) => round(Rint::Exact),
+                _ => None,
+            };
+        }
+        let rm = field(w, 17, 16) as u8;
+        match (bit(w, 23), field(w, 21, 20), bit(w, 6)) {
+            (false, cc, false) => Some(V8::Select {
+                dp,
+                d,
+                n,
+                m,
+                cc: cc as u8,
+            }),
+            (true, 0, min) => Some(V8::Extremum { dp, d, n, m, min }),
+            (true, 3, true) if field(w, 19, 18) == 0b10 && !bit(w, 7) => {
+                Some(V8::RoundDirected { dp, d, m, rm })
+            }
+            (true, 3, true) if field(w, 19, 18) == 0b11 => Some(V8::ToIntDirected {
+                dp,
+                d: reg_d(w, false),
+                m,
+                rm,
+                signed: bit(w, 7),
+            }),
+            _ => None,
+        }
+    }
+
+    /// The highest double register named, for a D16 part.
+    pub(super) const fn max_double(self) -> Option<u8> {
+        const fn max(a: u8, b: u8) -> u8 {
+            if a > b { a } else { b }
+        }
+        match self {
+            V8::Select {
+                dp: true, d, n, m, ..
+            }
+            | V8::Extremum {
+                dp: true, d, n, m, ..
+            } => Some(max(d, max(n, m))),
+            V8::RoundDirected { dp: true, d, m, .. } | V8::Round { dp: true, d, m, .. } => {
+                Some(max(d, m))
+            }
+            V8::ToIntDirected { dp: true, m, .. } => Some(m),
+            V8::HalfDouble {
+                d, to_half: false, ..
+            } => Some(d),
+            V8::HalfDouble {
+                m, to_half: true, ..
+            } => Some(m),
+            _ => None,
+        }
+    }
+
+    pub(super) fn format(self, cond: Cond, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const RM: [&str; 4] = ["A", "N", "P", "M"];
+        match self {
+            V8::Select { dp, d, n, m, cc } => {
+                let cc = ["EQ", "VS", "GE", "GT"][usize::from(cc & 3)];
+                let r = |index| R(dp, index);
+                write!(f, "VSEL{cc}{} {}, {}, {}", ty(dp), r(d), r(n), r(m))
+            }
+            V8::Extremum { dp, d, n, m, min } => {
+                let name = if min { "VMINNM" } else { "VMAXNM" };
+                let r = |index| R(dp, index);
+                write!(f, "{name}{} {}, {}, {}", ty(dp), r(d), r(n), r(m))
+            }
+            V8::RoundDirected { dp, d, m, rm } => {
+                let rm = RM[usize::from(rm & 3)];
+                write!(f, "VRINT{rm}{} {}, {}", ty(dp), R(dp, d), R(dp, m))
+            }
+            V8::ToIntDirected {
+                dp,
+                d,
+                m,
+                rm,
+                signed,
+            } => {
+                let rm = RM[usize::from(rm & 3)];
+                let to = if signed { ".S32" } else { ".U32" };
+                write!(f, "VCVT{rm}{to}{} {}, {}", ty(dp), R(false, d), R(dp, m))
+            }
+            V8::Round { dp, d, m, mode } => {
+                let mode = match mode {
+                    Rint::Current => "R",
+                    Rint::Zero => "Z",
+                    Rint::Exact => "X",
+                };
+                write!(f, "VRINT{mode}{cond}{} {}, {}", ty(dp), R(dp, d), R(dp, m))
+            }
+            V8::HalfDouble { d, m, to_half, top } => {
+                let name = if top { "VCVTT" } else { "VCVTB" };
+                let types = if to_half { ".F16.F64" } else { ".F64.F16" };
+                write!(
+                    f,
+                    "{name}{cond}{types} {}, {}",
+                    R(!to_half, d),
+                    R(to_half, m)
+                )
+            }
+        }
+    }
+}
+
 /// The destination register at a precision: `Vd:D` or `D:Vd`.
 const fn reg_d(w: u32, dp: bool) -> u8 {
     reg(field(w, 15, 12), (w >> 22) & 1, dp)

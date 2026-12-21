@@ -59,7 +59,8 @@ use rsemu_float::Round;
 use super::super::cp::{AccessKind, Fault};
 use super::super::psr;
 use super::super::vfp::{self, fpexc, fpscr, sysreg};
-use super::super::vfpisa::{self, DataOp, Fused, UnaryOp, VfpInsn};
+use super::super::vfpisa::{self, DataOp, Fused, Rint, UnaryOp, V8, VfpInsn};
+use super::fpops;
 use super::{Abort, Ex, Exec};
 
 /// What the access checks say about one VFP instruction.
@@ -77,6 +78,7 @@ enum Permit {
 enum Scalar {
     Base(VfpInsn),
     Fused(Fused),
+    V8(V8),
 }
 
 impl Exec<'_> {
@@ -92,7 +94,9 @@ impl Exec<'_> {
         };
         let scalar = vfpisa::decode(word).map(Scalar::Base).or_else(|| {
             if self.cfg.arch.version == super::super::Version::V8_A32 {
-                Fused::decode(word).map(Scalar::Fused)
+                Fused::decode(word)
+                    .map(Scalar::Fused)
+                    .or_else(|| V8::decode(word).map(Scalar::V8))
             } else {
                 None
             }
@@ -107,11 +111,31 @@ impl Exec<'_> {
             self.undefined_instruction();
             return Ok(());
         };
+        self.run_scalar(word, insn, unit)
+    }
+
+    /// The Armv8 scalar forms with a `1111` condition field: `VSEL`,
+    /// `VMAXNM`, `VMINNM`, `VRINTA/N/P/M` and `VCVTA/N/P/M`. `None`
+    /// when the word is not one of them on this part.
+    pub(super) fn execute_vfp_unconditional(&mut self, word: u32) -> Option<Ex> {
+        let unit = self.cfg.arch.ext.vfp?;
+        if word >> 28 != 0xf || self.cfg.arch.version != super::super::Version::V8_A32 {
+            return None;
+        }
+        let insn = V8::decode(word)?;
+        Some(self.run_scalar(word, Scalar::V8(insn), unit))
+    }
+
+    fn run_scalar(&mut self, word: u32, insn: Scalar, unit: super::super::arch::Vfp) -> Ex {
         match self.vfp_permitted(word, insn, unit) {
             Permit::Yes => match insn {
                 Scalar::Base(v) => self.run_vfp(v),
                 Scalar::Fused(v) => {
                     self.run_fused(v);
+                    Ok(())
+                }
+                Scalar::V8(v) => {
+                    self.run_v8(v);
                     Ok(())
                 }
             },
@@ -159,6 +183,7 @@ impl Exec<'_> {
         let (needs_v3, max_double, data) = match insn {
             Scalar::Base(i) => (i.needs_v3(), i.max_double(), i.is_data_processing()),
             Scalar::Fused(f) => (true, f.dp.then(|| f.d.max(f.n).max(f.m)), true),
+            Scalar::V8(v) => (true, v.max_double(), true),
         };
         if unit.version < 3 && needs_v3 {
             return Permit::Undefined;
@@ -189,6 +214,87 @@ impl Exec<'_> {
             crate::fma32::mul_add_g::<rsemu_float::B32>(acc, n, m, r.env())
         };
         self.vfp_finish(f.dp, f.d, value, flags);
+    }
+
+    /// DDI 0487 F6.1.
+    fn run_v8(&mut self, insn: V8) {
+        use rsemu_float::{B32, B64, Flags};
+        let env = self.state.vfp.env();
+        match insn {
+            V8::Select { dp, d, n, m, cc } => {
+                let flag = |bit| self.state.regs.cpsr & bit != 0;
+                let ge = flag(psr::N) == flag(psr::V);
+                let taken = match cc {
+                    0 => flag(psr::Z),
+                    1 => flag(psr::V),
+                    2 => ge,
+                    _ => ge && !flag(psr::Z),
+                };
+                let r = &mut self.state.vfp;
+                r.set(dp, d, r.get(dp, if taken { n } else { m }));
+            }
+            V8::Extremum { dp, d, n, m, min } => {
+                let r = &self.state.vfp;
+                let (a, b) = (r.get(dp, n), r.get(dp, m));
+                let (value, flags) = if dp {
+                    fpops::max_min_num::<B64>(a, b, min, env)
+                } else {
+                    fpops::max_min_num::<B32>(a, b, min, env)
+                };
+                self.vfp_finish(dp, d, value, flags);
+            }
+            V8::RoundDirected { dp, d, m, rm } => {
+                let env = env.round(fpops::directed(u32::from(rm)));
+                self.vfp_round(dp, d, m, env, false);
+            }
+            V8::Round { dp, d, m, mode } => {
+                let (env, exact) = match mode {
+                    Rint::Current => (env, false),
+                    Rint::Zero => (env.round(Round::TowardZero), false),
+                    Rint::Exact => (env, true),
+                };
+                self.vfp_round(dp, d, m, env, exact);
+            }
+            V8::ToIntDirected {
+                dp,
+                d,
+                m,
+                rm,
+                signed,
+            } => {
+                let a = self.state.vfp.get(dp, m);
+                let env = env.round(fpops::directed(u32::from(rm)));
+                let (value, flags) = vfp::to_int(dp, a, signed, env);
+                self.vfp_finish(false, d, u64::from(value), flags);
+            }
+            V8::HalfDouble { d, m, to_half, top } => {
+                let ahp = self.state.vfp.fpscr & fpscr::AHP != 0;
+                let shift = if top { 16 } else { 0 };
+                if to_half {
+                    let (half, flags) = vfp::double_to_half(self.state.vfp.d(m), ahp, env);
+                    let old = self.state.vfp.s(d);
+                    let value = (old & !(0xffff << shift)) | (u32::from(half) << shift);
+                    self.vfp_finish(false, d, u64::from(value), flags);
+                } else {
+                    // Both steps are exact, so the pair rounds nowhere.
+                    let half = (self.state.vfp.s(m) >> shift) as u16;
+                    let (single, f1) = vfp::half_to_single(half, ahp, env);
+                    let (value, f2) = vfp::convert_precision(true, u64::from(single), env);
+                    let flags: Flags = f1 | f2;
+                    self.vfp_finish(true, d, value, flags);
+                }
+            }
+        }
+    }
+
+    fn vfp_round(&mut self, dp: bool, d: u8, m: u8, env: rsemu_float::Env, exact: bool) {
+        let a = self.state.vfp.get(dp, m);
+        let (value, flags) = if dp {
+            fpops::round_int::<rsemu_float::B64>(a, env, exact)
+        } else {
+            fpops::round_int::<rsemu_float::B32>(a, env, exact)
+        };
+        self.vfp_finish(dp, d, value, flags);
     }
 
     #[allow(clippy::too_many_lines)] // One arm per form; splitting hides the table.
@@ -459,12 +565,16 @@ impl Exec<'_> {
             self.undefined_instruction();
             return;
         }
+        let v8 = self.cfg.arch.version == super::super::Version::V8_A32;
         if to_core {
             let value = match reg {
                 sysreg::FPSCR => self.state.vfp.fpscr,
+                sysreg::FPSID if v8 => vfp::FPSID_CORTEX_A53,
                 sysreg::FPSID => vfp::fpsid(unit),
                 sysreg::MVFR0 => vfp::mvfr0(unit),
+                sysreg::MVFR1 if v8 => vfp::mvfr1_v8(self.cfg.arch.ext.neon),
                 sysreg::MVFR1 => vfp::mvfr1(unit),
+                sysreg::MVFR2 if v8 => vfp::mvfr2_v8(self.cfg.arch.ext.neon),
                 sysreg::FPEXC => self.state.vfp.fpexc,
                 // `FPINST`/`FPINST2` are subarchitecture registers a
                 // Cortex-A9 does not have.
@@ -483,7 +593,11 @@ impl Exec<'_> {
         } else {
             let value = self.reg(rt);
             match reg {
-                sysreg::FPSCR => self.state.vfp.fpscr = value & fpscr::WRITABLE,
+                sysreg::FPSCR => {
+                    // `QC` exists only with Advanced SIMD (DDI 0406C B4.1.58).
+                    let qc = if self.cfg.arch.ext.neon { fpscr::QC } else { 0 };
+                    self.state.vfp.fpscr = value & (fpscr::WRITABLE | qc);
+                }
                 sysreg::FPEXC => self.state.vfp.fpexc = value & fpexc::WRITABLE,
                 // `FPSID` is read-only and a write is ignored.
                 sysreg::FPSID => {}

@@ -76,10 +76,15 @@ integer divide, short-descriptor translation and VFPv3-D32. Both A53
 presets also support the Armv8-A acquire/release instructions in A32
 and T32. LDA and STL transfer bytes, halfwords or words. LDAEX and
 STLEX use the exclusive monitor and also support doublewords.
-Both presets also implement scalar VFMA, VFMS, VFNMA and VFNMS for
-single and double precision. Other VFPv4 extensions remain unadvertised.
+Both presets also implement scalar VFMA, VFMS, VFNMA and VFNMS and the
+Armv8 scalar additions for single and double precision: VSEL, VMAXNM,
+VMINNM, VRINTA, VRINTN, VRINTP, VRINTM, VRINTZ, VRINTR, VRINTX, VCVTA,
+VCVTN, VCVTP, VCVTM and VCVTB and VCVTT between half and double precision.
+FPSID, MVFR1 and MVFR2 read as the Cortex-A53's, with the Advanced SIMD
+fields clear on the preset without it.
 The part reports its own MIDR and the implemented feature subset.
-AArch64 transitions, EL2, EL3, LPAE and Advanced SIMD are outside it.
+AArch64 transitions, EL2, EL3 and LPAE are outside it. Advanced SIMD is
+the opt-in preset below.
 CP14 supports AArch32 debug identification reads for kernel discovery.
 Debug controls and breakpoint events are unimplemented, so the core
 leaves `ID_DFR0.CopDbg` clear.
@@ -92,7 +97,7 @@ interrupt controller. Set a distinct `cpu-id` on each sibling.
 Cores in the same machine and `cluster-id` exchange SEV events and
 inner-shareable TLB invalidations.
 
-### Optional AArch32 integer SIMD
+### Optional AArch32 Advanced SIMD
 
 Enable `cpu-arm-aprofile-neon` and select `cpu = "cortex-a53-a32-simd"`
 on `cpu.arm` or use `Config::CORTEX_A53_A32_SIMD`. This preset requires
@@ -101,26 +106,47 @@ behavior. SIMD shares the VFP register file and snapshot layout. Access
 requires CPACR permissions for CP10 and CP11, both disable bits clear
 and FPEXC.EN set. Both translated engines use interpreter fallback.
 
-The subset follows Arm DDI 0406C A7.4, A7.7, A7.8, A8.8 and B1.11.1 for A32
-and T32. It handles these forms.
+A userspace built for a Cortex-A53 uses Advanced SIMD without probing for
+it, in its dynamic loader and C library, so a Linux distribution for the
+part needs this preset.
+
+The implementation follows Arm DDI 0406C A7.4, A7.7, A7.8, A8.8 and B1.11.1
+and the Armv8 additions of DDI 0487 F6.1, for A32 and T32.
 
 - Three-register logical operations, including bit selection and insertion.
-- Integer VADD, VSUB, VMUL, VMLA, VMLS, VCEQ, VCGE, VCGT, VTST, VMAX and
-  VMIN. Only VADD and VSUB accept 64-bit integer elements.
+- Integer VADD, VSUB, VMUL, VMLA, VMLS, VCEQ, VCGE, VCGT, VTST, VMAX, VMIN,
+  VABD, VABA, VHADD, VRHADD, VHSUB and polynomial VMUL.
+- Saturating VQADD, VQSUB, VQDMULH, VQRDMULH, VQABS and VQNEG, and the
+  register shifts VSHL, VRSHL, VQSHL and VQRSHL. Saturation sets FPSCR.QC.
+- Shifts by immediate: VSHR, VSRA, VRSHR, VRSRA, VSRI, VSLI, VSHL, VQSHL
+  and VQSHLU, and the narrowing VSHRN, VRSHRN, VQSHRN, VQRSHRN, VQSHRUN and
+  VQRSHRUN.
+- Widening and narrowing: VMOVL, VSHLL, VMOVN, VQMOVN, VQMOVUN, VADDL,
+  VSUBL, VADDW, VSUBW, VADDHN, VRADDHN, VSUBHN, VRSUBHN, VABAL, VABDL,
+  VMLAL, VMLSL, VMULL (integer and polynomial), VQDMULL, VQDMLAL and
+  VQDMLSL.
+- Multiplication by a scalar lane: VMUL, VMLA, VMLS, VMULL, VMLAL, VMLSL,
+  VQDMULH, VQRDMULH, VQDMULL, VQDMLAL and VQDMLSL.
+- Two-register operations: VPADDL, VPADAL, VCLS, VCLZ, VCNT, VMVN, VABS,
+  VNEG and the comparisons with zero.
+- Single-precision VADD, VSUB, VMUL, VMLA, VMLS, VFMA, VFMS, VABD, VABS,
+  VNEG, VMAX, VMIN, VMAXNM, VMINNM, VPADD, VPMAX, VPMIN, the comparisons
+  including VACGE and VACGT, VRECPE, VRSQRTE, VRECPS, VRSQRTS, VRINT with
+  each rounding, and VCVT to and from integers and fixed point, with each
+  directed rounding, and to and from half precision. These use the
+  standard FPSCR value and accumulate exception flags in FPSCR.
 - VMOV, VMVN, VORR and VBIC with modified immediates.
 - VDUP from a core register or vector lane, and VMOV between a core register and a lane.
 - Byte table lookups (VTBL and VTBX) and extraction (VEXT) across vectors.
 - VREV16, VREV32 and VREV64 within each D or Q register.
 - VSWP, VTRN, VZIP and VUZP on D and Q registers.
 - Integer VPADD, VPMIN and VPMAX on pairs of 8, 16 or 32-bit lanes.
-- VMOVL, VMOVN, VSHLL, VSHRN and VRSHRN, including full-width shifts.
-- VLD1–VLD4 into a single lane or all lanes, and VST1–VST4 from one lane.
-- VLD1 and VST1 of one to four consecutive D registers with optional
-  post-indexing, including alignment and memory faults.
+- VLD1–VLD4 and VST1–VST4 of whole registers, single lanes and, for loads,
+  all lanes, with optional post-indexing, alignment and memory faults.
 
-Other Advanced SIMD operations, including vector floating-point arithmetic
-and saturating operations, raise Undefined. MVFR1 keeps all Advanced SIMD
-fields clear because the preset lacks complete NEON instruction groups.
+The Cryptographic Extension (AES, SHA and VMULL.P64) and half-precision
+arithmetic are absent and raise Undefined; the ID registers do not
+advertise them.
 
 ## Developing
 

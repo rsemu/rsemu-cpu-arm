@@ -134,8 +134,8 @@ pub struct Extensions {
     pub idiv_arm: bool,
     /// The VFP floating-point extension, if present.
     pub vfp: Option<Vfp>,
-    /// Opt into the AArch32 integer Advanced SIMD subset. Requires VFPv3-D32.
-    /// MVFR1 does not advertise a complete NEON implementation.
+    /// Opt into AArch32 Advanced SIMD. Requires a VFP unit with 32 D
+    /// registers. The Cryptographic Extension is not part of it.
     pub neon: bool,
     /// `WFE`, `WFI` and `SEV` execute as the instructions ARMv6K defines —
     /// sleep and wake — rather than as `NOP`s.
@@ -196,7 +196,7 @@ impl Arch {
     /// hardware divide (Cortex-A9 TRM 1.1 and 1.3).
     ///
     /// The A9 preset keeps NEON off. Only the optional Cortex-A53
-    /// AArch32 SIMD preset executes a subset of Advanced SIMD.
+    /// AArch32 SIMD preset executes Advanced SIMD.
     pub const CORTEX_A9: Arch = Arch {
         version: Version::V7,
         ext: Extensions {
@@ -238,7 +238,7 @@ impl Arch {
         },
     };
 
-    /// Cortex-A53 in AArch32 with the optional integer SIMD subset.
+    /// Cortex-A53 in AArch32 with Advanced SIMD.
     #[cfg(feature = "cpu-arm-aprofile-neon")]
     pub const CORTEX_A53_A32_SIMD: Arch = Arch {
         ext: Extensions {

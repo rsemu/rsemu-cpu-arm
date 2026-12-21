@@ -1725,3 +1725,7 @@ mod a53;
 #[cfg(feature = "cpu-arm-aprofile-neon")]
 #[path = "tests_neon.rs"]
 mod neon;
+
+#[cfg(feature = "cpu-arm-aprofile-neon")]
+#[path = "tests_simd.rs"]
+mod simd;

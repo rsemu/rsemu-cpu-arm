@@ -115,6 +115,9 @@ use crate::t32::ItState;
 #[cfg(feature = "cpu-arm-aprofile-lift")]
 #[path = "engine.rs"]
 pub(super) mod engine;
+#[cfg(feature = "cpu-arm-aprofile-vfp")]
+#[cfg_attr(not(feature = "cpu-arm-aprofile-neon"), allow(dead_code))]
+mod fpops;
 #[cfg(feature = "cpu-arm-aprofile-neon")]
 mod neon;
 /// The VFP executor: a child module, so it can reach this one's load/store
@@ -1903,11 +1906,15 @@ impl<'a> Exec<'a> {
     #[inline(always)]
     fn execute_arm(&mut self, decoded: Decoded) -> Ex {
         #[cfg(feature = "cpu-arm-aprofile-vfp")]
-        if self.cfg.arch.ext.vfp.is_some()
-            && decoded.raw >> 28 != 0xf
-            && super::vfpisa::is_vfp_space(decoded.raw)
-        {
-            return self.execute_vfp(decoded.raw);
+        if self.cfg.arch.ext.vfp.is_some() && super::vfpisa::is_vfp_space(decoded.raw) {
+            if decoded.raw >> 28 != 0xf {
+                return self.execute_vfp(decoded.raw);
+            }
+            // DDI 0487 F5.1: Armv8 keeps part of its scalar floating
+            // point in the unconditional coprocessor space.
+            if let Some(done) = self.execute_vfp_unconditional(decoded.raw) {
+                return done;
+            }
         }
         // The handful of encodings that are most of any program are
         // dispatched from here, each to its own function, and everything else

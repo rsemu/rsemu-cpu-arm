@@ -1,7 +1,7 @@
 # ARM
 
 Consumed by: `cpu/arm/aprofile` (ARMv5TE, and ARMv7-A's A32 and T32 (Thumb-2)
-instruction sets with VFPv3; NEON to follow),
+instruction sets with VFPv3, and AArch32 Advanced SIMD on the Cortex-A53),
 `cpu/arm/v7m` (ARMv6-M, ARMv7E-M and Armv8-M Mainline, Cortex-M0/M0+/SC000/M3/SC300/M4/M7/M33/M35P), `cpu/arm/a64` (ARMv8-A AArch64).
 
 ## Primary

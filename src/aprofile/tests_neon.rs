@@ -222,8 +222,6 @@ fn unsupported_or_invalid_operations_remain_undefined() {
         0xf3ba_0181, // VZIP.32 on D
         0xf3be_0081, // VTRN.64
         0xf3b2_0141, // VUZP odd Q source
-        0xf302_0954, // vmul.p8
-        0xf202_0d44, // vadd.f32
         0xf3b0_0043, // VREV64.8 odd Q source
         0xf3b4_0101, // VREV16.16 elements fill their group
         0xf3b8_0081, // VREV32.32 elements fill their group
@@ -297,7 +295,7 @@ fn access_controls_and_preset_isolation() {
     id.step();
     id.cp15v7().unwrap().set_cpacr(0x0050_0000);
     id.run_budget(100);
-    assert_eq!(id.reg(0), vfp::MVFR1_VFP_ONLY);
+    assert_eq!(id.reg(0), vfp::mvfr1_v8(true));
 }
 
 #[cfg(feature = "cpu-arm-aprofile-lift")]
