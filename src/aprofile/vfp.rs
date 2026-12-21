@@ -637,7 +637,7 @@ pub fn half_to_single(half: u16, ahp: bool, env: Env) -> (u32, Flags) {
 ///
 /// The operand is a single and is unpacked through `FPSCR`, so `FZ` flushes a
 /// subnormal one (with `IDC`); the half result is never flushed. Under `AHP`
-/// a NaN becomes `+0` and an infinity the largest magnitude, both raising
+/// a NaN becomes a zero of its sign and an infinity the largest magnitude, both raising
 /// invalid, and a finite value too large for the format saturates with
 /// invalid rather than overflowing (DDI 0406C A2.7 and `FPSingleToHalf`).
 #[must_use]
@@ -651,7 +651,7 @@ pub fn single_to_half(value: u32, ahp: bool, env: Env) -> (u16, Flags) {
         return (v as u16, f | flags);
     }
     match rsemu_float::classify::<B32>(u64::from(value)) {
-        Category::QuietNan | Category::SignalingNan => (0, flags | Flags::INVALID),
+        Category::QuietNan | Category::SignalingNan => (sign, flags | Flags::INVALID),
         Category::NegativeInfinity | Category::PositiveInfinity => {
             (sign | 0x7fff, flags | Flags::INVALID)
         }
@@ -924,6 +924,11 @@ mod tests {
             (0x7fff, Flags::INVALID)
         );
         assert_eq!(single_to_half(0x7fc0_0000, true, e), (0, Flags::INVALID));
+        // FPConvert builds the alternative format's zero from the NaN's sign.
+        assert_eq!(
+            single_to_half(0xffc1_2345, true, e),
+            (0x8000, Flags::INVALID)
+        );
         assert_eq!(
             single_to_half(0xff80_0000, true, e),
             (0xffff, Flags::INVALID)
