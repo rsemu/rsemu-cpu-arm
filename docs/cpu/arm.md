@@ -256,3 +256,95 @@ secondary reference for the exception model.
   `0b0000` means *supported* in one field and *not supported* in the other. A
   walker that works on the low half of the address space and not the high one
   has usually tripped on the first of those.
+
+## Observing memory accesses on A64
+
+`a64::Cpu` implements `core::exec::observe` (rsemu issue #326): a consumer
+attaches an `AccessWatch` — an observer and the set of virtual addresses it is
+called for — with `ExitingCore::set_access_watch`, and is shown each load and
+store the guest makes, after it has happened. The contract is in
+`rsemu_core::exec::observe`; this is what a record is on A64.
+
+```rust
+use rsemu_core::exec::observe::{AccessKinds, AccessLog, AccessWatch, WatchSet};
+use rsemu_core::exec::ExitingCore;
+use std::sync::Arc;
+
+fn log_stores(cpu: &rsemu_cpu_arm::a64::Cpu, buffer: core::ops::Range<u64>) -> Arc<AccessLog> {
+    let log = Arc::new(AccessLog::new());
+    let mut set = WatchSet::new();
+    set.watch(AccessKinds::STORE, buffer); // virtual addresses
+    assert!(cpu.set_access_watch(Some(AccessWatch::new(set, log.clone()))));
+    log // run the core, then `log.take()`
+}
+```
+
+`observable_accesses()` answers `AccessKinds::ALL` on every part, at EL0 and
+EL1, with the MMU on or off, and under every engine: `engine = "jit"` and
+`"jit-host"` interpret for as long as a non-empty watch is attached, and
+attaching or detaching throws their translations away. **The other two cores
+in this crate do not observe**: `aprofile::Arm` (AArch32) and `v7m::ArmV7m`
+answer `AccessKinds::NONE` and refuse a watch that arms anything.
+
+**What a record says.**
+
+- `address` is the virtual address the instruction computed, top byte
+  included: with `TCR_EL1.TBI0`/`TBI1` set a tagged pointer is reported
+  tagged, as `FAR_EL1` reports it. The `WatchSet` is matched against the same
+  value, so a consumer whose guest tags pointers arms the tagged range too.
+- `physical` is where translation put the first byte: the address with an
+  ignored top byte cleared when the MMU is off, the output address of the
+  stage-1 walk when it is on. It is found without touching anything a guest
+  can see — the TLB entry of the access just made, read without counting a
+  hit, or a debugger's walk of the tables — so it is absent only where the
+  tables no longer map the address.
+- `pc` is the address of the instruction, the one `Exit::pc` reports.
+- The width is the register's. `LDR`/`STR` and their byte, halfword, word and
+  sign-extending forms are one record of one, two, four or eight bytes — the
+  bytes as memory has them, before any extension — and a `Q` register is one
+  record of sixteen. An unaligned access is one record however many pages it
+  touches. `LDP`/`STP`, `LDXP`/`STXP` and the SIMD&FP pairs are a record a
+  register, lower address first.
+- `LD1`–`LD4` and `ST1`–`ST4` on whole registers are a record for each
+  register's width of memory, in ascending order: eight or sixteen bytes each,
+  as many records as the instruction names registers. For `LD1`/`ST1` that is
+  one a register. For the interleaving forms a record is that many bytes of
+  memory as memory holds them, which is elements of several registers in
+  turn. The single-lane and replicating forms are a record an element.
+- No access this core makes is wider than a record: `DC ZVA` is prohibited
+  (`DCZID_EL0.DZP` is set) and UNDEFINED.
+
+**What is not reported**: instruction fetches; translation-table descriptor
+reads; prefetches (`PRFM`), which access nothing; and anything the host does
+through the address space.
+
+**Stores that do not happen.** A store that faults is not reported. A failed
+`STXR` or `STXP` — status one — reports nothing. A `CAS` that does not match
+reports its load and no store. An `LD<op>`, `ST<op>`, `SWP` or matching `CAS`
+reports its load and then its store, once, for the attempt that stood: one
+that lost its store to a sibling core's and went round again is not shown
+twice. An atomic whose store faults reports neither half.
+
+**A store that faults part-way.** An access is issued to the bus in pieces of
+at most eight bytes, and an unaligned one a byte at a time, each translated on
+its own. A store that faults after some pieces were written — eight bytes
+that run off the end of a mapping, a `Q` register across the same edge — has
+changed memory, and reports the bytes it wrote: one record, narrower than
+the instruction's, at the address the instruction named. A pair or a
+structure store that faults has reported the registers stored before the
+fault. A load that faults part-way reports nothing.
+
+**Stopping.** An observer that answers `Verdict::Stop` gets `ExitReason::WATCH`
+when the instruction is complete, whatever the exit mask says: `Exit::pc`
+names the instruction and `Exit::len` is four, `Exit::address` and
+`Exit::access` are the first access that asked, `Exit::detail` its width, and
+the core's `PC` is past the instruction. The request is dropped if the
+instruction takes an exception or leaves the core some other way. The exit
+reaches a consumer that runs the core through `run_to_exit` or
+`step_to_exit`; a machine's scheduler, which runs it through `Device::run`,
+has nowhere to deliver an exit and the core carries on.
+
+**Cost.** With nothing attached: one test of an `Option` in `Exec::load` and
+`Exec::store`, one an instruction where the stop is raised, and one in each
+of the helpers that issue an access some other way. A translated block is
+never built with the report in it.

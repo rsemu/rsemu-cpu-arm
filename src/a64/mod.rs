@@ -237,6 +237,19 @@
 //! outer one decodes its rows but cannot report them, and no named part is
 //! built that way.
 //!
+//! # An observer for the guest's memory accesses
+//!
+//! [`Cpu`] implements `core::exec::observe`
+//! ([`ExitingCore::set_access_watch`]): every load and store an instruction
+//! makes — the exclusives, the `FEAT_LSE` atomics and the SIMD&FP forms
+//! included — reported with its virtual and physical address, the
+//! register's width, the bytes and the instruction's address, to an observer
+//! that can also ask for [`ExitReason::WATCH`](rsemu_core::exec::ExitReason::WATCH).
+//! At both exception levels and under every engine — a translating one
+//! interprets while a watch is attached — with nothing on the load and store
+//! path but one test when none is. `docs/cpu/arm.md` ("Observing memory
+//! accesses on A64") says what a record is.
+//!
 //! # Accuracy
 //!
 //! `conformance` runs a suite this repository **builds** rather than fetches,
@@ -419,6 +432,7 @@ use rsemu_core::device::{
     DebugTranslation, Device, DeviceClass, Initiator, PropertySpec, RealizeCtx, ResetKind, SinkPin,
 };
 use rsemu_core::error::{Error, Result};
+use rsemu_core::exec::observe::{AccessKinds, AccessWatch};
 use rsemu_core::exec::{Exit, ExitMask, ExitingCore, Run};
 use rsemu_core::props::{Props, ValueKind};
 use rsemu_core::registry::Registry;
@@ -1314,6 +1328,11 @@ struct Session {
     /// action.
     #[cfg(all(feature = "cpu-arm-a64-lift", feature = "jit"))]
     jit: Option<Box<engine::Jit>>,
+    /// The access watch a consumer attached
+    /// ([`ExitingCore::set_access_watch`]), and the interpreter's scratch
+    /// beside it. Configuration, like the exit mask: a reset replaces
+    /// `state` and leaves this, and a snapshot does not carry it.
+    observe: Option<Box<exec::Observing>>,
 }
 
 /// One AArch64 core.
@@ -1432,6 +1451,7 @@ impl Cpu {
                     monitor: None,
                     #[cfg(all(feature = "cpu-arm-a64-lift", feature = "jit"))]
                     jit: None,
+                    observe: None,
                 },
             ),
             exits: AtomicU32::new(ExitMask::NONE.bits()),
@@ -1856,6 +1876,7 @@ impl Cpu {
                 monitor,
                 #[cfg(all(feature = "cpu-arm-a64-lift", feature = "jit"))]
                     jit: _jit,
+                observe,
             } = &mut *session;
             // Borrowed, not cloned: the session lock is held for the whole
             // of this block, so the `Arc` cannot go away under it, and a
@@ -1871,7 +1892,8 @@ impl Cpu {
                 &self.lines,
                 exits,
                 monitor.as_ref(),
-            );
+            )
+            .with_watch(observe.as_deref_mut());
             let used = exec.step();
             // What one interpreted instruction wrote, handed to the block
             // cache. A core whose blocks were invalidated only by `advance`
@@ -2147,8 +2169,12 @@ impl Cpu {
                 jit.flush();
             }
         }
+        // A block is built without the report in it, so none runs while a
+        // watch is attached: the interpreter takes every instruction, which
+        // is what makes the records the interpreter's under every engine
+        // (`core::exec::observe`, "What an engine has to do").
         #[cfg(all(feature = "cpu-arm-a64-lift", feature = "jit"))]
-        if self.engine.translates() {
+        if self.engine.translates() && session.observe.is_none() {
             if session.jit.is_none() {
                 session.jit = Some(Box::new(engine::Jit::new(self.engine == Engine::JitHost)));
             }
@@ -2169,6 +2195,7 @@ impl Cpu {
                 space,
                 monitor,
                 jit,
+                observe: _,
             } = session;
             // Borrowed, not cloned: the session lock is held for the whole of
             // this call, so the `Arc` cannot go away under it, and a clone is
@@ -2197,13 +2224,15 @@ impl Cpu {
             monitor,
             #[cfg(all(feature = "cpu-arm-a64-lift", feature = "jit"))]
                 jit: _jit,
+            observe,
         } = session;
         // Borrowed, not cloned, for the same reason.
         let Some(space) = space.as_deref() else {
             return (0, None, remaining);
         };
         let mut exec = Exec::new(state, tlb, space, cfg, &self.lines, exits, monitor.as_ref())
-            .with_position(pos, remaining);
+            .with_position(pos, remaining)
+            .with_watch(observe.as_deref_mut());
         let used = exec.step();
         // What one interpreted instruction wrote, handed to the block cache —
         // see `Cpu::step_to_exit`, which this is the body of.
@@ -2952,6 +2981,41 @@ impl ExitingCore for Cpu {
 
     fn set_sp(&self, sp: u64) {
         Cpu::set_sp(self, sp);
+    }
+
+    /// Loads and stores, on every part, at both exception levels and under
+    /// every engine: the interpreter reports both, and a translating engine
+    /// interprets for as long as a watch is attached. `docs/cpu/arm.md`
+    /// ("Observing memory accesses on A64") says exactly what a record is
+    /// here.
+    fn observable_accesses(&self) -> AccessKinds {
+        AccessKinds::ALL
+    }
+
+    /// Attach `watch`, or detach. Always in force afterwards.
+    ///
+    /// A translating engine's cache is thrown away either way: blocks are
+    /// built without the report in them, so none runs while a watch is
+    /// attached (`Cpu::unit` interprets), and none built under one answer is
+    /// kept for the other.
+    fn set_access_watch(&self, watch: Option<AccessWatch>) -> bool {
+        let mut session = self.session.lock();
+        session.observe = watch
+            .filter(|watch| !watch.set().is_empty())
+            .map(exec::Observing::new);
+        #[cfg(all(feature = "cpu-arm-a64-lift", feature = "jit"))]
+        if let Some(jit) = session.jit.as_mut() {
+            jit.flush();
+        }
+        true
+    }
+
+    fn access_watch(&self) -> Option<AccessWatch> {
+        self.session
+            .lock()
+            .observe
+            .as_deref()
+            .map(|observe| observe.watch().clone())
     }
 }
 

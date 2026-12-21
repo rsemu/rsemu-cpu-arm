@@ -894,6 +894,23 @@ impl Tlb {
         }
     }
 
+    /// [`Tlb::lookup`] without counting: what the entry for a page says,
+    /// asked on behalf of an observer rather than of an access.
+    #[inline]
+    pub(crate) fn peek(
+        &self,
+        kind: Access,
+        vpn: u64,
+        asid: u64,
+        el: El,
+        generation: u64,
+    ) -> Option<u64> {
+        let context = Self::context(asid, el);
+        let slot = &self.slots[kind.slot()][(vpn as usize) & (TLB_ENTRIES - 1)];
+        (slot.vpn == vpn && slot.generation == generation && slot.context == context)
+            .then_some(slot.base)
+    }
+
     /// Record a successful translation.
     #[inline]
     pub fn insert(

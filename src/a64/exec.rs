@@ -28,6 +28,7 @@
 
 use alloc::sync::Arc;
 
+use rsemu_core::exec::observe::MemAccessKind;
 use rsemu_core::exec::{Access as ExitAccess, Exit, ExitMask, ExitReason};
 use rsemu_core::sched::{Stops, TickCursor};
 use rsemu_core::space::{AccessPurpose, AddressSpace, BusLockGuard, MemAttrs, MonitorSlot};
@@ -335,6 +336,10 @@ pub(super) struct Exec<'a> {
     /// way [`Exec::used`] is: what it was given, or less once an access has
     /// moved the end of the budget in ([`Exec::settle`]).
     room: u64,
+    /// The access watch a consumer attached (`core::exec::observe`), lent
+    /// for the borrow by [`Exec::with_watch`]. `None` on a core nobody is
+    /// watching, which is the one test the load and store paths make.
+    observe: Option<&'a mut Observing>,
 }
 
 /// A scheduled budget's wiring, lent to an [`Exec`] for the borrow.
@@ -387,6 +392,7 @@ impl<'a> Exec<'a> {
             monitor,
             pos: None,
             room: u64::MAX,
+            observe: None,
         }
     }
 
@@ -513,10 +519,21 @@ impl<'a> Exec<'a> {
         self.this_pc = self.st.pc;
         self.next_pc = self.st.pc.wrapping_add(4);
         match self.execute() {
-            Ok(()) => self.st.pc = self.next_pc,
+            Ok(()) => {
+                self.st.pc = self.next_pc;
+                // The one test an unwatched core makes per instruction: an
+                // observer that asked for it is owed `ExitReason::WATCH` now
+                // that the instruction is complete.
+                if self.observe.is_some() {
+                    self.observe_finish(true);
+                }
+            }
             Err(trap) => {
                 let (at, next) = (self.this_pc, self.next_pc);
                 self.take_trap(trap, at, next);
+                if self.observe.is_some() {
+                    self.observe_finish(false);
+                }
             }
         }
         self.used.max(1)
@@ -1453,7 +1470,20 @@ impl<'a> Exec<'a> {
     ///
     /// Each byte is translated separately, so an access straddling a page
     /// boundary faults on the half that is actually unmapped.
+    ///
+    /// One call is one access as an observer counts them
+    /// (`core::exec::observe`): with a watch attached it is reported, at
+    /// this width, once it has returned its bytes.
     pub(super) fn load(&mut self, va: u64, bytes: u64) -> Result<u64, Trap> {
+        if self.observe.is_some() {
+            return self.load_observed(va, bytes);
+        }
+        self.load_plain(va, bytes)
+    }
+
+    /// [`Exec::load`] itself, reporting to nobody.
+    #[inline(always)]
+    fn load_plain(&mut self, va: u64, bytes: u64) -> Result<u64, Trap> {
         self.check_align(va, bytes, Access::Load, false)?;
         if va.is_multiple_of(bytes) {
             let width = Width::from_bytes(bytes).ok_or_else(Trap::undefined)?;
@@ -1468,7 +1498,20 @@ impl<'a> Exec<'a> {
     }
 
     /// Store `bytes` bytes, splitting an unaligned access into bytes.
+    ///
+    /// One call is one access as an observer counts them: with a watch
+    /// attached it is reported, at this width, once the bytes are in memory.
     pub(super) fn store(&mut self, va: u64, bytes: u64, value: u64) -> Result<(), Trap> {
+        if self.observe.is_some() {
+            return self.store_observed(va, bytes, value);
+        }
+        self.store_plain(va, bytes, value)
+    }
+
+    /// [`Exec::store`] itself, reporting to nobody. `Exec::store_observed`
+    /// makes the same writes in the same order.
+    #[inline(always)]
+    fn store_plain(&mut self, va: u64, bytes: u64, value: u64) -> Result<(), Trap> {
         self.check_align(va, bytes, Access::Store, false)?;
         self.break_reservation(va);
         if va.is_multiple_of(bytes) {
@@ -3284,6 +3327,7 @@ impl<'a> Exec<'a> {
             // half of the argument.
             let elem = Width::from_bytes(bytes).ok_or_else(Trap::undefined)?;
             let value = self.reserve_then_read(addr, elem)?;
+            self.observed(MemAccessKind::Load, addr, bytes, value);
             // What the store-exclusive will compare the word against
             // (`Exec::store_exchange`).
             self.st.exclusive_value = Some((addr, bytes, ExclusiveValue::Single(value)));
@@ -3334,7 +3378,13 @@ impl<'a> Exec<'a> {
                 if matched && at == addr && read == bytes =>
             {
                 let value = self.read_reg(t, 64, false);
-                self.store_exchange(addr, bytes, expected, value, self.monitor)
+                let stored = self.store_exchange(addr, bytes, expected, value, self.monitor);
+                // A store-exclusive that fails stores nothing, and reports
+                // nothing (`core::exec::observe`).
+                if stored == Ok(true) {
+                    self.observed(MemAccessKind::Store, addr, bytes, value);
+                }
+                stored
             }
             _ => Ok(false),
         };
@@ -3543,6 +3593,8 @@ impl<'a> Exec<'a> {
             // *between* the halves as well, which is the one place a plain
             // store can still reach a pair the bus lock is holding.
             let first = self.reserve_then_read(addr, each)?;
+            // One record a register, as for `LDP`.
+            self.observed(MemAccessKind::Load, addr, elem, first);
             let second = match self.read_once(addr.wrapping_add(elem), each, Access::Load) {
                 Ok(value) => value,
                 // A fault on the second half leaves the monitor cleared rather
@@ -3554,6 +3606,7 @@ impl<'a> Exec<'a> {
                     return Err(trap);
                 }
             };
+            self.observed(MemAccessKind::Load, addr.wrapping_add(elem), elem, second);
             self.st.exclusive_value = Some((addr, total, ExclusiveValue::Pair([first, second])));
             self.write_reg(t, width, false, first);
             self.write_reg(t2, width, false, second);
@@ -3612,12 +3665,21 @@ impl<'a> Exec<'a> {
             self.st.faults = self.st.faults.wrapping_add(1);
             self.data_abort(addr, mmu::Fault::External, Access::Store)
         })?;
+        // One record a register, as for `STP`, and none for a pair that
+        // stored nothing.
+        let second = addr.wrapping_add(each.bytes());
+        if stored {
+            self.observed(MemAccessKind::Store, addr, each.bytes(), values[0]);
+        }
         if exchanged.is_some() {
             self.charge();
             self.publish();
             self.settle();
         } else {
-            self.write_once(addr.wrapping_add(each.bytes()), each, values[1])?;
+            self.write_once(second, each, values[1])?;
+        }
+        if stored {
+            self.observed(MemAccessKind::Store, second, each.bytes(), values[1]);
         }
         Ok(stored)
     }
@@ -3694,16 +3756,27 @@ impl<'a> Exec<'a> {
         // one host thread the first trip is the only one.
         if cas {
             let compare = elem(self.read_reg(s, width, false));
-            let old = loop {
-                let old = self.load(addr, bytes)?;
+            // `load_plain`, and the report after the loop: an attempt that
+            // goes round again did not happen as far as the guest can tell,
+            // so an observer is shown the one that stood.
+            let (old, stored) = loop {
+                let old = self.load_plain(addr, bytes)?;
                 if old != compare {
-                    break old;
+                    break (old, None);
                 }
                 let new = self.read_reg(t, width, false);
                 if self.store_exchange(addr, bytes, old, new, None)? {
-                    break old;
+                    break (old, Some(new));
                 }
             };
+            if self.observe.is_some() {
+                // A compare that does not match reports its load and no
+                // store (`core::exec::observe`).
+                self.observed(MemAccessKind::Load, addr, bytes, old);
+                if let Some(new) = stored {
+                    self.observed(MemAccessKind::Store, addr, bytes, new);
+                }
+            }
             // `Rs` is both the comparand and the destination, and it is
             // written with the old value whether or not the swap happened —
             // zero-extended from the element to the register.
@@ -3715,8 +3788,8 @@ impl<'a> Exec<'a> {
         // `o3` (bit 15) with `opc == 0` is `SWP`; otherwise `opc` (bits 14:12)
         // names the read-modify-write.
         let swap = isa::bit(word, 15) && isa::field(word, 14, 12) == 0;
-        let old = loop {
-            let old = self.load(addr, bytes)?;
+        let (old, new) = loop {
+            let old = self.load_plain(addr, bytes)?;
             let new = if swap {
                 operand
             } else {
@@ -3738,9 +3811,12 @@ impl<'a> Exec<'a> {
                 }
             };
             if self.store_exchange(addr, bytes, old, new, None)? {
-                break old;
+                break (old, new);
             }
         };
+        // The load and then the store, for the attempt that stood.
+        self.observed(MemAccessKind::Load, addr, bytes, old);
+        self.observed(MemAccessKind::Store, addr, bytes, new);
         // `Rt == 31` is the `ST<op>` spelling, which discards the old value —
         // and `XZR` discarding it is exactly what `write_reg` already does.
         self.write_reg(t, width, false, old);
@@ -4170,16 +4246,19 @@ impl<'a> Exec<'a> {
         }
         let kind = if load { Access::Load } else { Access::Store };
         self.check_align(addr, 16, kind, false)?;
-        if load {
-            let lo = self.load(addr, 8)?;
-            let hi = self.load(addr.wrapping_add(8), 8)?;
-            self.st.v.set_q(t, u128::from(lo) | (u128::from(hi) << 64));
-        } else {
-            let value = self.st.v.q(t);
-            self.store(addr, 8, value as u64)?;
-            self.store(addr.wrapping_add(8), 8, (value >> 64) as u64)?;
-        }
-        Ok(())
+        // Two transfers and one access: an observer is shown sixteen bytes.
+        self.grouped(16, |exec| {
+            if load {
+                let lo = exec.load(addr, 8)?;
+                let hi = exec.load(addr.wrapping_add(8), 8)?;
+                exec.st.v.set_q(t, u128::from(lo) | (u128::from(hi) << 64));
+            } else {
+                let value = exec.st.v.q(t);
+                exec.store(addr, 8, value as u64)?;
+                exec.store(addr.wrapping_add(8), 8, (value >> 64) as u64)?;
+            }
+            Ok(())
+        })
     }
 
     /// A single-register SIMD&FP load or store.
@@ -5894,25 +5973,32 @@ impl<'a> Exec<'a> {
         let load = isa::bit(word, 22);
         let t = isa::rd(word);
         let mut addr = base;
-        for r in 0..repeats {
-            for e in 0..elements {
-                for s in 0..selem {
-                    let reg = (t + r * selem + s) % 32;
-                    let lane = u32::try_from(e).unwrap_or(0);
-                    if load {
-                        let value = self.load(addr, ebytes)?;
-                        let current = self.st.v.q(reg);
-                        self.st
-                            .v
-                            .set_q(reg, simd::set_elem(current, size, lane, value));
-                    } else {
-                        let value = simd::elem(self.st.v.q(reg), size, lane);
-                        self.store(addr, ebytes, value)?;
+        // An element at a time on the bus, and to an observer one record a
+        // register's width of memory: one a register for `LD1`/`ST1`, and
+        // for the interleaving forms as many records as registers, each
+        // holding the bytes as memory has them.
+        self.grouped(if q { 16 } else { 8 }, |exec| {
+            for r in 0..repeats {
+                for e in 0..elements {
+                    for s in 0..selem {
+                        let reg = (t + r * selem + s) % 32;
+                        let lane = u32::try_from(e).unwrap_or(0);
+                        if load {
+                            let value = exec.load(addr, ebytes)?;
+                            let current = exec.st.v.q(reg);
+                            exec.st
+                                .v
+                                .set_q(reg, simd::set_elem(current, size, lane, value));
+                        } else {
+                            let value = simd::elem(exec.st.v.q(reg), size, lane);
+                            exec.store(addr, ebytes, value)?;
+                        }
+                        addr = addr.wrapping_add(ebytes);
                     }
-                    addr = addr.wrapping_add(ebytes);
                 }
             }
-        }
+            Ok(())
+        })?;
         // A 64-bit load leaves the top half of each destination zero, and
         // that has to happen *after* the lanes are written rather than
         // before: the same register may be written twice by one instruction.
@@ -6397,6 +6483,9 @@ fn crc32(acc: u32, value: u64, bytes: u32, castagnoli: bool) -> u32 {
 mod ext;
 mod fp16;
 mod fp_elem;
+mod observe;
+
+pub(super) use observe::Observing;
 
 #[cfg(test)]
 mod tests;
