@@ -706,3 +706,60 @@ pub const fn shift_narrow(
     };
     to.apply((value + round) >> shift, esize)
 }
+
+// ---------------------------------------------------------------------------
+// Reciprocal estimates
+// ---------------------------------------------------------------------------
+
+/// `RecipEstimate` (DDI 0487 shared pseudocode), the 8-bit form: the
+/// reciprocal of a 9-bit fixed-point `a` in `256..512` (that is, [0.5, 1)),
+/// to 9 bits in the same range, rounded to nearest. Integer arithmetic only.
+#[must_use]
+pub const fn recip_estimate(a: u64) -> u64 {
+    let a = a * 2 + 1;
+    let b = (1u64 << 19) / a;
+    // `(b + 1) DIV 2`.
+    b.div_ceil(2)
+}
+
+/// `RecipSqrtEstimate`, the 8-bit form: the reciprocal square root of a
+/// fixed-point `a` in `128..512` ([0.25, 1)), to 9 bits in `256..512`, as the
+/// pseudocode's search for the largest `b` with `a * (b + 1)^2 < 2^28`.
+#[must_use]
+pub const fn rsqrt_estimate(a: u64) -> u64 {
+    let a = if a < 256 {
+        // [0.25, 0.5): promote to the 9-bit range in units of 1/512.
+        a * 2 + 1
+    } else {
+        // [0.5, 1): drop the bottom bit, round up to the nearest 1/256.
+        (a | 1) * 2
+    };
+    let mut b: u64 = 512;
+    while a * (b + 1) * (b + 1) < (1 << 28) {
+        b += 1;
+    }
+    b.div_ceil(2)
+}
+
+/// `UnsignedRecipEstimate` (`URECPE`, and `VRECPE` on integers): a 32-bit
+/// fixed-point value in [0.5, 1) to its estimate in [1, 2), saturating to all
+/// ones below a half.
+#[must_use]
+pub const fn unsigned_recip_estimate(a: u64) -> u64 {
+    if a & 0x8000_0000 == 0 {
+        0xffff_ffff
+    } else {
+        (recip_estimate((a >> 23) & 0x1ff) << 23) & 0xffff_ffff
+    }
+}
+
+/// `UnsignedRSqrtEstimate` (`URSQRTE`, and `VRSQRTE` on integers): the same
+/// for the reciprocal square root, saturating to all ones below a quarter.
+#[must_use]
+pub const fn unsigned_rsqrt_estimate(a: u64) -> u64 {
+    if a & 0xc000_0000 == 0 {
+        0xffff_ffff
+    } else {
+        (rsqrt_estimate((a >> 23) & 0x1ff) << 23) & 0xffff_ffff
+    }
+}

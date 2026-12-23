@@ -61,18 +61,22 @@
 //! writable, readable and set by nothing at all, and an instruction added
 //! without it would have been a second lie on top of the first.
 //!
-//! # What is deliberately absent
+//! # The reciprocal family
 //!
-//! The single- and double-precision reciprocal estimates and steps
-//! (`FRECPE`, `FRSQRTE`, `FRECPS`, `FRSQRTS`, `FRECPX`), the unsigned
-//! integer estimates (`URECPE`, `URSQRTE`), `FCVTXN`, and the scalar forms
-//! of `CMTST`, `FMAXNMP` and `FMINNMP` still raise `UNDEFINED`. They are
-//! base Advanced SIMD, which no ID field can report as partly present; a
-//! decode comparison against `llvm-mc` over every table row and a million
-//! words found exactly this set and nothing an optional feature of
-//! `Config::max()` advertises (rsemu/rsemu#329).
+//! The reciprocal estimates and steps (`FRECPE`, `FRSQRTE`, `FRECPS`,
+//! `FRSQRTS`, `FRECPX`), the unsigned integer estimates (`URECPE`,
+//! `URSQRTE`), `FCVTXN`, and the scalar forms of `CMTST`, `FMAXNMP` and
+//! `FMINNMP` are base Advanced SIMD, which no ID field can report as partly
+//! present. A decode comparison against `llvm-mc` over every table row and a
+//! million words found exactly that set missing and nothing an optional
+//! feature of `Config::max()` advertises (rsemu/rsemu#329); they are here
+//! now. The floating-point rules are [`fp::recip_estimate`],
+//! [`fp::rsqrt_estimate`], [`fp::recip_step`], [`fp::recpx`] and
+//! [`fp::convert_round_odd`], each the Arm ARM's shared pseudocode at any
+//! precision, and the integer table rule behind both estimates is
+//! [`crate::simd_int::recip_estimate`], which the AArch32 `VRECPE` shares.
 //!
-//! # What came off that list, and how it was chosen
+//! # What came off the absent list before that, and how it was chosen
 //!
 //! Three groups, and none of them by guessing. Somebody ran real third-party
 //! software — a whole glibc, a Lua interpreter, `sha256sum` out of suckless
@@ -278,7 +282,8 @@ pub use crate::simd_int::{
     SatTo, abs, add, add_narrow, cls, clz, cmeq, cmge, cmgt, cmhi, cmhs, cmtst, cnt_bytes, elem,
     halve, mask_of, mul, neg, rbit_bytes, replicate, rev_within, sabd, set_elem, sext, shift_by,
     shift_narrow, shift_reg, shl_reg, smax, smin, sqabs, sqadd, sqdmulh, sqdmull, sqneg, sqsub,
-    sub, suqadd, trunc, uabd, umax, umin, uqadd, uqsub, usqadd, value_of,
+    sub, suqadd, trunc, uabd, umax, umin, unsigned_recip_estimate, unsigned_rsqrt_estimate, uqadd,
+    uqsub, usqadd, value_of,
 };
 
 // ---------------------------------------------------------------------------

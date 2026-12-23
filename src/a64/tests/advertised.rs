@@ -15,8 +15,11 @@
 //! has no row for fails here, which is the point. `FEAT_FP16` is the one
 //! taken from elsewhere -- `ext::fp16::LLVM_HALF` holds a word for each of
 //! its forms -- and the base instruction set, `FEAT_FP` and `FEAT_AdvSIMD`
-//! are not in a list at all: they are `conformance`'s and the decode
-//! differential's (`a64`'s module documentation).
+//! are `conformance`'s and the decode differential's (`a64`'s module
+//! documentation), with one exception: [`BASE_SIMD`] holds the base Advanced
+//! SIMD classes that decode comparison found missing (rsemu/rsemu#329), so
+//! that `ID_AA64PFR0_EL1.AdvSIMD` is held to them on every part that reports
+//! it.
 
 use super::*;
 use crate::a64::isa::decode;
@@ -305,6 +308,41 @@ const CLASSES: &[Class] = &[
     (Flag::PAuth, "ldrab",  0xf8a0_0400, (1 << 22) | IMM9 | (1 << 11) | R2),
 ];
 
+/// The `sz` field of a floating-point Advanced SIMD form.
+const SZ: u32 = 1 << 22;
+
+/// Base Advanced SIMD classes, which `ID_AA64PFR0_EL1.AdvSIMD` promises
+/// whole: the reciprocal family, `FCVTXN`, scalar `CMTST` and the scalar
+/// pairwise forms (DDI 0487 C4.1 "Advanced SIMD two-register
+/// miscellaneous", "three same", "scalar pairwise" and their scalar
+/// counterparts). A vector form is listed once for `2S`/`4S` and once for
+/// `2D`, because `sz` set with `Q` clear is the reserved `1D`.
+const BASE_SIMD: &[(&str, u32, u32)] = &[
+    ("frecpe", 0x0ea1_d800, Q | R2),
+    ("frecpe", 0x4ee1_d800, R2),
+    ("frsqrte", 0x2ea1_d800, Q | R2),
+    ("frsqrte", 0x6ee1_d800, R2),
+    ("urecpe", 0x0ea1_c800, Q | R2),
+    ("ursqrte", 0x2ea1_c800, Q | R2),
+    ("frecps", 0x0e20_fc00, Q | R3),
+    ("frecps", 0x4e60_fc00, R3),
+    ("frsqrts", 0x0ea0_fc00, Q | R3),
+    ("frsqrts", 0x4ee0_fc00, R3),
+    ("fcvtxn", 0x2e61_6800, Q | R2),
+    ("frecpe", 0x5ea1_d800, SZ | R2),
+    ("frsqrte", 0x7ea1_d800, SZ | R2),
+    ("frecpx", 0x5ea1_f800, SZ | R2),
+    ("frecps", 0x5e20_fc00, SZ | R3),
+    ("frsqrts", 0x5ea0_fc00, SZ | R3),
+    ("fcvtxn", 0x7e61_6800, R2),
+    ("cmtst", 0x5ee0_8c00, R3),
+    ("fmaxnmp", 0x7e30_c800, SZ | R2),
+    ("fminnmp", 0x7eb0_c800, SZ | R2),
+    ("fmaxp", 0x7e30_f800, SZ | R2),
+    ("fminp", 0x7eb0_f800, SZ | R2),
+    ("faddp", 0x7e30_d800, SZ | R2),
+];
+
 /// `FEAT_PAuth`'s forms in the `HINT` space: a part without the feature
 /// executes them as `NOP`s, so they are held to the first claim only.
 const PAUTH_HINTS: &[(&str, u32)] = &[
@@ -452,4 +490,33 @@ fn the_classes_cover_every_flag_and_every_id_field_of_max() {
     assert_eq!(max.id_aa64isar1(), 0x0010_1011_0121_1051);
     // EL0 and EL1 in AArch64, FP and AdvSIMD with half precision.
     assert_eq!(max.id_aa64pfr0(), 0x0000_0000_0011_0011);
+}
+
+#[test]
+fn every_base_simd_class_holds_on_every_part_with_advanced_simd() {
+    for cfg in [Config::cortex_a53(), Config::neoverse_n1(), Config::max()] {
+        let features = cfg.features;
+        assert!(features.advsimd);
+        assert_ne!((cfg.id_aa64pfr0() >> 20) & 0xf, 0xf, "AdvSIMD is reported");
+        let mut without = features;
+        without.advsimd = false;
+        for &(mnemonic, value, free) in BASE_SIMD {
+            assert_eq!(value & free, 0, "{mnemonic}: a free bit is also fixed");
+            for word in fills(value, free, 48) {
+                let insn = decode(word, features)
+                    .unwrap_or_else(|| panic!("{mnemonic} {word:08x} does not decode"));
+                assert_eq!(insn.op.mnemonic(), mnemonic, "{word:08x}");
+            }
+            for word in fills(value, free, 8) {
+                assert!(
+                    !undefined(features, word),
+                    "{mnemonic} {word:08x} decodes and is UNDEFINED"
+                );
+                assert!(
+                    undefined(without, word),
+                    "{mnemonic} {word:08x} executes without Advanced SIMD"
+                );
+            }
+        }
+    }
 }

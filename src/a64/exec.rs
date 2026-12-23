@@ -4912,6 +4912,8 @@ impl<'a> Exec<'a> {
                 Op::FmulVec => fp::mul(prec, x, y, env),
                 Op::FmulxVec => fp::mulx(prec, x, y, env),
                 Op::FdivVec => fp::div(prec, x, y, env),
+                Op::FrecpsVec => fp::recip_step(prec, x, y, false, env),
+                Op::FrsqrtsVec => fp::recip_step(prec, x, y, true, env),
                 Op::FmaxVec | Op::FmaxpVec => fp::max_min(prec, x, y, false, env),
                 Op::FminVec | Op::FminpVec => fp::max_min(prec, x, y, true, env),
                 Op::FmaxnmVec | Op::FmaxnmpVec => fp::max_min_num(prec, x, y, false, env),
@@ -5094,6 +5096,12 @@ impl<'a> Exec<'a> {
                 Op::FabsVec => (fp::abs(prec, x), Flags::NONE),
                 Op::FnegVec => (fp::neg(prec, x), Flags::NONE),
                 Op::FsqrtVec => fp::sqrt(prec, x, env),
+                Op::FrecpeVec => fp::recip_estimate(prec, x, env),
+                Op::FrsqrteVec => fp::rsqrt_estimate(prec, x, env),
+                // DDI 0487 C7.2 "URECPE", "URSQRTE": integer lanes, so no
+                // exception and nothing of `FPCR`.
+                Op::UrecpeVec => (simd::unsigned_recip_estimate(x), Flags::NONE),
+                Op::UrsqrteVec => (simd::unsigned_rsqrt_estimate(x), Flags::NONE),
                 Op::FrintnVec => rint(Some(Round::TiesEven), false),
                 Op::FrintmVec => rint(Some(Round::TowardNegative), false),
                 Op::FrintpVec => rint(Some(Round::TowardPositive), false),
@@ -5144,7 +5152,7 @@ impl<'a> Exec<'a> {
         // `FCVTN` takes its destination width from `sz`; the four integer
         // narrows — `XTN` and the three saturating extracts — take it from
         // `size`, one field wider.
-        let integer = op != Op::FcvtnVec;
+        let integer = !matches!(op, Op::FcvtnVec | Op::FcvtxnVec);
         let (dst, src) = if integer {
             let size = isa::simd_size(word);
             if size > 2 {
@@ -5169,6 +5177,10 @@ impl<'a> Exec<'a> {
                 // `XTN` is the bound, and the bound is a parameter.
                 let (value, q) = simd::shift_narrow(dst, x, 0, signed, rounding, to);
                 saturated |= q;
+                value
+            } else if op == Op::FcvtxnVec {
+                let (value, f) = fp::convert_round_odd(x, self.st.sys.fpcr);
+                flags |= f;
                 value
             } else {
                 let (from, to) = (prec_of(src)?, prec_of(dst)?);
@@ -5904,6 +5916,10 @@ impl<'a> Exec<'a> {
                 | Op::FaddpScalar
                 | Op::FmaxpScalar
                 | Op::FminpScalar
+                | Op::FmaxnmpScalar
+                | Op::FminnmpScalar
+                | Op::FrecpsScalar
+                | Op::FrsqrtsScalar
         );
         let (e, prec) = if floating {
             let e = 2 + u32::from(isa::simd_sz(word));
@@ -5933,6 +5949,7 @@ impl<'a> Exec<'a> {
             Op::CmgeScalar | Op::CmgeZeroScalar => simd::cmge(e, x, y),
             Op::CmhiScalar => simd::cmhi(e, x, y),
             Op::CmhsScalar => simd::cmhs(e, x, y),
+            Op::CmtstScalar => simd::cmtst(e, x, y),
             Op::CmltZeroScalar => simd::cmgt(e, y, x),
             Op::CmleZeroScalar => simd::cmge(e, y, x),
             Op::AbsScalar => simd::abs(e, x),
@@ -5947,6 +5964,10 @@ impl<'a> Exec<'a> {
                     Op::FaddpScalar => fp::add(prec, x, y, env),
                     Op::FmaxpScalar => fp::max_min(prec, x, y, false, env),
                     Op::FminpScalar => fp::max_min(prec, x, y, true, env),
+                    Op::FmaxnmpScalar => fp::max_min_num(prec, x, y, false, env),
+                    Op::FminnmpScalar => fp::max_min_num(prec, x, y, true, env),
+                    Op::FrecpsScalar => fp::recip_step(prec, x, y, false, env),
+                    Op::FrsqrtsScalar => fp::recip_step(prec, x, y, true, env),
                     _ => {
                         let (kind, swap) = match op {
                             Op::FcmeqScalar | Op::FcmeqZeroScalar => (FpCmp::Eq, false),
@@ -5986,6 +6007,15 @@ impl<'a> Exec<'a> {
     /// floating-point* encoding, which this core already has, so a second row
     /// here would be a second encoding for one instruction.
     fn simd_scalar_cvt(&mut self, word: u32, op: Op) -> Result<(), Trap> {
+        if op == Op::FcvtxnScalar {
+            // DDI 0487 C7.2 "FCVTXN": a double in, a single out, the rest of
+            // the destination zero.
+            let x = self.st.v.read(isa::rn(word), 8);
+            let (value, flags) = fp::convert_round_odd(x, self.st.sys.fpcr);
+            self.set_fp_flags(flags);
+            self.st.v.write(isa::rd(word), 4, value);
+            return Ok(());
+        }
         let e = 2 + u32::from(isa::simd_sz(word));
         let prec = prec_of(e)?;
         let bits = 8 << e;
@@ -6006,6 +6036,9 @@ impl<'a> Exec<'a> {
             Op::FcvtpuScalar => to_int(Round::TowardPositive, false),
             Op::FcvtasScalar => to_int(Round::TiesAway, true),
             Op::FcvtauScalar => to_int(Round::TiesAway, false),
+            Op::FrecpeScalar => fp::recip_estimate(prec, x, env),
+            Op::FrsqrteScalar => fp::rsqrt_estimate(prec, x, env),
+            Op::FrecpxScalar => fp::recpx(prec, x, env),
             _ => return Err(Trap::undefined()),
         };
         self.set_fp_flags(flags);

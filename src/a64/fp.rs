@@ -613,6 +613,282 @@ fn default_nan(prec: Prec, env: Env) -> u64 {
 }
 
 // ---------------------------------------------------------------------------
+// Reciprocal estimates, steps and exponent
+// ---------------------------------------------------------------------------
+
+/// The number of stored fraction bits at a precision.
+const fn frac_bits(prec: Prec) -> u32 {
+    match prec {
+        Prec::Half => 10,
+        Prec::Single => 23,
+        Prec::Double => 52,
+    }
+}
+
+/// The exponent bias at a precision.
+const fn bias(prec: Prec) -> i32 {
+    match prec {
+        Prec::Half => 15,
+        Prec::Single => 127,
+        Prec::Double => 1023,
+    }
+}
+
+/// The biased exponent field and the fraction widened to the 52-bit register
+/// the estimate pseudocode works on.
+fn estimate_parts(prec: Prec, x: u64) -> (i32, u64) {
+    let f = frac_bits(prec);
+    let exp_mask = (1u64 << (8 * prec.bytes() as u32 - 1 - f)) - 1;
+    (
+        ((x >> f) & exp_mask) as i32,
+        (x & ((1u64 << f) - 1)) << (52 - f),
+    )
+}
+
+/// `FPProcessNaN` for a one-operand function: `None` when `x` is not a NaN.
+fn process_nan(prec: Prec, x: u64, env: Env) -> Option<(u64, Flags)> {
+    let flags = match classify(prec, x) {
+        Category::SignalingNan => Flags::INVALID,
+        Category::QuietNan => Flags::NONE,
+        _ => return None,
+    };
+    if env.nan.propagate == rsemu_float::Propagate::Default {
+        Some((default_nan(prec, env), flags))
+    } else {
+        Some((x | quiet_bit(prec), flags))
+    }
+}
+
+/// `FRECPE`: DDI 0487 `FPRecipEstimate`, at any precision.
+///
+/// Not a division: the top eight fraction bits go through the integer
+/// [`recip_estimate`](crate::simd_int::recip_estimate) table rule and the
+/// exponent is negated around it, so the result has eight significant
+/// fraction bits and raises nothing for an ordinary operand. What it does
+/// raise is the edge of the range, and each edge is a rule of its own:
+///
+/// * a zero is an infinity with Divide by Zero, and so is a subnormal that
+///   `FPCR.FZ` flushed (which also reports `IDC`; `FZ16` does not);
+/// * a magnitude below `2^-(bias+1)` — a subnormal with its top two fraction
+///   bits clear — has a reciprocal that overflows: infinity or the largest
+///   normal as the rounding mode says, with Overflow and Inexact;
+/// * with flushing on, a magnitude of `2^(bias-1)` or more has a subnormal
+///   reciprocal, which is a zero with Underflow alone.
+///
+/// Otherwise the result may itself be subnormal (exponent 0 or -1), in which
+/// case the estimate is shifted down and nothing is raised: it is exact as
+/// far as the estimate goes.
+#[must_use]
+pub fn recip_estimate(prec: Prec, x: u64, env: Env) -> (u64, Flags) {
+    let (v, flags) = flush_operand(prec, x, env);
+    if let Some((nan, f)) = process_nan(prec, v, env) {
+        return (nan, f | flags);
+    }
+    let f = frac_bits(prec);
+    let sign = v & sign_bit(prec);
+    let negative = sign != 0;
+    let magnitude = v & !sign_bit(prec);
+    if magnitude == inf(prec, false) {
+        return (sign, flags);
+    }
+    if magnitude == 0 {
+        return (inf(prec, negative), flags | Flags::DIV_BY_ZERO);
+    }
+    if magnitude < (1 << (f - 2)) {
+        let to_inf = match env.round {
+            Round::TiesEven | Round::TiesAway => true,
+            Round::TowardPositive => !negative,
+            Round::TowardNegative => negative,
+            Round::TowardZero => false,
+        };
+        // The largest normal is the infinity's encoding less one.
+        let r = inf(prec, false) - u64::from(!to_inf);
+        return (sign | r, flags | Flags::OVERFLOW | Flags::INEXACT);
+    }
+    let top = 2 * bias(prec) - 1;
+    if env.flush_outputs && magnitude >= (top as u64) << f {
+        return (sign, flags | Flags::UNDERFLOW);
+    }
+    let (mut exp, mut fraction) = estimate_parts(prec, v);
+    let mask52 = (1u64 << 52) - 1;
+    if exp == 0 {
+        if fraction >> 51 == 0 {
+            exp = -1;
+            fraction = (fraction << 2) & mask52;
+        } else {
+            fraction = (fraction << 1) & mask52;
+        }
+    }
+    let scaled = (1 << 8) | (fraction >> 44);
+    let mut result_exp = top - exp;
+    let estimate = crate::simd_int::recip_estimate(scaled);
+    let mut fraction = (estimate & 0xff) << 44;
+    if result_exp == 0 {
+        fraction = (1 << 51) | (fraction >> 1);
+    } else if result_exp == -1 {
+        fraction = (1 << 50) | (fraction >> 2);
+        result_exp = 0;
+    }
+    (
+        sign | ((result_exp as u64) << f) | (fraction >> (52 - f)),
+        flags,
+    )
+}
+
+/// `FRSQRTE`: DDI 0487 `FPRSqrtEstimate`, at any precision.
+///
+/// A zero is an infinity of its sign with Divide by Zero; any other negative
+/// value, `-∞` included, is the default NaN with Invalid Operation; `+∞` is
+/// `+0`. A subnormal is normalized first, so no operand overflows, and the
+/// result is always a normal number: nothing else is raised but the `IDC` of
+/// an operand `FPCR.FZ` flushed.
+#[must_use]
+pub fn rsqrt_estimate(prec: Prec, x: u64, env: Env) -> (u64, Flags) {
+    let (v, flags) = flush_operand(prec, x, env);
+    if let Some((nan, f)) = process_nan(prec, v, env) {
+        return (nan, f | flags);
+    }
+    let f = frac_bits(prec);
+    let negative = v & sign_bit(prec) != 0;
+    let magnitude = v & !sign_bit(prec);
+    if magnitude == 0 {
+        return (inf(prec, negative), flags | Flags::DIV_BY_ZERO);
+    }
+    if negative {
+        return (default_nan(prec, env), flags | Flags::INVALID);
+    }
+    if magnitude == inf(prec, false) {
+        return (0, flags);
+    }
+    let (mut exp, mut fraction) = estimate_parts(prec, v);
+    let mask52 = (1u64 << 52) - 1;
+    if exp == 0 {
+        while fraction >> 51 == 0 {
+            fraction = (fraction << 1) & mask52;
+            exp -= 1;
+        }
+        fraction = (fraction << 1) & mask52;
+    }
+    let scaled = if exp & 1 == 0 {
+        (1 << 8) | (fraction >> 44)
+    } else {
+        (1 << 7) | (fraction >> 45)
+    };
+    // `(3 * bias - 1 - exp) DIV 2`: `exp` is at least minus the fraction
+    // width here, so the dividend is positive and rounding down is plain
+    // division.
+    let result_exp = ((3 * bias(prec) - 1 - exp) / 2) as u64;
+    let estimate = crate::simd_int::rsqrt_estimate(scaled);
+    ((result_exp << f) | ((estimate & 0xff) << (f - 8)), flags)
+}
+
+/// `FRECPX`: DDI 0487 `FPRecpX` — the sign, the exponent field inverted (or
+/// the largest normal exponent for a zero or subnormal) and a zero fraction:
+/// an exact power of two near the reciprocal, for scaling. The exponent is
+/// read from the operand as it stands, so `FPCR.FZ` changes nothing but
+/// `IDC`.
+#[must_use]
+pub fn recpx(prec: Prec, x: u64, env: Env) -> (u64, Flags) {
+    let (v, flags) = flush_operand(prec, x, env);
+    if let Some((nan, f)) = process_nan(prec, v, env) {
+        return (nan, f | flags);
+    }
+    let f = frac_bits(prec);
+    let exp_mask = (1u64 << (8 * prec.bytes() as u32 - 1 - f)) - 1;
+    let exp = (x >> f) & exp_mask;
+    let out = if exp == 0 {
+        exp_mask - 1
+    } else {
+        !exp & exp_mask
+    };
+    ((x & sign_bit(prec)) | (out << f), flags)
+}
+
+/// `FRECPS` and `FRSQRTS`: DDI 0487 `FPRecipStepFused` (`2 - x·y`) and
+/// `FPRSqrtStepFused` (`(3 - x·y) / 2`), at any precision.
+///
+/// `op1` is negated *before* anything else, `FPNeg` being a bit operation,
+/// so a NaN in it comes back with its sign flipped. `0 × ∞` is `+2.0` and
+/// `+1.5` respectively with no exception; an infinite product is an
+/// infinity; everything else is fused — computed exactly and rounded once
+/// under `FPCR`, an exact zero being `+0` but `-0` toward minus infinity,
+/// which is IEEE's rule for the sum and the pseudocode's.
+///
+/// The halving of `FRSQRTS` is inside the one rounding. It is done on an
+/// operand rather than on the result: `(3 + x·y) / 2` is `1.5 + (x/2)·y`,
+/// and halving an operand is exact unless it sits at the bottom of the
+/// exponent range. When both do, the product is a nonzero value more than a
+/// whole format's precision below `1.5` and reaches the result only as a
+/// sticky bit, which it is with or without the halving.
+#[must_use]
+pub fn recip_step(prec: Prec, x: u64, y: u64, rsqrt: bool, env: Env) -> (u64, Flags) {
+    let x = neg(prec, x);
+    // The addend slot holds a number, so this is `FPProcessNaNs` over the
+    // two operands in order, with the `IDC` of a flushed one.
+    if let Some(nan) = process_nans(prec, [0, x, y], env) {
+        return nan;
+    }
+    let (fx, ix) = flush_operand(prec, x, env);
+    let (fy, iy) = flush_operand(prec, y, env);
+    let flags = ix | iy;
+    let abs_inf = inf(prec, false);
+    let (mx, my) = (abs(prec, fx), abs(prec, fy));
+    let frac = frac_bits(prec);
+    // 1.5 and 2.0: the bias (and one more), with the top fraction bit for 1.5.
+    let two = 1u64 << (8 * prec.bytes() - 2);
+    let one_and_a_half = (two - (1 << frac)) | (1 << (frac - 1));
+    if (mx == abs_inf && my == 0) || (mx == 0 && my == abs_inf) {
+        return (if rsqrt { one_and_a_half } else { two }, flags);
+    }
+    if mx == abs_inf || my == abs_inf {
+        return (inf(prec, (fx ^ fy) & sign_bit(prec) != 0), flags);
+    }
+    let (a, b, c) = if !rsqrt {
+        (fx, fy, two)
+    } else if mx == 0 || (mx >> frac) >= 2 {
+        (
+            fx.wrapping_sub(u64::from(mx != 0) << frac),
+            fy,
+            one_and_a_half,
+        )
+    } else if my == 0 || (my >> frac) >= 2 {
+        (
+            fx,
+            fy.wrapping_sub(u64::from(my != 0) << frac),
+            one_and_a_half,
+        )
+    } else {
+        (fx, fy, one_and_a_half)
+    };
+    let (r, f) = by_prec!(prec, fma, a, b, c, env);
+    (r, f | flags)
+}
+
+/// `FCVTXN`: DDI 0487 `FPConvert` from double to single with
+/// `FPRounding_ODD`, whatever `FPCR.RMode` says.
+///
+/// Round to odd is truncation with the last bit set when anything was
+/// dropped, which makes a second rounding of the result to a narrower format
+/// come out as if the double had been rounded once — the reason the
+/// instruction exists. An overflow is therefore the largest normal (which is
+/// odd), never an infinity, with Overflow and Inexact; a tiny result is the
+/// truncated subnormal with its last bit set, with Underflow and Inexact;
+/// and under `FPCR.FZ` a tiny result is still a zero with Underflow alone,
+/// because the flush precedes the rounding in `FPRoundBase`.
+#[must_use]
+pub fn convert_round_odd(value: u64, fpcr: u64) -> (u64, Flags) {
+    let truncating = (fpcr & !fpcr::AHP) | fpcr::RMODE;
+    let (r, f) = convert(Prec::Double, Prec::Single, value, truncating);
+    let finite = r & 0x7f80_0000 != 0x7f80_0000;
+    let flushed = fpcr & fpcr::FZ != 0 && r & 0x7fff_ffff == 0;
+    if f.contains(Flags::INEXACT) && finite && !flushed {
+        (r | 1, f)
+    } else {
+        (r, f)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Comparison
 // ---------------------------------------------------------------------------
 

@@ -480,8 +480,8 @@ fn binary(kind: Kind, x: u64, y: u64, acc: u64, env: Env) -> (u64, Flags) {
         Kind::MaxNum => fp::max_min_num(H, x, y, false, env),
         Kind::MinNum => fp::max_min_num(H, x, y, true, env),
         Kind::Abd => simd::fabd(H, x, y, env),
-        Kind::Recps => step_fused(x, y, false, env),
-        Kind::Rsqrts => step_fused(x, y, true, env),
+        Kind::Recps => fp::recip_step(H, x, y, false, env),
+        Kind::Rsqrts => fp::recip_step(H, x, y, true, env),
         Kind::Cmp(c) => {
             let (held, f) = simd::fcompare(H, x, y, c, env);
             (simd::mask_of(held, 1), f)
@@ -560,9 +560,9 @@ fn unary(op: Op, x: u64, fpcr: u64) -> Result<(u64, Flags), Trap> {
         Op::FabsH => (fp::abs(H, x), Flags::NONE),
         Op::FnegH => (fp::neg(H, x), Flags::NONE),
         Op::FsqrtH => fp::sqrt(H, x, env),
-        Op::FrecpeH => recip_estimate(x, fpcr),
-        Op::FrsqrteH => rsqrt_estimate(x, env),
-        Op::FrecpxHs => recpx(x, env),
+        Op::FrecpeH => fp::recip_estimate(H, x, env),
+        Op::FrsqrteH => fp::rsqrt_estimate(H, x, env),
+        Op::FrecpxHs => fp::recpx(H, x, env),
         _ => return Err(Trap::undefined()),
     })
 }
@@ -649,30 +649,6 @@ fn process_nan(prec: Prec, v: u64, env: Env) -> (u64, Flags) {
     }
 }
 
-/// `FPProcessNaNs`: a signaling NaN in operand order, then a quiet one.
-/// `None` when neither operand is a NaN.
-fn process_nans(prec: Prec, a: u64, b: u64, env: Env) -> Option<(u64, Flags)> {
-    let snan = |v: u64| fp::classify(prec, v) == Category::SignalingNan;
-    let pick = if snan(a) {
-        a
-    } else if snan(b) {
-        b
-    } else if is_nan(prec, a) {
-        a
-    } else if is_nan(prec, b) {
-        b
-    } else {
-        return None;
-    };
-    let (r, _) = process_nan(prec, pick, env);
-    let flags = if snan(a) || snan(b) {
-        Flags::INVALID
-    } else {
-        Flags::NONE
-    };
-    Some((r, flags))
-}
-
 /// `FPTwo`, `FPOnePointFive` and friends: a constant at a precision with a
 /// sign.
 fn signed(prec: Prec, magnitude: u64, negative: bool) -> u64 {
@@ -701,197 +677,6 @@ fn mulx(prec: Prec, x: u64, y: u64, env: Env) -> (u64, Flags) {
         }
     }
     fp::mul(prec, x, y, env)
-}
-
-/// `FPRecipStepFused` (`FRECPS`, `2 - x·y`) and `FPRSqrtStepFused`
-/// (`FRSQRTS`, `(3 - x·y) / 2`), at half precision.
-///
-/// `op1` is negated *before* anything else, `FPNeg` being a bit operation,
-/// so a NaN in it comes back with its sign flipped. `0 × ∞` is `+2.0` and
-/// `+1.5` respectively with no exception; an infinite product is an
-/// infinity; everything else is "fully fused" — computed exactly and
-/// rounded once. Here that is done in binary64, where it *is* exact: both
-/// operands are binary16, so the product has at most 22 significant bits
-/// and lies between 2^-48 and 2^32, and adding 2 or 3 to it spans at most
-/// 50 bits; halving is exact too. The one rounding is the conversion back
-/// to half, which carries the flags, `FZ16` and the rounding mode — and the
-/// sign of an exact zero, `+0` but `-0` toward minus infinity, is IEEE's
-/// rule for the binary64 sum, which `FPRecipStepFused` states the same way.
-fn step_fused(x: u64, y: u64, rsqrt: bool, env: Env) -> (u64, Flags) {
-    let x = fp::neg(H, x);
-    let (fx, _) = flush(H, x, env);
-    let (fy, _) = flush(H, y, env);
-    if let Some(nan) = process_nans(H, fx, fy, env) {
-        return nan;
-    }
-    let (inf_x, inf_y) = (is_inf(H, fx), is_inf(H, fy));
-    if (inf_x && is_zero(H, fy)) || (is_zero(H, fx) && inf_y) {
-        // `FPTwo('0')` and `FPOnePointFive('0')`.
-        return (if rsqrt { 0x3e00 } else { 0x4000 }, Flags::NONE);
-    }
-    if inf_x || inf_y {
-        return (fp::inf(H, (fx ^ fy) & 0x8000 != 0), Flags::NONE);
-    }
-    let exact = Env::ARM.round(env.round);
-    let wide = |v: u64| rsemu_float::convert::<B16, B64>(v, exact).0;
-    let constant = if rsqrt {
-        0x4008_0000_0000_0000
-    } else {
-        0x4000_0000_0000_0000
-    };
-    let (mut r, _) = rsemu_float::fma::<B64>(wide(fx), wide(fy), constant, exact);
-    if rsqrt {
-        r = rsemu_float::mul::<B64>(r, 0x3fe0_0000_0000_0000, exact).0;
-    }
-    rsemu_float::convert::<B64, B16>(r, env)
-}
-
-/// The exponent field and the 52-bit fraction register the estimate
-/// pseudocode works on, from a half.
-fn estimate_parts(x: u64) -> (i32, u64) {
-    (((x >> 10) & 0x1f) as i32, (x & 0x3ff) << 42)
-}
-
-/// `RecipEstimate` (DDI 0487 shared pseudocode), the 8-bit form: the
-/// reciprocal of a 9-bit fixed-point `a` in [0.5, 1), to 9 bits, rounded to
-/// nearest — integer arithmetic only.
-fn recip_estimate_int(a: u64) -> u64 {
-    let a = a * 2 + 1;
-    let b = (1u64 << 19) / a;
-    // `(b + 1) DIVRM 2`, which for a non-negative `b` is its ceiling half.
-    b.div_ceil(2)
-}
-
-/// `RecipSqrtEstimate`, the 8-bit form: the reciprocal square root of a
-/// fixed-point `a` in [0.25, 1), as the pseudocode's search for the largest
-/// `b` with `a·(b+1)² < 2^28`.
-fn rsqrt_estimate_int(a: u64) -> u64 {
-    let a = if a < 256 {
-        // [0.25, 0.5): promote to the 9-bit range in units of 1/512.
-        a * 2 + 1
-    } else {
-        // [0.5, 1): drop the bottom bit, round up to the nearest 1/256.
-        (((a >> 1) << 1) + 1) * 2
-    };
-    let mut b: u64 = 512;
-    while a * (b + 1) * (b + 1) < (1 << 28) {
-        b += 1;
-    }
-    b.div_ceil(2)
-}
-
-/// `FPRecipEstimate` at N = 16 (`FRECPE`).
-fn recip_estimate(x: u64, fpcr: u64) -> (u64, Flags) {
-    let env = fp::env(fpcr, H);
-    let (v, _) = flush(H, x, env);
-    let negative = v & 0x8000 != 0;
-    match fp::classify(H, v) {
-        Category::SignalingNan | Category::QuietNan => return process_nan(H, v, env),
-        Category::PositiveInfinity | Category::NegativeInfinity => {
-            return (signed(H, 0, negative), Flags::NONE);
-        }
-        Category::PositiveZero | Category::NegativeZero => {
-            return (fp::inf(H, negative), Flags::DIV_BY_ZERO);
-        }
-        _ => {}
-    }
-    let magnitude = v & 0x7fff;
-    // `Abs(value) < 2.0^-16`: a subnormal below 256 × 2^-24. Its reciprocal
-    // overflows, to infinity or the largest normal as the rounding mode
-    // says, with Overflow and Inexact.
-    if magnitude < 0x0100 {
-        let to_inf = match env.round {
-            Round::TiesEven | Round::TiesAway => true,
-            Round::TowardPositive => !negative,
-            Round::TowardNegative => negative,
-            Round::TowardZero => false,
-        };
-        let r = if to_inf {
-            fp::inf(H, negative)
-        } else {
-            signed(H, B16::MAX_FINITE, negative)
-        };
-        return (r, Flags::OVERFLOW | Flags::INEXACT);
-    }
-    // `FZ16` and `Abs(value) >= 2.0^14`: the result would be subnormal, and
-    // is flushed to a zero with `UFC` alone.
-    if fpcr & fp::fpcr::FZ16 != 0 && magnitude >= 0x7400 {
-        return (signed(H, 0, negative), Flags::UNDERFLOW);
-    }
-    let (mut exp, mut fraction) = estimate_parts(v);
-    if exp == 0 {
-        if fraction >> 51 == 0 {
-            exp = -1;
-            fraction = (fraction << 2) & ((1 << 52) - 1);
-        } else {
-            fraction = (fraction << 1) & ((1 << 52) - 1);
-        }
-    }
-    let scaled = (1 << 8) | (fraction >> 44);
-    let mut result_exp = 29 - exp;
-    let estimate = recip_estimate_int(scaled);
-    let mut fraction = (estimate & 0xff) << 44;
-    if result_exp == 0 {
-        fraction = (1 << 51) | (fraction >> 1);
-    } else if result_exp == -1 {
-        fraction = (1 << 50) | (fraction >> 2);
-        result_exp = 0;
-    }
-    let sign = if negative { 0x8000 } else { 0 };
-    (
-        sign | ((result_exp as u64 & 0x1f) << 10) | (fraction >> 42),
-        Flags::NONE,
-    )
-}
-
-/// `FPRSqrtEstimate` at N = 16 (`FRSQRTE`).
-fn rsqrt_estimate(x: u64, env: Env) -> (u64, Flags) {
-    let (v, _) = flush(H, x, env);
-    let negative = v & 0x8000 != 0;
-    match fp::classify(H, v) {
-        Category::SignalingNan | Category::QuietNan => return process_nan(H, v, env),
-        Category::PositiveZero | Category::NegativeZero => {
-            return (fp::inf(H, negative), Flags::DIV_BY_ZERO);
-        }
-        _ if negative => return (default_nan(H, env), Flags::INVALID),
-        Category::PositiveInfinity => return (0, Flags::NONE),
-        _ => {}
-    }
-    let (mut exp, mut fraction) = estimate_parts(v);
-    if exp == 0 {
-        while fraction >> 51 == 0 {
-            fraction = (fraction << 1) & ((1 << 52) - 1);
-            exp -= 1;
-        }
-        fraction = (fraction << 1) & ((1 << 52) - 1);
-    }
-    let scaled = if exp & 1 == 0 {
-        (1 << 8) | (fraction >> 44)
-    } else {
-        (1 << 7) | (fraction >> 45)
-    };
-    // `(44 - exp) DIVRM 2`: `exp` is at least -9 here, so the dividend is
-    // positive and rounding down is plain division.
-    let result_exp = ((44 - exp) / 2) as u64;
-    let estimate = rsqrt_estimate_int(scaled);
-    (
-        (result_exp & 0x1f) << 10 | (estimate & 0xff) << 2,
-        Flags::NONE,
-    )
-}
-
-/// `FPRecpX` at N = 16 (`FRECPX`): the sign, the exponent field inverted
-/// (or the largest normal exponent for a zero or subnormal), and a zero
-/// fraction — an exact power of two near the reciprocal, for scaling.
-fn recpx(x: u64, env: Env) -> (u64, Flags) {
-    let (v, _) = flush(H, x, env);
-    if is_nan(H, v) {
-        return process_nan(H, v, env);
-    }
-    let sign = x & 0x8000;
-    let exp = (x >> 10) & 0x1f;
-    let out = if exp == 0 { 0x1e } else { !exp & 0x1f };
-    (sign | (out << 10), Flags::NONE)
 }
 
 /// `FPMulAddH` (DDI 0487 shared pseudocode): `addend + op1·op2` with a

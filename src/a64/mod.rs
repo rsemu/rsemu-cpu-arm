@@ -122,7 +122,6 @@
 //!
 //! # What is deliberately absent
 //!
-//! Single- and double-precision reciprocal estimates and steps, `FCVTXN`,
 //! `FEAT_FP16` arithmetic on a part without it (half precision is
 //! then only a conversion format, which is Armv8.0-A), EL2 and EL3 (so
 //! `HVC` and `SMC` are `UNDEFINED`, and so `CNTVOFF_EL2` does not exist and
@@ -226,10 +225,11 @@
 //! is not implemented, so `FPCR.EBF` does not exist here and `BFDOT` is
 //! always the round-to-odd, flags-free form.
 //!
-//! The single- and double-precision reciprocal estimates and steps
-//! (`FRECPE`, `FRSQRTE`, `FRECPS`, `FRSQRTS`, `FRECPX`) and the few other
-//! base Advanced SIMD forms [`simd`] lists, SM3/SM4 instructions, and
-//! `FEAT_LRCPC3` remain unimplemented.
+//! The reciprocal estimates, steps and exponent (`FRECPE`, `FRSQRTE`,
+//! `FRECPS`, `FRSQRTS`, `FRECPX`, `URECPE`, `URSQRTE`) and `FCVTXN` are in
+//! [`fp`] at every precision, one implementation behind the half-, single-
+//! and double-precision rows. SM3/SM4 instructions and `FEAT_LRCPC3` remain
+//! unimplemented.
 //!
 //! Where an ID field's encodings nest —
 //! `AES` and `PMULL`, `SHA2` and SHA-512, `LRCPC` and `LRCPC2`, `TS` and

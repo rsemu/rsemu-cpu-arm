@@ -7245,6 +7245,7 @@ mod denormals;
 mod ext;
 mod fp_elem;
 mod pauth;
+mod recip;
 mod simd_arithmetic;
 mod sp_tbi;
 mod user_exits;

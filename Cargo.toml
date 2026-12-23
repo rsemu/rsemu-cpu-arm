@@ -108,10 +108,9 @@ default = ["std"]
 # `Cpu::set_pauth_keys`.
 #
 # Absent, and reported absent through the ID registers rather than silently
-# missing: the saturating and rounding SIMD arithmetic (and therefore
-# `FPSR.QC`), the reciprocal-estimate family, polynomial multiply, FEAT_FP16
-# arithmetic, EL2/EL3 (so no CNTVOFF_EL2 and no CNTHP_*), AArch32, and the
-# generic timer's event stream. Adds no dependencies and is `no_std + alloc`.
+# missing: EL2/EL3 (so no CNTVOFF_EL2 and no CNTHP_*), AArch32, SVE, MTE and
+# the generic timer's event stream. Adds no dependencies and is
+# `no_std + alloc`.
 cpu-arm-a64 = ["rsemu-float", "rsemu-float/float"]
 
 # The AArch64 IR frontend (src/cpu/arm/a64/lift.rs): lifting guest instructions

@@ -343,6 +343,10 @@ fn fp_scalar(op: isa::Op) -> bool {
             | isa::Op::FaddpScalar
             | isa::Op::FmaxpScalar
             | isa::Op::FminpScalar
+            | isa::Op::FmaxnmpScalar
+            | isa::Op::FminnmpScalar
+            | isa::Op::FrecpsScalar
+            | isa::Op::FrsqrtsScalar
     )
 }
 
@@ -1279,7 +1283,7 @@ pub fn disassemble(word: u32, pc: u64, features: isa::Features) -> Disassembled 
             // one field lower. The two groups share an encoding but not a
             // field, which is why the destination is computed here and not in
             // a shared helper.
-            let dst = if insn.op == isa::Op::FcvtnVec {
+            let dst = if matches!(insn.op, isa::Op::FcvtnVec | isa::Op::FcvtxnVec) {
                 1 + u32::from(isa::simd_sz(word))
             } else {
                 isa::simd_size(word)
@@ -1630,7 +1634,11 @@ pub fn disassemble(word: u32, pc: u64, features: isa::Features) -> Disassembled 
             // scalar floating-point row: `S` or `D`, and never `H`, because
             // `FEAT_FP16` is not here.
             let letter = simd::elem_letter(2 + u32::from(isa::simd_sz(word)));
-            let _ = write!(ops, "{letter}{d}, {letter}{n}");
+            if insn.op == isa::Op::FcvtxnScalar {
+                let _ = write!(ops, "s{d}, d{n}");
+            } else {
+                let _ = write!(ops, "{letter}{d}, {letter}{n}");
+            }
         }
         Fmt::SimdScalarNarrow => {
             let dst = isa::simd_size(word);

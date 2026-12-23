@@ -104,42 +104,17 @@ fn nan(a: u64, env: Env) -> Option<Out> {
     Some((value, quiet))
 }
 
-/// `RecipEstimate`: 9 bits in `256..512` to 9 bits in the same range.
-const fn recip_estimate(a: u64) -> u64 {
-    let a = a * 2 + 1;
-    let b = (1 << 19) / a;
-    b.div_ceil(2)
-}
-
-/// `RecipSqrtEstimate`: 9 bits in `128..512` to 9 bits in `256..512`.
-const fn rsqrt_estimate(a: u64) -> u64 {
-    let a = if a < 256 { a * 2 + 1 } else { (a | 1) * 2 };
-    let mut b = 512;
-    while a * (b + 1) * (b + 1) < (1 << 28) {
-        b += 1;
-    }
-    b.div_ceil(2)
-}
-
-/// `UnsignedRecipEstimate` (`VRECPE` on integers).
-pub(super) const fn recip_estimate_u32(a: u64) -> u64 {
-    if a & 0x8000_0000 == 0 {
-        0xffff_ffff
-    } else {
-        (recip_estimate(a >> 23) << 23) & 0xffff_ffff
-    }
-}
-
-/// `UnsignedRSqrtEstimate` (`VRSQRTE` on integers).
-pub(super) const fn rsqrt_estimate_u32(a: u64) -> u64 {
-    if a & 0xc000_0000 == 0 {
-        0xffff_ffff
-    } else {
-        (rsqrt_estimate(a >> 23) << 23) & 0xffff_ffff
-    }
-}
+// The estimates are Advanced SIMD's alone, and so is the module that holds
+// the integer rule they share with A64.
+#[cfg(feature = "cpu-arm-aprofile-neon")]
+use crate::simd_int::{recip_estimate, rsqrt_estimate};
+#[cfg(feature = "cpu-arm-aprofile-neon")]
+pub(super) use crate::simd_int::{
+    unsigned_recip_estimate as recip_estimate_u32, unsigned_rsqrt_estimate as rsqrt_estimate_u32,
+};
 
 /// `FPRecipEstimate` for a single.
+#[cfg(feature = "cpu-arm-aprofile-neon")]
 pub(super) fn recip_estimate_f32(a: u64, env: Env) -> Out {
     if let Some(out) = nan(a, env) {
         return out;
@@ -193,6 +168,7 @@ pub(super) fn recip_estimate_f32(a: u64, env: Env) -> Out {
 }
 
 /// `FPRSqrtEstimate` for a single.
+#[cfg(feature = "cpu-arm-aprofile-neon")]
 pub(super) fn rsqrt_estimate_f32(a: u64, env: Env) -> Out {
     if let Some(out) = nan(a, env) {
         return out;
