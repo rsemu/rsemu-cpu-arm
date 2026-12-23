@@ -298,6 +298,15 @@ would otherwise be an exception. The rule is the same on both.
   `CNTFRQ_EL0`. The frequency and the rate are `Config::with_counter(hz,
   div)`: the count is the core's tick counter divided by `div`, so it is
   virtual time, not the host's.
+- **On AArch32 the hwcaps come from the built core.** `Arm::features()`
+  says which of Advanced SIMD, `CRC32`, `AES`, `PMULL`, `SHA1` and `SHA2`
+  the core executes, under Linux's `HWCAP`/`HWCAP2` names. The CRCs are on
+  every Cortex-A53 preset; the Cryptographic Extension is on only when the
+  core was built with `Arm::with_crypto(true)` or as
+  `cpu = "cortex-a53-a32-crypto"`, and is Undefined otherwise -- as on a
+  BCM2837, whose machines name `cortex-a53-a32-simd`. `MVFR1` reports
+  half-precision conversion and no half-precision arithmetic, on every A53
+  preset.
 
 ## Observing memory accesses on A64
 

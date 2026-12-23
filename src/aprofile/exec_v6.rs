@@ -48,6 +48,21 @@ impl Exec<'_> {
                     media::extend(size, signed, addend, self.reg(rm), u32::from(rotate) * 8);
                 self.set_reg(rd, value);
             }
+            Insn::Crc32 {
+                castagnoli,
+                size,
+                rd,
+                rn,
+                rm,
+            } => {
+                let value = crate::crypto::crc32(
+                    self.reg(rn),
+                    u64::from(self.reg(rm)),
+                    1 << size,
+                    castagnoli,
+                );
+                self.set_reg(rd, value);
+            }
             Insn::Sel { rd, rn, rm } => {
                 let ge = ((self.state.regs.cpsr & psr::GE) >> 16) as u8;
                 let value = media::select(ge, self.reg(rn), self.reg(rm));

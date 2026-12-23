@@ -1049,6 +1049,16 @@ impl Cp15v7 {
             (0, 0, 1, 0) if a53 => Const(0x131),
             (0, 0, 1, 1) if a53 => Const(0x0001_0001),
             (0, 0, 2, 0) if a53 => Const(0x0210_1110),
+            // ID_ISAR5: CRC32 on every Cortex-A53, and the Cryptographic
+            // Extension's AES (with VMULL.P64), SHA1 and SHA2 fields on a
+            // core built with it (`Arm::with_crypto`).
+            (0, 0, 2, 5) if a53 => Const(
+                if self.lines.as_ref().is_some_and(|l| l.crypto()) {
+                    0x0001_1120
+                } else {
+                    0x0001_0000
+                },
+            ),
             (1, 0, 0, 1) if a53 => Const(0x0a20_0023),
             // ID_DFR0.CopDbg = 6: the Armv8 debug architecture through
             // CP14, which `debug_a53` answers. No Secure debug, no trace and

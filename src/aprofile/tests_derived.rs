@@ -1722,6 +1722,9 @@ mod translated;
 #[path = "tests_a53.rs"]
 mod a53;
 
+#[path = "tests_crypto.rs"]
+mod crypto32;
+
 #[cfg(feature = "cpu-arm-aprofile-neon")]
 #[path = "tests_neon.rs"]
 mod neon;

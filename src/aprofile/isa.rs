@@ -1423,6 +1423,21 @@ pub enum Insn {
         /// Byte offset, already scaled.
         imm: u16,
     },
+    /// `CRC32B`/`H`/`W` and `CRC32CB`/`H`/`W` (Armv8, DDI 0487 F5.1.39 and
+    /// F5.1.40): fold the low bytes of `Rm` into the accumulator in `Rn`.
+    Crc32 {
+        /// The Castagnoli polynomial (`CRC32C*`) rather than the IEEE 802.3
+        /// one.
+        castagnoli: bool,
+        /// Log2 of how many bytes of `Rm` take part: 0, 1 or 2.
+        size: u8,
+        /// Destination.
+        rd: u8,
+        /// The accumulator.
+        rn: u8,
+        /// The data.
+        rm: u8,
+    },
 }
 
 /// A decoded instruction together with its condition and its raw encoding.
@@ -1607,9 +1622,35 @@ fn decode_group_000(raw: u32, arch: &Arch) -> Insn {
     if field(raw, 24, 23) == 0b10 && !bit(raw, 20) {
         // A3.4: opcode `10xx` with S clear is not a compare — it is the
         // miscellaneous space.
+        if field(raw, 7, 4) == 0b0100 && arch.has_crc32() {
+            return decode_crc32(raw);
+        }
         return decode_misc(raw, ext);
     }
     decode_data_proc_reg(raw)
+}
+
+/// `cond 0001 0 sz 0 Rn Rd (0)(0) C (0) 0100 Rm` (DDI 0487 F5.1.39): the
+/// CRCs. `sz == 0b11` and a PC operand are UNPREDICTABLE and decode as
+/// undefined (the ledger's `unpredictable-as-undefined`); the should-be-zero
+/// bits are not checked.
+fn decode_crc32(raw: u32) -> Insn {
+    let size = field(raw, 22, 21) as u8;
+    let (rd, rn, rm) = (
+        field(raw, 15, 12) as u8,
+        field(raw, 19, 16) as u8,
+        field(raw, 3, 0) as u8,
+    );
+    if size == 3 || rd == 15 || rn == 15 || rm == 15 {
+        return Insn::Undefined;
+    }
+    Insn::Crc32 {
+        castagnoli: bit(raw, 9),
+        size,
+        rd,
+        rn,
+        rm,
+    }
 }
 
 /// `MUL`, `MLA`, the long multiplies, and `SWP` (ARM ARM A3.5).

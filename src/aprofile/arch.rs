@@ -135,7 +135,8 @@ pub struct Extensions {
     /// The VFP floating-point extension, if present.
     pub vfp: Option<Vfp>,
     /// Opt into AArch32 Advanced SIMD. Requires a VFP unit with 32 D
-    /// registers. The Cryptographic Extension is not part of it.
+    /// registers. The Cryptographic Extension is not part of it: that is
+    /// `Arm::with_crypto`, chosen when the core is built.
     pub neon: bool,
     /// `WFE`, `WFI` and `SEV` execute as the instructions ARMv6K defines —
     /// sleep and wake — rather than as `NOP`s.
@@ -277,6 +278,14 @@ impl Arch {
     /// the exclusive forms. These are independent of VFP and Advanced SIMD.
     #[must_use]
     pub const fn has_acquire_release(self) -> bool {
+        matches!(self.version, Version::V8_A32)
+    }
+
+    /// The `CRC32*` and `CRC32C*` instructions in A32 and T32
+    /// (`ID_ISAR5.CRC32`). Optional in Armv8.0 and present on every
+    /// Cortex-A53, with or without the vector unit.
+    #[must_use]
+    pub const fn has_crc32(self) -> bool {
         matches!(self.version, Version::V8_A32)
     }
 

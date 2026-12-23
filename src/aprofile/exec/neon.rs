@@ -2,7 +2,9 @@
 //! B1.11.1, with the Armv8 additions of DDI 0487 F6.1 (`VRINT*`,
 //! `VCVT{A,N,P,M}`, `VMAXNM`, `VMINNM`). A32 and T32 use different
 //! prefixes and positions for U. They agree on the remaining 24 bits.
-//! The Cryptographic Extension and half-precision arithmetic are absent.
+//! The Cryptographic Extension (DDI 0487 F6.1: `AES*`, `SHA1*`, `SHA256*`,
+//! `VMULL.P64`) executes only on a core built with it, and shares its
+//! arithmetic with the A64 core. Half-precision arithmetic is absent.
 //!
 //! A Q operand names an even/odd pair of VFP D registers. Operations
 //! spanning halves read their inputs before writing either register.
@@ -18,7 +20,33 @@ use crate::simd_int::{self as lane, SatTo};
 use rsemu_core::value::{Endian, Width};
 use rsemu_float::{B32, Flags, Round};
 
+/// The Cryptographic Extension's instructions. All operate on whole Q
+/// registers, except that `Pmull64` reads two D registers.
+#[derive(Clone, Copy)]
+enum Crypto {
+    Aese,
+    Aesd,
+    Aesmc,
+    Aesimc,
+    Sha1c,
+    Sha1p,
+    Sha1m,
+    Sha1h,
+    Sha1su0,
+    Sha1su1,
+    Sha256h,
+    Sha256h2,
+    Sha256su0,
+    Sha256su1,
+    Pmull64,
+}
+
 enum Operation {
+    Crypto {
+        op: Crypto,
+        n: u8,
+        m: u8,
+    },
     Float {
         op: Float,
         n: u8,
@@ -1274,6 +1302,49 @@ fn misc(word: u32, d: u8, m: u8) -> Option<Vector> {
     Some(Vector { d, regs, operation })
 }
 
+/// The encodings Armv8 gave the Cryptographic Extension (DDI 0487 F6.1.1
+/// onwards), which are holes in the Armv7 tables. `None` is "not in that
+/// space"; `Some(None)` is a hole that stays UNDEFINED -- a wrong `size`, or
+/// `Q` clear on a three-register form.
+fn crypto(word: u32, u: bool) -> Option<Option<Crypto>> {
+    let size = (word >> 20) & 3;
+    if word & 0x0080_0f10 == 0x0000_0c00 {
+        // Three registers of the same length, A = 0b1100, B = 0.
+        let op = match (u, size) {
+            (false, 0) => Crypto::Sha1c,
+            (false, 1) => Crypto::Sha1p,
+            (false, 2) => Crypto::Sha1m,
+            (false, _) => Crypto::Sha1su0,
+            (true, 0) => Crypto::Sha256h,
+            (true, 1) => Crypto::Sha256h2,
+            (true, 2) => Crypto::Sha256su1,
+            (true, _) => return Some(None),
+        };
+        return Some((word & 64 != 0).then_some(op));
+    }
+    if !u && word & 0x00b0_0f50 == 0x00a0_0e00 {
+        // VMULL with op = 1 (polynomial) and size = 0b10.
+        return Some(Some(Crypto::Pmull64));
+    }
+    if u && word & 0x00b0_0810 == 0x00b0_0000 {
+        // Two registers, miscellaneous: A is bits 17:16, B bits 10:6, and
+        // each instruction has the one `size` (bits 19:18) it allows.
+        let (a, b) = ((word >> 16) & 3, (word >> 6) & 31);
+        let (op, size) = match (a, b) {
+            (0, 0b01100) => (Crypto::Aese, 0),
+            (0, 0b01101) => (Crypto::Aesd, 0),
+            (0, 0b01110) => (Crypto::Aesmc, 0),
+            (0, 0b01111) => (Crypto::Aesimc, 0),
+            (1, 0b01011) => (Crypto::Sha1h, 2),
+            (2, 0b01110) => (Crypto::Sha1su1, 2),
+            (2, 0b01111) => (Crypto::Sha256su0, 2),
+            _ => return None,
+        };
+        return Some(((word >> 18) & 3 == size).then_some(op));
+    }
+    None
+}
+
 fn decode(word: u32, thumb: bool) -> Option<Vector> {
     if word >> 28 != 15 && word & 0x0f00_0f1f == 0x0e00_0b10 {
         return core_transfer(word, thumb);
@@ -1288,6 +1359,23 @@ fn decode(word: u32, thumb: bool) -> Option<Vector> {
     let n = (((word >> 16) & 15) | ((word >> 3) & 16)) as u8;
     let m = ((word & 15) | ((word >> 1) & 16)) as u8;
     let q = word & 64 != 0;
+    if let Some(op) = crypto(word, u) {
+        // Every register field names a Q register, VMULL's sources apart;
+        // the two-register forms have no Vn.
+        let odd = match op {
+            Some(Crypto::Pmull64) => d,
+            _ if word & (1 << 23) == 0 => d | n | m,
+            _ => d | m,
+        };
+        return match op {
+            Some(op) if odd & 1 == 0 => Some(Vector {
+                d,
+                regs: 2,
+                operation: Operation::Crypto { op, n, m },
+            }),
+            _ => None,
+        };
+    }
     // Table A7-8.
     if word & (1 << 23) == 0 {
         return same(word, d, n, m, u);
@@ -1398,6 +1486,11 @@ impl Exec<'_> {
             self.undefined_instruction();
             return Ok(());
         };
+        // UNDEFINED on a part without the extension, whatever CPACR says.
+        if matches!(operation, Operation::Crypto { .. }) && !self.lines.crypto() {
+            self.undefined_instruction();
+            return Ok(());
+        }
         // B1.11.1 CheckAdvSIMDEnabled. CP10 and CP11 must agree.
         // Treat D32DIS without ASEDIS (UNPREDICTABLE) as disabled.
         let cpacr = self.regime.cp_access;
@@ -1410,6 +1503,33 @@ impl Exec<'_> {
             return Ok(());
         }
         match operation {
+            Operation::Crypto { op, n, m } => {
+                use crate::crypto as c;
+                let v = &mut self.state.vfp;
+                let (qd, qn, qm) = (
+                    read_vector(v, d, 2),
+                    read_vector(v, n & !1, 2),
+                    read_vector(v, m & !1, 2),
+                );
+                let result = match op {
+                    Crypto::Aese => c::aes_sub_bytes(c::aes_shift_rows(qd ^ qm)),
+                    Crypto::Aesd => c::aes_inv_sub_bytes(c::aes_inv_shift_rows(qd ^ qm)),
+                    Crypto::Aesmc => c::aes_mix_columns(qm),
+                    Crypto::Aesimc => c::aes_inv_mix_columns(qm),
+                    Crypto::Sha1c => c::sha1_hash(c::Sha1Fn::Choose, qd, qn as u32, qm),
+                    Crypto::Sha1p => c::sha1_hash(c::Sha1Fn::Parity, qd, qn as u32, qm),
+                    Crypto::Sha1m => c::sha1_hash(c::Sha1Fn::Majority, qd, qn as u32, qm),
+                    Crypto::Sha1h => u128::from(c::sha1h(qm as u32)),
+                    Crypto::Sha1su0 => c::sha1su0(qd, qn, qm),
+                    Crypto::Sha1su1 => c::sha1su1(qd, qm),
+                    Crypto::Sha256h => c::sha256_hash(qd, qn, qm, true),
+                    Crypto::Sha256h2 => c::sha256_hash(qn, qd, qm, false),
+                    Crypto::Sha256su0 => c::sha256su0(qd, qm),
+                    Crypto::Sha256su1 => c::sha256su1(qd, qn, qm),
+                    Crypto::Pmull64 => c::clmul::<64>(v.d(n), v.d(m)),
+                };
+                write_vector(v, d, 2, result);
+            }
             Operation::Permute { op, m, size } => {
                 let v = &mut self.state.vfp;
                 let read = |reg| read_vector(v, reg, regs);

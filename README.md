@@ -102,7 +102,8 @@ inner-shareable TLB invalidations.
 ### Optional AArch32 Advanced SIMD
 
 Enable `cpu-arm-aprofile-neon` and select `cpu = "cortex-a53-a32-simd"`
-on `cpu.arm` or use `Config::CORTEX_A53_A32_SIMD`. This preset requires
+(or `"cortex-a53-a32-crypto"`, below) on `cpu.arm` or use
+`Config::CORTEX_A53_A32_SIMD`. This preset requires
 its own CP15. The normal A53, A9 and ARM1176 presets keep their existing
 behavior. SIMD shares the VFP register file and snapshot layout. Access
 requires CPACR permissions for CP10 and CP11, both disable bits clear
@@ -146,9 +147,32 @@ and the Armv8 additions of DDI 0487 F6.1, for A32 and T32.
 - VLD1–VLD4 and VST1–VST4 of whole registers, single lanes and, for loads,
   all lanes, with optional post-indexing, alignment and memory faults.
 
-The Cryptographic Extension (AES, SHA and VMULL.P64) and half-precision
-arithmetic are absent and raise Undefined; the ID registers do not
-advertise them.
+Half-precision arithmetic is absent and raises Undefined: `MVFR1` reports
+the half-precision conversions only, which is what a Cortex-A53 has.
+
+### AArch32 CRC32 and the Cryptographic Extension
+
+Every Cortex-A53 AArch32 preset executes `CRC32B`/`H`/`W` and
+`CRC32CB`/`CH`/`CW` in A32 and T32 and reports them in `ID_ISAR5`; they are
+core-register instructions and need no vector unit.
+
+The Cryptographic Extension -- `AESE`, `AESD`, `AESMC`, `AESIMC`, `SHA1C`,
+`SHA1P`, `SHA1M`, `SHA1H`, `SHA1SU0`, `SHA1SU1`, `SHA256H`, `SHA256H2`,
+`SHA256SU0`, `SHA256SU1` and `VMULL.P64` -- is a construction choice on
+the SIMD part, because it is one on the hardware (the BCM2837 of a
+Raspberry Pi 3 or Zero 2 W has the CRCs and no cryptography). Select
+`cpu = "cortex-a53-a32-crypto"`, or call `Arm::with_crypto(true)` on a
+core built from `Config::CORTEX_A53_A32_SIMD`. `cortex-a53-a32-simd`
+stays without it: the instructions are Undefined there and `ID_ISAR5`
+says so. `Arm::features()` reports what a built core executes, named as
+Linux names the `HWCAP`/`HWCAP2` bits, and `Features::id_isar5()` is the
+register a guest reads.
+
+| part | Advanced SIMD | CRC32 | AES, PMULL, SHA1, SHA2 | `ID_ISAR5` |
+|---|---|---|---|---|
+| `cortex-a53-a32` | no | yes | no | `0x00010000` |
+| `cortex-a53-a32-simd` | yes | yes | no | `0x00010000` |
+| `cortex-a53-a32-crypto` | yes | yes | yes | `0x00011120` |
 
 ## Developing
 

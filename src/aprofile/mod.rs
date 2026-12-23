@@ -32,7 +32,9 @@
 //! Cores sharing a cluster in one machine exchange SEV and broadcast
 //! TLB maintenance. With `cpu-arm-aprofile-neon`, the opt-in
 //! `cortex-a53-a32-simd` preset adds A32/T32 Advanced SIMD without the
-//! Cryptographic Extension.
+//! Cryptographic Extension, which [`Arm::with_crypto`] (or the part name
+//! `cortex-a53-a32-crypto`) adds to it. Every A53 preset has the Armv8
+//! `CRC32` instructions. [`Arm::features`] reports what a built core has.
 //! AArch64 is a separate CPU class.
 //!
 //! Between the two sits the ARM1176JZF-S ([`Config::ARM1176JZFS`],
@@ -930,6 +932,12 @@ pub(crate) struct Lines {
     /// reference at its one construction site and counts in
     /// `Exec::take_exception`, the entry every exception goes through.
     exceptions: rsemu_core::trace::Exceptions,
+    /// The part has the Cryptographic Extension: the Cortex-A53's
+    /// `CRYPTODISABLE` strap, inverted. Here rather than in [`Config`]
+    /// because both the interpreter and the CP15 that reports `ID_ISAR5`
+    /// already hold this, and because it is set once, before the core runs
+    /// ([`Arm::with_crypto`]).
+    crypto: AtomicBool,
 }
 
 impl Default for Lines {
@@ -942,11 +950,18 @@ impl Default for Lines {
             peers: sync::Mutex::with_rank(LockRank::LEAF, Vec::new()),
             hold: AtomicBool::new(false),
             exceptions: rsemu_core::trace::Exceptions::new(Lines::EXCEPTION_CODES),
+            crypto: AtomicBool::new(false),
         }
     }
 }
 
 impl Lines {
+    /// Whether the part has the Cryptographic Extension.
+    #[inline]
+    pub(crate) fn crypto(&self) -> bool {
+        self.crypto.load(Ordering::Relaxed)
+    }
+
     fn join(&self, other: &Arc<Self>) {
         let mut peers = self.peers.lock();
         let link = Arc::downgrade(other);
@@ -1124,6 +1139,44 @@ impl System {
             "arm1176" => Some(System::Arm1176),
             _ => None,
         }
+    }
+}
+
+/// The optional instruction-set features of one built core
+/// ([`Arm::features`]).
+///
+/// The names are the ones Linux's 32-bit Arm `HWCAP`/`HWCAP2` bits use, so
+/// an embedder maps them one for one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+#[allow(clippy::struct_excessive_bools)] // It is a set of independent flags.
+pub struct Features {
+    /// Advanced SIMD (`HWCAP_NEON`).
+    pub advsimd: bool,
+    /// `CRC32*` and `CRC32C*` (`HWCAP2_CRC32`).
+    pub crc32: bool,
+    /// `AESE`, `AESD`, `AESMC`, `AESIMC` (`HWCAP2_AES`).
+    pub aes: bool,
+    /// `VMULL.P64` (`HWCAP2_PMULL`).
+    pub pmull: bool,
+    /// The `SHA1*` instructions (`HWCAP2_SHA1`).
+    pub sha1: bool,
+    /// The `SHA256*` instructions (`HWCAP2_SHA2`).
+    pub sha2: bool,
+}
+
+impl Features {
+    /// `ID_ISAR5` (DDI 0487 G8.2.86) as these features make it read:
+    /// `AES` = 2 (with `VMULL.P64`) in bits 7:4, `SHA1` in 11:8, `SHA2` in
+    /// 15:12, `CRC32` in 19:16.
+    #[must_use]
+    pub const fn id_isar5(self) -> u32 {
+        let aes = match (self.aes, self.pmull) {
+            (true, true) => 2,
+            (true, false) => 1,
+            _ => 0,
+        };
+        aes << 4 | (self.sha1 as u32) << 8 | (self.sha2 as u32) << 12 | (self.crc32 as u32) << 16
     }
 }
 
@@ -1430,6 +1483,50 @@ impl Arm {
         }
     }
 
+    /// Build the part with or without the Armv8 Cryptographic Extension:
+    /// `AESE`/`AESD`/`AESMC`/`AESIMC`, the `SHA1*` and `SHA256*`
+    /// instructions and `VMULL.P64`, in A32 and T32, with `ID_ISAR5`
+    /// reporting them. Off unless asked for, on every preset.
+    ///
+    /// A construction choice and not a [`Config`] preset because it is one
+    /// on the hardware: the Cortex-A53 is licensed with or without the
+    /// extension and has a `CRYPTODISABLE` input besides, and the same
+    /// core in a BCM2837 (Raspberry Pi 3, Zero 2 W) lacks it. The CRC32
+    /// instructions are not part of it; see [`Arch::has_crc32`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Property`] when asked to add the extension to a core with
+    /// no Advanced SIMD, which it extends: only
+    /// `Config::CORTEX_A53_A32_SIMD` (`cpu-arm-aprofile-neon`) can have it.
+    pub fn with_crypto(self, on: bool) -> Result<Arm> {
+        if on && !self.cfg.arch.ext.neon {
+            return Err(Error::Property(
+                "the Cryptographic Extension needs Advanced SIMD: cpu-arm-aprofile-neon and \
+                 cortex-a53-a32-simd"
+                    .into(),
+            ));
+        }
+        self.lines.crypto.store(on, Ordering::Relaxed);
+        Ok(self)
+    }
+
+    /// Which optional instructions this core executes, as built: what an
+    /// embedder with no guest kernel derives `AT_HWCAP`/`AT_HWCAP2` from,
+    /// and the same answer `ID_ISAR5` and `MVFR1` give a guest.
+    #[must_use]
+    pub fn features(&self) -> Features {
+        let crypto = self.lines.crypto();
+        Features {
+            advsimd: self.cfg.arch.ext.neon,
+            crc32: self.cfg.arch.has_crc32(),
+            aes: crypto,
+            pmull: crypto,
+            sha1: crypto,
+            sha2: crypto,
+        }
+    }
+
     /// Start the core held in reset, as a secondary core of a SoC whose boot
     /// ROM never runs it: it executes nothing until its `hold` input falls.
     #[must_use]
@@ -1565,7 +1662,7 @@ impl Arm {
         // built, so naming the part brings the coprocessor; `cp15 = "none"`
         // still removes it.
         let family = match part {
-            "cortex-a53-a32-simd" => "cortex-a53-a32",
+            "cortex-a53-a32-simd" | "cortex-a53-a32-crypto" => "cortex-a53-a32",
             _ => part,
         };
         let default_system = match family {
@@ -1638,6 +1735,7 @@ impl Arm {
             cluster_id: cluster_id as u8,
             periphbase,
         })?;
+        let core = core.with_crypto(part == "cortex-a53-a32-crypto")?;
         let mut core = if held { core.held() } else { core };
         if let Some((hz, div)) = counter {
             core = core.with_counter(hz, div)?;
@@ -2537,6 +2635,8 @@ pub const PARTS: &[&str] = &[
     "cortex-a53-a32",
     #[cfg(feature = "cpu-arm-aprofile-neon")]
     "cortex-a53-a32-simd",
+    #[cfg(feature = "cpu-arm-aprofile-neon")]
+    "cortex-a53-a32-crypto",
 ];
 
 /// The architecture a part name selects. `or_enum` has already rejected
@@ -2546,7 +2646,7 @@ fn part_arch(part: &str) -> Arch {
         "cortex-a9" => Arch::CORTEX_A9,
         "cortex-a53-a32" => Arch::CORTEX_A53_A32,
         #[cfg(feature = "cpu-arm-aprofile-neon")]
-        "cortex-a53-a32-simd" => Arch::CORTEX_A53_A32_SIMD,
+        "cortex-a53-a32-simd" | "cortex-a53-a32-crypto" => Arch::CORTEX_A53_A32_SIMD,
         "arm1176jzf-s" => Arch::ARM1176JZFS,
         _ => Arch::V5TE,
     }
@@ -2642,7 +2742,7 @@ pub static CLASS: DeviceClass = DeviceClass {
             name: "cpu",
             kind: ValueKind::Str,
             required: false,
-            summary: "which part's architecture: `arm926ejs` (ARMv5TE), `cortex-a9` (ARMv7-A), `arm1176jzf-s` (ARMv6KZ), `cortex-a53-a32` or optional `cortex-a53-a32-simd`",
+            summary: "which part's architecture: `arm926ejs` (ARMv5TE), `cortex-a9` (ARMv7-A), `arm1176jzf-s` (ARMv6KZ), `cortex-a53-a32`, or with cpu-arm-aprofile-neon `cortex-a53-a32-simd` (Advanced SIMD) or `cortex-a53-a32-crypto` (and the Cryptographic Extension)",
         },
         PropertySpec {
             name: "store-pc-offset",

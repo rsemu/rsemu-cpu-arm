@@ -701,6 +701,21 @@ pub(super) fn fmt_insn(d: &Decoded, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             Ok(())
         }
         Insn::Sel { rd, rn, rm } => write!(f, "SEL{c} {}, {}, {}", r(rd), r(rn), r(rm)),
+        Insn::Crc32 {
+            castagnoli,
+            size,
+            rd,
+            rn,
+            rm,
+        } => write!(
+            f,
+            "CRC32{}{}{c} {}, {}, {}",
+            if castagnoli { "C" } else { "" },
+            ["B", "H", "W"][usize::from(size & 3).min(2)],
+            r(rd),
+            r(rn),
+            r(rm)
+        ),
         Insn::Saturate {
             unsigned,
             bits,

@@ -139,7 +139,7 @@ pub fn decode_for(arch: &Arch, hw1: u16, hw2: u16) -> Decoded {
                     load_store_single(a, b, ext)
                 }
             } else if field(a, 10, 8) == 0b010 {
-                dp_register(a, b)
+                dp_register(a, b, arch)
             } else if field(a, 10, 7) == 0b0110 {
                 multiply(a, b)
             } else if field(a, 10, 7) == 0b0111 {
@@ -794,7 +794,7 @@ fn memory_hint(
 }
 
 /// A6.3.12–A6.3.15: data processing with register operands.
-fn dp_register(a: u32, b: u32) -> Insn {
+fn dp_register(a: u32, b: u32, arch: &Arch) -> Insn {
     if field(b, 15, 12) != 0b1111 {
         return Insn::Undefined;
     }
@@ -884,6 +884,20 @@ fn dp_register(a: u32, b: u32) -> Insn {
             (0b10, 0b00) => Insn::Sel { rd, rn, rm },
             (0b11, 0b00) => Insn::Clz { rd, rm },
             _ => Insn::Undefined,
+        };
+    }
+    if field(a, 7, 5) == 0b110 && field(b, 7, 6) == 0b10 && arch.has_crc32() {
+        // DDI 0487 F5.1.39: `1111 1010 110C Rn | 1111 Rd 10 sz Rm`.
+        let size = field(b, 5, 4) as u8;
+        if size == 3 || rd == 15 || rn == 15 || rm == 15 {
+            return Insn::Undefined;
+        }
+        return Insn::Crc32 {
+            castagnoli: bit(a, 4),
+            size,
+            rd,
+            rn,
+            rm,
         };
     }
     Insn::Undefined

@@ -212,8 +212,10 @@ cpu-arm-aprofile-vfp = ["cpu-arm-aprofile", "rsemu-float", "rsemu-float/float"]
 # AArch32 Advanced SIMD (NEON) for the cortex-a53-a32-simd preset only: the
 # integer, saturating, shifting, widening and single-precision vector
 # operations and the structure loads and stores, which is what a userspace
-# built for a Cortex-A53 expects to find. No Cryptographic Extension. Shares
-# the VFP register file and the A64 integer lane helpers.
+# built for a Cortex-A53 expects to find. The Cryptographic Extension (AES,
+# SHA-1, SHA-256, VMULL.P64) is off unless a core asks for it
+# (`cpu = "cortex-a53-a32-crypto"`, `Arm::with_crypto`). Shares the VFP
+# register file and the A64 integer lane and cryptographic helpers.
 cpu-arm-aprofile-neon = ["cpu-arm-aprofile-vfp"]
 
 # ARMv6-M for `cpu-arm-v7m` -- the Cortex-M0, Cortex-M0+ and SecurCore SC000
