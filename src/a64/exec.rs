@@ -175,6 +175,49 @@ pub(super) struct State {
     pub wfi: bool,
     /// How many accesses the address space refused.
     pub faults: u64,
+    /// The generic timer's outputs and the cycles they hold for. Derived:
+    /// see [`TimerHeld`].
+    pub(super) timer_held: ::core::cell::Cell<TimerHeld>,
+}
+
+/// Both timer outputs and the cycles they hold for: `levels` is what
+/// [`SysRegs::timer_levels`] answers at every cycle count `c` with
+/// `c - from < span`.
+///
+/// The core asks whether a comparator is asserting before every instruction
+/// and publishes both outputs after it, and the answer is a division of the
+/// cycle count by the board's `cntdiv` and two signed comparisons. Between
+/// two register writes it changes only where the count crosses a comparator
+/// ([`SysRegs::timer_edge`]), so it is kept with that next event and worked
+/// out again only past it or after a write.
+///
+/// What writes a comparator or its control is an `MSR`
+/// (`Exec::write_sysreg`), [`Cpu::set_sysregs`](super::Cpu::set_sysregs)
+/// and a state built afresh (reset, a restored snapshot), and each empties
+/// this. A debug build also keeps the four registers the levels were worked
+/// out from and checks them at every use, so a write added without the
+/// emptying fails the tests rather than delaying an interrupt.
+///
+/// Derived state: never saved.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct TimerHeld {
+    from: u64,
+    span: u64,
+    levels: u64,
+    /// `CNTP_CTL`, `CNTP_CVAL`, `CNTV_CTL`, `CNTV_CVAL` when it was filled.
+    #[cfg(debug_assertions)]
+    key: [u64; 4],
+}
+
+impl TimerHeld {
+    /// Holds for no cycle: the next question computes.
+    pub(super) const NONE: TimerHeld = TimerHeld {
+        from: 0,
+        span: 0,
+        levels: 0,
+        #[cfg(debug_assertions)]
+        key: [0; 4],
+    };
 }
 
 impl State {
@@ -209,6 +252,7 @@ impl State {
             debt: 0,
             wfi: false,
             faults: 0,
+            timer_held: ::core::cell::Cell::new(TimerHeld::NONE),
         }
     }
 }
@@ -754,7 +798,46 @@ impl<'a> Exec<'a> {
     #[inline]
     fn timer_irq(&self) -> bool {
         let mine = self.st.sys.timers_armed() & !self.lines.routed_timers();
-        mine != 0 && self.st.sys.timer_levels(self.counter()) & mine != 0
+        mine != 0 && self.timer_levels() & mine != 0
+    }
+
+    /// Both timer outputs now: [`SysRegs::timer_levels`] at the current
+    /// count, remembered until the cycle it next changes on ([`TimerHeld`]).
+    #[inline]
+    fn timer_levels(&self) -> u64 {
+        let held = self.st.timer_held.get();
+        if self.st.cycles.wrapping_sub(held.from) < held.span {
+            #[cfg(debug_assertions)]
+            {
+                let s = &self.st.sys;
+                debug_assert_eq!(
+                    held.key,
+                    [s.cntp_ctl, s.cntp_cval, s.cntv_ctl, s.cntv_cval],
+                    "a timer register was written without emptying the held levels"
+                );
+            }
+            return held.levels;
+        }
+        self.refill_timer_levels()
+    }
+
+    /// Work the outputs out and how long they hold: until the next edge of
+    /// either, which is past the current cycle.
+    #[cold]
+    #[inline(never)]
+    fn refill_timer_levels(&self) -> u64 {
+        let s = &self.st.sys;
+        let cycles = self.st.cycles;
+        let levels = s.timer_levels(self.counter());
+        let edge = s.timer_edge(cycles, self.cfg.cntdiv);
+        self.st.timer_held.set(TimerHeld {
+            from: cycles,
+            span: edge.saturating_sub(cycles),
+            levels,
+            #[cfg(debug_assertions)]
+            key: [s.cntp_ctl, s.cntp_cval, s.cntv_ctl, s.cntv_cval],
+        });
+        levels
     }
 
     /// The address space's topology generation, read live.
@@ -833,7 +916,7 @@ impl<'a> Exec<'a> {
             let levels = if self.st.sys.timers_armed() == 0 {
                 0
             } else {
-                self.st.sys.timer_levels(self.counter())
+                self.timer_levels()
             };
             self.lines.set_timer_level(levels);
         }
@@ -2895,6 +2978,19 @@ impl<'a> Exec<'a> {
         self.check_cnt_gate(spec, word, false)?;
         self.check_sctlr_gate(spec.reg, word, false)?;
         let count = self.counter();
+        if matches!(
+            spec.reg,
+            SysReg::CntpCtl
+                | SysReg::CntpCval
+                | SysReg::CntpTval
+                | SysReg::CntvCtl
+                | SysReg::CntvCval
+                | SysReg::CntvTval
+        ) {
+            // The outputs are remembered between the cycles they change on,
+            // and this is the other thing that changes them.
+            self.st.timer_held.set(TimerHeld::NONE);
+        }
         // Anything that changes the translation regime invalidates every
         // cached translation. Bumping the generation is the whole
         // invalidation (`ROADMAP.md` §4.5).

@@ -1769,6 +1769,8 @@ impl Cpu {
     pub fn set_sysregs(&self, regs: SysRegs) {
         let mut session = self.session.lock();
         session.state.sys = regs;
+        // The timer outputs are remembered from the registers this replaces.
+        session.state.timer_held.set(exec::TimerHeld::NONE);
         session.tlb.flush();
     }
 

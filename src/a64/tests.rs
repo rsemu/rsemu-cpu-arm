@@ -4025,6 +4025,104 @@ fn an_expiring_timer_raises_an_irq_into_the_vector_table() {
     assert_ne!(regs.daif & daif::I, 0, "and the entry masked interrupts");
 }
 
+/// The comparator's interrupt is taken on one instruction boundary, and it
+/// is the same one however the run is cut into budgets.
+///
+/// The outputs are remembered between the cycles they change on rather than
+/// worked out before every instruction (`exec::TimerHeld`), so a budget
+/// that ends near the expiry is where that could go wrong: every cut within
+/// two counts of it is tried, on both timers and two counter divisors, and
+/// every small uniform slice. The oracle is the core stepped one instruction
+/// at a time; `ELR_EL1` says which boundary the interrupt was taken on.
+#[test]
+fn an_expiry_is_taken_on_the_same_cycle_under_every_budget() {
+    const TOTAL: u64 = 700;
+    for (virt, div, counts) in [(false, 1, 61), (true, 1, 97), (false, 7, 23), (true, 52, 5)] {
+        let (tval, ctl) = if virt {
+            (SysReg::CntvTval, SysReg::CntvCtl)
+        } else {
+            (SysReg::CntpTval, SysReg::CntpCtl)
+        };
+        let build = || {
+            let program = [
+                movz(1, 0, counts, 0),
+                msr(key(tval), 0),
+                movz(1, 1, 1, 0),
+                msr(key(ctl), 1),
+                add_imm(1, 2, 2, 1), // 1: a loop, so the boundary is visible
+                add_imm(1, 3, 3, 3),
+                b(-8),
+            ];
+            let h = Harness::new(Config::cortex_a53().with_counter(1_000_000, div), &program);
+            // The handler: disarm both timers and spin.
+            h.write_program(
+                0x4280,
+                &[
+                    msr(key(SysReg::CntpCtl), 31),
+                    msr(key(SysReg::CntvCtl), 31),
+                    add_imm(1, 4, 4, 1),
+                    b(-4),
+                ],
+            );
+            let mut regs = h.cpu.sysregs();
+            regs.vbar_el1 = 0x4000;
+            regs.daif = 0;
+            h.cpu.set_sysregs(regs);
+            h
+        };
+        let reference = build();
+        // What a step charges is what a budget is spent in, so the oracle
+        // counts that rather than reading the cycle counter back.
+        let (mut used, mut entered) = (0, None);
+        while used < TOTAL {
+            let before = used;
+            let n = reference.cpu.step();
+            assert_ne!(n, 0);
+            used += n;
+            if entered.is_none() && reference.cpu.pc() == 0x4280 {
+                entered = Some(before);
+            }
+        }
+        let entered = entered.expect("the comparator never interrupted");
+        let state = |h: &Harness| {
+            let regs = h.cpu.sysregs();
+            (
+                h.cpu.pc(),
+                h.cpu.cycles(),
+                [h.cpu.x(2), h.cpu.x(3), h.cpu.x(4)],
+                regs.elr_el1,
+                regs.spsr_el1,
+            )
+        };
+        let want = state(&reference);
+        assert!(want.2[0] > 0 && want.2[2] > 0, "taken inside the loop");
+
+        let room = 2 * div + 8;
+        let mut slicings: Vec<Vec<u64>> = Vec::new();
+        for cut in entered.saturating_sub(room).max(1)..entered + room {
+            slicings.push(alloc::vec![cut, TOTAL - cut]);
+            slicings.push(alloc::vec![cut, 1, 1, 1, TOTAL - cut - 3]);
+        }
+        for slice in [1, 2, 3, 5, 7, 13, 52, 53] {
+            let mut budgets = alloc::vec![slice; (TOTAL / slice) as usize];
+            budgets.push(TOTAL % slice);
+            slicings.push(budgets);
+        }
+        for budgets in &slicings {
+            let h = build();
+            for &ticks in budgets {
+                assert_eq!(h.cpu.run_budget(ticks), ticks);
+            }
+            assert_eq!(
+                state(&h),
+                want,
+                "virtual {virt}, divisor {div}, budgets {:?}...",
+                &budgets[..budgets.len().min(5)]
+            );
+        }
+    }
+}
+
 /// `IMASK` gates the output without disarming the timer: `ISTATUS` still
 /// reports that the condition was met, which is how a driver polls one.
 #[test]
