@@ -264,6 +264,23 @@ secondary reference for the exception model.
   `0b0000` means *supported* in one field and *not supported* in the other. A
   walker that works on the low half of the address space and not the high one
   has usually tripped on the first of those.
+- **The generic timer's outputs are kept with the cycle they next change
+  on**, on both the AArch32 Cortex-A53 (`aprofile/timer.rs`) and A64
+  (`a64/exec.rs`, `TimerHeld`). A core asks whether a comparator is asserting
+  before every instruction, and the answer is a division of the cycle count
+  by `cntdiv` and two signed comparisons; between two register writes it
+  changes only where the count crosses a comparator (`generic_timer::edge`),
+  so it is worked out again only past that cycle or after a write. The held
+  levels are derived state, never saved, and compare equal in any two cores.
+  The interrupt is taken on the same instruction boundary as before under
+  every engine and budget: the sweeps in `aprofile/tests_a53.rs` and
+  `a64/tests.rs` cut a run at every cycle around an expiry and hold each to
+  the stepped core. Measured with `benches/arm32_dispatch` under callgrind
+  (host instructions inside `run_budget`, two million guest instructions, an
+  ARM loop with the virtual timer armed): 594 to 504 a guest instruction on
+  the interpreter, with three hardware divisions an instruction gone as well,
+  which an instruction count prices at one each. A64's `timer-irq` row of
+  `benches/a64_dispatch` drops by 1.6% and one division an instruction.
 
 ## Driving a core with no guest kernel
 

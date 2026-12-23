@@ -2081,7 +2081,7 @@ impl Arm {
         let cfg = self.config();
         let mut session = self.session.lock();
         let cycles = self.step_runner(&mut self.runner(&mut session, &cfg));
-        if let Some((output, levels)) = self.changed_timer(&session.state) {
+        if let Some((output, levels)) = self.changed_timer(&mut session.state) {
             drop(session);
             output.drive(levels);
         }

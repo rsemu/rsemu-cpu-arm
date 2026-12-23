@@ -64,6 +64,14 @@
 //!   acknowledges by writing a device register that drops the line, and
 //!   returns with `LDM … ^`. Exception entry, the mode switch and banking in
 //!   both directions, an MMIO write, and a short quantum.
+//! * **`a53-armed`** and **`a53-timer`** (with `cpu-arm-aprofile-vfp`, which
+//!   the part needs) — an ARM loop on the AArch32 Cortex-A53 with its generic
+//!   timer running: the virtual timer enabled and unmasked with a deadline
+//!   that never comes, which is what every instruction of a Linux guest runs
+//!   under, and the same with the timer expiring every 97 counts of a
+//!   52-cycle counter and its handler re-arming it through `CNTV_TVAL`. The
+//!   second is also a check: the stepped run and the budgeted one must take
+//!   each interrupt on the same cycle to end on the same fingerprint.
 //!
 //! ```text
 //! cargo bench --bench arm32_dispatch --features cpu-arm-aprofile
@@ -305,7 +313,14 @@ impl Machine {
             )
             .expect("ack maps");
         }
-        let cpu = Arc::new(Arm::new(w.config).with_engine(engine));
+        let cpu = Arm::new(w.config).with_engine(engine);
+        let cpu = match w.counter {
+            Some((frequency, divisor)) => cpu
+                .with_counter(frequency, divisor)
+                .expect("the part has a generic timer"),
+            None => cpu,
+        };
+        let cpu = Arc::new(cpu);
         cpu.attach_space(Arc::new(space));
         ack.cpu.set(Arc::downgrade(&cpu)).expect("set once");
         Machine { cpu, ram }
@@ -335,7 +350,7 @@ impl Machine {
                 w.name
             );
         }
-        if w.interrupts {
+        if w.interrupts || w.counts_irqs {
             assert!(regs.r[9] > 0, "{}: no interrupt was ever taken", w.name);
         }
     }
@@ -414,6 +429,10 @@ struct Workload {
     tables: Option<Tables>,
     /// Raise IRQ before every quantum.
     interrupts: bool,
+    /// The generic timer's `CNTFRQ` and divisor, on a part that has one.
+    counter: Option<(u32, u32)>,
+    /// The program counts the interrupts it takes in `r9`.
+    counts_irqs: bool,
     quantum: u64,
 }
 
@@ -426,6 +445,8 @@ impl Workload {
             thumb: false,
             tables: None,
             interrupts: false,
+            counter: None,
+            counts_irqs: false,
             quantum: QUANTUM,
         }
     }
@@ -595,7 +616,43 @@ fn workloads() -> Vec<Workload> {
         0xe8fd_800f, //    ldm   sp!, {r0-r3, pc}^
     ]));
 
-    vec![
+    // The generic timer's virtual comparator, `first` counts from now, and a
+    // handler that re-arms it 97 counts on.
+    #[cfg(feature = "cpu-arm-aprofile-vfp")]
+    let timer = |first: u32| {
+        let mut program = arm(&[
+            0xe3a0_d802, //    mov   sp, #0x20000
+            0xe321_f0d2, //    msr   cpsr_c, #0xd2           @ IRQ mode, masked
+            0xe3a0_d803, //    mov   sp, #0x30000
+            0xe321_f013, //    msr   cpsr_c, #0x13           @ SVC, IRQ unmasked
+            first,       //    mov   r0, #<first>
+            0xee0e_0f13, //    mcr   p15, 0, r0, c14, c3, 0  @ CNTV_TVAL
+            0xe3a0_0001, //    mov   r0, #1
+            0xee0e_0f33, //    mcr   p15, 0, r0, c14, c3, 1  @ CNTV_CTL: ENABLE
+            0xe3a0_1001, //    mov   r1, #1
+            0xe080_0001, // 1: add   r0, r0, r1
+            0xe020_2181, //    eor   r2, r0, r1, lsl #3
+            0xe042_3120, //    sub   r3, r2, r0, lsr #2
+            0xe383_4cff, //    orr   r4, r3, #0xff00
+            0xe094_53e2, //    adds  r5, r4, r2, ror #7
+            0xe0a5_6000, //    adc   r6, r5, r0
+            0xe281_1001, //    add   r1, r1, #1
+            0xeaff_fff7, //    b     1b
+        ]);
+        program.resize(IRQ_HANDLER_OFFSET, 0);
+        program.extend(arm(&[
+            0xe24e_e004, //    sub   lr, lr, #4
+            0xe92d_4001, //    push  {r0, lr}
+            0xe3a0_0061, //    mov   r0, #97
+            0xee0e_0f13, //    mcr   p15, 0, r0, c14, c3, 0  @ CNTV_TVAL
+            0xe289_9001, //    add   r9, r9, #1
+            0xe8fd_8001, //    ldm   sp!, {r0, pc}^
+        ]));
+        program
+    };
+
+    #[allow(unused_mut)] // Without the feature the Cortex-A53 rows need.
+    let mut all = vec![
         Workload::new("arm-alu", Config::ARM926EJS_MMU, alu.clone()),
         Workload::new("v6-alu", Config::ARM1176JZFS, alu.clone()),
         Workload::new("v6-media", Config::ARM1176JZFS, media),
@@ -627,7 +684,22 @@ fn workloads() -> Vec<Workload> {
             quantum: IRQ_QUANTUM,
             ..Workload::new("irq", Config::ARM926EJS_MMU, irq)
         },
-    ]
+    ];
+    #[cfg(feature = "cpu-arm-aprofile-vfp")]
+    all.extend([
+        Workload {
+            counter: Some((19_200_000, 52)),
+            //                 mvn r0, #0x80000000: a deadline 2^31 counts on.
+            ..Workload::new("a53-armed", Config::CORTEX_A53_A32, timer(0xe3e0_0102))
+        },
+        Workload {
+            counter: Some((19_200_000, 52)),
+            counts_irqs: true,
+            //                 mov r0, #97
+            ..Workload::new("a53-timer", Config::CORTEX_A53_A32, timer(0xe3a0_0061))
+        },
+    ]);
+    all
 }
 
 // ---------------------------------------------------------------------------

@@ -669,3 +669,159 @@ fn fused_nan_order_invalid_and_vfp_access_checks() {
     assert!(alloc::format!("{a}").ends_with("VFMANE.F64 d0, d1, d2"));
     assert!(alloc::format!("{t}").ends_with("VFMA.F64 d31, d29, d30"));
 }
+
+/// A core counting in a loop with one comparator `tval` counts ahead, whose
+/// handler records where it was entered: the return address in `r8`, the
+/// loop's counter in `r9`.
+fn expiring(timer: u32, tval: u32, engine: Engine, routed: bool) -> Arm {
+    assert!(tval < 256);
+    let mut cfg = Config::CORTEX_A53_A32;
+    cfg.cpu_id = 2;
+    let mut bytes = image(&arm(&[
+        0xe3a0_0000 | tval,  //    mov  r0,#tval
+        0xee0e_0f12 + timer, //    CNTP_TVAL or CNTV_TVAL
+        0xe3a0_0001,         //    mov  r0,#1
+        0xee0e_0f32 + timer, //    CNTP_CTL or CNTV_CTL: ENABLE
+        0xf108_0080,         //    cpsie i
+        0xe281_1001,         // 1: add  r1,r1,#1
+        0xe021_2181,         //    eor  r2,r1,r1,lsl #3
+        0xe082_3001,         //    add  r3,r2,r1
+        0xe311_0003,         //    tst  r1,#3
+        0x1284_4001,         //    addne r4,r4,#1
+        0xeaff_fff9,         //    b    1b
+    ]));
+    put(
+        &mut bytes,
+        0x80,
+        &arm(&[
+            0xe1a0_800e, // mov r8,lr
+            0xe1a0_9001, // mov r9,r1
+            0xe3a0_a02a, // mov r10,#42
+            0xe3a0_0000, // mov r0,#0
+            0xee0e_0f32, // mcr p15,0,r0,c14,c2,1
+            0xee0e_0f33, // mcr p15,0,r0,c14,c3,1
+            0xe25e_f004, // subs pc,lr,#4
+        ]),
+    );
+    let cpu = Machine::new(cfg, &bytes, true)
+        .cpu
+        .with_engine(engine)
+        .with_counter(19_200_000, 52)
+        .unwrap();
+    if routed {
+        // The comparator's output into the core's own IRQ pin, through a
+        // wire: what a board with an interrupt controller in between does,
+        // less the controller.
+        let src = rsemu_core::wire::WireId(1);
+        let pin = cpu.sink("irq", &[src]).expect("an irq pin");
+        let wire = rsemu_core::wire::Wire::builder()
+            .source(src)
+            .sink_weak(Arc::downgrade(&pin.sink), pin.line)
+            .build();
+        // The pin is the core's own, which keeps it alive.
+        let port = ["cntp", "cntv"][timer as usize];
+        Device::connect(&cpu, port, WireSource::new(Arc::new(wire), src)).unwrap();
+    }
+    cpu
+}
+
+/// The comparator's interrupt is taken on one instruction boundary, and it
+/// is the same one however the run is cut into budgets and whichever engine
+/// runs it.
+///
+/// The levels are remembered between the cycles they change on rather than
+/// worked out before every instruction, and a chain of translated blocks is
+/// cut at the next such cycle, so the place this could go wrong is a budget
+/// that ends near the expiry: every cut within 70 cycles of it is tried,
+/// and every small uniform slice.
+#[test]
+fn an_expiry_is_taken_on_the_same_cycle_under_every_budget_and_engine() {
+    const TOTAL: u64 = 2400;
+    #[cfg(feature = "cpu-arm-aprofile-lift")]
+    let engines = [Engine::Interp, Engine::Jit, Engine::JitHost];
+    #[cfg(not(feature = "cpu-arm-aprofile-lift"))]
+    let engines = [Engine::Interp];
+    for (timer, tval, routed) in [
+        (0, 17, false),
+        (1, 17, false),
+        (1, 18, true),
+        (0, 23, true),
+        (1, 1, false),
+    ] {
+        // The oracle: one instruction at a time, noting the cycle the
+        // handler is entered on, then on to the first boundary past TOTAL.
+        let reference = expiring(timer, tval, Engine::Interp, routed);
+        let mut entered = None;
+        while reference.cycles() < TOTAL {
+            let before = reference.cycles();
+            assert_ne!(reference.step(), 0);
+            if entered.is_none() && reference.mode() == Mode::IRQ {
+                entered = Some(before);
+            }
+        }
+        let entered = entered.expect("the comparator never interrupted");
+        assert_eq!(reference.reg(10), 42);
+        assert!(reference.reg(9) > 0, "taken inside the loop");
+        let want = (reference.regs(), reference.cycles());
+
+        let mut slicings: Vec<Vec<u64>> = Vec::new();
+        for cut in entered.saturating_sub(70).max(1)..entered + 70 {
+            slicings.push(alloc::vec![cut, TOTAL - cut]);
+            slicings.push(alloc::vec![cut, 1, 1, 1, TOTAL - cut - 3]);
+        }
+        for slice in [1, 2, 3, 5, 7, 13, 51, 52, 53, 104, 333] {
+            let mut budgets = alloc::vec![slice; (TOTAL / slice) as usize];
+            budgets.push(TOTAL % slice);
+            slicings.push(budgets);
+        }
+        // One core an engine, rewound for every cut: the guest writes no
+        // memory, so the saved state is the whole of where it starts, and a
+        // translated engine keeps its blocks across the rewind as it would
+        // across a restored snapshot.
+        let cores = engines.map(|engine| expiring(timer, tval, engine, routed));
+        let start = snapshot(&cores[0]);
+        for budgets in &slicings {
+            // What a budgeted run saves also holds the debt its last
+            // instruction left, which a stepped one has none of: the engines
+            // are held to the interpreter's on the same budgets.
+            let mut saved = None;
+            for (engine, cpu) in engines.iter().zip(&cores) {
+                restore(cpu, &start);
+                for &ticks in budgets {
+                    assert_eq!(cpu.run_budget(ticks), ticks);
+                }
+                assert!(
+                    (cpu.regs(), cpu.cycles()) == want,
+                    "{engine:?}, timer {timer}, routed {routed}, budgets {:?}...: \
+                     r8 {:#x} r9 {} at cycle {} against r8 {:#x} r9 {} at {}",
+                    &budgets[..budgets.len().min(5)],
+                    cpu.reg(8),
+                    cpu.reg(9),
+                    cpu.cycles(),
+                    reference.reg(8),
+                    reference.reg(9),
+                    reference.cycles(),
+                );
+                let state = snapshot(cpu);
+                assert!(
+                    *saved.get_or_insert_with(|| state.clone()) == state,
+                    "{engine:?}, timer {timer}, routed {routed}: saved state"
+                );
+                // The same cut through the other door.
+                restore(cpu, &start);
+                for &ticks in budgets {
+                    cpu.run_to_exit_ticks(ticks);
+                }
+                assert!(
+                    (cpu.regs(), cpu.cycles()) == want && snapshot(cpu) == state,
+                    "{engine:?} run_to_exit_ticks, timer {timer}, routed {routed}"
+                );
+            }
+        }
+        #[cfg(feature = "cpu-arm-aprofile-lift")]
+        for cpu in &cores[1..] {
+            let stats = cpu.jit_stats().expect("a translating engine");
+            assert!(stats.retired > 0, "nothing ran translated: {stats:?}");
+        }
+    }
+}
