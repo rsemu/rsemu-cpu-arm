@@ -64,8 +64,13 @@
 //! # What is deliberately absent
 //!
 //! The single- and double-precision reciprocal estimates and steps
-//! (`FRECPE`, `FRSQRTE`, `FRECPS`, `FRSQRTS`, `FRECPX`) and `FCVTXN`
-//! still raise `UNDEFINED`.
+//! (`FRECPE`, `FRSQRTE`, `FRECPS`, `FRSQRTS`, `FRECPX`), the unsigned
+//! integer estimates (`URECPE`, `URSQRTE`), `FCVTXN`, and the scalar forms
+//! of `CMTST`, `FMAXNMP` and `FMINNMP` still raise `UNDEFINED`. They are
+//! base Advanced SIMD, which no ID field can report as partly present; a
+//! decode comparison against `llvm-mc` over every table row and a million
+//! words found exactly this set and nothing an optional feature of
+//! `Config::max()` advertises (rsemu/rsemu#329).
 //!
 //! # What came off that list, and how it was chosen
 //!

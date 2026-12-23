@@ -227,8 +227,9 @@
 //! always the round-to-odd, flags-free form.
 //!
 //! The single- and double-precision reciprocal estimates and steps
-//! (`FRECPE`, `FRSQRTE`, `FRECPS`, `FRSQRTS`, `FRECPX`), SM3/SM4
-//! instructions, and `FEAT_LRCPC3` remain unimplemented.
+//! (`FRECPE`, `FRSQRTE`, `FRECPS`, `FRSQRTS`, `FRECPX`) and the few other
+//! base Advanced SIMD forms [`simd`] lists, SM3/SM4 instructions, and
+//! `FEAT_LRCPC3` remain unimplemented.
 //!
 //! Where an ID field's encodings nest —
 //! `AES` and `PMULL`, `SHA2` and SHA-512, `LRCPC` and `LRCPC2`, `TS` and
