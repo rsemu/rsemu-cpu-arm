@@ -85,7 +85,11 @@ fn dc_zva_faults_as_a_store_and_leaves_the_bytes_it_reached() {
     assert_eq!(h.cpu.pc(), 0x4200);
     assert_eq!(regs.esr_el1 >> 26, ec::DABT_SAME);
     assert_eq!((regs.esr_el1 >> 6) & 1, 1, "WnR: a write");
-    assert_eq!((regs.esr_el1 >> 8) & 1, 0, "CM: not a cache maintenance fault");
+    assert_eq!(
+        (regs.esr_el1 >> 8) & 1,
+        0,
+        "CM: not a cache maintenance fault"
+    );
     assert_eq!(regs.far_el1, RAM + 0x1000, "the first byte that faulted");
     assert_eq!(regs.elr_el1, 0, "the instruction itself, to be restarted");
 
@@ -113,9 +117,15 @@ fn dc_zva_faults_as_a_store_and_leaves_the_bytes_it_reached() {
     assert_eq!(h.cpu.pc(), 0x4200);
     assert_eq!(regs.esr_el1 >> 26, ec::DABT_SAME);
     assert_eq!(regs.far_el1, RAM + 32);
-    let after: Vec<u8> = (0..32).map(|i| tail.read_u8(i).expect("in range")).collect();
+    let after: Vec<u8> = (0..32)
+        .map(|i| tail.read_u8(i).expect("in range"))
+        .collect();
     assert_eq!(after, [0; 32], "the half below the fault was zeroed");
-    assert_eq!(bytes(&h, RAM - 0x40, 0x40), [0xa5; 0x40], "and nothing else");
+    assert_eq!(
+        bytes(&h, RAM - 0x40, 0x40),
+        [0xa5; 0x40],
+        "and nothing else"
+    );
 }
 
 #[test]

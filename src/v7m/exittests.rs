@@ -567,3 +567,44 @@ fn the_translated_engines_exit_where_the_interpreter_does() {
     }
     assert!(seen.windows(2).all(|w| w[0] == w[1]), "{seen:#?}");
 }
+
+/// This core does not implement the access observer
+/// (`rsemu_core::exec::observe`) under any engine, and has to say so rather
+/// than accept a watch it would never report to. (`cpu-arm-v7m-observe` is a
+/// different seam: a board's integrity monitor, not this trait.)
+#[test]
+fn the_core_observes_no_accesses_and_refuses_a_watch_that_arms_any() {
+    use rsemu_core::exec::observe::{AccessKinds, AccessLog, AccessWatch, WatchSet};
+
+    // movs r1, #0x55 ; str r1, [r0] ; ldr r2, [r0] ; svc 0
+    let u = User::m4(
+        &[movs(1, 0x55), 0x6001, 0x6802, svc(0), PARK],
+        ExitMask::USER,
+    );
+    u.cpu.set_reg(0, STACK - 0x100);
+    let core: &dyn ExitingCore = &u.cpu;
+    assert_eq!(core.observable_accesses(), AccessKinds::NONE);
+
+    let log = Arc::new(AccessLog::new());
+    assert!(
+        !core.set_access_watch(Some(AccessWatch::everything(AccessKinds::ALL, log.clone()))),
+        "a watch over every access was accepted"
+    );
+    let mut set = WatchSet::new();
+    set.watch(
+        AccessKinds::LOAD,
+        u64::from(STACK - 0x100)..u64::from(STACK),
+    );
+    assert!(!core.set_access_watch(Some(AccessWatch::new(set, log.clone()))));
+    assert!(core.access_watch().is_none(), "a refused watch is not kept");
+
+    // Watching nothing and detaching are always in force.
+    assert!(core.set_access_watch(Some(AccessWatch::new(WatchSet::new(), log.clone()))));
+    assert!(core.set_access_watch(None));
+    assert!(core.access_watch().is_none());
+
+    // And the guest runs as it would have: the store happens, unreported.
+    assert_eq!(u.exit().reason, ExitReason::SYSCALL);
+    assert_eq!((u.word(STACK - 0x100), u.cpu.reg(2)), (0x55, 0x55));
+    assert!(log.is_empty());
+}

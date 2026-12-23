@@ -684,3 +684,37 @@ fn a_snapshot_at_an_exit_restores_and_continues() {
     assert_eq!(second.reason, ExitReason::SYSCALL);
     assert_eq!(other.reg(7), 1);
 }
+
+/// This core does not implement the access observer
+/// (`rsemu_core::exec::observe`), and has to say so rather than accept a
+/// watch it would never report to: a consumer asks
+/// [`ExitingCore::observable_accesses`] before it trusts an empty log.
+#[test]
+fn the_core_observes_no_accesses_and_refuses_a_watch_that_arms_any() {
+    use rsemu_core::exec::observe::{AccessKinds, AccessLog, AccessWatch, WatchSet};
+
+    let (cpu, ram) = user(&[mov(1, 0x55), str(1, 13), ldr(2, 13), svc(0)]);
+    cpu.set_exit_mask(ExitMask::USER);
+    let core: &dyn ExitingCore = &*cpu;
+    assert_eq!(core.observable_accesses(), AccessKinds::NONE);
+
+    let log = Arc::new(AccessLog::new());
+    assert!(
+        !core.set_access_watch(Some(AccessWatch::everything(AccessKinds::ALL, log.clone()))),
+        "a watch over every access was accepted"
+    );
+    let mut set = WatchSet::new();
+    set.watch(AccessKinds::STORE, 0x1_f000..0x1_f004);
+    assert!(!core.set_access_watch(Some(AccessWatch::new(set, log.clone()))));
+    assert!(core.access_watch().is_none(), "a refused watch is not kept");
+
+    // Watching nothing and detaching are always in force.
+    assert!(core.set_access_watch(Some(AccessWatch::new(WatchSet::new(), log.clone()))));
+    assert!(core.set_access_watch(None));
+    assert!(core.access_watch().is_none());
+
+    // And the guest runs as it would have: the store happens, unreported.
+    assert_eq!(run(&cpu).reason, ExitReason::SYSCALL);
+    assert_eq!((peek(&ram, 0x1_f000), cpu.reg(2)), (0x55, 0x55));
+    assert!(log.is_empty());
+}
