@@ -580,10 +580,31 @@ impl<'a> Exec<'a> {
 
     /// Whether `trap` should leave the core rather than vector into the guest,
     /// and as what.
+    ///
+    /// # The rule
+    ///
+    /// A mask that names [`ExitReason::FAULT`] says there is nothing at EL1
+    /// to take an exception: the consumer is the kernel. So with it armed
+    /// **every** synchronous exception leaves the core -- as the more
+    /// specific reason when the mask names that one too, and as a `FAULT`
+    /// otherwise, with `ESR_ELx`'s `EC:ISS` in the detail to say which. One
+    /// that vectored instead would land on `VBAR_EL1 + 0x400` in a process
+    /// that has no vector table, and the consumer would be shown an
+    /// instruction abort at an address its guest never branched to.
+    ///
+    /// The one exception class that is not a fault is `SVC`: it leaves only
+    /// as a `SYSCALL`, and a mask without that reason asked for it to be
+    /// vectored.
+    ///
+    /// The match ends in a wildcard for that reason, not for brevity: a class
+    /// this core learns to raise is covered the day it is added.
     fn exit_for(&self, trap: &Trap) -> Option<Exit> {
         let (reason, access) = match trap.ec {
             ec::SVC64 => (ExitReason::SYSCALL, ExitAccess::None),
-            ec::BRK64 => (ExitReason::BREAKPOINT, ExitAccess::None),
+            // A debugger's, when it asked; a process's `SIGTRAP` otherwise.
+            ec::BRK64 if self.exits.contains(ExitReason::BREAKPOINT) => {
+                (ExitReason::BREAKPOINT, ExitAccess::None)
+            }
             ec::IABT_LOWER | ec::IABT_SAME | ec::PC_ALIGN => {
                 (ExitReason::FAULT, ExitAccess::Execute)
             }
@@ -615,7 +636,11 @@ impl<'a> Exec<'a> {
             // `MRS CTR_EL0` with `UCT` clear, is its to decide, and the
             // syndrome in the detail names the instruction.
             ec::SYSREG => (ExitReason::FAULT, ExitAccess::None),
-            _ => return None,
+            // A `WFI` at EL0 that `SCTLR_EL1.nTWI` traps is the same thing:
+            // whether a process may idle the processor is its kernel's call.
+            ec::WF => (ExitReason::FAULT, ExitAccess::None),
+            // `BRK` with no debugger listening, and any class added later.
+            _ => (ExitReason::FAULT, ExitAccess::None),
         };
         if !self.exits.contains(reason) {
             return None;

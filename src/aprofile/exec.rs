@@ -1182,6 +1182,12 @@ impl<'a> Exec<'a> {
     /// `BKPT`, in either instruction set: the Prefetch Abort it takes with
     /// no debug hardware attached (ARM ARM A4.1.10; DDI 0406C A8.8.24), or a
     /// [`ExitReason::BREAKPOINT`] exit when the mask asks for one.
+    ///
+    /// A mask that names [`ExitReason::FAULT`] and no breakpoint has nobody
+    /// to take that abort -- the consumer is the kernel -- so it gets the
+    /// abort as an exit: the Prefetch Abort vector, the instruction's own
+    /// address, and the `IFSR` a `BKPT` latches, a debug event (DDI 0406C
+    /// B4.1.96, `FS` 0b00010).
     fn breakpoint(&mut self, imm: u16) {
         self.state.last_bkpt = imm;
         if self.exits.contains(ExitReason::BREAKPOINT) {
@@ -1191,6 +1197,15 @@ impl<'a> Exec<'a> {
                 self.insn_len,
             )
             .with_detail(u64::from(imm));
+            self.exit_at_instruction(exit);
+            return;
+        }
+        if self.exits.contains(ExitReason::FAULT) {
+            let detail = fault_detail::PREFETCH_ABORT
+                | (fault_detail::IFSR_DEBUG << fault_detail::FSR_SHIFT);
+            let exit = Exit::new(ExitReason::FAULT, u64::from(self.insn_addr), self.insn_len)
+                .with_detail(detail)
+                .with_access(u64::from(self.insn_addr), ExitAccess::Execute);
             self.exit_at_instruction(exit);
             return;
         }

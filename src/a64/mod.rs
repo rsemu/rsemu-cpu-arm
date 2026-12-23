@@ -2996,6 +2996,14 @@ impl Cpu {
 /// Arming [`ExitMask::USER`] is what turns this from a machine's CPU into a
 /// user-mode one. Nothing else about the core changes: the same interpreter,
 /// the same address space, the same snapshot.
+///
+/// A mask that names [`ExitReason::FAULT`] says there is no EL1 to take an
+/// exception, so with it armed **every** synchronous exception leaves the
+/// core rather than vectoring: as [`ExitReason::BREAKPOINT`] for a `BRK` when
+/// the mask names that too, and as a `FAULT` otherwise, with `ESR_ELx`'s
+/// `EC << 26 | ISS` in [`Exit::detail`] -- a `WFI` that `SCTLR_EL1.nTWI`
+/// traps is class 0x01, a `BRK` 0x3C. `SVC` alone is not a fault: it leaves
+/// as a [`ExitReason::SYSCALL`] or is vectored.
 impl ExitingCore for Cpu {
     fn exit_mask(&self) -> ExitMask {
         ExitMask::from_bits(self.exits.load(Ordering::Relaxed))

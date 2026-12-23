@@ -130,7 +130,8 @@
 //! [`FAULT`](rsemu_core::exec::ExitReason::FAULT) whose detail
 //! [`fault_detail`] describes; and `BKPT` leaves it as a
 //! [`BREAKPOINT`](rsemu_core::exec::ExitReason::BREAKPOINT) when the mask
-//! names one. With the mask empty — the default — every one of them vectors
+//! names one, and otherwise as the Prefetch Abort it is, a `FAULT` whose
+//! status is [`fault_detail::IFSR_DEBUG`]. With the mask empty — the default — every one of them vectors
 //! into the guest exactly as it does on a machine. The Linux EABI's call
 //! number (`R7`), arguments (`R0`–`R6`) and result (`R0`) are the
 //! consumer's to read and write through [`Arm::reg`] and [`Arm::set_reg`].
@@ -334,6 +335,10 @@ pub mod fault_detail {
     pub const FP_ACCESS: u64 = 1 << 8;
     /// Where the fault status register value starts.
     pub const FSR_SHIFT: u32 = 32;
+    /// The `IFSR` of a `BKPT` nobody was listening for: a debug event (DDI
+    /// 0406C B4.1.96, `FS` 0b00010). With [`PREFETCH_ABORT`] it is how a
+    /// mask that names `FAULT` and no `BREAKPOINT` is shown the instruction.
+    pub const IFSR_DEBUG: u64 = 0x02;
 
     /// The fault status register value an abort's `detail` carries.
     #[must_use]

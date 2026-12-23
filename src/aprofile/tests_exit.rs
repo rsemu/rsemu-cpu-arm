@@ -301,13 +301,41 @@ fn a_thumb_bkpt_exits_at_itself() {
     assert_eq!(cpu.pc(), CODE);
 }
 
+/// With nobody listening for breakpoints a `BKPT` is the Prefetch Abort the
+/// architecture makes it -- vectored on a machine, and handed to a consumer
+/// that takes the faults, which has no handler at `0x0c` to vector into.
 #[test]
 fn bkpt_without_the_breakpoint_bit_is_still_a_prefetch_abort() {
     let (cpu, _ram) = user(&[bkpt(1)]);
-    cpu.set_exit_mask(ExitMask::USER);
+    cpu.set_exit_mask(ExitMask::NONE);
     assert!(cpu.run_to_exit_ticks(1).exit.is_none());
     assert_eq!(cpu.mode(), Mode::ABORT);
     assert_eq!(cpu.pc(), 0x0c);
+
+    let (cpu, _ram) = user(&[bkpt(1)]);
+    cpu.set_exit_mask(ExitMask::USER);
+    let exit = run(&cpu);
+    assert_eq!(exit.reason, ExitReason::FAULT);
+    assert_eq!(exit.access, Access::Execute);
+    assert_eq!(exit.address, u64::from(CODE));
+    assert_eq!((exit.pc, exit.len), (u64::from(CODE), 4));
+    assert_eq!(
+        exit.detail & fault_detail::VECTOR,
+        fault_detail::PREFETCH_ABORT
+    );
+    assert_eq!(
+        u64::from(fault_detail::fsr(exit.detail)),
+        fault_detail::IFSR_DEBUG
+    );
+    assert_eq!(cpu.pc(), CODE, "at the instruction");
+    assert_eq!(cpu.mode(), Mode::USER, "and nothing was vectored");
+
+    let (cpu, _ram) = user_thumb(&[t_bkpt(1)]);
+    cpu.set_exit_mask(ExitMask::USER);
+    let exit = run(&cpu);
+    assert_eq!(exit.reason, ExitReason::FAULT);
+    assert_eq!(exit.len, 2);
+    assert_eq!(cpu.mode(), Mode::USER);
 }
 
 #[test]

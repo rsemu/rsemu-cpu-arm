@@ -265,6 +265,40 @@ secondary reference for the exception model.
   walker that works on the low half of the address space and not the high one
   has usually tripped on the first of those.
 
+## Driving a core with no guest kernel
+
+Both `a64::Cpu` and the A-profile `Arm` are `ExitingCore`s: a consumer that
+is the kernel (`rsemu-usermode`) arms `ExitMask::USER` and is handed what
+would otherwise be an exception. The rule is the same on both.
+
+- **A mask that names `FAULT` says nothing is there to vector into**, so
+  with it armed every synchronous exception leaves the core. It leaves as
+  the more specific reason when the mask names that too, and as a `FAULT`
+  otherwise; the program counter stays at the instruction.
+- `SVC` is the one class that is not a fault: it leaves as a `SYSCALL`, past
+  the instruction, and is vectored when the mask does not name one.
+- `BRK` (A64) and `BKPT` (A32/T32) are a `BREAKPOINT` when the mask names
+  one. Otherwise they are a `FAULT`: on A64 with `EC` 0x3C and the immediate
+  in the detail, on AArch32 as the Prefetch Abort the instruction is, with
+  `fault_detail::IFSR_DEBUG` as its status.
+- On A64 the detail of a `FAULT` is `ESR_ELx`'s `EC << 26 | ISS`. The classes
+  are: 0x00 an undefined or unallocated instruction, 0x01 a `WFI` that
+  `SCTLR_EL1.nTWI` traps, 0x07 SIMD&FP with `CPACR_EL1.FPEN` closed, 0x18 a
+  system register or instruction EL0 was not given (`DC ZVA` without `DZE`,
+  cache maintenance without `UCI`, `CTR_EL0` without `UCT`, the counter
+  without `CNTKCTL_EL1`), 0x1C a failed pointer authentication, 0x20/0x24
+  the aborts, 0x22 and 0x26 a misaligned PC and SP, and 0x3C `BRK`.
+- `WFE` never waits on the A64 core, so `nTWE` traps nothing; a `WFI` with
+  `nTWI` set does wait, for an interrupt a consumer with no devices never
+  raises, so such a consumer leaves `nTWI` clear.
+- **The counter at EL0 is a register the consumer sets.** `CNTKCTL_EL1`
+  resets to zero and every counter read from EL0 is then a 0x18 trap. Set
+  `SysRegs::cntkctl` through `Cpu::set_sysregs`: `EL0VCTEN` (bit 1) opens
+  `CNTVCT_EL0`, `EL0PCTEN` (bit 0) opens `CNTPCT_EL0`, and either opens
+  `CNTFRQ_EL0`. The frequency and the rate are `Config::with_counter(hz,
+  div)`: the count is the core's tick counter divided by `div`, so it is
+  virtual time, not the host's.
+
 ## Observing memory accesses on A64
 
 `a64::Cpu` implements `core::exec::observe` (rsemu issue #326): a consumer
