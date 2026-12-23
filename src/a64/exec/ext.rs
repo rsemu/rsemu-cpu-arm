@@ -13,13 +13,13 @@
 
 use rsemu_float::{Category, Flags, Round};
 
-use super::super::crypto;
 use super::super::fp;
 use super::super::isa::{self, Feat, Insn, LsAccess, Nzcv, Op};
 use super::super::mmu::Access;
 use super::super::simd;
 use super::super::sysreg::sctlr;
 use super::{Exec, Trap};
+use crate::crypto;
 
 impl Exec<'_> {
     /// Execute one extension row.

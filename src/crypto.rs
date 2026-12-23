@@ -13,6 +13,12 @@
 //!
 //! A 128-bit value is a register: byte `i` is bits `8i+7:8i`, which is also
 //! FIPS 197's byte `i` of the AES state (column `i / 4`, row `i % 4`).
+//!
+//! The A-profile AArch32 core executes the Armv8 subset of these -- AES,
+//! SHA-1, SHA-256, the 64-bit polynomial multiply and the CRCs -- so a build
+//! without the A64 core leaves the rest unused.
+
+#![cfg_attr(not(feature = "cpu-arm-a64"), allow(dead_code))]
 
 /// FIPS 197 figure 7, the AES S-box.
 const SBOX: [u8; 256] = sbox();
@@ -468,5 +474,28 @@ pub(crate) const fn xar(n: u128, m: u128, imm6: u32) -> u128 {
     from_dwords(l.rotate_right(imm6), h.rotate_right(imm6))
 }
 
+/// The reflected CRC-32 the `CRC32`/`CRC32C` instructions compute.
+///
+/// DDI 0487 defines these as a bit-reversed accumulator and value fed through
+/// `Poly32Mod2` and reversed again; that is exactly the table-free reflected
+/// algorithm below, with the polynomial in its reversed form and no pre- or
+/// post-inversion — which is why an Arm `CRC32W` of a buffer is not the same
+/// number as a zlib `crc32` of it unless the caller inverts at both ends.
+#[must_use]
+pub(crate) fn crc32(acc: u32, value: u64, bytes: u32, castagnoli: bool) -> u32 {
+    let poly: u32 = if castagnoli { 0x82f6_3b78 } else { 0xedb8_8320 };
+    let mut crc = acc;
+    for i in 0..bytes {
+        crc ^= ((value >> (8 * i)) & 0xff) as u32;
+        for _ in 0..8 {
+            // Branchless, and the mask is the whole trick: subtracting the low
+            // bit gives all-ones when it was set.
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (poly & mask);
+        }
+    }
+    crc
+}
+
 #[cfg(test)]
-pub(super) mod tests;
+pub(crate) mod tests;

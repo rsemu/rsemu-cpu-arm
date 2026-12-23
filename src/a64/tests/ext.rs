@@ -7,10 +7,10 @@
 
 use super::*;
 
-use super::super::crypto;
-use super::super::crypto::tests::{block, expand_key_128};
 use super::super::disasm::disassemble;
 use super::super::isa;
+use crate::crypto;
+use crate::crypto::tests::{block, expand_key_128};
 
 // -- encoders (DDI 0487 C4.1, the encoding index) ----------------------------
 

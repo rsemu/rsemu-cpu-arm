@@ -102,6 +102,11 @@ mod fma32;
 #[cfg(any(feature = "cpu-arm-a64", feature = "cpu-arm-aprofile-neon"))]
 pub mod simd_int;
 
+// The arithmetic of the CRC32 and cryptographic instructions, which A64 and
+// the Armv8 AArch32 parts define identically.
+#[cfg(any(feature = "cpu-arm-a64", feature = "cpu-arm-aprofile"))]
+mod crypto;
+
 #[cfg(any(feature = "cpu-arm-v7m-lift", feature = "cpu-arm-aprofile-lift"))]
 mod lift32;
 

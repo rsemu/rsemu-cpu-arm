@@ -2497,7 +2497,7 @@ impl<'a> Exec<'a> {
                     _ => (8, true),
                 };
                 let value = self.read_reg(m, if bytes == 8 { 64 } else { 32 }, false);
-                let result = crc32(acc, value, bytes, castagnoli);
+                let result = crate::crypto::crc32(acc, value, bytes, castagnoli);
                 self.write_reg(d, 32, false, u64::from(result));
             }
 
@@ -4814,7 +4814,7 @@ impl<'a> Exec<'a> {
             Op::SabdVec | Op::SabaVec => simd::sabd,
             Op::UabdVec | Op::UabaVec => simd::uabd,
             // PMUL fixes size=00 in the table. set_elem keeps the low byte.
-            Op::PmulVec => |_, a, b| super::crypto::clmul::<8>(a, b) as u64,
+            Op::PmulVec => |_, a, b| crate::crypto::clmul::<8>(a, b) as u64,
             Op::CmgtVec => simd::cmgt,
             Op::CmgeVec => simd::cmge,
             Op::CmhiVec => simd::cmhi,
@@ -6636,28 +6636,6 @@ fn fixed_convert(
         }
         _ => Err(Trap::undefined()),
     }
-}
-
-/// The reflected CRC-32 the `CRC32`/`CRC32C` instructions compute.
-///
-/// DDI 0487 defines these as a bit-reversed accumulator and value fed through
-/// `Poly32Mod2` and reversed again; that is exactly the table-free reflected
-/// algorithm below, with the polynomial in its reversed form and no pre- or
-/// post-inversion — which is why an Arm `CRC32W` of a buffer is not the same
-/// number as a zlib `crc32` of it unless the caller inverts at both ends.
-fn crc32(acc: u32, value: u64, bytes: u32, castagnoli: bool) -> u32 {
-    let poly: u32 = if castagnoli { 0x82f6_3b78 } else { 0xedb8_8320 };
-    let mut crc = acc;
-    for i in 0..bytes {
-        crc ^= ((value >> (8 * i)) & 0xff) as u32;
-        for _ in 0..8 {
-            // Branchless, and the mask is the whole trick: subtracting the low
-            // bit gives all-ones when it was set.
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (poly & mask);
-        }
-    }
-    crc
 }
 
 mod ext;

@@ -381,7 +381,6 @@
 //! particular no emulator source of any licence was opened for any part of
 //! this core (`ROADMAP.md` §1).
 
-mod crypto;
 pub mod disasm;
 mod exec;
 pub mod fp;

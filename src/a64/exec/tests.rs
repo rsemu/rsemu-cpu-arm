@@ -1,4 +1,4 @@
-use super::*;
+use crate::crypto::crc32;
 
 /// Checked against a constant nobody can fudge: `zlib`'s CRC-32 of a
 /// single zero byte is `0xd202ef8d`, and zlib inverts at both ends while
