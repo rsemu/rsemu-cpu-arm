@@ -945,7 +945,7 @@ fn the_half_precision_scalar_forms_are_left_to_the_interpreter() {
 /// forms of the base rows. The `FMOV` immediates are the one difference,
 /// and it is the base disassembler's convention: the expanded value in hex
 /// (`llvm-mc` prints `#1.00000000` and `#-2.50000000`).
-pub(super) const LLVM_HALF: &[(u32, &str)] = &[
+pub(in crate::a64::tests) const LLVM_HALF: &[(u32, &str)] = &[
     (0x1ee2_2820, "fadd\th0, h1, h2"),
     (0x1ee5_3883, "fsub\th3, h4, h5"),
     (0x1ee8_08e6, "fmul\th6, h7, h8"),

@@ -408,7 +408,7 @@ fn run_at(h: &Harness, pc: u64, code: &[u32]) {
 
 mod fcma;
 mod flagm;
-mod fp16;
+pub(super) mod fp16;
 mod frintts;
 mod i8mm;
 mod jscvt;
