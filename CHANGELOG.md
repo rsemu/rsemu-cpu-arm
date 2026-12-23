@@ -10,6 +10,17 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.4.17](https://github.com/rsemu/rsemu-cpu-arm/compare/v0.4.16...v0.4.17) - 2026-12-23
+
+### Added
+
+- *(cpu-arm)* stop an A64 core the machine runs when its access observer asks
+- *(cpu-arm)* answer the Cortex-A53's AArch32 debug registers through CP14
+- *(cpu-arm)* implement DC ZVA on the A64 core
+
+### Other
+
+- *(cpu-arm)* pin that the AArch32 and M-profile cores observe no accesses
 ## [0.4.16](https://github.com/rsemu/rsemu-cpu-arm/compare/v0.4.15...v0.4.16) - 2026-12-21
 
 ### Added
