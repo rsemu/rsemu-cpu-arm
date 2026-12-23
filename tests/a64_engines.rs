@@ -273,3 +273,126 @@ fn a_snapshot_crosses_from_one_engine_to_the_other_and_carries_on_the_same() {
     );
     assert_eq!(hashes(&mut jit, 20, 5), hashes(&mut interp, 20, 5));
 }
+
+/// A host's observer: stops the machine for every store of a multiple of five.
+#[derive(Debug, Default)]
+struct StopOnFives {
+    seen: std::sync::Mutex<Vec<u64>>,
+}
+
+impl rsemu_core::exec::observe::AccessObserver for StopOnFives {
+    fn access(
+        &self,
+        access: &rsemu_core::exec::observe::MemAccess,
+    ) -> rsemu_core::exec::observe::Verdict {
+        use rsemu_core::exec::observe::Verdict;
+        let value = access.value().expect("a doubleword");
+        self.seen.lock().unwrap().push(value);
+        if value.is_multiple_of(5) {
+            Verdict::Stop
+        } else {
+            Verdict::Continue
+        }
+    }
+}
+
+/// A write watchpoint on the loop's scratch word, attached through the
+/// machine, on `engine`. Returns the board, its core and the observer.
+fn watched_board(engine: &str, tag: &str) -> (Machine, Arc<Cpu>, Arc<StopOnFives>) {
+    use rsemu_core::exec::observe::{AccessKinds, AccessWatch, WatchSet};
+    let (mut machine, cpu) = board(engine, tag);
+    let observer = Arc::new(StopOnFives::default());
+    let mut set = WatchSet::new();
+    set.watch(AccessKinds::STORE, 0x1000..0x1008);
+    let mut attached = 0;
+    for index in 0..machine.devices().len() {
+        let kinds = machine.devices()[index].device().access_watch_kinds();
+        if kinds.contains(set.kinds()) {
+            let watch = AccessWatch::new(set.clone(), observer.clone());
+            assert!(machine.attach_access_watch(index, Some(watch)));
+            attached += 1;
+        }
+    }
+    assert_eq!(attached, 1, "the core, and nothing else, observes stores");
+    (machine, cpu, observer)
+}
+
+/// `core::exec::observe`, "Stopping a core the machine runs": the machine's
+/// run returns short of its deadline on the instruction an observer stopped
+/// on, under every engine, at the same instant however the run is cut up.
+#[test]
+fn a_watch_attached_through_the_machine_stops_it_on_the_instruction() {
+    use rsemu_core::clock::GlobalTime;
+    use rsemu_core::exec::{Access, ExitReason};
+
+    let deadline = GlobalTime::from_nanos(50_000_000);
+    let mut reference = None;
+    for (engine, stepped) in [
+        ("interp", false),
+        ("interp", true),
+        ("jit", false),
+        ("jit", true),
+        ("jit-host", false),
+    ] {
+        let tag = format!("watch-{engine}-{stepped}");
+        let (mut machine, cpu, observer) = watched_board(engine, &tag);
+        let mut stops = Vec::new();
+        for fives in 1..=3u64 {
+            let found = loop {
+                if stepped {
+                    machine.run_quantum().expect("the machine runs");
+                } else {
+                    machine.run_until(deadline).expect("the machine runs");
+                }
+                let found = machine.take_access_stops();
+                if !found.is_empty() {
+                    break found;
+                }
+                assert!(machine.now() < deadline, "{tag}: ran to the deadline");
+            };
+            assert_eq!(found.len(), 1, "{tag}");
+            let exit = found[0].exit;
+            assert_eq!(exit.reason, ExitReason::WATCH, "{tag}");
+            assert_eq!((exit.pc, exit.len), (PROGRAM + 12, 4), "{tag}: the str");
+            assert_eq!(
+                (exit.address, exit.access, exit.detail),
+                (0x1000, Access::Write, 8),
+                "{tag}"
+            );
+            assert_eq!(cpu.pc(), PROGRAM + 16, "{tag}: nothing ran after it");
+            assert_eq!(cpu.x(5), 5 * fives, "{tag}");
+            assert_eq!(cpu.x(6), 5 * fives - 1, "{tag}: the load has not run");
+            assert!(machine.take_access_stops().is_empty(), "{tag}: once");
+            stops.push((
+                machine.now(),
+                machine.state_hash().expect("the machine hashes"),
+            ));
+        }
+        assert_eq!(
+            *observer.seen.lock().unwrap(),
+            (1..=15).collect::<Vec<u64>>(),
+            "{tag}: every store, in order, and none past the last stop"
+        );
+        match &reference {
+            None => reference = Some(stops),
+            Some(want) => assert_eq!(&stops, want, "{tag} parted from the first run"),
+        }
+    }
+}
+
+/// A watch that is attached and taken away again leaves no trace: the
+/// machine is the one that never had it.
+#[test]
+fn a_detached_watch_leaves_the_machine_as_it_was() {
+    for engine in ["interp", "jit", "jit-host"] {
+        let (mut plain, _) = board(engine, &format!("plain-{engine}"));
+        let want = hashes(&mut plain, 20, 4);
+        let (mut machine, _, observer) = watched_board(engine, &format!("detached-{engine}"));
+        for index in 0..machine.devices().len() {
+            assert!(machine.attach_access_watch(index, None));
+        }
+        assert_eq!(hashes(&mut machine, 20, 4), want, "{engine}");
+        assert!(machine.take_access_stops().is_empty());
+        assert!(observer.seen.lock().unwrap().is_empty());
+    }
+}

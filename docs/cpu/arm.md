@@ -265,6 +265,16 @@ called for — with `ExitingCore::set_access_watch`, and is shown each load and
 store the guest makes, after it has happened. The contract is in
 `rsemu_core::exec::observe`; this is what a record is on A64.
 
+A core inside a `Machine` is reached the same way through `Device`:
+`access_watch_kinds` and `attach_access_watch` forward to the two
+`ExitingCore` methods, and when an observer answers `Stop` the loop behind
+`Device::run` keeps the `WATCH` exit for `take_access_stop`, ends the core's
+turn on that instruction boundary (`TickCursor::end_turn`) and executes
+nothing more in that call. The ticks up to and including the instruction are
+reported, never more than the budget, an overrun carried as debt as at any
+budget's end, so the stop falls on the same tick however the run is cut into
+budgets. Nothing is tested on the path of a core with no watch attached.
+
 ```rust
 use rsemu_core::exec::observe::{AccessKinds, AccessLog, AccessWatch, WatchSet};
 use rsemu_core::exec::ExitingCore;

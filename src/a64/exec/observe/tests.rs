@@ -697,6 +697,81 @@ fn an_observer_that_asks_stops_the_core_after_the_instruction() {
     );
 }
 
+/// The route a machine-level host takes (`core::exec::observe`, "Stopping a
+/// core the machine runs"): `Device::run` returns a tick count, so the exit
+/// `run_to_exit` would have returned is kept for `take_access_stop`, and the
+/// call executes nothing past the instruction that asked.
+#[test]
+fn a_core_the_machine_runs_stops_on_the_instruction_and_keeps_the_exit() {
+    let program = [
+        NOP,
+        LDR_X2,      // ldr x2, [x0]
+        0xa900_0c01, // stp x1, x3, [x0]
+        NOP,
+        NOP,
+        STR_X1, // str x1, [x0]
+        NOP,
+        NOP,
+    ];
+    // One long budget, and the same guest a few ticks at a time: the stop is
+    // on the same instruction, with the same exit, after the same number of
+    // ticks, however the budgets fall.
+    let mut totals = Vec::new();
+    for budget in [10_000u64, 1, 2, 3, 5, 7] {
+        let rig = Rig::unwatched(Config::cortex_a53(), &program);
+        let stopper = Arc::new(StopOnStore::default());
+        assert_eq!(Device::access_watch_kinds(&rig.cpu), AccessKinds::ALL);
+        assert!(Device::attach_access_watch(
+            &rig.cpu,
+            Some(AccessWatch::everything(AccessKinds::ALL, stopper.clone()))
+        ));
+        assert!(rig.cpu.access_watch().is_some(), "the same seam");
+        assert_eq!(rig.cpu.take_access_stop(), None, "nothing has stopped");
+        rig.cpu.set_x(1, 0x11);
+        rig.cpu.set_x(3, 0x33);
+
+        let run_to_stop = |total: &mut u64| loop {
+            let used = Device::run(&rig.cpu, Budget::of(budget)).ticks;
+            assert!(used <= budget, "never over the budget");
+            *total += used;
+            if let Some(exit) = rig.cpu.take_access_stop() {
+                return exit;
+            }
+            assert!(*total < 1000, "the core ran past the store");
+        };
+        let mut total = 0;
+        let exit = run_to_stop(&mut total);
+        assert_eq!(exit.reason, ExitReason::WATCH);
+        assert_eq!((exit.pc, exit.len), (8, 4), "the instruction that stored");
+        assert_eq!(
+            (exit.address, exit.access, exit.detail),
+            (BUF, Access::Write, 8),
+            "the first access that asked, and its width"
+        );
+        assert_eq!(rig.cpu.pc(), 0xc, "complete, and nothing after it ran");
+        assert_eq!(rig.cpu.take_access_stop(), None, "handed out once");
+        assert_eq!(stopper.log.take().len(), 3, "the load and both stores");
+        let first = total + rig.cpu.cycle_debt();
+
+        // Not a halt: the next call carries on, and stops when asked again.
+        let exit = run_to_stop(&mut total);
+        assert_eq!((exit.reason, exit.pc), (ExitReason::WATCH, 0x14));
+        assert_eq!(rig.cpu.pc(), 0x18);
+        totals.push((first, total + rig.cpu.cycle_debt()));
+
+        // A stop nobody takes is replaced, and detaching leaves the core an
+        // ordinary one that runs its budget out.
+        assert!(Device::attach_access_watch(&rig.cpu, None));
+        rig.cpu.set_pc(0);
+        assert_eq!(Device::run(&rig.cpu, Budget::of(64)).ticks, 64);
+        assert_eq!(rig.cpu.take_access_stop(), None);
+    }
+    assert!(
+        totals.iter().all(|t| *t == totals[0]),
+        "the ticks to each stop depend on the budgets: {totals:?}"
+    );
+}
+
 /// `dc zva, x0`
 const DC_ZVA_X0: u32 = 0xd50b_7420;
 

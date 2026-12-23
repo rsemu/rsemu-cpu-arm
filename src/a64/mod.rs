@@ -432,7 +432,7 @@ use rsemu_core::device::{
 };
 use rsemu_core::error::{Error, Result};
 use rsemu_core::exec::observe::{AccessKinds, AccessWatch};
-use rsemu_core::exec::{Exit, ExitMask, ExitingCore, Run};
+use rsemu_core::exec::{Exit, ExitMask, ExitReason, ExitingCore, Run};
 use rsemu_core::props::{Props, ValueKind};
 use rsemu_core::registry::Registry;
 use rsemu_core::sched::{Budget, Consumed, ExitFlag, Stops, TickCursor};
@@ -1371,6 +1371,10 @@ pub struct Cpu {
     /// whether an access moved the end of the budget in
     /// ([`Cpu::run_budget`]). Wiring, not guest state.
     cursor: sync::Mutex<Option<TickCursor>>,
+    /// The `WATCH` exit the last [`Device::run`] call ended on, until
+    /// [`Device::take_access_stop`] takes it. Wiring, not guest state: never
+    /// saved, and written only on the path an observer's stop takes.
+    access_stop: sync::Mutex<Option<Exit>>,
 }
 
 /// One scheduled budget's wiring, taken at the top of [`Cpu::run_budget`]
@@ -1458,6 +1462,7 @@ impl Cpu {
             pins: sync::Mutex::new(Pins::default()),
             exit: sync::Mutex::new(None),
             cursor: sync::Mutex::new(None),
+            access_stop: sync::Mutex::new(None),
             cfg,
         }
     }
@@ -2306,12 +2311,30 @@ impl Cpu {
             let at = live
                 .as_ref()
                 .map(|live| (live, live.base.wrapping_add(used)));
-            let (n, _, room) = self.advance(allowance - used, exit.as_ref(), at);
-            if n == 0 {
+            let (n, stop, room) = self.advance(allowance - used, exit.as_ref(), at);
+            if n == 0 && stop.is_none() {
                 break;
             }
             allowance = allowance.min(used.saturating_add(room));
             used += n;
+            // An observer asked the core to stop after this instruction
+            // (`core::exec::observe`, "Stopping a core the machine runs").
+            // `run_to_exit` would return the exit here; this call keeps it
+            // for `take_access_stop`, ends the turn on this boundary and
+            // executes no more, whatever the scheduler answers. The ticks
+            // are accounted below as for any budget that ends inside an
+            // instruction. Cold: no exit reaches here unless a watch is
+            // attached or a mask is armed.
+            if let Some(stop) = stop.filter(|stop| stop.reason == ExitReason::WATCH) {
+                self.keep_access_stop(stop);
+                if let Some(live) = &live {
+                    let _ = live.cursor.end_turn(live.base.wrapping_add(used));
+                }
+                break;
+            }
+            if n == 0 {
+                break;
+            }
             // `ROADMAP.md` §4.7's block-boundary check.
             if exit.as_ref().is_some_and(ExitFlag::raised) {
                 break;
@@ -2326,6 +2349,14 @@ impl Cpu {
             self.session.lock().state.debt = 0;
             owed + used
         }
+    }
+
+    /// Keep `stop` for [`Device::take_access_stop`], replacing one not taken.
+    /// A statement of its own, so the guard is gone before the cursor's leaf
+    /// locks are taken.
+    #[cold]
+    fn keep_access_stop(&self, stop: Exit) {
+        *self.access_stop.lock() = Some(stop);
     }
 
     /// Take the safe point's exit flag out of the cursor the machine layer
@@ -2652,6 +2683,18 @@ impl Device for Cpu {
 
     fn attach_cursor(&self, cursor: TickCursor) {
         Cpu::attach_cursor(self, &cursor);
+    }
+
+    fn access_watch_kinds(&self) -> AccessKinds {
+        ExitingCore::observable_accesses(self)
+    }
+
+    fn attach_access_watch(&self, watch: Option<AccessWatch>) -> bool {
+        ExitingCore::set_access_watch(self, watch)
+    }
+
+    fn take_access_stop(&self) -> Option<Exit> {
+        self.access_stop.lock().take()
     }
 
     fn reset(&self, kind: ResetKind) {
