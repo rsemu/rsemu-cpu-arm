@@ -244,8 +244,15 @@ impl Access {
 pub mod cntkctl {
     /// EL0 may read `CNTPCT_EL0` and `CNTFRQ_EL0`.
     pub const EL0PCTEN: u64 = 1 << 0;
-    /// EL0 may read `CNTVCT_EL0`.
+    /// EL0 may read `CNTVCT_EL0` and `CNTFRQ_EL0`.
     pub const EL0VCTEN: u64 = 1 << 1;
+    /// Either counter enable: what an EL0 read of `CNTFRQ_EL0` needs one of.
+    ///
+    /// DDI 0487 D13.8 "CNTFRQ_EL0", the EL0 arm of the `MRS` pseudocode:
+    /// the read is trapped only when `EL0PCTEN` **and** `EL0VCTEN` are both
+    /// clear. A kernel that opens the virtual counter alone -- which is what
+    /// Linux does -- has opened the frequency with it.
+    pub const EL0CTEN: u64 = EL0PCTEN | EL0VCTEN;
     /// EL0 may reach the `CNTV_*` timer registers.
     pub const EL0VTEN: u64 = 1 << 8;
     /// EL0 may reach the `CNTP_*` timer registers.
@@ -265,8 +272,9 @@ pub struct SysRegSpec {
     pub enc: u16,
     /// Who may read and write it.
     pub access: Access,
-    /// Which [`cntkctl`] bit EL0 additionally needs, or zero for a register
-    /// whose reach is decided by [`access`](SysRegSpec::access) alone.
+    /// Which [`cntkctl`] bit EL0 additionally needs -- any one of them,
+    /// where it is more than one bit -- or zero for a register whose reach
+    /// is decided by [`access`](SysRegSpec::access) alone.
     ///
     /// A column rather than more [`Access`] variants because the two are
     /// genuinely independent axes: `CNTFRQ_EL0` and `TPIDRRO_EL0` have the
@@ -439,7 +447,7 @@ sysregs! {
     // four reset clear, so out of reset EL0 reaches none of this and a
     // `mrs x0, cntvct_el0` from userspace traps to EL1 — which is what a
     // kernel that has not yet set up its `vDSO` wants.
-    3 3 14 0 0 Cntfrq       "cntfrq_el0"     El0Ro     EL0PCTEN "how fast the system counter counts, as firmware declared it";
+    3 3 14 0 0 Cntfrq       "cntfrq_el0"     El0Ro     EL0CTEN  "how fast the system counter counts, as firmware declared it";
     3 3 14 0 1 Cntpct       "cntpct_el0"     AllRo     EL0PCTEN "the physical count: the system counter, read directly";
     3 3 14 0 2 Cntvct       "cntvct_el0"     AllRo     EL0VCTEN "the virtual count, which without EL2 is the physical one";
     3 0 14 1 0 Cntkctl      "cntkctl_el1"    El1Rw              "what EL0 may reach of the counter and the timers";

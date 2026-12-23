@@ -73,7 +73,10 @@ fn the_timer_edge_is_the_first_cycle_an_output_changes_on() {
 fn only_the_timer_rows_are_gated() {
     for spec in SYSREGS {
         let want = match spec.reg {
-            SysReg::Cntfrq | SysReg::Cntpct => cntkctl::EL0PCTEN,
+            // Either counter enable opens the frequency: its read traps
+            // only with both clear.
+            SysReg::Cntfrq => cntkctl::EL0PCTEN | cntkctl::EL0VCTEN,
+            SysReg::Cntpct => cntkctl::EL0PCTEN,
             SysReg::Cntvct => cntkctl::EL0VCTEN,
             SysReg::CntpTval | SysReg::CntpCtl | SysReg::CntpCval => cntkctl::EL0PTEN,
             SysReg::CntvTval | SysReg::CntvCtl | SysReg::CntvCval => cntkctl::EL0VTEN,
