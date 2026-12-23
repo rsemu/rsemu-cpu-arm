@@ -292,9 +292,9 @@ fn log_stores(cpu: &rsemu_cpu_arm::a64::Cpu, buffer: core::ops::Range<u64>) -> A
 `observable_accesses()` answers `AccessKinds::ALL` on every part, at EL0 and
 EL1, with the MMU on or off, and under every engine: `engine = "jit"` and
 `"jit-host"` interpret for as long as a non-empty watch is attached, and
-attaching or detaching throws their translations away. **The other two cores
-in this crate do not observe**: `aprofile::Arm` (AArch32) and `v7m::ArmV7m`
-answer `AccessKinds::NONE` and refuse a watch that arms anything.
+attaching or detaching throws their translations away. The other two cores
+in this crate observe too; what differs for them is in "Observing memory
+accesses on the 32-bit cores" below.
 
 **What a record says.**
 
@@ -359,3 +359,86 @@ has nowhere to deliver an exit and the core carries on.
 `Exec::store`, one an instruction where the stop is raised, and one in each
 of the helpers that issue an access some other way. A translated block is
 never built with the report in it.
+
+## Observing memory accesses on the 32-bit cores
+
+`v7m::ArmV7m` (every M-profile part, ARMv6-M to ARMv8-M with or without the
+Security Extension) and `aprofile::Arm` (ARMv5TE to ARMv8-A AArch32, ARM and
+Thumb state) implement the same seam with the same guarantees: attach with
+`ExitingCore::set_access_watch` or `Device::attach_access_watch`,
+`observable_accesses()` answers `AccessKinds::ALL` on every part and under
+every engine, and a translating engine interprets for as long as a non-empty
+watch is attached. The machine route — `take_access_stop`, the turn ended on
+the instruction boundary, ticks never over the budget and the stop on the
+same tick however the run is cut into budgets — is A64's, described above.
+
+**What a record says, on both.**
+
+- `address` is the 32-bit address the instruction computed and `pc` the
+  address of the instruction. A watch range is matched against the same
+  value; an access that wraps past the top of the address space is matched
+  as its two pieces and reported as one record.
+- The width is the instruction's: one, two or four bytes for the scalar
+  forms, before any extension, and an unaligned access is one record.
+  `LDM`/`STM`, `PUSH`/`POP`, `LDRD`/`STRD` and the exclusive pairs are a
+  record a register, lowest address first. `SWP` is its load and then its
+  store.
+- An extension register is one record of its own width: four bytes for a
+  single-precision register, eight for a double, in `VLDR`/`VSTR`,
+  `VPUSH`/`VPOP` and `VLDM`/`VSTM` alike.
+- The bytes are memory's: little-endian unless the part, `CPSR.E` or
+  `AIRCR.ENDIANNESS` makes data big-endian, and then as memory holds them.
+- A store that faults is not reported; one that faults after some of its
+  bytes were written reports those. A failed `STREX` reports nothing.
+- Not reported: instruction fetches, translation-table reads, preloads, and
+  what the host does through the address space.
+
+**On the M profile.**
+
+- `physical` is the address: there is no translation. A bit-band alias access
+  is reported as the guest made it — at the alias address, a word wide — and
+  not as the read-modify-write of the byte behind it.
+- An access to the Private Peripheral Bus is reported like any other, always
+  little-endian.
+- **Exception entry and return are accesses.** The eight words of a basic
+  frame, the callee-saved words and integrity signature a Secure exception
+  adds, the two words `BLXNS` pushes, and the words an `EXC_RETURN` or
+  `FNC_RETURN` pops are each a word-wide record. A frame pushed while an
+  instruction executes (`SVC`, a fault) belongs to that instruction; one
+  pushed between instructions for an interrupt is attributed to the
+  instruction that was interrupted — the return address in the frame.
+- The floating-point frame is reported where it is written: with the
+  integer frame when lazy preservation is off, and by the first
+  floating-point instruction of the handler when it is on — seventeen stores
+  (`S0`–`S15` and `FPSCR`) with that instruction's `pc`.
+- A record does not say which security state made the access: `MemAccess`
+  has no field for it. An observer that needs it reads the core's state from
+  a stop.
+- **Stopping.** `Exit::len` is two or four. Because a frame is the
+  instruction's own access, a stop asked for a frame word is honoured: the
+  core stops with the exception taken and `PC` at the handler. The idle-loop
+  skip stands down while a watch is attached, since each skipped iteration
+  would have been reported.
+- **Cost.** With nothing attached, nothing: a data access already chooses
+  between a direct path and a checked one by one window compare, and a watch
+  widens that window so every access takes the checked path, where the
+  report is. What remains is a constant few host instructions per call of
+  `run`/`step`.
+
+**On the A profile.**
+
+- `address` is virtual and `physical` is what translation gave the first
+  byte, equal to the address with the MMU off.
+- An ARMv5 part issues an unaligned word or halfword access at the address
+  rounded down, and that is what is reported; the rotation of a load happens
+  in the register. From ARMv6 with unaligned support the record is at the
+  address the instruction named.
+- `VLD1`–`VLD4` and `VST1`–`VST4` on whole registers are a record for each
+  eight bytes of memory, ascending; the single-lane and replicating forms
+  are a record an element.
+- `SRS` and `RFE` are a record a word.
+- **Stopping.** `Exit::len` is two or four. The request is dropped if the
+  instruction takes an abort, as on A64.
+- **Cost.** With nothing attached: one test of an `Option` in `Exec::load`
+  and `Exec::store`, and one in each helper that groups several bus accesses
+  into a record.
