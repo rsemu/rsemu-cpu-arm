@@ -47,6 +47,7 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use rsemu_core::exec::observe::MemAccessKind;
 use rsemu_core::exec::{Access as ExitAccess, Exit, ExitMask, ExitReason};
 use rsemu_core::idle;
 use rsemu_core::sched::{Stops, TickCursor};
@@ -71,6 +72,7 @@ use super::sys::{
     default_map_xn, exc_return, fsr, in_ppb, in_vendor_ppb, scr,
 };
 use super::{BranchWatch, Config, xpsr};
+use crate::observe32::Observing;
 
 /// The System Control Space, privileged-only on ARMv7-M but for `STIR`
 /// (DDI 0403E B3.2).
@@ -83,6 +85,7 @@ const STIR: u32 = 0xe000_ef00;
 #[cfg(feature = "cpu-arm-v8m")]
 #[path = "exec/tz.rs"]
 pub(super) mod tz;
+mod watch;
 
 /// What is attached to `CP0`-`CP7`.
 pub(super) type Coprocessors = [Option<Arc<dyn Coprocessor>>; COPROCESSORS];
@@ -1022,6 +1025,11 @@ pub(super) struct Exec<'a> {
     exits: ExitMask,
     /// A board hook checked only on the 16-bit `B .` encoding.
     branch_watch: Option<&'a mut BranchWatch>,
+    /// The access watch a consumer attached (`core::exec::observe`), lent
+    /// for this stretch. With one, `sec_window` is the whole address space,
+    /// so that every data access takes the long path, where it is reported
+    /// (`watch`).
+    access: Option<&'a mut Observing>,
     #[cfg(feature = "cpu-arm-v7m-observe")]
     observer: Option<&'a dyn Observer>,
     #[cfg(feature = "cpu-arm-v7m-observe")]
@@ -1419,6 +1427,7 @@ impl<'a> Exec<'a> {
             barrier: false,
             exits: ExitMask::NONE,
             branch_watch: None,
+            access: None,
             #[cfg(feature = "cpu-arm-v7m-observe")]
             observer: None,
             #[cfg(feature = "cpu-arm-v7m-observe")]
@@ -1469,7 +1478,14 @@ impl<'a> Exec<'a> {
     }
 
     /// The exit a step raised since the last call, if one did.
+    ///
+    /// With a watch attached that includes the
+    /// [`WATCH`](ExitReason::WATCH) exit an observer asked for
+    /// (`Exec::access_finish`).
     pub(super) fn take_exit(&mut self) -> Option<Exit> {
+        if self.access.is_some() {
+            self.access_finish();
+        }
         self.exit.take()
     }
 
@@ -1855,7 +1871,9 @@ impl<'a> Exec<'a> {
                 self.state.locked_up = false;
                 let ret = self.state.r[15];
                 self.state.sys.set_pending(Exception::NMI, false);
+                self.access_between(Some(ret));
                 self.exception_entry(Exception::NMI, ret);
+                self.access_between(None);
                 self.tick_time();
                 return None;
             }
@@ -1886,17 +1904,22 @@ impl<'a> Exec<'a> {
             && prio < self.state.execution_priority()
         {
             let ret = self.state.r[15];
+            // The frame's records name the instruction this interrupts
+            // (`watch`).
+            self.access_between(Some(ret));
             #[cfg(feature = "cpu-arm-v8m")]
             if self.state.sys.tz {
                 // The same winner, with the security state it targets.
                 if let Some(c) = self.state.sys.candidate() {
                     self.tz_entry(c.exc, c.secure, ret);
                 }
+                self.access_between(None);
                 self.tick_time();
                 return None;
             }
             self.state.sys.set_pending(exc, false);
             self.exception_entry(exc, ret);
+            self.access_between(None);
             self.tick_time();
             return None;
         }
@@ -2535,6 +2558,9 @@ impl<'a> Exec<'a> {
             self.idle.load(u64::from(addr), steady);
         }
         let value = self.read_data(addr, bytes, privileged)?;
+        if self.access.is_some() {
+            self.access_report(MemAccessKind::Load, addr, bytes, value);
+        }
         if tracked {
             // And what it read, after the read: a device is caught up by it.
             if aligned(addr, bytes) && self.cfg.endian == Endian::Little {
@@ -2717,6 +2743,15 @@ impl<'a> Exec<'a> {
             self.idle
                 .store(u64::from(addr), bytes as u8, kind, self.space);
         }
+        let wrote = self.write_data(addr, bytes, value, privileged);
+        if wrote.is_ok() && self.access.is_some() {
+            self.access_report(MemAccessKind::Store, addr, bytes, value);
+        }
+        wrote
+    }
+
+    /// [`Exec::write_mem_checked`] without the hooks: the store itself.
+    fn write_data(&mut self, addr: u32, bytes: u32, value: u32, privileged: bool) -> Ex {
         self.cycle(1);
         #[allow(unused_mut)]
         let mut secure = self.attrs.secure;
@@ -2767,6 +2802,9 @@ impl<'a> Exec<'a> {
             let wrote = self.space.write(u64::from(at), Width::U8, byte, attrs);
             self.settle();
             if wrote.is_err() {
+                if self.access.is_some() {
+                    self.access_report_partial(addr, bytes, k, value);
+                }
                 return Err(self.bus_fault(addr, Access::Write));
             }
         }
@@ -2864,6 +2902,9 @@ impl<'a> Exec<'a> {
             let wrote = self.cached_write(at, Width::U8, byte, attrs);
             self.settle();
             if wrote.is_err() {
+                if self.access.is_some() {
+                    self.access_report_partial(addr, bytes, k, value);
+                }
                 return Err(self.bus_fault(addr, Access::Write));
             }
         }
@@ -3157,7 +3198,7 @@ impl<'a> Exec<'a> {
             // And `CCR.DC` may have moved the data cache onto or off the
             // load and store paths.
             if self.state.dcache.is_some() {
-                self.sec_window = self.state.slow_window();
+                self.sec_window = self.slow_window();
             }
             Ok(())
         } else {
@@ -6488,25 +6529,16 @@ impl Exec<'_> {
                 // into `Sd` and `Sd+1` (DDI 0403E A7.7.230). Both reads
                 // happen before either register is written, so a fault on the
                 // second leaves the register file as it was.
-                let words = if double { 2 } else { 1 };
-                if load {
-                    let lo = self.read_mem(addr, 4, privileged)?;
-                    let hi = if double {
-                        self.read_mem(addr.wrapping_add(4), 4, privileged)?
-                    } else {
-                        0
-                    };
-                    self.state.fp.set_s(d, lo);
-                    if double {
-                        self.state.fp.set_s(d.wrapping_add(1), hi);
-                    }
-                } else {
-                    for k in 0..words {
-                        let value = self.state.fp.s(d.wrapping_add(k));
-                        self.write_mem(addr.wrapping_add(u32::from(k) * 4), 4, value, privileged)?;
-                    }
+                //
+                // To an observer the doubleword is one access of eight bytes
+                // (`watch`).
+                if self.access.is_some() {
+                    let cut = if double { 8 } else { 4 };
+                    return self.access_grouped(cut, |this| {
+                        this.fp_mem(load, d, addr, double, privileged)
+                    });
                 }
-                Ok(())
+                self.fp_mem(load, d, addr, double, privileged)
             }
 
             FpInsn::Multi {
@@ -6516,7 +6548,7 @@ impl Exec<'_> {
                 count,
                 add,
                 writeback,
-                ..
+                double,
             } => {
                 let base = self.reg(rn);
                 let bytes = u32::from(count) * 4;
@@ -6527,16 +6559,15 @@ impl Exec<'_> {
                     self.check_sp_writeback(rn, updated)?;
                 }
                 let privileged = self.state.privileged();
-                for k in 0..u32::from(count) {
-                    let at = start.wrapping_add(k * 4);
-                    let s = d.wrapping_add(k as u8);
-                    if load {
-                        let value = self.read_mem(at, 4, privileged)?;
-                        self.state.fp.set_s(s, value);
-                    } else {
-                        let value = self.state.fp.s(s);
-                        self.write_mem(at, 4, value, privileged)?;
-                    }
+                // A record a register: four bytes, or the eight of a
+                // doubleword the list was written in (`watch`).
+                if self.access.is_some() {
+                    let cut = if double { 8 } else { 4 };
+                    self.access_grouped(cut, |this| {
+                        this.fp_multi(load, d, start, count, privileged)
+                    })?;
+                } else {
+                    self.fp_multi(load, d, start, count, privileged)?;
                 }
                 if writeback {
                     let updated = if add { base.wrapping_add(bytes) } else { start };
@@ -6545,6 +6576,48 @@ impl Exec<'_> {
                 Ok(())
             }
         }
+    }
+
+    /// The transfers of `VLDR` and `VSTR`: one word, or the two of a
+    /// doubleword, lower address first.
+    #[inline(always)]
+    fn fp_mem(&mut self, load: bool, d: u8, addr: u32, double: bool, privileged: bool) -> Ex {
+        let words = if double { 2 } else { 1 };
+        if load {
+            let lo = self.read_mem(addr, 4, privileged)?;
+            let hi = if double {
+                self.read_mem(addr.wrapping_add(4), 4, privileged)?
+            } else {
+                0
+            };
+            self.state.fp.set_s(d, lo);
+            if double {
+                self.state.fp.set_s(d.wrapping_add(1), hi);
+            }
+        } else {
+            for k in 0..words {
+                let value = self.state.fp.s(d.wrapping_add(k));
+                self.write_mem(addr.wrapping_add(u32::from(k) * 4), 4, value, privileged)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The transfers of `VLDM` and `VSTM`: `count` words from `start` up.
+    #[inline(always)]
+    fn fp_multi(&mut self, load: bool, d: u8, start: u32, count: u8, privileged: bool) -> Ex {
+        for k in 0..u32::from(count) {
+            let at = start.wrapping_add(k * 4);
+            let s = d.wrapping_add(k as u8);
+            if load {
+                let value = self.read_mem(at, 4, privileged)?;
+                self.state.fp.set_s(s, value);
+            } else {
+                let value = self.state.fp.s(s);
+                self.write_mem(at, 4, value, privileged)?;
+            }
+        }
+        Ok(())
     }
 
     /// `VMRS` and `VMSR`.

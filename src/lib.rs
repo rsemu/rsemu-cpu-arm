@@ -105,6 +105,11 @@ pub mod simd_int;
 #[cfg(any(feature = "cpu-arm-v7m-lift", feature = "cpu-arm-aprofile-lift"))]
 mod lift32;
 
+// What the two 32-bit interpreters keep beside an attached access watch
+// (`core::exec::observe`).
+#[cfg(any(feature = "cpu-arm-aprofile", feature = "cpu-arm-v7m"))]
+mod observe32;
+
 #[cfg(any(feature = "cpu-arm-a64", feature = "cpu-arm-aprofile"))]
 mod generic_timer;
 

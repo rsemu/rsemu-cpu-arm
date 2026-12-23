@@ -568,12 +568,13 @@ fn the_translated_engines_exit_where_the_interpreter_does() {
     assert!(seen.windows(2).all(|w| w[0] == w[1]), "{seen:#?}");
 }
 
-/// This core does not implement the access observer
-/// (`rsemu_core::exec::observe`) under any engine, and has to say so rather
-/// than accept a watch it would never report to. (`cpu-arm-v7m-observe` is a
-/// different seam: a board's integrity monitor, not this trait.)
+/// The access observer (`rsemu_core::exec::observe`) through the trait a
+/// level-3 consumer holds the core by: it says it reports loads and stores,
+/// accepts a watch, and reports to it. (`v7m::tests::watch` has what a record
+/// is; `cpu-arm-v7m-observe` is a different seam, a board's integrity
+/// monitor.)
 #[test]
-fn the_core_observes_no_accesses_and_refuses_a_watch_that_arms_any() {
+fn the_core_observes_loads_and_stores_and_reports_what_a_watch_arms() {
     use rsemu_core::exec::observe::{AccessKinds, AccessLog, AccessWatch, WatchSet};
 
     // movs r1, #0x55 ; str r1, [r0] ; ldr r2, [r0] ; svc 0
@@ -583,28 +584,28 @@ fn the_core_observes_no_accesses_and_refuses_a_watch_that_arms_any() {
     );
     u.cpu.set_reg(0, STACK - 0x100);
     let core: &dyn ExitingCore = &u.cpu;
-    assert_eq!(core.observable_accesses(), AccessKinds::NONE);
+    assert_eq!(core.observable_accesses(), AccessKinds::ALL);
 
     let log = Arc::new(AccessLog::new());
-    assert!(
-        !core.set_access_watch(Some(AccessWatch::everything(AccessKinds::ALL, log.clone()))),
-        "a watch over every access was accepted"
-    );
     let mut set = WatchSet::new();
     set.watch(
         AccessKinds::LOAD,
         u64::from(STACK - 0x100)..u64::from(STACK),
     );
-    assert!(!core.set_access_watch(Some(AccessWatch::new(set, log.clone()))));
-    assert!(core.access_watch().is_none(), "a refused watch is not kept");
+    assert!(core.set_access_watch(Some(AccessWatch::new(set, log.clone()))));
+    assert!(core.access_watch().is_some());
 
-    // Watching nothing and detaching are always in force.
-    assert!(core.set_access_watch(Some(AccessWatch::new(WatchSet::new(), log.clone()))));
-    assert!(core.set_access_watch(None));
-    assert!(core.access_watch().is_none());
-
-    // And the guest runs as it would have: the store happens, unreported.
+    // The guest runs as it would have, and the load the set arms is shown.
     assert_eq!(u.exit().reason, ExitReason::SYSCALL);
     assert_eq!((u.word(STACK - 0x100), u.cpu.reg(2)), (0x55, 0x55));
-    assert!(log.is_empty());
+    let seen = log.take();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert!(!seen[0].is_store());
+    assert_eq!(seen[0].address(), u64::from(STACK - 0x100));
+    assert_eq!(seen[0].value(), Some(0x55));
+
+    // Watching nothing and detaching are always in force, and detach.
+    assert!(core.set_access_watch(Some(AccessWatch::new(WatchSet::new(), log))));
+    assert!(core.access_watch().is_none());
+    assert!(core.set_access_watch(None));
 }

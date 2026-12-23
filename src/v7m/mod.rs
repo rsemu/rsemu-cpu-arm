@@ -292,7 +292,8 @@ use rsemu_core::device::{
     Device, DeviceClass, Initiator, PropertySpec, RealizeCtx, ResetKind, SinkPin,
 };
 use rsemu_core::error::{Error, Result};
-use rsemu_core::exec::{Exit, ExitMask, ExitingCore, Run};
+use rsemu_core::exec::observe::{AccessKinds, AccessWatch};
+use rsemu_core::exec::{Exit, ExitMask, ExitReason, ExitingCore, Run};
 use rsemu_core::idle;
 use rsemu_core::machine::validate::port_index;
 use rsemu_core::props::{Props, ValueKind};
@@ -2098,6 +2099,15 @@ struct Session {
     coprocessors: exec::Coprocessors,
     #[cfg(feature = "cpu-arm-v7m-observe")]
     observer: Option<Arc<dyn observe::Observer>>,
+    /// The access watch a consumer attached (`core::exec::observe`,
+    /// [`ExitingCore::set_access_watch`]), and what the interpreter keeps
+    /// beside it. Configuration: a reset leaves it attached and a snapshot
+    /// does not carry it.
+    access: Option<alloc::boxed::Box<crate::observe32::Observing>>,
+    /// The [`ExitReason::WATCH`] exit a scheduled run stopped on, until
+    /// [`Device::take_access_stop`] takes it. Wiring, not guest state: never
+    /// saved, and a reset leaves it.
+    access_stop: Option<Exit>,
     /// The translated engine's runtime, on a core whose [`Engine`] is not
     /// the interpreter: built on first use, and **derived state** — in no
     /// snapshot, and dropped by a reset, a snapshot load and a new address
@@ -2246,6 +2256,8 @@ impl ArmV7m {
                     coprocessors: [const { None }; coproc::COPROCESSORS],
                     #[cfg(feature = "cpu-arm-v7m-observe")]
                     observer: None,
+                    access: None,
+                    access_stop: None,
                     #[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
                     jit: None,
                     exit: None,
@@ -3325,6 +3337,8 @@ impl ArmV7m {
             coprocessors,
             #[cfg(feature = "cpu-arm-v7m-observe")]
             observer,
+            access,
+            access_stop: _,
             #[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
             jit,
             exit,
@@ -3337,6 +3351,10 @@ impl ArmV7m {
             Engine::Interp => None,
             #[cfg(feature = "cpu-arm-v7m-observe")]
             _ if observer.is_some() => None,
+            // A block is built without the report in it, so none runs while
+            // an access watch is attached (`core::exec::observe`, "What an
+            // engine has to do": decline).
+            _ if access.is_some() => None,
             _ if watch.is_some() => {
                 // Interpreted stores and the handler can both write code
                 // without going through the translator's dirty-page log.
@@ -3362,6 +3380,7 @@ impl ArmV7m {
             .with_stops(stops.as_ref(), *allowance, *used)
             .with_branch_watch(watch)
             .with_exits(ExitMask::from_bits(self.exits.load(Ordering::Relaxed)));
+        exec.set_access_watch(access.as_deref_mut());
         #[cfg(feature = "cpu-arm-v7m-observe")]
         exec.set_observer(observer.as_deref());
         // The inputs as last sampled, and the write count they were sampled
@@ -3682,6 +3701,12 @@ impl ArmV7m {
         if !session.state.asleep && session.observer.as_ref().is_some_and(|o| o.active()) {
             return 0;
         }
+        // A skipped iteration's loads and stores are accesses the guest made
+        // and an observer was not shown (`core::exec::observe`): with a
+        // watch attached the iterations are run. Time asleep has none.
+        if !session.state.asleep && session.access.is_some() {
+            return 0;
+        }
         // An interrupt the next step would take — a line that rose, a
         // SysTick that just wrapped — ends the loop now, not k iterations on.
         if session.state.exception_due(external, nmi) {
@@ -3857,6 +3882,13 @@ impl ArmV7m {
             // A new round: whatever was confirmed before it may have been
             // ended by the events between.
             session.idle.restart();
+            // A watch exit nobody collected from a call that had no way to
+            // hand it over (`run`, `step`) is not this call's stop.
+            if session.access.is_some() {
+                session
+                    .exit
+                    .take_if(|exit| exit.reason == ExitReason::WATCH);
+            }
             let owed = session.state.debt;
             // Where this core stands in its own domain is where the forest
             // says the call began, plus the cycles it has already run that
@@ -3885,6 +3917,37 @@ impl ArmV7m {
         // scheduler can end the round on the event (`run_stretch`).
         let (used, allowance) = self.run_steps(ticks - owed, hook);
         let mut session = self.session.lock();
+        // An observer asked the core to stop after the instruction this
+        // stretch ended on (`core::exec::observe`, "Stopping a core the
+        // machine runs"). `run_to_exit` would return the exit here; this
+        // call keeps it for `take_access_stop`, ends the turn on this
+        // boundary and has executed no more. The ticks are reported as for a
+        // budget that ends inside an instruction: never more than the
+        // budget, the rest carried. Cold: only with a watch attached.
+        if session.access.is_some()
+            && let Some(stop) = session
+                .exit
+                .take_if(|exit| exit.reason == ExitReason::WATCH)
+        {
+            session.access_stop = Some(stop);
+            let ending = session
+                .cursor
+                .clone()
+                .zip(session.live_offset)
+                .map(|(cursor, offset)| (cursor, offset.wrapping_add(session.state.cycles)));
+            session.live_offset = None;
+            session.stops = None;
+            session.peers = None;
+            let total = owed + used;
+            session.state.debt = total.saturating_sub(ticks);
+            // The cursor takes leaf locks of its own: asked with the
+            // session released, as `TickCursor::stops` is.
+            drop(session);
+            if let Some((cursor, here)) = ending {
+                let _ = cursor.end_turn(here);
+            }
+            return total.min(ticks);
+        }
         session.live_offset = None;
         session.stops = None;
         session.peers = None;
@@ -4716,6 +4779,18 @@ impl Device for ArmV7m {
         }
         Consumed::new(self.run_budget(budget.ticks))
     }
+
+    fn access_watch_kinds(&self) -> AccessKinds {
+        ExitingCore::observable_accesses(self)
+    }
+
+    fn attach_access_watch(&self, watch: Option<AccessWatch>) -> bool {
+        ExitingCore::set_access_watch(self, watch)
+    }
+
+    fn take_access_stop(&self) -> Option<Exit> {
+        self.session.lock().access_stop.take()
+    }
 }
 
 /// Write the system block into a snapshot.
@@ -5013,6 +5088,42 @@ impl ExitingCore for ArmV7m {
 
     fn set_sp(&self, sp: u64) {
         self.set_reg(13, sp as u32);
+    }
+
+    /// Loads and stores, on every part — ARMv6-M, ARMv7-M and Armv8-M, in
+    /// both security states — and under every engine: the interpreter
+    /// reports both, and a translating engine interprets for as long as a
+    /// watch is attached. `docs/cpu/arm.md` ("Observing memory accesses on
+    /// the 32-bit cores") says exactly what a record is here.
+    fn observable_accesses(&self) -> AccessKinds {
+        AccessKinds::ALL
+    }
+
+    /// Attach `watch`, or detach. Always in force afterwards.
+    ///
+    /// A translating engine's cache is thrown away either way: blocks are
+    /// built without the report in them, so none runs while a watch is
+    /// attached, and none built under one answer is kept for the other.
+    /// Idle-loop skipping stands down while a watch is attached, since a
+    /// skipped iteration's accesses would go unreported; time asleep is
+    /// still skipped.
+    fn set_access_watch(&self, watch: Option<AccessWatch>) -> bool {
+        let mut session = self.session.lock();
+        session.access = crate::observe32::Observing::new(watch);
+        session.idle.restart();
+        #[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
+        {
+            session.jit = None;
+        }
+        true
+    }
+
+    fn access_watch(&self) -> Option<AccessWatch> {
+        self.session
+            .lock()
+            .access
+            .as_deref()
+            .map(|observing| observing.watch().clone())
     }
 }
 

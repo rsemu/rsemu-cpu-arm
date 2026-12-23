@@ -2672,3 +2672,110 @@ fn a_single_fixed_point_result_is_extended_to_the_word_and_never_overflows() {
     );
     assert_eq!((v, f & fpscr::CUMULATIVE), (0x7fff_ffff, fpscr::IOC));
 }
+
+// ---------------------------------------------------------------------------
+// The access observer (`core::exec::observe`)
+// ---------------------------------------------------------------------------
+
+mod watch {
+    use rsemu_core::exec::ExitingCore;
+    use rsemu_core::exec::observe::{
+        AccessKinds, AccessLog, AccessWatch, MemAccess, MemAccessKind,
+    };
+
+    use super::*;
+    use MemAccessKind::{Load, Store};
+
+    fn watch_all(h: &Harness) -> Arc<AccessLog> {
+        let log = Arc::new(AccessLog::new());
+        assert!(
+            h.cpu
+                .set_access_watch(Some(AccessWatch::everything(AccessKinds::ALL, log.clone())))
+        );
+        log
+    }
+
+    fn rec(kind: MemAccessKind, pc: u32, address: u32, words: &[u32]) -> MemAccess {
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        MemAccess::new(kind, u64::from(pc), u64::from(address), &bytes)
+            .with_physical(u64::from(address))
+    }
+
+    /// What the test puts in `S<k>`.
+    const fn s(k: u32) -> u32 {
+        0x1000_0000 + k
+    }
+
+    #[test]
+    fn an_extension_register_is_one_record_of_its_own_width() {
+        const BUF: u32 = 0x800;
+        let h = Harness::m4f(&program(&[
+            0xed2d_0b04, // vpush {d0, d1}
+            0xecbd_0b04, // vpop  {d0, d1}
+            0xed2d_0a03, // vpush {s0, s1, s2}
+            0xed80_2b02, // vstr  d2, [r0, #8]
+            0xed90_2b00, // vldr  d2, [r0]
+            0xedc0_0a00, // vstr  s1, [r0]
+        ]));
+        h.cpu.set_reg(0, BUF);
+        h.cpu.with_state(|state| {
+            for k in 0..6 {
+                state.fp.set_s(k as u8, s(k));
+            }
+        });
+        let log = watch_all(&h);
+        h.steps(6);
+        assert_eq!(
+            log.take(),
+            [
+                rec(Store, ENTRY, STACK - 16, &[s(0), s(1)]),
+                rec(Store, ENTRY, STACK - 8, &[s(2), s(3)]),
+                rec(Load, ENTRY + 4, STACK - 16, &[s(0), s(1)]),
+                rec(Load, ENTRY + 4, STACK - 8, &[s(2), s(3)]),
+                rec(Store, ENTRY + 8, STACK - 12, &[s(0)]),
+                rec(Store, ENTRY + 8, STACK - 8, &[s(1)]),
+                rec(Store, ENTRY + 8, STACK - 4, &[s(2)]),
+                rec(Store, ENTRY + 12, BUF + 8, &[s(4), s(5)]),
+                rec(Load, ENTRY + 16, BUF, &[0, 0]),
+                rec(Store, ENTRY + 20, BUF, &[s(1)]),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_lazily_preserved_context_is_reported_when_it_is_written() {
+        let mut halves = program(&[VMOV_S0_R0]);
+        halves.push(SVC0);
+        halves.push(PARK);
+        let h = Harness::m4f(&halves);
+        let mut handler = program(&[VMOV_S0_R0]);
+        handler.push(PARK);
+        h.handler(&handler);
+        h.cpu.set_reg(0, 0xdead_beef);
+        let log = watch_all(&h);
+        h.steps(2);
+        // The entry reserved the floating-point part of the frame and wrote
+        // the eight core words: those are the `SVC`'s.
+        let frame = h.cpu.reg(13);
+        let seen = log.take();
+        assert_eq!(seen.len(), 8);
+        assert!(
+            seen.iter()
+                .all(|a| a.is_store() && a.pc() == u64::from(ENTRY + 4)),
+            "{seen:?}"
+        );
+        // The handler's first floating-point instruction is what writes
+        // `S0`-`S15` and `FPSCR`, a word each.
+        h.steps(1);
+        let seen = log.take();
+        let at = frame + exc_return::FP_OFFSET;
+        let want: Vec<_> = (0..17u32)
+            .map(|k| {
+                let value = if k == 0 { 0xdead_beef } else { 0 };
+                rec(Store, HANDLER, at + k * 4, &[value])
+            })
+            .collect();
+        assert_eq!(seen, want);
+        assert!(h.cpu.with_sys(|s| s.fpccr & fpccr::LSPACT == 0));
+    }
+}

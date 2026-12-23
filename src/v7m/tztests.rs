@@ -962,3 +962,81 @@ mod fp {
         assert_eq!(h.cpu.with_state(|s| s.fp.s(16)), 0x3f80_0000);
     }
 }
+
+/// The access observer (`core::exec::observe`): the frames the Security
+/// Extension adds are data accesses like any other, in either state.
+mod watch {
+    use rsemu_core::exec::ExitingCore;
+    use rsemu_core::exec::observe::{AccessKinds, AccessLog, AccessWatch};
+
+    use super::*;
+
+    fn watch_all(h: &Harness) -> Arc<AccessLog> {
+        let log = Arc::new(AccessLog::new());
+        assert!(
+            h.cpu
+                .set_access_watch(Some(AccessWatch::everything(AccessKinds::ALL, log.clone())))
+        );
+        log
+    }
+
+    #[test]
+    fn the_secure_frame_and_its_callee_registers_are_reported() {
+        let h = Harness::m33();
+        h.go(S_SPIN);
+        h.run(8);
+        // Interrupt 3 targets Non-secure state.
+        h.ppb_write(0xe000_e380, 1 << 3);
+        h.ppb_write(0xe000_e100, 1 << 3);
+        let log = watch_all(&h);
+        h.cpu.pend_irq(3);
+        let interrupted = h.cpu.pc();
+        h.cpu.step();
+        assert!(h.cpu.non_secure());
+        // On the Secure stack: the frame, and under it the integrity
+        // signature and R4-R11. The reserved word between them is not
+        // written, so it is not reported.
+        let callee = MSP_S - 0x20 - 0x28;
+        let mut seen = log.take();
+        seen.sort_by_key(|a| a.address());
+        assert_eq!(seen.len(), 17, "{seen:?}");
+        let slots = (0..18u64).filter(|k| *k != 1);
+        for (k, access) in slots.zip(&seen) {
+            assert!(access.is_store() && access.width() == 4);
+            assert_eq!(access.address(), u64::from(callee) + 4 * k);
+            assert_eq!(access.pc(), u64::from(interrupted));
+        }
+        assert_eq!(seen[0].value(), Some(0xfefa_125b));
+        assert_eq!(seen[1].value(), Some(0x4444_4444), "R4");
+        // The Non-secure handler's own accesses and the return's unstacking
+        // are reported from Non-secure state too.
+        h.run(6);
+        assert!(!h.cpu.non_secure());
+        let seen = log.take();
+        let popped = seen
+            .iter()
+            .filter(|a| !a.is_store() && a.address() >= u64::from(callee))
+            .count();
+        assert!(popped >= 17, "{seen:?}");
+    }
+
+    #[test]
+    fn a_non_secure_call_reports_the_return_state_it_pushes() {
+        let h = Harness::m33();
+        h.go(S_CALL_NS);
+        h.cpu.step(); // ldr
+        let log = watch_all(&h);
+        let blxns = h.cpu.pc();
+        h.cpu.step(); // blxns
+        assert!(h.cpu.non_secure());
+        let seen = log.take();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert!(
+            seen.iter()
+                .all(|a| a.is_store() && a.pc() == u64::from(blxns))
+        );
+        assert_eq!(seen[0].address(), u64::from(MSP_S - 8));
+        assert_eq!(seen[0].value(), Some(u64::from((S_CALL_NS + 4) | 1)));
+        assert_eq!(seen[1].address(), u64::from(MSP_S - 4));
+    }
+}

@@ -322,7 +322,7 @@ impl Exec<'_> {
         let secure = !self.state.ns;
         self.attrs = self.attrs.with_secure(secure);
         self.fetch_attrs = self.fetch_attrs.with_secure(secure);
-        self.sec_window = self.state.slow_window();
+        self.sec_window = self.slow_window();
         // The other state has its own MPU.
         self.forget_fetch_runs();
     }
