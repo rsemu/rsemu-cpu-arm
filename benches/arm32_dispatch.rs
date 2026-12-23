@@ -73,6 +73,15 @@
 //!   second is also a check: the stepped run and the budgeted one must take
 //!   each interrupt on the same cycle to end on the same fingerprint.
 //!
+//! * **`t2-int`**, **`t2-mem`**, **`t2-lz`** and **`t2-sha`** (with
+//!   `cpu-arm-aprofile-neon`) — Thumb-2 as a compiler emits it for a Linux
+//!   userland, on the Cortex-A53 preset with Advanced SIMD that such a
+//!   userland needs: integer code with a bit-field extract, `IT` blocks,
+//!   `CBNZ` and a leaf call; a function body of word, halfword, byte and
+//!   doubleword loads and stores around a `PUSH`/`POP` frame; the literal and
+//!   match loops of a byte-wise decompressor; and the SHA-256 round, rotates
+//!   through shifted operands with one load and one store a round.
+//!
 //! ```text
 //! cargo bench --bench arm32_dispatch --features cpu-arm-aprofile
 //! cargo bench --bench arm32_dispatch --features cpu-arm-aprofile -- --insns 50000000 --reps 9
@@ -651,7 +660,7 @@ fn workloads() -> Vec<Workload> {
         program
     };
 
-    #[allow(unused_mut)] // Without the feature the Cortex-A53 rows need.
+    #[allow(unused_mut)] // Without the features the Cortex-A53 rows need.
     let mut all = vec![
         Workload::new("arm-alu", Config::ARM926EJS_MMU, alu.clone()),
         Workload::new("v6-alu", Config::ARM1176JZFS, alu.clone()),
@@ -699,6 +708,161 @@ fn workloads() -> Vec<Workload> {
             ..Workload::new("a53-timer", Config::CORTEX_A53_A32, timer(0xe3a0_0061))
         },
     ]);
+    // The Thumb-2 rows: what a Linux userland built for the part is made of,
+    // on the preset such a userland needs. Assembled with GNU `as
+    // -march=armv7-a -mthumb`; the addresses are offsets into the listing.
+    #[cfg(feature = "cpu-arm-aprofile-neon")]
+    {
+        // t2-int: what a compiler makes of integer code -- a counted loop with a
+        // hash step, a bit-field extract, compare-and-branch, an IT block and a
+        // leaf call.
+        let t2_int = thumb(&[
+            0xf649, 0x6437, // 00: movw    r4, #40503
+            0xf6c7, 0x14b9, // 04: movt    r4, #31161
+            0x2500, // 08: movs    r5, #0
+            0x2600, // 0a: movs    r6, #0
+            0x3501, // 0c: adds    r5, #1
+            0xea85, 0x10d4, // 0e: eor.w   r0, r5, r4, lsr #7
+            0xeb00, 0x00c0, // 12: add.w   r0, r0, r0, lsl #3
+            0xf3c0, 0x1148, // 16: ubfx    r1, r0, #5, #9
+            0x29c8, // 1a: cmp     r1, #200
+            0xbf8c, // 1c: ite     hi
+            0x1876, // 1e: addhi   r6, r6, r1
+            0xeba6, 0x06d0, // 20: subls.w r6, r6, r0, lsr #3
+            0xf015, 0x0f30, // 24: tst.w   r5, #48
+            0xd001, // 28: beq.n   2e
+            0xf000, 0xf80b, // 2a: bl      44
+            0xb2c2, // 2e: uxtb    r2, r0
+            0xb902, // 30: cbnz    r2, 34
+            0x3601, // 32: adds    r6, #1
+            0xea44, 0x2402, // 34: orr.w   r4, r4, r2, lsl #8
+            0x41d4, // 38: rors    r4, r2
+            0xf5b5, 0x3f80, // 3a: cmp.w   r5, #65536
+            0xbf08, // 3e: it      eq
+            0x2500, // 40: moveq   r5, #0
+            0xe7e3, // 42: b.n     c
+            0xea6f, 0x03a0, // 44: mvn.w   r3, r0, asr #2
+            0xf003, 0x23ff, // 48: and.w   r3, r3, #4278255360
+            0x18f6, // 4c: adds    r6, r6, r3
+            0x4770, // 4e: bx      lr
+        ]);
+        // t2-mem: loads and stores the way compiled code issues them -- a frame, a
+        // walk over an array of words with a running sum, a struct update through
+        // offsets, halfword and byte fields.
+        let t2_mem = thumb(&[
+            0xf44f, 0x4000, // 00: mov.w   r0, #32768
+            0x4685, // 04: mov     sp, r0
+            0xf44f, 0x3780, // 06: mov.w   r7, #65536
+            0x2500, // 0a: movs    r5, #0
+            0xb570, // 0c: push    {r4, r5, r6, lr}
+            0xb084, // 0e: sub     sp, #16
+            0xeb07, 0x0485, // 10: add.w   r4, r7, r5, lsl #2
+            0x6820, // 14: ldr     r0, [r4, #0]
+            0x6861, // 16: ldr     r1, [r4, #4]
+            0x9001, // 18: str     r0, [sp, #4]
+            0x1840, // 1a: adds    r0, r0, r1
+            0x60a0, // 1c: str     r0, [r4, #8]
+            0x89a2, // 1e: ldrh    r2, [r4, #12]
+            0x7be3, // 20: ldrb    r3, [r4, #15]
+            0x441a, // 22: add     r2, r3
+            0x8262, // 24: strh    r2, [r4, #18]
+            0xf857, 0x1023, // 26: ldr.w   r1, [r7, r3, lsl #2]
+            0x9801, // 2a: ldr     r0, [sp, #4]
+            0x4048, // 2c: eors    r0, r1
+            0xf8c4, 0x0104, // 2e: str.w   r0, [r4, #260]
+            0xf994, 0x1015, // 32: ldrsb.w r1, [r4, #21]
+            0x75e1, // 36: strb    r1, [r4, #23]
+            0xe9d4, 0x0106, // 38: ldrd    r0, r1, [r4, #24]
+            0xe9c4, 0x1008, // 3c: strd    r1, r0, [r4, #32]
+            0xb004, // 40: add     sp, #16
+            0xe8bd, 0x4070, // 42: ldmia.w sp!, {r4, r5, r6, lr}
+            0x3501, // 46: adds    r5, #1
+            0xf3c5, 0x0509, // 48: ubfx    r5, r5, #0, #10
+            0xe7de, // 4c: b.n     c
+        ]);
+        // t2-lz: the inner loops of a byte-wise decompressor -- read a token, copy
+        // literals a byte at a time, then copy a match from earlier in the output.
+        let t2_lz = thumb(&[
+            0xf44f, 0x3880, // 00: mov.w   r8, #65536
+            0xf44f, 0x39c0, // 04: mov.w   r9, #98304
+            0x4640, // 08: mov     r0, r8
+            0x4649, // 0a: mov     r1, r9
+            0xf508, 0x5780, // 0c: add.w   r7, r8, #4096
+            0xf810, 0x2b01, // 10: ldrb.w  r2, [r0], #1
+            0xf002, 0x0307, // 14: and.w   r3, r2, #7
+            0x3301, // 18: adds    r3, #1
+            0xf810, 0x4b01, // 1a: ldrb.w  r4, [r0], #1
+            0xf801, 0x4b01, // 1e: strb.w  r4, [r1], #1
+            0x3b01, // 22: subs    r3, #1
+            0xd1f9, // 24: bne.n   1a
+            0x08d3, // 26: lsrs    r3, r2, #3
+            0x3302, // 28: adds    r3, #2
+            0x7804, // 2a: ldrb    r4, [r0, #0]
+            0xf004, 0x043f, // 2c: and.w   r4, r4, #63
+            0x3401, // 30: adds    r4, #1
+            0x1b0d, // 32: subs    r5, r1, r4
+            0x454d, // 34: cmp     r5, r9
+            0xbf38, // 36: it      cc
+            0x464d, // 38: movcc   r5, r9
+            0xf815, 0x6b01, // 3a: ldrb.w  r6, [r5], #1
+            0xf801, 0x6b01, // 3e: strb.w  r6, [r1], #1
+            0x3b01, // 42: subs    r3, #1
+            0xd1f9, // 44: bne.n   3a
+            0x42b8, // 46: cmp     r0, r7
+            0xd3e2, // 48: bcc.n   10
+            0xe7dd, // 4a: b.n     8
+        ]);
+        // t2-sha: the SHA-256 compression round as a compiler emits it for Thumb-2 --
+        // rotates through shifted operands, the choice and majority functions, a
+        // schedule word loaded and a state word stored each round.
+        let t2_sha = thumb(&[
+            0xf44f, 0x3c80, // 00: mov.w   ip, #65536
+            0xf44f, 0x3ea0, // 04: mov.w   lr, #81920
+            0x2700, // 08: movs    r7, #0
+            0xf85c, 0x8027, // 0a: ldr.w   r8, [ip, r7, lsl #2]
+            0xea4f, 0x19b4, // 0e: mov.w   r9, r4, ror #6
+            0xea89, 0x29f4, // 12: eor.w   r9, r9, r4, ror #11
+            0xea89, 0x6974, // 16: eor.w   r9, r9, r4, ror #25
+            0xea04, 0x0a05, // 1a: and.w   sl, r4, r5
+            0xea26, 0x0b04, // 1e: bic.w   fp, r6, r4
+            0xea8a, 0x0a0b, // 22: eor.w   sl, sl, fp
+            0x44d1, // 26: add     r9, sl
+            0x44c1, // 28: add     r9, r8
+            0x444b, // 2a: add     r3, r9
+            0xea4f, 0x0ab0, // 2c: mov.w   sl, r0, ror #2
+            0xea8a, 0x3a70, // 30: eor.w   sl, sl, r0, ror #13
+            0xea8a, 0x5ab0, // 34: eor.w   sl, sl, r0, ror #22
+            0xea81, 0x0b02, // 38: eor.w   fp, r1, r2
+            0xea0b, 0x0b00, // 3c: and.w   fp, fp, r0
+            0xea01, 0x0802, // 40: and.w   r8, r1, r2
+            0xea8b, 0x0b08, // 44: eor.w   fp, fp, r8
+            0x44da, // 48: add     sl, fp
+            0x44d1, // 4a: add     r9, sl
+            0x462e, // 4c: mov     r6, r5
+            0x4625, // 4e: mov     r5, r4
+            0x461c, // 50: mov     r4, r3
+            0x4613, // 52: mov     r3, r2
+            0x460a, // 54: mov     r2, r1
+            0x4601, // 56: mov     r1, r0
+            0x4648, // 58: mov     r0, r9
+            0xf84e, 0x0027, // 5a: str.w   r0, [lr, r7, lsl #2]
+            0x3701, // 5e: adds    r7, #1
+            0xf007, 0x073f, // 60: and.w   r7, r7, #63
+            0xe7d1, // 64: b.n     a
+        ]);
+        all.extend(
+            [
+                ("t2-int", t2_int),
+                ("t2-mem", t2_mem),
+                ("t2-lz", t2_lz),
+                ("t2-sha", t2_sha),
+            ]
+            .map(|(name, program)| Workload {
+                thumb: true,
+                ..Workload::new(name, Config::CORTEX_A53_A32_SIMD, program)
+            }),
+        );
+    }
     all
 }
 
