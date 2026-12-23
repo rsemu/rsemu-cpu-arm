@@ -116,8 +116,8 @@ impl Runtime {
             || exec.state.halted
             || exec.state.flat_fetch
             || exec.cfg.endian != Endian::Little
+            // A block is lifted for an entry outside an `IT` block.
             || exec.itstate().in_block()
-            || (thumb && exec.cfg.arch.ext.thumb2)
             || pc & if thumb { 1 } else { 3 } != 0
             || pending(lines, cpsr)
         {
@@ -260,11 +260,12 @@ impl Front<'_, '_> {
         *self.serial = self.serial.wrapping_add(1);
         s.key = *self.serial;
         s.words.extend((0..limit).map_while(read));
-        let Some((block, insns)) = lift::lift(&e.cfg.arch, pc, self.thumb, s.key, &s.words) else {
+        let Some((block, insns, used)) = lift::lift(&e.cfg.arch, pc, self.thumb, s.key, &s.words)
+        else {
             s.words.truncate(1);
             return false;
         };
-        s.words.truncate(insns);
+        s.words.truncate(used);
         s.ready = true;
         self.pending = Some(Translation {
             block,
@@ -282,9 +283,14 @@ impl Frontend<Host<'_>> for Front<'_, '_> {
             translation: 0,
         }
     }
-    fn enter(&mut self, pc: u64, _host: &mut Host<'_>) -> Result<Entry> {
+    fn enter(&mut self, pc: u64, host: &mut Host<'_>) -> Result<Entry> {
         if ::core::mem::take(&mut self.first)
-            || (!self.exec.regime_may_have_moved() && self.admit(pc as u32))
+            // A block that ended inside an `IT` block leaves the rest of it
+            // to the interpreter: every block is lifted for an entry outside
+            // one.
+            || (host.slots[lift::IT.0 as usize] == 0
+                && !self.exec.regime_may_have_moved()
+                && self.admit(pc as u32))
         {
             Ok(Entry::Ready)
         } else {
@@ -303,7 +309,7 @@ impl Frontend<Host<'_>> for Front<'_, '_> {
         }
         // Dispatcher eviction can precede eviction of a source guard.
         let s = &self.sources[self.slot];
-        let (block, insns) =
+        let (block, insns, _) =
             lift::lift(&self.exec.cfg.arch, pc as u32, self.thumb, s.key, &s.words)
                 .expect("previously admitted instruction");
         Ok(Translation {
@@ -315,7 +321,7 @@ impl Frontend<Host<'_>> for Front<'_, '_> {
 }
 
 struct Host<'a> {
-    slots: [u64; 22],
+    slots: [u64; lift::SLOT_COUNT],
     used: u64,
     remaining: u64,
     lines: &'a Lines,
@@ -324,7 +330,8 @@ struct Host<'a> {
 
 impl<'a> Host<'a> {
     fn new(regs: &Regs, remaining: u64, lines: &'a Lines) -> Self {
-        let mut slots = [0; 22];
+        // `ITSTATE` starts clear: `Runtime::run` declines inside a block.
+        let mut slots = [0; lift::SLOT_COUNT];
         for (slot, &r) in slots.iter_mut().zip(&regs.r) {
             *slot = u64::from(r);
         }
@@ -350,6 +357,11 @@ impl<'a> Host<'a> {
         regs.cpsr |= ((self.slots[20] as u32 & 1) << 27) | ((self.slots[21] as u32 & 15) << 16);
         for (i, &slot) in self.slots[16..20].iter().enumerate() {
             regs.cpsr |= ((slot & 1) as u32) << (31 - i);
+        } // Clear at the entry and on a part without Thumb-2, where nothing
+        // writes it and the bits are not this engine's to touch.
+        let it = self.slots[lift::IT.0 as usize] as u32 & 0xff;
+        if it != 0 {
+            regs.cpsr = (regs.cpsr & !psr::IT) | ((it >> 2) << 10) | ((it & 0b11) << 25);
         }
     }
 }

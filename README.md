@@ -50,14 +50,25 @@ The rsemu dependencies declared by this crate are `rsemu-float`, `rsemu-core`,
 ## A-profile execution
 
 The default `cpu.arm` engine is `interp`. Enable `cpu-arm-aprofile-lift`
-and set `engine = "jit-host"` to translate hot ARM and Thumb-1 arithmetic
-and branch sequences, including ARMv6 media operations. Add `jit-x86` on
-x86-64 Linux or `jit-arm64` on AArch64 Linux or macOS for native code.
-Without a native backend the same IR runs portably. `engine = "jit"`
-selects portable IR explicitly.
+and set `engine = "jit-host"` to translate hot ARM, Thumb-1 and Thumb-2
+arithmetic and branch sequences, including ARMv6 media operations. Add
+`jit-x86` on x86-64 Linux or `jit-arm64` on AArch64 Linux or macOS for
+native code. Without a native backend the same IR runs portably, which is
+slower than the interpreter and is there to be compared with, not to be
+run on. `engine = "jit"` selects portable IR explicitly.
 
-Data memory accesses, page walks, exceptions, interworking, coprocessor
-instructions and Thumb-2 are interpreted. Single stepping always uses the
+In Thumb-2 a block holds 16-bit and 32-bit instructions and whole `IT`
+blocks: data processing with every operand form, `MOVW`/`MOVT`, `ADR`, the
+bit-field instructions, extends, `CLZ`, the byte reversals, packed
+arithmetic, `SSAT`/`USAT`, `B`, `B<cond>`, `BL` and `CBZ`/`CBNZ`. `ITSTATE`
+is exact at every instruction boundary, so a budget or an interrupt that
+lands inside an `IT` block leaves what the interpreter leaves.
+
+Data memory accesses, page walks, exceptions, interworking (`BX`, `BLX`,
+a load of the PC), `MUL`, `MLA` and the long multiplies (whose cost
+depends on an operand), divides, table branches, coprocessor, VFP and Advanced SIMD
+instructions are interpreted, and so is a conditional instruction whose
+shift amount is in a register. Single stepping always uses the
 interpreter. Snapshots can be restored on another engine. Workloads dominated
 by short blocks or device accesses may run faster with `interp`.
 

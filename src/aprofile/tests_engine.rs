@@ -292,3 +292,6 @@ fn random_predicates_barrel_shifts_and_carry_chains_match_at_ir_exits() {
         }
     }
 }
+
+#[path = "tests_engine_t2.rs"]
+mod thumb2;
