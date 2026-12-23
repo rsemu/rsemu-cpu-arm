@@ -87,6 +87,7 @@ impl Observing {
 
     /// Attribute the accesses that follow to the instruction at `pc` rather
     /// than to the one being executed, or with `None` stop doing so.
+    #[cfg_attr(not(feature = "cpu-arm-v7m"), allow(dead_code))]
     pub(crate) fn set_frame_pc(&mut self, pc: Option<u64>) {
         self.frame_pc = pc;
     }
@@ -94,6 +95,7 @@ impl Observing {
     /// The instruction an access made now belongs to: the interrupted one
     /// while an exception frame is being pushed between two instructions,
     /// and otherwise `executing`.
+    #[cfg_attr(not(feature = "cpu-arm-v7m"), allow(dead_code))]
     pub(crate) fn pc(&self, executing: u64) -> u64 {
         self.frame_pc.unwrap_or(executing)
     }
@@ -141,6 +143,10 @@ impl Observing {
     /// that continue one another are reported together, a new record
     /// starting at `cut` bytes, at a gap and at another kind. Nests inside a
     /// group already open, whose `cut` stands.
+    #[cfg_attr(
+        not(any(feature = "cpu-arm-aprofile", feature = "cpu-arm-v7m-fp")),
+        allow(dead_code)
+    )]
     pub(crate) fn open(&mut self, cut: u8) {
         if self.grouping == 0 {
             self.cut = cut.clamp(1, MemAccess::MAX_WIDTH as u8);
@@ -153,6 +159,10 @@ impl Observing {
     /// fault the stores, because memory holds them, and not the loads,
     /// because the operand was never loaded. Returns whether an observer has
     /// asked the core to stop.
+    #[cfg_attr(
+        not(any(feature = "cpu-arm-aprofile", feature = "cpu-arm-v7m-fp")),
+        allow(dead_code)
+    )]
     pub(crate) fn close(&mut self, pc: u64, completed: bool) -> bool {
         self.grouping = self.grouping.saturating_sub(1);
         if self.grouping == 0
@@ -166,6 +176,7 @@ impl Observing {
 
     /// The instruction is over: the stop an observer asked for during it, if
     /// one did, with the scratch state back at rest.
+    #[cfg_attr(not(feature = "cpu-arm-v7m"), allow(dead_code))]
     pub(crate) fn finish(&mut self) -> Option<Stop> {
         debug_assert!(
             self.held.is_none() && self.grouping == 0,
@@ -174,6 +185,13 @@ impl Observing {
         self.grouping = 0;
         self.held = None;
         self.frame_pc = None;
+        self.stop.take()
+    }
+
+    /// The stop an observer has asked for, taken: for a core that acts on it
+    /// where it is asked for rather than when the instruction is over.
+    #[cfg_attr(not(feature = "cpu-arm-aprofile"), allow(dead_code))]
+    pub(crate) fn take_stop(&mut self) -> Option<Stop> {
         self.stop.take()
     }
 

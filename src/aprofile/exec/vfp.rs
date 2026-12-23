@@ -513,24 +513,16 @@ impl Exec<'_> {
                 } else {
                     base.wrapping_sub(imm)
                 };
-                if load {
-                    let value = if dp {
-                        let first = self.vfp_load(address)?;
-                        let second = self.vfp_load(address.wrapping_add(4))?;
-                        self.pair(first, second)
-                    } else {
-                        u64::from(self.vfp_load(address)?)
-                    };
-                    self.cycle(1);
-                    self.state.vfp.set(dp, d, value);
-                } else if dp {
-                    let (first, second) = self.split(self.state.vfp.d(d));
-                    self.vfp_store(address, first)?;
-                    self.vfp_store(address.wrapping_add(4), second)?;
-                } else {
-                    let v = self.state.vfp.s(d);
-                    self.vfp_store(address, v)?;
+                // To an observer a doubleword is one access of eight bytes
+                // (`core::exec::observe`), though it moves as two words.
+                if self.observe.is_some() {
+                    self.observe_open(if dp { 8 } else { 4 });
                 }
+                let done = self.vfp_mem(load, dp, d, address);
+                if self.observe.is_some() {
+                    self.observe_close(done.is_ok());
+                }
+                done?;
             }
             VfpInsn::Multi {
                 load,
@@ -541,7 +533,42 @@ impl Exec<'_> {
                 add,
                 writeback,
                 words,
-            } => return self.vfp_multi(load, dp, d, rn, count, add, writeback, words),
+            } => {
+                // A record a register: four bytes, or the eight of a
+                // doubleword (`core::exec::observe`).
+                if self.observe.is_some() {
+                    self.observe_open(if dp { 8 } else { 4 });
+                }
+                let done = self.vfp_multi(load, dp, d, rn, count, add, writeback, words);
+                if self.observe.is_some() {
+                    self.observe_close(done.is_ok());
+                }
+                return done;
+            }
+        }
+        Ok(())
+    }
+
+    /// The transfers of `VLDR` and `VSTR`: one word, or the two of a
+    /// doubleword in memory order.
+    fn vfp_mem(&mut self, load: bool, dp: bool, d: u8, address: u32) -> Ex {
+        if load {
+            let value = if dp {
+                let first = self.vfp_load(address)?;
+                let second = self.vfp_load(address.wrapping_add(4))?;
+                self.pair(first, second)
+            } else {
+                u64::from(self.vfp_load(address)?)
+            };
+            self.cycle(1);
+            self.state.vfp.set(dp, d, value);
+        } else if dp {
+            let (first, second) = self.split(self.state.vfp.d(d));
+            self.vfp_store(address, first)?;
+            self.vfp_store(address.wrapping_add(4), second)?;
+        } else {
+            let v = self.state.vfp.s(d);
+            self.vfp_store(address, v)?;
         }
         Ok(())
     }

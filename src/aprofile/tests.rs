@@ -2744,6 +2744,55 @@ fn a_section_relocates_both_the_fetch_and_the_data() {
     );
 }
 
+/// The access observer (`core::exec::observe`) with the MMU on: the record's
+/// address is the virtual one, which is also what the watch set is matched
+/// against, and its physical address is where translation put it.
+#[test]
+fn an_observed_access_names_the_virtual_address_and_where_it_went() {
+    use rsemu_core::exec::ExitingCore;
+    use rsemu_core::exec::observe::{AccessKinds, AccessLog, AccessWatch, WatchSet};
+
+    let h = with_cp15();
+    h.program(
+        0x1000,
+        &[
+            0xe3a0_0042, // mov r0, #0x42
+            0xe3a0_1c20, // mov r1, #0x2000
+            0xe281_1601, // add r1, r1, #0x100000
+            0xe581_0000, // str r0, [r1]
+            0xe591_2000, // ldr r2, [r1]
+            0xeaff_fffe, // b .
+        ],
+    );
+    h.boot(0x1000);
+    section(&h, 0x0000_0000, 0x0000_0000, 0b11, 0);
+    section(&h, 0x0010_0000, 0x0000_0000, 0b11, 0);
+    enable_mmu(&h, 0x5555_5555);
+
+    let log = Arc::new(AccessLog::new());
+    let mut set = WatchSet::new();
+    // The alias the guest uses, and not the physical page behind it.
+    set.watch(AccessKinds::ALL, 0x0010_2000..0x0010_2004);
+    assert!(
+        h.cpu
+            .set_access_watch(Some(AccessWatch::new(set, log.clone())))
+    );
+    h.cpu.set_pc(0x0010_1000);
+    for _ in 0..5 {
+        h.step();
+    }
+    assert_eq!(h.peek(0x2000), 0x42);
+    let seen = log.take();
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert!(seen[0].is_store() && !seen[1].is_store());
+    for (access, pc) in seen.iter().zip([0x0010_100c, 0x0010_1010]) {
+        assert_eq!(access.pc(), pc);
+        assert_eq!(access.address(), 0x0010_2000);
+        assert_eq!(access.physical(), Some(0x2000));
+        assert_eq!(access.value(), Some(0x42));
+    }
+}
+
 #[test]
 fn an_unmapped_fetch_with_the_mmu_on_is_a_prefetch_abort_with_a_status() {
     let h = with_cp15();

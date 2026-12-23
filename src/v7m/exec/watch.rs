@@ -72,7 +72,9 @@ use rsemu_core::exec::observe::MemAccessKind;
 use rsemu_core::value::Endian;
 
 use super::super::sys::in_ppb;
-use super::{Ex, Exec};
+#[cfg(feature = "cpu-arm-v7m-fp")]
+use super::Ex;
+use super::Exec;
 use crate::observe32::Observing;
 
 impl<'a> Exec<'a> {

@@ -647,6 +647,22 @@ impl Exec<'_> {
                 if stored && let Some(global) = self.global {
                     global.observe_store(self.cfg.requester, u64::from(pa), size.bytes());
                 }
+                // The store did not come through `Exec::store`: shown to an
+                // observer here, a record a register, and only when it
+                // stored (`core::exec::observe`).
+                if stored && self.observe.is_some() {
+                    use rsemu_core::exec::observe::MemAccessKind::Store;
+                    match size {
+                        ExSize::Byte => self.observed(Store, va, pa, Width::U8, value & 0xff),
+                        ExSize::Half => self.observed(Store, va, pa, Width::U16, value & 0xffff),
+                        ExSize::Word => self.observed(Store, va, pa, Width::U32, value),
+                        ExSize::Double => {
+                            self.observed(Store, va, pa, Width::U32, value);
+                            let (va, pa) = (va.wrapping_add(4), pa.wrapping_add(4));
+                            self.observed(Store, va, pa, Width::U32, high);
+                        }
+                    }
+                }
                 Ok(stored)
             }
             Some(Err(())) => {

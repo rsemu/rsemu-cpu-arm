@@ -92,6 +92,7 @@ use ::core::cell::Cell;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use rsemu_core::exec::observe::MemAccessKind;
 use rsemu_core::exec::{Access as ExitAccess, Exit, ExitMask, ExitReason};
 use rsemu_core::space::{
     AccessCache, AccessPurpose, AddressSpace, BusLockGuard, MemAttrs, MonitorSlot,
@@ -110,6 +111,7 @@ use super::isa::{
 use super::monitor::{GlobalMonitor, LocalMonitor};
 use super::thumb::{AluOp, HiOp, ImmOp, MemRegOp, MemSize, SmallOperand, Thumb};
 use super::{Config, Mode, Regs, fault_detail, psr};
+use crate::observe32::Observing;
 use crate::t32::ItState;
 
 #[cfg(feature = "cpu-arm-aprofile-lift")]
@@ -124,6 +126,7 @@ mod neon;
 /// path rather than growing a second one.
 #[cfg(feature = "cpu-arm-aprofile-vfp")]
 mod vfp;
+mod watch;
 // The ARMv6-and-later instructions, split out for length. A child module so
 // it can reach `Exec`'s private fields.
 #[path = "exec_v6.rs"]
@@ -583,6 +586,10 @@ pub(super) struct Exec<'a> {
     /// known: zero until the fetch succeeds, then 4 in ARM state and 2 or 4
     /// in Thumb. What an [`Exit`] reports as its `len`.
     insn_len: u8,
+    /// The access watch a consumer attached (`core::exec::observe`), lent
+    /// for as long as the session is (`watch`). `None` on a core nobody
+    /// attached anything to, which is the one test an access makes.
+    observe: Option<&'a mut Observing>,
 }
 
 impl<'a> Exec<'a> {
@@ -630,6 +637,7 @@ impl<'a> Exec<'a> {
             exits,
             exit: None,
             insn_len: 0,
+            observe: None,
         }
     }
 
@@ -1125,6 +1133,11 @@ impl<'a> Exec<'a> {
     /// were then: the guest takes no exception, so it has no handler that
     /// could read them, and the same values travel in the exit's `detail`.
     fn take_abort(&mut self, abort: Abort) {
+        // An instruction that aborts did not complete: an observer's stop
+        // for what it had already done is dropped (`watch`).
+        if self.observe.is_some() {
+            self.observe_drop();
+        }
         if self.exits.contains(ExitReason::FAULT) {
             // The status register value CP15 would have latched (DDI 0406C
             // B4.1.52 `DFSR`, with `WnR` in bit 11; B4.1.96 `IFSR`, which has
@@ -1328,7 +1341,13 @@ impl<'a> Exec<'a> {
             .mem
             .read(self.space, u64::from(pa), width, attrs)
         {
-            Ok(v) => Ok(self.data_order(width, self.to_cpu_order(pa, width, v as u32))),
+            Ok(v) => {
+                let value = self.data_order(width, self.to_cpu_order(pa, width, v as u32));
+                if self.observe.is_some() {
+                    self.observed(MemAccessKind::Load, va, pa, width, value);
+                }
+                Ok(value)
+            }
             Err(_) => {
                 self.state.faults = self.state.faults.wrapping_add(1);
                 self.state.last_fault = va;
@@ -1341,11 +1360,37 @@ impl<'a> Exec<'a> {
         }
     }
 
+    /// One store of an operand, or of one piece of it.
+    ///
+    /// With a watch attached (`core::exec::observe`) it is the same store,
+    /// reported once the bytes are in memory (`Exec::store_observed`); the
+    /// test of that field is all a core nobody watches does for it.
     fn store(&mut self, va: u32, width: Width, value: u32, privileged: bool) -> Ex {
+        if self.observe.is_some() {
+            return self.store_observed(va, width, value, privileged);
+        }
+        self.store_at::<false>(va, width, value, privileged)
+    }
+
+    /// [`Exec::store`] itself, written once for its two callers: `REPORT` is
+    /// whether the store is reported to the attached watch once it has
+    /// happened, and the copy that does not carries nothing for it.
+    ///
+    /// `inline(always)`, for [`fetch`](Exec::fetch)'s reason: out of line
+    /// the common caller would pay a second call frame for a test.
+    #[inline(always)]
+    fn store_at<const REPORT: bool>(
+        &mut self,
+        va: u32,
+        width: Width,
+        value: u32,
+        privileged: bool,
+    ) -> Ex {
         self.check_alignment(va, width, AccessKind::Write)?;
         let pa = self.translate(va, AccessKind::Write, privileged)?;
         self.cycle(1);
         let attrs = self.base_attrs().with_privileged(privileged);
+        let stored = value;
         let value = self.to_cpu_order(pa, width, self.data_order(width, value));
         // Through the cache: see `Derived`. This core keeps nothing keyed on
         // the contents of memory — the decoders are keyed on the encoding
@@ -1359,6 +1404,9 @@ impl<'a> Exec<'a> {
             Ok(()) => {
                 if let Some(global) = self.global {
                     global.observe_store(self.cfg.requester, u64::from(pa), width.bytes() as u32);
+                }
+                if REPORT {
+                    self.observed(MemAccessKind::Store, va, pa, width, stored);
                 }
                 Ok(())
             }
@@ -1441,10 +1489,25 @@ impl<'a> Exec<'a> {
         if width.is_aligned(u64::from(va)) {
             return self.load(va, width, privileged);
         }
-        let mut value = 0u32;
-        for i in 0..width.bytes() as u32 {
-            value |= self.load(va.wrapping_add(i), Width::U8, privileged)? << (8 * i);
+        // To an observer the bytes are one access of the operand's width.
+        if self.observe.is_some() {
+            self.observe_open(width.bytes() as u8);
         }
+        let mut value = 0u32;
+        let mut done = Ok(());
+        for i in 0..width.bytes() as u32 {
+            match self.load(va.wrapping_add(i), Width::U8, privileged) {
+                Ok(byte) => value |= byte << (8 * i),
+                Err(abort) => {
+                    done = Err(abort);
+                    break;
+                }
+            }
+        }
+        if self.observe.is_some() {
+            self.observe_close(done.is_ok());
+        }
+        done?;
         Ok(self.composed_order(width, value))
     }
 
@@ -1455,15 +1518,25 @@ impl<'a> Exec<'a> {
             return self.store(va, width, value, privileged);
         }
         let value = self.composed_order(width, value);
+        if self.observe.is_some() {
+            self.observe_open(width.bytes() as u8);
+        }
+        let mut done = Ok(());
         for i in 0..width.bytes() as u32 {
-            self.store(
+            done = self.store(
                 va.wrapping_add(i),
                 Width::U8,
                 (value >> (8 * i)) & 0xff,
                 privileged,
-            )?;
+            );
+            if done.is_err() {
+                break;
+            }
         }
-        Ok(())
+        if self.observe.is_some() {
+            self.observe_close(done.is_ok());
+        }
+        done
     }
 
     /// A word store: aligned down on ARMv5, performed unaligned on ARMv7.

@@ -202,6 +202,8 @@ mod tests_exit;
 mod tests_t32;
 #[cfg(test)]
 mod tests_v7;
+#[cfg(test)]
+mod tests_watch;
 #[cfg(all(test, feature = "cpu-arm-aprofile-vfp"))]
 mod vfptests;
 
@@ -221,7 +223,8 @@ use rsemu_core::device::{
     ResetKind, SinkPin,
 };
 use rsemu_core::error::{Error, Result};
-use rsemu_core::exec::{ExitMask, ExitingCore, Run};
+use rsemu_core::exec::observe::{AccessKinds, AccessWatch};
+use rsemu_core::exec::{Exit, ExitMask, ExitReason, ExitingCore, Run};
 use rsemu_core::props::{Props, ValueKind};
 use rsemu_core::registry::Registry;
 use rsemu_core::sched::{Budget, Consumed, TickCursor};
@@ -1150,6 +1153,15 @@ struct Session {
     /// with the space and given back when the core is given another one or
     /// dropped (`MonitorSlot`'s own `Drop`).
     slot: Option<MonitorSlot>,
+    /// The access watch a consumer attached (`core::exec::observe`,
+    /// [`ExitingCore::set_access_watch`]), and what the interpreter keeps
+    /// beside it. Configuration: a reset leaves it attached and a snapshot
+    /// does not carry it.
+    observe: Option<alloc::boxed::Box<crate::observe32::Observing>>,
+    /// The [`ExitReason::WATCH`] exit a scheduled run stopped on, until
+    /// [`Device::take_access_stop`] takes it. Wiring, not guest state: never
+    /// saved, and a reset leaves it.
+    access_stop: Option<Exit>,
 }
 
 impl fmt::Debug for Session {
@@ -1399,6 +1411,8 @@ impl Arm {
                     derived: Derived::default(),
                     global_monitor: None,
                     slot: None,
+                    observe: None,
+                    access_stop: None,
                 },
             ),
             reset_address: Arc::new(AtomicU64::new(NO_RESET_ADDRESS)),
@@ -1995,24 +2009,29 @@ impl Arm {
             derived,
             global_monitor,
             slot,
+            observe,
+            access_stop: _,
         } = session;
         // All borrowed rather than cloned: the session lock is held for as
         // long as the runner lives, so none of them can go away, and each
         // `Arc` clone is two locked operations.
         match space.as_deref() {
-            Some(space) => Runner::Attached(Exec::new(
-                state,
-                space,
-                &**mmu,
-                tlb,
-                derived,
-                coprocessors,
-                cfg,
-                global_monitor.as_deref(),
-                slot.as_ref(),
-                &self.lines,
-                ExitMask::from_bits(self.exits.load(Ordering::Relaxed)),
-            )),
+            Some(space) => Runner::Attached(
+                Exec::new(
+                    state,
+                    space,
+                    &**mmu,
+                    tlb,
+                    derived,
+                    coprocessors,
+                    cfg,
+                    global_monitor.as_deref(),
+                    slot.as_ref(),
+                    &self.lines,
+                    ExitMask::from_bits(self.exits.load(Ordering::Relaxed)),
+                )
+                .with_watch(observe.as_deref_mut()),
+            ),
             None => Runner::Detached { state, tlb },
         }
     }
@@ -2179,9 +2198,14 @@ impl Arm {
         // Armed only at level 3, which drives the core through
         // `run_to_exit`; a machine budget that meets an exit anyway stops
         // there rather than running on past a trap nobody vectored.
-        let exits_armed = self.exits.load(Ordering::Relaxed) != 0;
+        //
+        // An attached access watch raises one exit without the mask being
+        // asked (`core::exec::observe`), so with one the exit is collected
+        // too: one flag for both, worked out once.
+        let exits_armed = self.exits.load(Ordering::Relaxed) != 0 || session.observe.is_some();
         let mut runner = self.runner(&mut session, &cfg);
         let mut used = 0u64;
+        let mut stopped = None;
         while used < allowance {
             // The position this instruction's accesses are made at, which is
             // also what a stop is counted from below.
@@ -2207,7 +2231,7 @@ impl Arm {
                 allowance = allowance.min(used.saturating_add(at.saturating_sub(here)));
             }
             used += n;
-            if exits_armed && runner.take_exit().is_some() {
+            if exits_armed && Self::collect_exit(&mut runner, &mut stopped) {
                 break;
             }
             if self.idle.load(Ordering::Relaxed) && used < allowance {
@@ -2224,6 +2248,27 @@ impl Arm {
                 runner = self.runner(&mut session, &cfg);
             }
         }
+        if let Some(stop) = stopped {
+            // `run_to_exit` would return the exit here. This call keeps it,
+            // ends the turn on this instruction boundary and has executed
+            // no more; the ticks are reported as for a budget that ends
+            // inside an instruction — never more than the budget, the rest
+            // carried.
+            session.access_stop = Some(stop);
+            let total = owed + used;
+            session.state.debt = total.saturating_sub(ticks);
+            let ending = live.map(|(cursor, offset)| {
+                let here = offset.wrapping_add(session.state.cycles);
+                (cursor, here)
+            });
+            // The cursor takes leaf locks of its own: asked with the
+            // session released.
+            drop(session);
+            if let Some((cursor, here)) = ending {
+                let _ = cursor.end_turn(here);
+            }
+            return total.min(ticks);
+        }
         if used >= allowance {
             session.state.debt = used - allowance;
             // `ticks`, unless an access moved the end of the budget in: then
@@ -2233,6 +2278,21 @@ impl Arm {
             session.state.debt = 0;
             owed + used
         }
+    }
+
+    /// Whether the step just made raised an exit, for a budget that is
+    /// collecting them, and into `stopped` the one a machine-level host is
+    /// owed: an observer asked the core to stop after this instruction
+    /// (`core::exec::observe`, "Stopping a core the machine runs"). Any
+    /// other exit ends the budget as it always did.
+    #[cold]
+    #[inline(never)]
+    fn collect_exit(runner: &mut Runner<'_>, stopped: &mut Option<Exit>) -> bool {
+        let Some(exit) = runner.take_exit() else {
+            return false;
+        };
+        *stopped = Some(exit).filter(|exit| exit.reason == ExitReason::WATCH);
+        true
     }
 
     /// Run for at most `ticks` cycles, or until a trap named in the
@@ -2985,6 +3045,18 @@ impl Device for Arm {
         Consumed::new(self.run_budget(budget.ticks))
     }
 
+    fn access_watch_kinds(&self) -> AccessKinds {
+        ExitingCore::observable_accesses(self)
+    }
+
+    fn attach_access_watch(&self, watch: Option<AccessWatch>) -> bool {
+        ExitingCore::set_access_watch(self, watch)
+    }
+
+    fn take_access_stop(&self) -> Option<Exit> {
+        self.session.lock().access_stop.take()
+    }
+
     fn attach_cursor(&self, cursor: TickCursor) {
         // Every budget ends at an event a device takes on while this core
         // runs, so the scheduler builds it the means to ask
@@ -3032,6 +3104,29 @@ impl ExitingCore for Arm {
 
     fn set_sp(&self, sp: u64) {
         self.set_reg(13, sp as u32);
+    }
+
+    /// Loads and stores, on every part — ARMv5TE to ARMv8-A AArch32, in ARM
+    /// and Thumb state, with the MMU on or off — and under every engine:
+    /// the interpreter reports both, and a translating engine interprets for
+    /// as long as a watch is attached. `docs/cpu/arm.md` ("Observing memory
+    /// accesses on the 32-bit cores") says exactly what a record is here.
+    fn observable_accesses(&self) -> AccessKinds {
+        AccessKinds::ALL
+    }
+
+    /// Attach `watch`, or detach. Always in force afterwards.
+    fn set_access_watch(&self, watch: Option<AccessWatch>) -> bool {
+        self.session.lock().observe = crate::observe32::Observing::new(watch);
+        true
+    }
+
+    fn access_watch(&self) -> Option<AccessWatch> {
+        self.session
+            .lock()
+            .observe
+            .as_deref()
+            .map(|observing| observing.watch().clone())
     }
 }
 

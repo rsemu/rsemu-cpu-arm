@@ -685,36 +685,34 @@ fn a_snapshot_at_an_exit_restores_and_continues() {
     assert_eq!(other.reg(7), 1);
 }
 
-/// This core does not implement the access observer
-/// (`rsemu_core::exec::observe`), and has to say so rather than accept a
-/// watch it would never report to: a consumer asks
-/// [`ExitingCore::observable_accesses`] before it trusts an empty log.
+/// The access observer (`rsemu_core::exec::observe`) through the trait a
+/// level-3 consumer holds the core by: it says it reports loads and stores,
+/// accepts a watch, and reports to it (`tests_watch` has what a record is).
 #[test]
-fn the_core_observes_no_accesses_and_refuses_a_watch_that_arms_any() {
+fn the_core_observes_loads_and_stores_and_reports_what_a_watch_arms() {
     use rsemu_core::exec::observe::{AccessKinds, AccessLog, AccessWatch, WatchSet};
 
     let (cpu, ram) = user(&[mov(1, 0x55), str(1, 13), ldr(2, 13), svc(0)]);
     cpu.set_exit_mask(ExitMask::USER);
     let core: &dyn ExitingCore = &*cpu;
-    assert_eq!(core.observable_accesses(), AccessKinds::NONE);
+    assert_eq!(core.observable_accesses(), AccessKinds::ALL);
 
     let log = Arc::new(AccessLog::new());
-    assert!(
-        !core.set_access_watch(Some(AccessWatch::everything(AccessKinds::ALL, log.clone()))),
-        "a watch over every access was accepted"
-    );
     let mut set = WatchSet::new();
     set.watch(AccessKinds::STORE, 0x1_f000..0x1_f004);
-    assert!(!core.set_access_watch(Some(AccessWatch::new(set, log.clone()))));
-    assert!(core.access_watch().is_none(), "a refused watch is not kept");
+    assert!(core.set_access_watch(Some(AccessWatch::new(set, log.clone()))));
+    assert!(core.access_watch().is_some());
 
-    // Watching nothing and detaching are always in force.
-    assert!(core.set_access_watch(Some(AccessWatch::new(WatchSet::new(), log.clone()))));
-    assert!(core.set_access_watch(None));
-    assert!(core.access_watch().is_none());
-
-    // And the guest runs as it would have: the store happens, unreported.
+    // The guest runs as it would have, and the store the set arms is shown.
     assert_eq!(run(&cpu).reason, ExitReason::SYSCALL);
     assert_eq!((peek(&ram, 0x1_f000), cpu.reg(2)), (0x55, 0x55));
-    assert!(log.is_empty());
+    let seen = log.take();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert!(seen[0].is_store());
+    assert_eq!((seen[0].address(), seen[0].value()), (0x1_f000, Some(0x55)));
+
+    // Watching nothing and detaching are always in force, and detach.
+    assert!(core.set_access_watch(Some(AccessWatch::new(WatchSet::new(), log))));
+    assert!(core.access_watch().is_none());
+    assert!(core.set_access_watch(None));
 }

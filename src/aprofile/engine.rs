@@ -160,6 +160,12 @@ impl Runtime {
 
 impl Exec<'_> {
     pub(in crate::aprofile) fn translated(&mut self, lines: &Lines, remaining: u64) -> Option<u64> {
+        // A block is built without the report in it, so none runs while an
+        // access watch is attached (`core::exec::observe`, "What an engine
+        // has to do": decline).
+        if self.observing() {
+            return None;
+        }
         let active = self.derived.jit.as_mut()?;
         let pc = self.state.regs.r[15];
         let index = (((pc >> 1) ^ (pc >> 17)) & 0xffff) as usize;

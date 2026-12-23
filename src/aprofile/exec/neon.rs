@@ -1762,7 +1762,24 @@ impl Exec<'_> {
                 }
                 v.accumulate(flags);
             }
-            Operation::Memory(memory) => return self.neon_memory(memory, d, regs),
+            Operation::Memory(memory) => {
+                // To an observer the whole-register forms are a record for
+                // each register's width of memory, and the single-lane and
+                // replicating forms a record an element
+                // (`core::exec::observe`).
+                if self.observe.is_some() {
+                    let cut = match memory.transfer {
+                        Transfer::Interleaved { .. } | Transfer::Multiple => 8,
+                        Transfer::Lane { .. } | Transfer::All { .. } => 1 << memory.size.min(2),
+                    };
+                    self.observe_open(cut);
+                }
+                let done = self.neon_memory(memory, d, regs);
+                if self.observe.is_some() {
+                    self.observe_close(done.is_ok());
+                }
+                return done;
+            }
         }
         Ok(())
     }
