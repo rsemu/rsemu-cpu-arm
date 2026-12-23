@@ -2905,3 +2905,48 @@ fn a_bare_block_and_a_paged_one_key_differently() {
         "the key is the physical page, not the offset within it"
     );
 }
+
+/// `CASP` is outside the lifted subset like every other atomic, so a
+/// translating core hands it to the interpreter between two blocks
+/// (rsemu/rsemu#329). The pair holds `(n, !n)` and both halves are read back.
+#[test]
+fn a_compare_and_swap_pair_is_the_interpreters_under_every_engine() {
+    const PAIR: u64 = 0x1000;
+    let program = [
+        0xd282_0007, // movz x7, #0x1000
+        0xa940_0ce2, // ldp  x2, x3, [x7]     ; the loop starts here
+        0x9100_0444, // add  x4, x2, #1
+        0xaa24_03e5, // mvn  x5, x4
+        0x4822_7ce4, // casp x2, x3, x4, x5, [x7]
+        0x8b02_0129, // add  x9, x9, x2
+        0x17ff_fffb, // b    .-20
+    ];
+    let build = |engine| {
+        let ram = Arc::new(RamStore::new(RAM));
+        write_words(&ram, 0, &program);
+        write_words(&ram, PAIR + 8, &[u32::MAX, u32::MAX]);
+        let space = AddressSpace::new("mem", 64);
+        space
+            .topology()
+            .map(Region::ram("ram", ram), 0)
+            .expect("nothing else is mapped");
+        let cpu = Cpu::new(Config::neoverse_n1().with_reset_vector(0)).with_engine(engine);
+        cpu.attach_space(Arc::new(space));
+        cpu
+    };
+    for engine in [Engine::Jit, Engine::JitHost] {
+        let (interp, jit) = agree_built(engine, build, 1000, 8);
+        let read = |cpu: &Cpu, at: u64| {
+            cpu.space()
+                .expect("attached")
+                .read(at, Width::U64, MemAttrs::DEFAULT)
+                .expect("in range")
+        };
+        let n = read(&interp, PAIR);
+        assert!(n > 100, "the loop ran");
+        assert_eq!(read(&interp, PAIR + 8), !n);
+        assert_eq!((read(&jit, PAIR), read(&jit, PAIR + 8)), (n, !n));
+        let stats = jit.jit_stats().expect("a jit core");
+        assert!(stats.blocks > 0 && stats.interpreted > 100, "{stats:?}");
+    }
+}

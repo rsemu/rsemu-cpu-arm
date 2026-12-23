@@ -348,7 +348,7 @@
 //! accesses (`LDLARB`/`STLLRB` and relatives), and 32 by-element and
 //! `SQDMLAL`-family words reached by flipping two bits in neighboring
 //! encodings. Scalar fixed-point conversions,
-//! pairwise long adds and long absolute differences have since landed.
+//! pairwise long adds, long absolute differences and `CASP` have since landed.
 //!
 //! That sweep is also where a defect in the round's *own* work was found,
 //! which is the argument for enumerating rather than spot-checking. The

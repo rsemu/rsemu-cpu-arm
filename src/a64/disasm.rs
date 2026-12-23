@@ -479,10 +479,12 @@ pub fn disassemble(word: u32, pc: u64, features: isa::Features) -> Disassembled 
             // The acquire and release bits sit at different places on the two
             // atomic encodings: bits 23:22 on a compare-and-swap, and bit 23
             // with bit 22 on the read-modify-writes.
-            let cas = matches!(
-                insn.op,
-                isa::Op::CasB | isa::Op::CasH | isa::Op::CasW | isa::Op::CasX
-            );
+            let pair = insn.fmt == Fmt::AtomicPair;
+            let cas = pair
+                || matches!(
+                    insn.op,
+                    isa::Op::CasB | isa::Op::CasH | isa::Op::CasW | isa::Op::CasX
+                );
             let (acquire, release) = if cas {
                 (isa::bit(word, 22), isa::bit(word, 15))
             } else {
@@ -497,9 +499,11 @@ pub fn disassemble(word: u32, pc: u64, features: isa::Features) -> Disassembled 
             // ...and the width letter *after* those, because the spelling is
             // `CASALB` and never `CASBAL`. A word or a doubleword adds no
             // letter at all: the register operands already say which.
+            // `CASP` has no width letter: its `sz` is one bit, and bit 31,
+            // which the others read as the top of `size`, is zero.
             match isa::ls_size(word) {
-                0 => text.push('b'),
-                1 => text.push('h'),
+                0 if !pair => text.push('b'),
+                1 if !pair => text.push('h'),
                 _ => {}
             }
         }
@@ -826,6 +830,18 @@ pub fn disassemble(word: u32, pc: u64, features: isa::Features) -> Disassembled 
                 "{}, {}, [{}]",
                 reg(m, w, false),
                 reg(d, w, false),
+                reg(n, 64, rn_sp)
+            );
+        }
+        Fmt::AtomicPair => {
+            let w = if isa::bit(word, 30) { 64 } else { 32 };
+            let _ = write!(
+                ops,
+                "{}, {}, {}, {}, [{}]",
+                reg(m, w, false),
+                reg(m + 1, w, false),
+                reg(d, w, false),
+                reg(d + 1, w, false),
                 reg(n, 64, rn_sp)
             );
         }

@@ -511,6 +511,53 @@ fn a_compare_and_swap_reports_its_store_only_when_it_matches() {
     assert_eq!(rig.read(BUF, 8), nine);
 }
 
+/// `CASP` is a record a register, like `LDP` and `STP`: both loads, then
+/// both stores, and no store for a pair that did not match.
+#[test]
+fn a_compare_and_swap_pair_reports_a_record_a_register() {
+    let rig = Rig::n1(&[
+        0x4822_7c04, // casp x2, x3, x4, x5, [x0]
+        0x4822_7c04, // casp x2, x3, x4, x5, [x0]
+        0x0822_7c04, // casp w2, w3, w4, w5, [x0]
+    ]);
+    let (one, two) = (1u64.to_le_bytes(), 2u64.to_le_bytes());
+    let (eight, nine) = (8u64.to_le_bytes(), 9u64.to_le_bytes());
+    rig.write(BUF, &one);
+    rig.write(BUF + 8, &two);
+    rig.cpu.set_x(2, 1);
+    rig.cpu.set_x(3, 2);
+    rig.cpu.set_x(4, 8);
+    rig.cpu.set_x(5, 9);
+    assert_eq!(
+        rig.steps(1),
+        [
+            rec(Load, 0, BUF, &one),
+            rec(Load, 0, BUF + 8, &two),
+            rec(Store, 0, BUF, &eight),
+            rec(Store, 0, BUF + 8, &nine),
+        ]
+    );
+    // The comparand is stale now: the loads, and nothing else.
+    assert_eq!(
+        rig.steps(1),
+        [rec(Load, 4, BUF, &eight), rec(Load, 4, BUF + 8, &nine)]
+    );
+    assert_eq!((rig.cpu.x(2), rig.cpu.x(3)), (8, 9));
+    // The word form is two records of four bytes: `W2` holds the 8 and `W3`
+    // must hold the zero above it.
+    rig.cpu.set_x(3, 0);
+    assert_eq!(
+        rig.steps(1),
+        [
+            rec(Load, 8, BUF, &8u32.to_le_bytes()),
+            rec(Load, 8, BUF + 4, &0u32.to_le_bytes()),
+            rec(Store, 8, BUF, &8u32.to_le_bytes()),
+            rec(Store, 8, BUF + 4, &9u32.to_le_bytes()),
+        ]
+    );
+    assert_eq!(rig.read(BUF, 8), 0x9_0000_0008u64.to_le_bytes());
+}
+
 #[test]
 fn an_atomic_reports_its_load_and_then_its_store() {
     let rig = Rig::n1(&[

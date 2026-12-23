@@ -231,6 +231,14 @@ secondary reference for the exception model.
   modes and eight vector *instructions*), nor the MMU. The lattice still applies
   *within* it: `FEAT_LSE`, `FEAT_CRC32` and `FEAT_PAuth` are per-instance flags
   a named part selects, and an absent one does not decode.
+- **`FEAT_LSE` is one feature and all of it is here**: `CAS` and `SWP` and
+  the eight `LD<op>` read-modify-writes in all four widths, and `CASP` in
+  both (rsemu issue #329). `CASP` compares and writes its two elements as one
+  access -- under the space's bus lock, through the paired commit `STXP`
+  uses, so a sibling's plain store between its read and its write sends it
+  round again rather than being overwritten -- and it gives up the core's
+  exclusive reservation, as any store may. An odd `Rs` or `Rt` does not
+  decode. Its alignment is to both elements.
 - **Pointer authentication** (`FEAT_PAuth`, with `FEAT_PAuth2`, `FEAT_FPAC`
   and `FEAT_FPACCOMBINE`, QARMA5) is implemented in `cpu/arm/a64/pac.rs` and
   reported as `ID_AA64ISAR1_EL1.APA == 0b0101`, `GPA == 0b0001` on the `max`
@@ -314,7 +322,9 @@ accesses on the 32-bit cores" below.
   bytes as memory has them, before any extension — and a `Q` register is one
   record of sixteen. An unaligned access is one record however many pages it
   touches. `LDP`/`STP`, `LDXP`/`STXP` and the SIMD&FP pairs are a record a
-  register, lower address first.
+  register, lower address first. `CASP` is the same: a load a register, then
+  a store a register when the pair matched, and the two loads alone when it
+  did not.
 - `LD1`–`LD4` and `ST1`–`ST4` on whole registers are a record for each
   register's width of memory, in ascending order: eight or sixteen bytes each,
   as many records as the instruction names registers. For `LD1`/`ST1` that is

@@ -1318,6 +1318,9 @@ pub enum Fmt {
     /// `<V>d, <V>n, #fbits` — the scalar SIMD fixed-point conversions.
     /// The highest set bit of `immh` selects H, S or D.
     SimdScalarFix,
+    /// `Rs, R(s+1), Rt, R(t+1), [Rn|SP]` — `CASP`, with an ordering suffix
+    /// and no width letter: the registers say which form it is.
+    AtomicPair,
 }
 
 impl Fmt {
@@ -1355,6 +1358,7 @@ impl Fmt {
                 | Fmt::LoadExclusivePair
                 | Fmt::StoreExclusivePair
                 | Fmt::Atomic
+                | Fmt::AtomicPair
                 | Fmt::LdStFpUImm
                 | Fmt::LdStFpUnscaled
                 | Fmt::LdStFpPost
@@ -1402,7 +1406,7 @@ impl Fmt {
     pub const fn suffix_kind(self) -> Suffix {
         match self {
             Fmt::CondBranch => Suffix::Cond,
-            Fmt::Atomic => Suffix::Order,
+            Fmt::Atomic | Fmt::AtomicPair => Suffix::Order,
             Fmt::VecNarrow
             | Fmt::VecWiden
             | Fmt::VecShiftLong
@@ -1940,6 +1944,7 @@ a64! {
     0xff20fc00 0xf8207000 LduminX "ldumin" Atomic Lse "atomic unsigned minimum on a doubleword";
     0xff20fc00 0xb8208000 SwpW    "swp"    Atomic Lse "atomic swap of a word";
     0xff20fc00 0xf8208000 SwpX    "swp"    Atomic Lse "atomic swap of a doubleword";
+
 
     // -- FEAT_LSE: the byte and halfword forms ------------------------------
     //
@@ -3004,6 +3009,21 @@ a64! {
     0xff80fc00 0x7f00fc00 FcvtzuFixScalar "fcvtzu" SimdScalarFix AdvSimd "convert a scalar to unsigned fixed point, toward zero";
     0xffa0fc00 0x7e20ec00 FacgeScalar "facge" SimdScalarThree AdvSimd "compare absolute scalars greater or equal";
     0xffa0fc00 0x7ea0ec00 FacgtScalar "facgt" SimdScalarThree AdvSimd "compare absolute scalars greater than";
+
+    // Last in the table, not beside `CAS`, so that the rows before keep the
+    // `Op` numbers they were published with.
+    // -- FEAT_LSE: compare-and-swap pair -------------------------------------
+    //
+    // `CASP`, `CASPA`, `CASPL` and `CASPAL` (DDI 0487 C6.2 "CASP"): the value
+    // `0x08207c00` under `0xbfa07c00`, with `sz` (bit 30) choosing the pair of
+    // words or of doublewords and `L` (bit 22) and `o0` (bit 15) left free as
+    // on `CAS`. `Rs` and `Rt` each name the first register of a pair, and the
+    // pseudocode opens with `if Rs<0> == '1' then UNDEFINED` and the same for
+    // `Rt` -- so bit 16 and bit 0 are in the mask as zeroes and an odd
+    // register is a word the table does not hold, as the size the exclusive
+    // pairs lack is.
+    0xffa17c01 0x08207c00 CaspW   "casp"   AtomicPair Lse "compare and swap a pair of words";
+    0xffa17c01 0x48207c00 CaspX   "casp"   AtomicPair Lse "compare and swap a pair of doublewords";
 }
 
 // ---------------------------------------------------------------------------

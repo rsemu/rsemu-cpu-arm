@@ -633,3 +633,125 @@ fn a_paired_store_cannot_undo_an_ordinary_word_store() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// The compare-and-swap pair
+// ---------------------------------------------------------------------------
+//
+// `CASP` is the one `FEAT_LSE` atomic wider than a host word here: sixteen
+// bytes compared and written as a unit (DDI 0487 C6.2, "CASP"). Two claims,
+// one a test each: two `CASP`s never interleave, and a plain store landing
+// between a `CASP`'s read and its write is not overwritten.
+
+/// The pair both cores advance, in a granule of its own.
+const PAIR: u64 = 0x8010;
+
+/// `CASPA X6, X7, X8, X9, [X0]`.
+const CASPA: u32 = 0x4866_7c08;
+
+/// A 128-bit value advanced by compare-and-swap, holding `(n, !n)`: a pair
+/// whose halves came from two different updates breaks the invariant, and a
+/// lost update leaves `n` short.
+///
+/// ```text
+///   <prologue> ; movz x0, PAIR
+/// top:
+///   <the plain counter>
+///   ldp   x6, x7, [x0]
+/// retry:
+///   mov   x10, x6
+///   add   x8, x6, #1
+///   mvn   x9, x8
+///   caspa x6, x7, x8, x9, [x0]
+///   cmp   x6, x10
+///   b.ne  retry
+///   subs  x2, x2, #1
+///   b.ne  top
+///   b .
+/// ```
+fn casp_program() -> Vec<u32> {
+    let mut c = prologue().to_vec();
+    c.push(movz(0, PAIR as u32));
+    c.extend_from_slice(&PLAIN_BODY);
+    c.push(0xa940_1c06); // ldp x6, x7, [x0]
+    c.push(0xaa06_03ea); // mov x10, x6
+    c.push(0x9100_04c8); // add x8, x6, #1
+    c.push(0xaa28_03e9); // mvn x9, x8
+    c.push(CASPA);
+    c.push(0xeb0a_00df); // cmp x6, x10
+    c.push(b_ne(-5));
+    c.push(SUBS);
+    c.push(b_ne(-11));
+    c.push(PARK);
+    c
+}
+
+/// Run [`casp_program`] on two cores with `run` and hand back the pair.
+fn casp_counter(run: impl FnOnce(&[Arc<Cpu>; 2], [u64; 2], u64)) -> (u64, u64) {
+    let words = casp_program();
+    let space = space(&words);
+    space
+        .write(PAIR + 8, Width::U64, u64::MAX, MemAttrs::DEFAULT)
+        .expect("the invariant holds at the start");
+    let cores = [core(&space, FIRST_AT), core(&space, SECOND_AT)];
+    let parks = [park(&words, FIRST_AT), park(&words, SECOND_AT)];
+    run(&cores, parks, ceiling(&words) * 4);
+    for (cpu, at) in cores.iter().zip(parks) {
+        assert_eq!(cpu.pc(), at, "a core never finished its loop");
+    }
+    let at = |a: u64| {
+        space
+            .read(a, Width::U64, MemAttrs::DEFAULT)
+            .expect("the pair reads back")
+    };
+    (at(PAIR), at(PAIR + 8))
+}
+
+/// One host thread, a context switch after any instruction: the pair is
+/// never seen half-written and no update is lost.
+#[test]
+fn instruction_boundary_interleaving_never_loses_a_pair_update() {
+    let pair = casp_counter(|cores, parks, ceiling| {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        for _ in 0..2 * ceiling {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let live = [cores[0].pc() != parks[0], cores[1].pc() != parks[1]];
+            if !live[0] && !live[1] {
+                break;
+            }
+            let which = ((seed >> 33) & 1) as usize;
+            let which = if live[which] { which } else { 1 - which };
+            cores[which].step();
+        }
+    });
+    assert_eq!(pair, (2 * N, !(2 * N)));
+}
+
+/// Two host threads: two `CASP`s on one pair are each one access.
+#[test]
+fn concurrent_cores_never_lose_a_pair_update() {
+    let pair = casp_counter(run_cores);
+    assert_eq!(pair, (2 * N, !(2 * N)), "a 16-byte swap was lost or torn");
+}
+
+/// `CASPA` as the acquire of a lock whose release is a plain `STLR` of its
+/// first element: a release landing between the pair's read and its write
+/// breaks the claim the write rechecks, so it is never put back taken.
+#[test]
+fn a_casp_spinlock_released_by_a_plain_store_loses_no_release() {
+    // acq: movz x6, #0 ; movz x7, #0 ; movz x8, #1 ; movz x9, #0
+    //      caspa x6, x7, x8, x9, [x0] ; cbnz w6, acq ... stlr xzr, [x0]
+    let acquire = [
+        movz(6, 0),
+        movz(7, 0),
+        movz(8, 1),
+        movz(9, 0),
+        CASPA,
+        cbnz_w(6, -5),
+    ];
+    let program = spinlock_program_releasing(&acquire, 0xc89f_fc1f);
+    let total = spin_concurrently(&program);
+    assert_eq!(total, 2 * SPIN_N, "two cores were inside the lock at once");
+}

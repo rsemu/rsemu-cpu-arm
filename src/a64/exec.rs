@@ -1766,6 +1766,7 @@ impl<'a> Exec<'a> {
                 return self.exclusive_pair(word, insn.fmt);
             }
             Fmt::Atomic => return self.atomic(word, insn.op),
+            Fmt::AtomicPair => return self.atomic_pair(word),
             _ => {}
         }
         self.data_processing(word, insn.op, insn.fmt)
@@ -3666,7 +3667,7 @@ impl<'a> Exec<'a> {
                     self.read_reg(t2, width, false),
                 ];
                 let each = Width::from_bytes(elem).ok_or_else(Trap::undefined)?;
-                self.store_exclusive_pair(addr, each, expected, values)
+                self.store_exclusive_pair(addr, each, expected, values, None, true)
             }
             _ => Ok(false),
         };
@@ -3679,18 +3680,26 @@ impl<'a> Exec<'a> {
     /// page. Resolve the entire span before modifying RAM so a change to
     /// either element fails the attempt without storing the other one.
     /// Keep two access charges, as for the two reads of LDXP.
+    ///
+    /// `loads` is `CASP`'s: the pair it read, reported to an observer ahead
+    /// of the stores once the commit is known to stand, so an attempt that
+    /// goes round again reports nothing. `checked` clear skips the RAM
+    /// commit and writes both elements under the bus lock alone, which is
+    /// what a device span always gets.
     fn store_exclusive_pair(
         &mut self,
         addr: u64,
         each: Width,
         expected: [u64; 2],
         values: [u64; 2],
+        loads: Option<[u64; 2]>,
+        checked: bool,
     ) -> Result<bool, Trap> {
         let pa = self.translate_for(addr, Access::Store)?;
         self.charge();
         self.note_write(pa);
         self.publish();
-        let exchanged = self.monitor.and_then(|slot| {
+        let exchanged = self.monitor.filter(|_| checked).and_then(|slot| {
             let Some(view) = self.space.try_view() else {
                 return Some(Ok(false));
             };
@@ -3712,6 +3721,10 @@ impl<'a> Exec<'a> {
         // stored nothing.
         let second = addr.wrapping_add(each.bytes());
         if stored {
+            if let Some(read) = loads {
+                self.observed(MemAccessKind::Load, addr, each.bytes(), read[0]);
+                self.observed(MemAccessKind::Load, second, each.bytes(), read[1]);
+            }
             self.observed(MemAccessKind::Store, addr, each.bytes(), values[0]);
         }
         if exchanged.is_some() {
@@ -3865,6 +3878,105 @@ impl<'a> Exec<'a> {
         self.write_reg(t, width, false, old);
         Ok(())
     }
+
+    /// `CASP`, `CASPA`, `CASPL` and `CASPAL`: compare and swap a **pair**.
+    ///
+    /// DDI 0487 C6.2 "CASP". `Rs:R(s+1)` is the comparand and the result,
+    /// `Rt:R(t+1)` the new value, and the two elements are one access of
+    /// twice the element size: 8 bytes for the `W` form and 16 for the `X`
+    /// form, compared as a unit and written as a unit or not at all. The
+    /// first register of each pair is the element at the **lower** address,
+    /// which is what the pseudocode's `s2:s1` concatenation says for a
+    /// little-endian access; big-endian data is not implemented on this core
+    /// (`sysreg::sctlr::EE`), and there the same register still names the
+    /// lower address, with each element byte-reversed.
+    ///
+    /// The table refuses an odd `Rs` or `Rt`, so `s + 1` and `t + 1` are at
+    /// most 31, and 31 here is `XZR`: `CASP X30, XZR, ...` compares the
+    /// second element against zero and discards what it read, as `X[31]`
+    /// does everywhere outside a base register.
+    ///
+    /// # How the pair is made one access
+    ///
+    /// The way `LDXP`/`STXP` make it one, inside one instruction and under
+    /// the bus lock ([`Exec::exclusive_pair`]): claim the granule, read both
+    /// elements, and commit both through the space's paired store, which
+    /// rechecks the claim and both expected elements before it writes either.
+    /// A sibling's plain store that lands in between breaks the claim, and
+    /// the instruction goes round again with what that store left -- it has
+    /// no status register to report a failure in, so it may not fail
+    /// ([`Exec::lock_bus`], "What it does not close, and what does").
+    ///
+    /// It follows that a `CASP` gives up this core's exclusive reservation,
+    /// which DDI 0487 B2.9 licenses for any store.
+    ///
+    /// # Alignment
+    ///
+    /// To the whole access, as for the exclusive pair: the architecture
+    /// requires an atomic access to be aligned to its size, and the size
+    /// here is both elements. Reported as a write, like every atomic.
+    fn atomic_pair(&mut self, word: u32) -> Result<(), Trap> {
+        // An attempt whose commit keeps failing with the values unchanged is
+        // not a race a guest can cause; past this many, the pair is written
+        // under the bus lock alone rather than spinning while holding it.
+        const CHECKED_ATTEMPTS: u32 = 1 << 10;
+        let _bus = self.lock_bus();
+        let elem: u64 = if isa::bit(word, 30) { 8 } else { 4 };
+        let width = 8 * elem as u32;
+        let s = isa::rm(word);
+        let t = isa::rd(word);
+        let n = isa::rn(word);
+        let addr = self.read_reg(n, 64, true);
+        self.check_align(addr, 2 * elem, Access::Store, true)?;
+        let each = Width::from_bytes(elem).ok_or_else(Trap::undefined)?;
+        let second = addr.wrapping_add(elem);
+        // The ordering bits (`L` at bit 22, `o0` at bit 15) are not read, for
+        // the reason `Exec::atomic` gives: the guard's fences bracket the
+        // whole instruction.
+        let compare = [
+            self.read_reg(s, width, false),
+            self.read_reg(s + 1, width, false),
+        ];
+        let new = [
+            self.read_reg(t, width, false),
+            self.read_reg(t + 1, width, false),
+        ];
+        let mut attempts = 0u32;
+        let old = loop {
+            let first = self.reserve_then_read(addr, each)?;
+            let old = match self.read_once(second, each, Access::Load) {
+                Ok(value) => [first, value],
+                Err(trap) => {
+                    self.drop_reservation();
+                    return Err(trap);
+                }
+            };
+            if old != compare {
+                // A compare that does not match reports its loads and no
+                // store, and takes no write fault.
+                self.observed(MemAccessKind::Load, addr, elem, old[0]);
+                self.observed(MemAccessKind::Load, second, elem, old[1]);
+                break old;
+            }
+            attempts = attempts.saturating_add(1);
+            let checked = attempts <= CHECKED_ATTEMPTS;
+            match self.store_exclusive_pair(addr, each, old, new, Some(old), checked) {
+                Ok(true) => break old,
+                Ok(false) => {}
+                Err(trap) => {
+                    self.drop_reservation();
+                    return Err(trap);
+                }
+            }
+        };
+        self.drop_reservation();
+        // Written whether or not the swap happened, each zero-extended from
+        // the element to the register.
+        self.write_reg(s, width, false, old[0]);
+        self.write_reg(s + 1, width, false, old[1]);
+        Ok(())
+    }
+
     // -----------------------------------------------------------------
     // Scalar floating point
     // -----------------------------------------------------------------
