@@ -697,16 +697,77 @@ fn an_observer_that_asks_stops_the_core_after_the_instruction() {
     );
 }
 
+/// `dc zva, x0`
+const DC_ZVA_X0: u32 = 0xd50b_7420;
+
 #[test]
-fn dc_zva_is_prohibited_on_this_core_and_reports_nothing() {
-    // `DCZID_EL0.DZP` is set and the instruction is UNDEFINED, so there is no
-    // access wider than a record to cut up.
-    let rig = Rig::a53(&[0xd50b_7420]); // dc zva, x0
+fn dc_zva_is_cut_into_ascending_records_of_the_widest_width() {
+    // Sixty-four bytes is wider than a record, so the contract has it cut:
+    // consecutive records of `MemAccess::MAX_WIDTH` bytes, lowest first.
+    let rig = Rig::a53(&[DC_ZVA_X0, DC_ZVA_X0]);
+    rig.write(BUF, &[0xa5; 0x100]);
+    rig.cpu.set_x(0, BUF + 0x67);
+    assert_eq!(
+        rig.steps(1),
+        [
+            rec(Store, 0, BUF + 0x40, &[0; 32]),
+            rec(Store, 0, BUF + 0x60, &[0; 32]),
+        ]
+    );
+    assert_eq!(rig.read(BUF + 0x40, 0x40), [0; 0x40]);
+    assert_eq!(rig.read(BUF + 0x3f, 1), [0xa5]);
+    assert_eq!(rig.read(BUF + 0x80, 1), [0xa5]);
+
+    // A set that covers part of the block is shown the records that touch
+    // it, whole.
+    let mut set = WatchSet::new();
+    set.watch(AccessKinds::STORE, BUF + 0xe8..BUF + 0xe9);
+    assert!(
+        rig.cpu
+            .set_access_watch(Some(AccessWatch::new(set, rig.log.clone())))
+    );
+    rig.cpu.set_x(0, BUF + 0xc0);
+    assert_eq!(rig.steps(1), [rec(Store, 4, BUF + 0xe0, &[0; 32])]);
+}
+
+#[test]
+fn a_dc_zva_that_faults_reports_what_it_wrote() {
+    // Thirty-two bytes of RAM where the first megabyte ends, and nothing
+    // behind the upper half of that block.
+    let rig = Rig::a53(&[DC_ZVA_X0, DC_ZVA_X0]);
+    let tail = Arc::new(RamStore::new(32));
+    rig.cpu
+        .space()
+        .expect("attached")
+        .topology()
+        .map(Region::ram("tail", Arc::clone(&tail)), RAM)
+        .expect("the map fits");
+    rig.cpu.set_exit_mask(ExitMask::USER);
+    rig.cpu.set_x(0, RAM + 0x30);
+    let (_, exit) = rig.cpu.step_to_exit();
+    let exit = exit.expect("an abort");
+    assert_eq!((exit.reason, exit.pc), (ExitReason::FAULT, 0));
+    assert_eq!(rig.log.take(), [rec(Store, 0, RAM, &[0; 32])]);
+
+    // A block with nothing behind it at all stores nothing and reports
+    // nothing; neither does one EL0 is not allowed.
+    rig.cpu.set_pc(4);
+    rig.cpu.set_x(0, RAM + 0x1000);
+    let (_, exit) = rig.cpu.step_to_exit();
+    assert_eq!(exit.expect("an abort").reason, ExitReason::FAULT);
+    assert!(rig.log.take().is_empty());
+
+    let rig = Rig::a53(&[DC_ZVA_X0]);
+    rig.write(BUF, &[0xa5; 0x40]);
+    let mut regs = rig.cpu.sysregs();
+    regs.el = crate::a64::sysreg::El::El0;
+    regs.spsel = false;
+    rig.cpu.set_sysregs(regs);
     rig.cpu.set_exit_mask(ExitMask::USER);
     let (_, exit) = rig.cpu.step_to_exit();
-    assert_eq!(exit.expect("undefined").reason, ExitReason::FAULT);
+    assert_eq!(exit.expect("trapped").reason, ExitReason::FAULT);
     assert!(rig.log.take().is_empty());
-    assert_eq!(rig.read(BUF, 8), [0; 8]);
+    assert_eq!(rig.read(BUF, 0x40), [0xa5; 0x40]);
 }
 
 /// A loop over every kind of access the interpreter reports through its
@@ -774,10 +835,24 @@ mod engines {
     use super::*;
     use crate::a64::Engine;
 
-    /// A rig running `MIXED` under `engine`, warmed up with nothing attached
-    /// and then watched for four quanta.
-    fn watched_run(engine: Engine) -> (Rig, Vec<MemAccess>) {
-        let mut rig = Rig::unwatched(Config::cortex_a53(), &MIXED);
+    /// `MIXED` with a `DC ZVA` in it: the block the other stores land in is
+    /// zeroed every time round, from an address in the middle of it.
+    const ZEROING: [u32; 9] = [
+        0xd284_0100, // movz x0, #0x2008
+        0xd282_4681, // movz x1, #0x1234
+        0x9100_0421, // add  x1, x1, #1          ; the loop starts here
+        0xf900_0001, // str  x1, [x0]
+        0xa900_8801, // stp  x1, x2, [x0, #8]
+        DC_ZVA_X0,   // dc   zva, x0
+        0xf940_0002, // ldr  x2, [x0]
+        0xf800_3001, // stur x1, [x0, #3]        ; unaligned
+        0x17ff_fffa, // b    .-24
+    ];
+
+    /// A rig running `program` under `engine`, warmed up with nothing
+    /// attached and then watched for four quanta.
+    fn watched_run(engine: Engine, program: &[u32]) -> (Rig, Vec<MemAccess>) {
+        let mut rig = Rig::unwatched(Config::cortex_a53(), program);
         rig.cpu = {
             // The same core on the engine under test: `with_engine` is a
             // construction property, so the rig is rebuilt around it.
@@ -820,11 +895,16 @@ mod engines {
 
     #[test]
     fn every_engine_reports_the_interpreters_records_in_its_order() {
-        for engine in [Engine::Jit, Engine::JitHost] {
-            let (interp, expected) = watched_run(Engine::Interp);
+        for (engine, program, widest) in [
+            (Engine::Jit, &MIXED[..], 16),
+            (Engine::JitHost, &MIXED[..], 16),
+            (Engine::Jit, &ZEROING[..], 32),
+            (Engine::JitHost, &ZEROING[..], 32),
+        ] {
+            let (interp, expected) = watched_run(Engine::Interp, program);
             assert!(expected.len() > 500, "the watched run made accesses");
-            assert!(expected.iter().any(|a| a.width() == 16));
-            let (rig, seen) = watched_run(engine);
+            assert!(expected.iter().any(|a| a.width() == widest));
+            let (rig, seen) = watched_run(engine, program);
             assert_eq!(seen.len(), expected.len(), "{engine:?}");
             assert_eq!(seen, expected, "{engine:?}");
             assert_eq!(outcome(&rig), outcome(&interp), "{engine:?}");

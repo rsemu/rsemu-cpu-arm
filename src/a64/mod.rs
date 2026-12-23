@@ -127,9 +127,8 @@
 //! then only a conversion format, which is Armv8.0-A), EL2 and EL3 (so
 //! `HVC` and `SMC` are `UNDEFINED`, and so `CNTVOFF_EL2` does not exist and
 //! the virtual count equals the physical one), AArch32 at any level, MTE,
-//! SVE,
-//! big-endian data, and the `DC ZVA` block operation — `DCZID_EL0.DZP` says
-//! so. Of the generic timer, the event stream (`CNTKCTL_EL1.EVNT*`) is storage
+//! SVE, and
+//! big-endian data. Of the generic timer, the event stream (`CNTKCTL_EL1.EVNT*`) is storage
 //! and `WFE` does not stall, so nothing drives it.
 //!
 //! # The integer multiplies by element are here

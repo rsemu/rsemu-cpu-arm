@@ -311,8 +311,9 @@ answer `AccessKinds::NONE` and refuse a watch that arms anything.
   one a register. For the interleaving forms a record is that many bytes of
   memory as memory holds them, which is elements of several registers in
   turn. The single-lane and replicating forms are a record an element.
-- No access this core makes is wider than a record: `DC ZVA` is prohibited
-  (`DCZID_EL0.DZP` is set) and UNDEFINED.
+- `DC ZVA` is the one access wider than a record: its 64-byte block is two
+  records of 32 bytes, the lower first. One that faults part-way reports the
+  bytes it wrote.
 
 **What is not reported**: instruction fetches; translation-table descriptor
 reads; prefetches (`PRFM`), which access nothing; and anything the host does

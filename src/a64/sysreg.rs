@@ -607,6 +607,15 @@ pub struct SysRegs {
     pub translation_gen: u64,
 }
 
+/// The bytes one `DC ZVA` zeroes: 64, a Cortex-A53's and a Cortex-A72's
+/// block (their TRMs give `DCZID_EL0` as `0x4`), and the cache line
+/// `CTR_EL0` describes.
+pub(crate) const ZVA_BYTES: u64 = 64;
+/// `DCZID_EL0.BS`: log2 of the block size in words.
+pub(crate) const DCZID_BS: u64 = (ZVA_BYTES / 4).trailing_zeros() as u64;
+/// `DCZID_EL0.DZP`: `DC ZVA` is prohibited at the level that read it.
+pub(crate) const DCZID_DZP: u64 = 1 << 4;
+
 /// The `SCTLR_EL1` bits this core acts on.
 pub mod sctlr {
     /// MMU enable.
@@ -629,6 +638,9 @@ pub mod sctlr {
     /// `nTWI`: EL0 may execute `WFI`. Clear, a `WFI` that would have waited
     /// traps to EL1.
     pub const NTWI: u64 = 1 << 16;
+    /// `DZE`: EL0 may execute `DC ZVA`. Clear, it traps to EL1 and
+    /// `DCZID_EL0.DZP` reads as one at EL0.
+    pub const DZE: u64 = 1 << 14;
     /// `UCI`: EL0 may execute the cache maintenance instructions `DC CVAU`,
     /// `DC CVAC`, `DC CIVAC` and `IC IVAU`. Clear, they trap to EL1.
     pub const UCI: u64 = 1 << 26;

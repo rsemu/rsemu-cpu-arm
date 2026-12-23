@@ -1041,7 +1041,7 @@ fn cache_maintenance_is_lifted_at_el1_and_nowhere_else() {
 #[test]
 fn a_tlbi_and_a_dc_zva_are_never_lifted() {
     // A `TLBI` moves the translation generation, which has to end the
-    // run; `DC ZVA` is UNDEFINED on this core; `SYSL` and a `SYS` in
+    // run; `DC ZVA` is a store the interpreter makes; `SYSL` and a `SYS` in
     // another `CRn` are the interpreter's to refuse.
     let others = [
         TLBI_VMALLE1,

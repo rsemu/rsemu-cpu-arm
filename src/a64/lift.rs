@@ -32,7 +32,8 @@
 //!   exception level — see "Reading a system register" below.
 //! * **`SYS` at EL1 where it is cache maintenance** — `DC CVAU`, `IC IVAU`
 //!   and the rest of `CRn` 7 but `DC ZVA` — which this core, having no
-//!   cache, retires with no effect. See "Cache maintenance" below.
+//!   cache, retires with no effect. `DC ZVA` is a 64-byte store and stays
+//!   the interpreter's. See "Cache maintenance" below.
 //!
 //! **Stack-pointer alignment checking** (`SCTLR_EL1.SA`/`SA0`,
 //! [`World::sp_align`]) is honoured rather than refused: under it, every
@@ -374,8 +375,8 @@
 //!
 //! At **EL0** only `TPIDR_EL0` and `TPIDRRO_EL0` are lifted. `DAIF` and
 //! `CTR_EL0` are readable there only when `SCTLR_EL1.UMA`/`.UCT` say so, and
-//! `SCTLR_EL1` is not in the key; `DCZID_EL0` is readable there and has not
-//! been seen read there often enough to be given a rule; and the rest are
+//! `SCTLR_EL1` is not in the key; `DCZID_EL0` is readable there but its `DZP`
+//! bit is `SCTLR_EL1.DZE`'s, which is not in the key either; and the rest are
 //! `UNDEFINED` at EL0, which is the interpreter's to raise.
 //!
 //! ## Cache maintenance
@@ -386,8 +387,8 @@
 //! writing an instruction, once per patched alternative — 537 of other cache
 //! operations, and 102 249 `TLBI`s. This core has no cache, so
 //! `Exec::system_op` retires every `CRn` 7 operation at EL1 with no effect —
-//! except `DC ZVA`, which it reports prohibited in `DCZID_EL0` and raises
-//! `UNDEFINED` for — and so does a block: one boundary, one fetch tick,
+//! except `DC ZVA`, which zeroes a block of memory and is never lifted —
+//! and so does a block: one boundary, one fetch tick,
 //! nothing else.
 //!
 //! It is the level that makes this liftable and not the operation. At EL0
@@ -1792,10 +1793,12 @@ fn is_cache_maintenance(world: &World, word: u32) -> bool {
     crn == 7 && !(op1 == 3 && crm == 4 && op2 == 1)
 }
 
-/// `DCZID_EL0` as this core reports it: `DZP` set, because `DC ZVA` is not
-/// implemented. `Exec::read_sysreg` has the same literal, and the
-/// differential harness is what holds the two together.
-const DCZID: u64 = 0x10;
+/// `DCZID_EL0` as this core reports it at EL1: the block size, with `DZP`
+/// clear because nothing prohibits `DC ZVA` there. At EL0 `DZP` follows
+/// `SCTLR_EL1.DZE`, which is why the read is lifted at EL1 only.
+/// `Exec::read_sysreg` builds the same value, and the differential harness
+/// is what holds the two together.
+const DCZID: u64 = super::sysreg::DCZID_BS;
 
 /// `ID_AA64ISAR0_EL1` for a feature set: `Config::id_aa64isar0`, which takes
 /// a whole `Config` this frontend is never given.

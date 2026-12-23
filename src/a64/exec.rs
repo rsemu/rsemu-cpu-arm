@@ -609,6 +609,12 @@ impl<'a> Exec<'a> {
             // A misaligned stack is a process's `SIGBUS` on Linux, and the
             // fault has no address beyond the `SP` the exit's state holds.
             ec::SP_ALIGN => (ExitReason::FAULT, ExitAccess::None),
+            // An EL0 instruction `SCTLR_EL1` or `CNTKCTL_EL1` does not
+            // enable traps to EL1 for a kernel to emulate or refuse. A
+            // level-3 consumer is that kernel: `DC ZVA` with `DZE` clear, or
+            // `MRS CTR_EL0` with `UCT` clear, is its to decide, and the
+            // syndrome in the detail names the instruction.
+            ec::SYSREG => (ExitReason::FAULT, ExitAccess::None),
             _ => return None,
         };
         if !self.exits.contains(reason) {
@@ -2782,9 +2788,15 @@ impl<'a> Exec<'a> {
             | SysReg::Osdlr
             | SysReg::MdccsrEl0 => 0,
             SysReg::Ctr => Config::CTR,
-            // DZP set: `DC ZVA` is prohibited, because this core does not
-            // implement it.
-            SysReg::Dczid => 0x10,
+            // DDI 0487 D13.2 "DCZID_EL0": the block `DC ZVA` zeroes, and
+            // `DZP` -- whether the instruction is prohibited *at the level
+            // that reads*. With no EL2 that is `SCTLR_EL1.DZE` for EL0 and
+            // never for EL1, so a process reads here exactly whether its
+            // `DC ZVA` would trap.
+            SysReg::Dczid => {
+                let prohibited = s.el == El::El0 && s.sctlr & sctlr::DZE == 0;
+                sysreg::DCZID_BS | if prohibited { sysreg::DCZID_DZP } else { 0 }
+            }
             SysReg::Sctlr => s.sctlr,
             SysReg::ApiaKeyLo => s.keys.ia.lo,
             SysReg::ApiaKeyHi => s.keys.ia.hi,
@@ -3063,6 +3075,15 @@ impl<'a> Exec<'a> {
 
     /// `SYS` and `SYSL`: the `TLBI`, `DC` and `IC` aliases.
     fn system_op(&mut self, word: u32) -> Result<(), Trap> {
+        // `DC ZVA` first: it is the one cache instruction that is a store,
+        // and it has an EL0 enable of its own.
+        let op1 = isa::field(word, 18, 16);
+        let crn = isa::field(word, 15, 12);
+        let crm = isa::field(word, 11, 8);
+        let op2 = isa::field(word, 7, 5);
+        if isa::field(word, 21, 21) == 0 && op1 == 3 && crn == 7 && crm == 4 && op2 == 1 {
+            return self.dc_zva(word);
+        }
         if self.st.sys.el == El::El0 {
             // DDI 0487C.a C5.1.4, table C5-1: `IC IVAU` (`op1` 3, `CRn` 7,
             // `CRm` 5, `op2` 1) and `DC CVAC`, `DC CVAU`, `DC CIVAC` (`CRm`
@@ -3072,17 +3093,16 @@ impl<'a> Exec<'a> {
             // writing code, so refusing them as UNDEFINED kills every such
             // process. Everything else in the `SYS` space stays EL1's.
             let user_cache_op = isa::field(word, 21, 21) == 0
-                && isa::field(word, 18, 16) == 3
-                && isa::field(word, 15, 12) == 7
-                && matches!(isa::field(word, 11, 8), 5 | 10 | 11 | 14)
-                && isa::field(word, 7, 5) == 1;
+                && op1 == 3
+                && crn == 7
+                && matches!(crm, 5 | 10 | 11 | 14)
+                && op2 == 1;
             if !user_cache_op {
                 return Err(Trap::undefined());
             }
             // No cache, so the operation itself is nothing — once permitted.
             return self.check_el0_gate(sctlr::UCI, word, false);
         }
-        let crn = isa::field(word, 15, 12);
         match crn {
             // TLB maintenance. Every variant invalidates at least what this
             // core caches, so bumping the generation is a correct — if
@@ -3092,21 +3112,44 @@ impl<'a> Exec<'a> {
                 self.st.sys.translation_gen = self.st.sys.translation_gen.wrapping_add(1);
                 Ok(())
             }
-            // Cache maintenance on a core with no cache. `DC ZVA` is the one
-            // that is not a no-op, and `DCZID_EL0.DZP` already tells the guest
-            // it is prohibited.
-            7 => {
-                let crm = isa::field(word, 11, 8);
-                let op1 = isa::field(word, 18, 16);
-                let op2 = isa::field(word, 7, 5);
-                if op1 == 3 && crm == 4 && op2 == 1 {
-                    Err(Trap::undefined())
-                } else {
-                    Ok(())
-                }
-            }
+            // Cache maintenance on a core with no cache: nothing to do. The
+            // `SYSL` spelling of `DC ZVA`'s encoding is unallocated.
+            7 if op1 == 3 && crm == 4 && op2 == 1 => Err(Trap::undefined()),
+            7 => Ok(()),
             _ => Err(Trap::undefined()),
         }
+    }
+
+    /// `DC ZVA, Xt`: zero the [`sysreg::ZVA_BYTES`]-byte block containing
+    /// the address in `Xt` (DDI 0487 C5.3 "DC ZVA").
+    ///
+    /// The address need not be aligned: the block is the naturally aligned
+    /// one that holds it. The architecture has the instruction behave "as a
+    /// set of stores to each byte within the block", in no stated order and
+    /// with no atomicity, so a fault may leave any part of the block zeroed;
+    /// here it is eight doubleword stores in ascending order, and a fault
+    /// leaves the ones below it written. Being stores they fault like
+    /// stores -- a Data Abort with `WnR` set and, unlike the other cache
+    /// instructions, `CM` clear -- and they clear an exclusive reservation
+    /// on the block.
+    ///
+    /// At EL0 it is `SCTLR_EL1.DZE`'s to permit; clear, the instruction
+    /// traps to EL1 with EC 0x18, and `DCZID_EL0.DZP` reads as one there.
+    ///
+    /// To an observer (`core::exec::observe`) this is the one access wider
+    /// than a record, cut where the contract says: consecutive records of
+    /// [`MemAccess::MAX_WIDTH`](rsemu_core::exec::observe::MemAccess::MAX_WIDTH)
+    /// bytes in ascending order, and after a fault the bytes that were
+    /// written.
+    fn dc_zva(&mut self, word: u32) -> Result<(), Trap> {
+        self.check_el0_gate(sctlr::DZE, word, false)?;
+        let block = self.read_reg(isa::rd(word), 64, false) & !(sysreg::ZVA_BYTES - 1);
+        self.grouped(32, |exec| {
+            for at in (0..sysreg::ZVA_BYTES).step_by(8) {
+                exec.store(block.wrapping_add(at), 8, 0)?;
+            }
+            Ok(())
+        })
     }
 
     // -----------------------------------------------------------------
