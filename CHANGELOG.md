@@ -10,6 +10,27 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.4.18](https://github.com/rsemu/rsemu-cpu-arm/compare/v0.4.17...v0.4.18) - 2026-12-23
+
+### Added
+
+- *(cpu-arm)* CRC32 and the Cryptographic Extension on the AArch32 Cortex-A53
+- *(cpu-arm)* execute the A64 compare-and-swap pair
+- *(cpu-arm)* observe the aarch32 a profile's memory accesses
+- *(cpu-arm)* observe the M profile's memory accesses
+
+### Fixed
+
+- *(cpu-arm)* hand every synchronous exception to a consumer that takes faults
+- *(cpu-arm)* let either counter enable open CNTFRQ_EL0 to EL0
+
+### Other
+
+- *(cpu-arm)* list every base Advanced SIMD form the A64 core still lacks
+- *(cpu-arm)* keep the cryptographic arithmetic beside both cores
+- *(cpu-arm)* name the case tuple of the EL0 exit table
+- *(cpu-arm)* sweep the encodings of every feature the max part advertises
+- *(cpu-arm)* describe the access observer on the 32-bit cores
 ## [0.4.17](https://github.com/rsemu/rsemu-cpu-arm/compare/v0.4.16...v0.4.17) - 2026-12-23
 
 ### Added
