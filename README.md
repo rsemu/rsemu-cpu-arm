@@ -85,9 +85,11 @@ fields clear on the preset without it.
 The part reports its own MIDR and the implemented feature subset.
 AArch64 transitions, EL2, EL3 and LPAE are outside it. Advanced SIMD is
 the opt-in preset below.
-CP14 supports AArch32 debug identification reads for kernel discovery.
-Debug controls and breakpoint events are unimplemented, so the core
-leaves `ID_DFR0.CopDbg` clear.
+CP14 answers the AArch32 debug registers an operating system probes:
+identification, the OS lock, `DBGDSCR`, vector catch and the six breakpoint
+and four watchpoint pairs read back what is written. They are storage and
+no debug event is generated, so a hardware breakpoint never fires.
+`ID_DFR0.CopDbg` reads 6.
 
 The physical and virtual Generic Timer counters share an epoch and
 have zero offset. Set `cntfrq` in Hz (default 1 GHz) and `cntdiv` in

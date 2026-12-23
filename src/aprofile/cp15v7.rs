@@ -273,7 +273,18 @@ mod reg {
     pub(super) const BCR: usize = 65;
     pub(super) const WVR: usize = 71;
     pub(super) const WCR: usize = 73;
-    pub(super) const COUNT: usize = 75;
+    /// How many registers an ARM1176 has and its snapshot holds.
+    pub(super) const ARM1176_COUNT: usize = 75;
+    /// The Cortex-A53's AArch32 debug registers. `DSCR`, `VCR` and the six
+    /// breakpoint pairs are the slots above; its four watchpoint pairs, the
+    /// OS lock, `DBGPRCR`, the claim tags and `DBGDCCINT` are these.
+    pub(super) const A53_WVR: usize = 75;
+    pub(super) const A53_WCR: usize = 79;
+    pub(super) const OSLK: usize = 83;
+    pub(super) const PRCR: usize = 84;
+    pub(super) const CLAIM: usize = 85;
+    pub(super) const DCCINT: usize = 86;
+    pub(super) const COUNT: usize = 87;
 }
 
 /// How many event counters the A9's performance monitor has (`PMCR.N`).
@@ -618,6 +629,11 @@ impl Cp15v7 {
             }
         }
         reset[reg::CPACR] = one;
+        // DDI 0487 G8.3 "DBGOSLSR": the OS lock is set by a cold reset, and
+        // an operating system clears it before it uses the debug registers.
+        if part == Part::CortexA53 {
+            reset[reg::OSLK] = 1;
+        }
 
         Cp15v7 {
             part,
@@ -699,7 +715,7 @@ impl Cp15v7 {
     fn count(&self) -> usize {
         match self.part {
             Part::CortexA9 | Part::CortexA53 => reg::A9_COUNT,
-            Part::Arm1176 => reg::COUNT,
+            Part::Arm1176 => reg::ARM1176_COUNT,
         }
     }
 
@@ -1034,6 +1050,10 @@ impl Cp15v7 {
             (0, 0, 1, 1) if a53 => Const(0x0001_0001),
             (0, 0, 2, 0) if a53 => Const(0x0210_1110),
             (1, 0, 0, 1) if a53 => Const(0x0a20_0023),
+            // ID_DFR0.CopDbg = 6: the Armv8 debug architecture through
+            // CP14, which `debug_a53` answers. No Secure debug, no trace and
+            // no performance monitors are reported.
+            (0, 0, 1, 2) if a53 => Const(6),
             (0, 1, 0, 1) if a53 => Raz,
             (0, 1, 1, _) | (_, 15, _, _) if a53 => return None,
             // ---- c0: identification (DDI 0406C B4.1.105, B3.18.1) ----
@@ -1426,30 +1446,196 @@ impl Cp15v7 {
     }
 }
 
+/// What a Cortex-A53 debug register transfer does, once it is known to be
+/// one the level may make.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Dbg {
+    /// Reads this value; a write is Undefined.
+    Ro(u32),
+    /// Reads as zero and ignores writes.
+    RazWi,
+    /// A stored register and the bits a write can change.
+    Rw(usize, u32),
+    /// `DBGOSLAR`: write-only, sets or clears the OS lock.
+    OsLockAccess,
+    /// `DBGOSLSR`: read-only, the OS lock's state.
+    OsLockStatus,
+    /// `DBGCLAIMSET`: reads the implemented tags, a write sets tags.
+    ClaimSet,
+    /// `DBGCLAIMCLR`: reads the tags, a write clears tags.
+    ClaimClear,
+}
+
+/// The value that locks the OS lock when written to `DBGOSLAR`; any other
+/// value unlocks it (DDI 0487 G8.3 "DBGOSLAR").
+const OS_LOCK_KEY: u32 = 0xc5ac_ce55;
+
+/// `DBGDSCRext` bits a write changes: `INTdis`, `TDA`, `MDBGen`, `HDE`,
+/// `UDCCdis`, `ERR` and `MOE` (DDI 0487 G8.3 "DBGDSCRext"). The DCC flags
+/// stay clear because nothing is ever on the other end of the channel.
+const DSCR_WRITABLE: u32 = (3 << 22) | (1 << 21) | (1 << 15) | (1 << 14) | (1 << 12) | 0x7c;
+/// `DBGDSCRext.UDCCdis`: EL0 access to the DCC registers is disabled.
+const DSCR_UDCCDIS: u32 = 1 << 12;
+
 impl Cp15v7 {
-    /// AArch32 CP14, Cortex-A53 TRM DDI 0500D tables 11-7 through 11-10.
-    /// Report the part's six breakpoint pairs, four watchpoint pairs and
-    /// two context comparators. This core has no EL2, EL3, double lock
-    /// or external debug port, so the corresponding feature bits are clear.
-    /// A guest can probe DBGDIDR directly even with ID_DFR0.CopDbg left
-    /// at zero. The writable controls and debug events are unimplemented.
+    /// AArch32 CP14 on the Cortex-A53: the debug registers of DDI 0487
+    /// G8.3 at the encodings of Cortex-A53 TRM DDI 0500D tables 11-7
+    /// through 11-10.
+    ///
+    /// Identification reports the part's six breakpoint pairs, four
+    /// watchpoint pairs and two context comparators, at debug architecture
+    /// version 6 (Armv8). This core has no EL2, EL3, double lock or external
+    /// debug port, so the corresponding feature bits are clear and the
+    /// registers that exist for them are RES0.
+    ///
+    /// The controls are **storage**: `DBGDSCRext`, `DBGVCR`, the breakpoint
+    /// and watchpoint value and control registers, `DBGPRCR`, the claim tags
+    /// and the OS lock read back what was written under the masks the
+    /// architecture gives them, so an operating system's probe -- clear the
+    /// OS lock, clear vector catch, set `MDBGen` and read it back, size the
+    /// watchpoints by writing `DBGWCR.BAS` -- sees the part it expects.
+    /// **No debug event is ever generated**: a breakpoint or watchpoint
+    /// programmed here never fires, as on the ARM1176 above.
+    ///
+    /// EL0 reaches `DBGDIDR`, `DBGDSCRint`, `DBGDRAR`, `DBGDSAR` and the
+    /// two DCC transfer registers unless `DBGDSCRext.UDCCdis` is set.
+    fn debug_a53(&self, op: CpOp, write: bool) -> Option<Dbg> {
+        use Dbg::{ClaimClear, ClaimSet, OsLockAccess, OsLockStatus, RazWi, Ro, Rw};
+        if op.opc1 != 0 {
+            return None;
+        }
+        let key = (op.crn, op.crm, op.opc2);
+        if !op.privileged {
+            let allowed = match key {
+                (0, 0 | 1, 0) | (1 | 2, 0, 0) => !write,
+                (0, 5, 0) => true,
+                _ => false,
+            };
+            if !allowed || self.get(reg::DSCR) & DSCR_UDCCDIS != 0 {
+                return None;
+            }
+        }
+        Some(match key {
+            (0, 0, 0) => Ro(0x3516_c000),              // DBGDIDR
+            (0, 1, 0) => Ro(self.get(reg::DSCR)),      // DBGDSCRint
+            (0, 2, 0) => Rw(reg::DCCINT, 0x6000_0000), // DBGDCCINT
+            // DBGDTRRXint/DBGDTRTXint, DBGWFAR (RES0), DBGDTRRXext,
+            // DBGDTRTXext and DBGOSECCR: nothing behind any of them.
+            (0, 5 | 6, 0) | (0, 0 | 3 | 6, 2) => RazWi,
+            // DBGVCR: with no EL3, the vector-catch enables of the one
+            // Security state -- Undefined, SVC, the two aborts, IRQ, FIQ.
+            (0, 7, 0) => Rw(reg::VCR, 0x0000_00de),
+            (0, 2, 2) => Rw(reg::DSCR, DSCR_WRITABLE), // DBGDSCRext
+            (0, n @ 0..=5, 4) => Rw(reg::BVR + usize::from(n), 0xffff_fffc),
+            // DBGBCR: BT, LBN, SSC, HMC, BAS, PMC and E.
+            (0, n @ 0..=5, 5) => Rw(reg::BCR + usize::from(n), 0x00ff_e1e7),
+            (0, n @ 0..=3, 6) => Rw(reg::A53_WVR + usize::from(n), 0xffff_fffc),
+            // DBGWCR: MASK, WT, LBN, SSC, HMC, BAS, LSC, PAC and E.
+            (0, n @ 0..=3, 7) => Rw(reg::A53_WCR + usize::from(n), 0x1f1f_ffff),
+            // DBGDRAR and DBGDSAR: no memory-mapped debug to point at.
+            (1 | 2, 0, 0) => Ro(0),
+            // DBGBXVR4/5 hold a VMID, which needs EL2: RES0.
+            (1, 4 | 5, 1) => RazWi,
+            (1, 0, 4) => OsLockAccess,
+            (1, 1, 4) => OsLockStatus,
+            // DBGOSDLR: no double lock (DBGDEVID.DoubleLock is zero).
+            (1, 3, 4) => RazWi,
+            (1, 4, 4) => Rw(reg::PRCR, 1), // DBGPRCR.CORENPDRQ
+            (7, 0, 7) => Ro(0),            // DBGDEVID2
+            (7, 1, 7) => Ro(2),            // DBGDEVID1
+            (7, 2, 7) => Ro(0xf10),        // DBGDEVID
+            (7, 8, 6) => ClaimSet,
+            (7, 9, 6) => ClaimClear,
+            // DBGAUTHSTATUS: Non-secure invasive and non-invasive debug
+            // implemented and not enabled; no Secure state to report.
+            (7, 14, 6) => Ro(0xa),
+            _ => return None,
+        })
+    }
+
+    /// `MRC p14` on the Cortex-A53.
+    fn debug_a53_read(&self, op: CpOp) -> CpResult<u32> {
+        Ok(match self.debug_a53(op, false).ok_or(CpFault::Undefined)? {
+            Dbg::Ro(value) => value,
+            Dbg::RazWi => 0,
+            Dbg::Rw(r, _) => self.get(r),
+            Dbg::OsLockAccess => return Err(CpFault::Undefined),
+            // OSLM = 0b10, split over bits 3 and 0: the lock is implemented.
+            // OSLK is bit 1; nTT (bit 2) is RAZ.
+            Dbg::OsLockStatus => 8 | (self.get(reg::OSLK) << 1),
+            // Eight claim tags are implemented.
+            Dbg::ClaimSet => 0xff,
+            Dbg::ClaimClear => self.get(reg::CLAIM),
+        })
+    }
+
+    /// `MCR p14` on the Cortex-A53. None of it is in the translation
+    /// regime, so the stores do not move the stamp.
+    fn debug_a53_write(&self, op: CpOp, value: u32) -> CpResult<CpEffect> {
+        match self.debug_a53(op, true).ok_or(CpFault::Undefined)? {
+            Dbg::Ro(_) | Dbg::OsLockStatus => return Err(CpFault::Undefined),
+            Dbg::RazWi => {}
+            Dbg::Rw(r, mask) => self.put(r, value & mask),
+            Dbg::OsLockAccess => self.put(reg::OSLK, u32::from(value == OS_LOCK_KEY)),
+            Dbg::ClaimSet => self.put(reg::CLAIM, self.get(reg::CLAIM) | (value & 0xff)),
+            Dbg::ClaimClear => self.put(reg::CLAIM, self.get(reg::CLAIM) & !value),
+        }
+        Ok(CpEffect::NONE)
+    }
+
+    /// The register slots [`Cp15v7::save_debug`] carries, in its order.
+    fn debug_a53_slots() -> impl Iterator<Item = usize> {
+        (reg::DSCR..reg::WVR).chain(reg::A53_WVR..reg::COUNT)
+    }
+
+    /// Write the Cortex-A53's debug registers into a snapshot; nothing for
+    /// another part.
+    ///
+    /// Apart from [`Cp15v7::save`], and after everything else the core
+    /// writes, so that what `save` writes for this part is what it wrote
+    /// before these registers were storage.
+    ///
+    /// # Errors
+    ///
+    /// If the sink refuses a write.
+    pub fn save_debug(&self, w: &mut ChunkWriter<'_>) -> Result<()> {
+        if self.part == Part::CortexA53 {
+            for r in Self::debug_a53_slots() {
+                w.write_u32(self.get(r))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Restore what [`Cp15v7::save_debug`] wrote. A chunk that ends before
+    /// it was saved by a core whose debug registers held nothing: they take
+    /// their reset values.
+    ///
+    /// # Errors
+    ///
+    /// If the chunk is short.
+    pub fn load_debug(&self, r: &mut ChunkReader<'_>) -> Result<()> {
+        if self.part != Part::CortexA53 {
+            return Ok(());
+        }
+        let saved = r.remaining() > 0;
+        for slot in Self::debug_a53_slots() {
+            let value = if saved {
+                r.read_u32()?
+            } else {
+                self.reset[slot]
+            };
+            self.put(slot, value);
+        }
+        Ok(())
+    }
+
+    /// The ARM1176's CP14 debug register at `op`, if it is one.
     fn debug_target(&self, op: CpOp, write: bool) -> Option<Target> {
-        use Target::{Const, Raz};
         if self.part == Part::Arm1176 {
             return self.debug_target_1176(op, write);
         }
-        if self.part != Part::CortexA53 || op.opc1 != 0 {
-            return None;
-        }
-        match (op.crn, op.crm, op.opc2) {
-            (0, 0, 0) => Some(Const(0x3516_c000)), // DBGDIDR
-            _ if !op.privileged => None,
-            (0, 6, 0) => Some(Raz),                  // DBGWFAR
-            (2, 0, 2) | (7, 0, 7) => Some(Const(0)), // DBGDSAR, DBGDEVID2
-            (7, 1, 7) => Some(Const(2)),             // DBGDEVID1
-            (7, 2, 7) => Some(Const(0xf10)),         // DBGDEVID
-            _ => None,
-        }
+        None
     }
 
     /// The ARM1176's CP14 debug register at `op`, if it is one (TRM 13.3.1,
@@ -1499,6 +1685,9 @@ impl Coprocessor for Cp15v7 {
     }
 
     fn mrc(&self, op: CpOp) -> CpResult<u32> {
+        if op.cp == 14 && self.part == Part::CortexA53 {
+            return self.debug_a53_read(op);
+        }
         let target = match op.cp {
             15 => self.target(op, false),
             14 => self.debug_target(op, false),
@@ -1557,6 +1746,9 @@ impl Coprocessor for Cp15v7 {
     }
 
     fn mcr_with(&self, op: CpOp, value: u32, mem: &dyn PhysMem) -> CpResult<CpEffect> {
+        if op.cp == 14 && self.part == Part::CortexA53 {
+            return self.debug_a53_write(op, value);
+        }
         let target = match op.cp {
             15 => self.target(op, true),
             14 => self.debug_target(op, true),

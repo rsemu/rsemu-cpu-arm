@@ -54,7 +54,7 @@ const fn arm_regs() -> [RegDesc; 17] {
 pub static ARM: Arch = Arch {
     class: &super::aprofile::CLASS,
     // v8 appends Generic Timer state only on Cortex-A53 AArch32.
-    verified_version: 8,
+    verified_version: 9,
     features: &[Feature::whole("org.rsemu.arm")],
     architecture: Some("arm"),
     regs: &ARM_REGS,

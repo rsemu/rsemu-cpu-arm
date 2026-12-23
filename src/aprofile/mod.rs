@@ -2513,7 +2513,10 @@ pub static CLASS: DeviceClass = DeviceClass {
     //    implied (not held, the architectural vector, translated fetches).
     // 8: only the newly introduced Cortex-A53 AArch32 part appends the
     //    Generic Timer registers. Existing payloads are unchanged.
-    version: 8,
+    // 9: the Cortex-A53 part appends its CP14 debug registers after the
+    //    timer. Every other part writes the bytes it did, and a v8 chunk of
+    //    an A53 simply ends before them: see `migrations`.
+    version: 9,
     summary: "A-profile 32-bit ARM CPU core: ARMv5TE (ARM926EJ-S) with Thumb, ARMv6KZ (ARM1176JZF-S), ARMv7-A (Cortex-A9), or the Cortex-A53 AArch32 subset",
     properties: &[
         PropertySpec {
@@ -2649,6 +2652,13 @@ pub fn migrations(migrations: &mut rsemu_core::state::Migrations) -> Result<()> 
         Ok(())
     })?;
     migrations.register(CLASS.name, 7, |r, out| {
+        out.extend_from_slice(r.take(r.remaining())?);
+        Ok(())
+    })?;
+    // v8 -> v9 is the identity: only a Cortex-A53 appends anything, and
+    // `load` gives a chunk that ends before the debug registers their reset
+    // values, which is what a v8 core's read as.
+    migrations.register(CLASS.name, 8, |r, out| {
         out.extend_from_slice(r.take(r.remaining())?);
         Ok(())
     })
@@ -2824,6 +2834,11 @@ impl Device for Arm {
         if let Some(timer) = state.timer {
             timer.save(w)?;
         }
+        // v9, last: the Cortex-A53's CP14 debug registers. Nothing for any
+        // other part.
+        if let Some(SystemCp::V7(cp15)) = &self.cp15 {
+            cp15.save_debug(w)?;
+        }
         Ok(())
     }
 
@@ -2882,6 +2897,11 @@ impl Device for Arm {
             let mut timer = outputs.initial();
             timer.load(r)?;
             state.timer = Some(timer);
+        }
+        // The v9 trailer. A v8 chunk has none, and a v8 core's debug
+        // registers were not storage: they come back at their reset values.
+        if let Some(SystemCp::V7(cp15)) = &self.cp15 {
+            cp15.load_debug(r)?;
         }
         // Stored, not set: a restore is not a release.
         self.lines.hold.store(held, Ordering::Release);

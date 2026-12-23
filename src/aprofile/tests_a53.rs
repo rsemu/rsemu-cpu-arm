@@ -50,15 +50,17 @@ fn id_registers_describe_the_implemented_subset() {
 }
 
 #[test]
-fn cp14_identifies_the_a53_without_advertising_debug_event_support() {
+fn cp14_identifies_the_a53_debug_architecture() {
     let probe = cpu(&[
-        0xee10_0e10, // DBGDIDR
-        0xee17_1ef2, // DBGDEVID
-        0xee17_2ef1, // DBGDEVID1
-        0xee17_3ef0, // DBGDEVID2
-        0xee10_4f51, // ID_DFR0
-        0xee12_5e50, // DBGDSAR
-        0xee10_6e16, // DBGWFAR
+        0xee10_0e10, // mrc p14,0,r0,c0,c0,0   DBGDIDR
+        0xee17_1ef2, // mrc p14,0,r1,c7,c2,7   DBGDEVID
+        0xee17_2ef1, // mrc p14,0,r2,c7,c1,7   DBGDEVID1
+        0xee17_3ef0, // mrc p14,0,r3,c7,c0,7   DBGDEVID2
+        0xee12_4e10, // mrc p14,0,r4,c2,c0,0   DBGDSAR
+        0xee10_5e16, // mrc p14,0,r5,c0,c6,0   DBGWFAR
+        0xee11_6e10, // mrc p14,0,r6,c1,c0,0   DBGDRAR
+        0xee10_7f51, // mrc p15,0,r7,c0,c1,2   ID_DFR0
+        0xee17_8ede, // mrc p14,0,r8,c7,c14,6  DBGAUTHSTATUS
         0xeaff_fffe,
     ]);
     probe.run_budget(100);
@@ -69,15 +71,22 @@ fn cp14_identifies_the_a53_without_advertising_debug_event_support() {
     assert_eq!(probe.reg(1), 0xf10);
     assert_eq!(probe.reg(2), 2);
     for reg in 3..=6 {
-        assert_eq!(probe.reg(reg), 0);
+        assert_eq!(probe.reg(reg), 0, "r{reg}");
     }
+    assert_eq!(probe.reg(7), 6, "ID_DFR0.CopDbg: Armv8 debug through CP14");
+    assert_eq!(
+        probe.reg(8),
+        0xa,
+        "Non-secure debug implemented, not enabled"
+    );
 }
 
 #[test]
 fn cp14_discovery_respects_user_access_and_read_only_ids() {
     let user = cpu(&[
-        0xee10_0e10, // DBGDIDR is accessible from EL0
-        0xee17_1ef2, // DBGDEVID requires privilege
+        0xee10_0e10, // mrc p14,0,r0,c0,c0,0  DBGDIDR is accessible from EL0
+        0xee10_1e11, // mrc p14,0,r1,c0,c1,0  and so is DBGDSCRint
+        0xee17_1ef2, // mrc p14,0,r1,c7,c2,7  DBGDEVID requires privilege
     ]);
     user.step(); // reset
     user.step(); // reset vector
@@ -87,14 +96,147 @@ fn cp14_discovery_respects_user_access_and_read_only_ids() {
     assert_eq!(user.mode(), Mode::USER);
     assert_eq!(user.reg(0), 0x3516_c000);
     user.step();
+    assert_eq!((user.mode(), user.reg(1)), (Mode::USER, 0));
+    user.step();
     assert_eq!(user.mode(), Mode::UNDEFINED);
 
-    let write = cpu(&[0xee00_6e10]); // MCR p14,0,r6,c0,c0,0
-    write.run_budget(32);
-    assert_eq!(write.mode(), Mode::UNDEFINED);
+    // DBGDSCRext is PL1's, and its UDCCdis takes the EL0 views away.
+    for (program, undefined) in [
+        (&[0xee10_0e52][..], true),  // mrc p14,0,r0,c0,c2,2  DBGDSCRext
+        (&[0xee10_0e11][..], false), // mrc p14,0,r0,c0,c1,0  DBGDSCRint
+    ] {
+        let user = cpu(program);
+        user.step();
+        user.step();
+        user.enter_user_mode();
+        user.step();
+        assert_eq!(user.mode() == Mode::UNDEFINED, undefined);
+    }
+    let locked_out = cpu(&[
+        0xe3a0_0a01, // mov r0,#0x1000        UDCCdis
+        0xee00_0e52, // mcr p14,0,r0,c0,c2,2  DBGDSCRext
+        0xee10_1e10, // mrc p14,0,r1,c0,c0,0  DBGDIDR
+    ]);
+    for _ in 0..4 {
+        locked_out.step();
+    }
+    assert_eq!(locked_out.mode(), Mode::SUPERVISOR);
+    locked_out.enter_user_mode();
+    locked_out.step();
+    assert_eq!(locked_out.mode(), Mode::UNDEFINED, "UDCCdis hides DBGDIDR");
+
+    // A read-only register refuses a write, the write-only one a read, an
+    // unallocated encoding both, and the Cortex-A9 has no CP14 at all.
+    for word in [
+        0xee00_6e10, // mcr p14,0,r6,c0,c0,0  DBGDIDR
+        0xee01_6e91, // mcr p14,0,r6,c1,c1,4  DBGOSLSR
+        0xee11_6e90, // mrc p14,0,r6,c1,c0,4  DBGOSLAR
+        0xee12_6e50, // mrc p14,0,r6,c2,c0,2  nothing
+        0xee10_6e96, // mrc p14,0,r6,c0,c6,4  DBGBVR6: there are six
+        0xee10_6ed4, // mrc p14,0,r6,c0,c4,6  DBGWVR4: there are four
+    ] {
+        let write = cpu(&[word]);
+        write.run_budget(32);
+        assert_eq!(write.mode(), Mode::UNDEFINED, "{word:#010x}");
+    }
     let a9 = Machine::new(Config::CORTEX_A9, &image(&arm(&[0xee10_0e10])), true);
     a9.cpu.run_budget(32);
     assert_eq!(a9.cpu.mode(), Mode::UNDEFINED);
+}
+
+/// What an operating system does to a Cortex-A53's debug registers when it
+/// brings a core up, as DDI 0487 G8.3 describes each register: clear the OS
+/// lock, clear vector catch, enable monitor debug and read it back, zero the
+/// comparators, and size a watchpoint by writing all of `DBGWCR.BAS`. Every
+/// step used to be an Undefined Instruction exception after `DBGDIDR`.
+#[test]
+fn cp14_controls_read_back_what_an_operating_system_writes() {
+    let probe = cpu(&[
+        0xee11_0e91, // mrc p14,0,r0,c1,c1,4  DBGOSLSR
+        0xe3a0_c000, // mov r12,#0
+        0xee01_ce90, // mcr p14,0,r12,c1,c0,4 DBGOSLAR := 0
+        0xee11_1e91, // mrc p14,0,r1,c1,c1,4  DBGOSLSR
+        0xee00_ce17, // mcr p14,0,r12,c0,c7,0 DBGVCR := 0
+        0xee10_2e52, // mrc p14,0,r2,c0,c2,2  DBGDSCRext
+        0xe3a0_b902, // mov r11,#0x8000       MDBGen
+        0xee00_be52, // mcr p14,0,r11,c0,c2,2 DBGDSCRext
+        0xee10_3e52, // mrc p14,0,r3,c0,c2,2  DBGDSCRext
+        0xee10_4e11, // mrc p14,0,r4,c0,c1,0  DBGDSCRint
+        0xe3e0_a000, // mvn r10,#0
+        0xee00_ae95, // mcr p14,0,r10,c0,c5,4 DBGBVR5 := ~0
+        0xee10_5e95, // mrc p14,0,r5,c0,c5,4
+        0xee00_aeb5, // mcr p14,0,r10,c0,c5,5 DBGBCR5 := ~0
+        0xee10_6eb5, // mrc p14,0,r6,c0,c5,5
+        0xee00_aed3, // mcr p14,0,r10,c0,c3,6 DBGWVR3 := ~0
+        0xee10_7ed3, // mrc p14,0,r7,c0,c3,6
+        0xee00_aef3, // mcr p14,0,r10,c0,c3,7 DBGWCR3 := ~0
+        0xee10_8ef3, // mrc p14,0,r8,c0,c3,7
+        0xee10_9e17, // mrc p14,0,r9,c0,c7,0  DBGVCR
+        0xeaff_fffe,
+    ]);
+    probe.run_budget(200);
+    assert_eq!(probe.mode(), Mode::SUPERVISOR, "nothing was Undefined");
+    assert_eq!(probe.reg(0), 0b1010, "reset: lock implemented and set");
+    assert_eq!(probe.reg(1), 0b1000, "unlocked");
+    assert_eq!(probe.reg(2), 0, "monitor debug is off at reset");
+    assert_eq!(probe.reg(3), 0x8000, "MDBGen reads back");
+    assert_eq!(probe.reg(4), 0x8000, "in the internal view too");
+    assert_eq!(probe.reg(5), 0xffff_fffc);
+    assert_eq!(probe.reg(6), 0x00ff_e1e7);
+    assert_eq!(probe.reg(7), 0xffff_fffc);
+    assert_eq!(
+        probe.reg(8),
+        0x1f1f_ffff,
+        "BAS is eight bits: 8-byte watchpoints"
+    );
+    assert_eq!(probe.reg(9), 0);
+
+    // The lock key, the claim tags and the registers with nothing behind.
+    let rest = cpu(&[
+        0xee01_0e90, // mcr p14,0,r0,c1,c0,4  DBGOSLAR := key
+        0xee11_1e91, // mrc p14,0,r1,c1,c1,4  DBGOSLSR
+        0xee17_2ed8, // mrc p14,0,r2,c7,c8,6  DBGCLAIMSET
+        0xe3a0_c0a5, // mov r12,#0xa5
+        0xee07_ced8, // mcr p14,0,r12,c7,c8,6 DBGCLAIMSET
+        0xe3a0_c021, // mov r12,#0x21
+        0xee07_ced9, // mcr p14,0,r12,c7,c9,6 DBGCLAIMCLR
+        0xee17_3ed9, // mrc p14,0,r3,c7,c9,6  DBGCLAIMCLR
+        0xe3e0_a000, // mvn r10,#0
+        0xee01_ae93, // mcr p14,0,r10,c1,c3,4 DBGOSDLR
+        0xee11_4e93, // mrc p14,0,r4,c1,c3,4
+        0xee01_ae94, // mcr p14,0,r10,c1,c4,4 DBGPRCR
+        0xee11_5e94, // mrc p14,0,r5,c1,c4,4
+        0xee01_ae34, // mcr p14,0,r10,c1,c4,1 DBGBXVR4
+        0xee11_6e34, // mrc p14,0,r6,c1,c4,1
+        0xee00_ae17, // mcr p14,0,r10,c0,c7,0 DBGVCR
+        0xee10_7e17, // mrc p14,0,r7,c0,c7,0
+        0xeaff_fffe,
+    ]);
+    rest.step();
+    rest.step();
+    rest.set_reg(0, 0xc5ac_ce55);
+    rest.run_budget(200);
+    assert_eq!(rest.mode(), Mode::SUPERVISOR);
+    assert_eq!(rest.reg(1), 0b1010, "the key locks");
+    assert_eq!(rest.reg(2), 0xff, "eight claim tags");
+    assert_eq!(rest.reg(3), 0x84);
+    assert_eq!(rest.reg(4), 0, "no double lock");
+    assert_eq!(rest.reg(5), 1, "CORENPDRQ");
+    assert_eq!(rest.reg(6), 0, "no EL2, no VMID to match");
+    assert_eq!(rest.reg(7), 0xde);
+
+    // The registers are state: a snapshot carries them and a reset puts
+    // the OS lock back.
+    let bytes = snapshot(&rest);
+    let other = cpu(&[]);
+    let reader = StateReader::new(&bytes).unwrap();
+    let chunk = reader
+        .load("cpu", CLASS.name, CLASS.version, &Migrations::new())
+        .unwrap();
+    other.load(&mut chunk.reader()).unwrap();
+    assert_eq!(snapshot(&other), bytes);
+    rest.reset(rsemu_core::device::ResetKind::Cold);
+    assert_ne!(snapshot(&rest), bytes);
 }
 
 #[test]
