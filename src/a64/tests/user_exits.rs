@@ -143,8 +143,9 @@ fn no_exception_class_is_vectored_under_the_user_mask() {
     // `br x2` to a misaligned address, and to an unmapped one.
     const BR_X2: u32 = 0xd61f_0040;
     let sa0 = 1 << 4;
-    let cases: &[(&str, &[u32], u64, u64, u64, u64)] = &[
-        // name, program, sctlr, x2, expected class, expected pc
+    // name, program, sctlr, x2, expected class, expected pc
+    type Case<'a> = (&'a str, &'a [u32], u64, u64, u64, u64);
+    let cases: &[Case<'_>] = &[
         ("wfi", &[WFI], 0, 0, ec::WF, 0),
         ("brk", &[brk(0)], 0, 0, ec::BRK64, 0),
         ("sysreg", &[MRS_CNTVCT], 0, 0, ec::SYSREG, 0),
