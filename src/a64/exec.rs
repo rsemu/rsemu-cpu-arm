@@ -3110,6 +3110,14 @@ impl<'a> Exec<'a> {
         if isa::field(word, 21, 21) == 0 && op1 == 3 && crn == 7 && crm == 4 && op2 == 1 {
             return self.dc_zva(word);
         }
+        if isa::is_persistent_clean(word) {
+            // DDI 0487 C5.3 "DC CVAP", "DC CVADP": present with FEAT_DPB and
+            // FEAT_DPB2. A part with FEAT_DPB decodes `DC CVAP` as its own
+            // row and never gets here, and no part here has FEAT_DPB2, so
+            // this is an unallocated `SYS` encoding at every exception level
+            // rather than one more cache operation to retire.
+            return Err(Trap::undefined());
+        }
         if self.st.sys.el == El::El0 {
             // DDI 0487C.a C5.1.4, table C5-1: `IC IVAU` (`op1` 3, `CRn` 7,
             // `CRm` 5, `op2` 1) and `DC CVAC`, `DC CVAU`, `DC CIVAC` (`CRm`

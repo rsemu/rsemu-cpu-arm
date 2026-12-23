@@ -66,6 +66,15 @@ pub const fn field(word: u32, hi: u32, lo: u32) -> u32 {
     (word >> lo) & (u32::MAX >> (31 - (hi - lo)))
 }
 
+/// Whether a word is `DC CVAP, Xt` or `DC CVADP, Xt` (`SYS #3, C7, C12, #1`
+/// and `SYS #3, C7, C13, #1`): the clean-to-persistence operations of
+/// FEAT_DPB and FEAT_DPB2, which are unallocated `SYS` encodings on a part
+/// without the feature rather than cache operations to retire.
+#[must_use]
+pub const fn is_persistent_clean(word: u32) -> bool {
+    word & 0xffff_fee0 == 0xd50b_7c20
+}
+
 /// Whether bit `n` of `word` is set.
 #[inline]
 #[must_use]
@@ -1717,8 +1726,8 @@ a64! {
     // FEAT_DPB's `DC CVAP` (`SYS #3, C7, C12, #1`), ahead of the `SYS`
     // row it is a spelling of, so that a part with the feature decodes and
     // prints it by name. Without the feature the word falls through to
-    // `Sys`, which retires a cache operation at EL1 as the no-op it is on
-    // a core with no cache — as it always has.
+    // `Sys`, whose executor raises UNDEFINED for it: an unallocated `SYS`
+    // encoding, which is what `DC CVAP` is on a part without FEAT_DPB.
     0xffffffe0 0xd50b7c20 DcCvap     "dc"   SysDc     Dpb  "clean a data cache line to the point of persistence";
     0xfff80000 0xd5080000 Sys        "sys"  SysOp     Base "a system operation: the TLBI, DC and IC aliases";
     0xfff80000 0xd5280000 Sysl       "sysl" SysOp     Base "a system operation with a result";

@@ -14,9 +14,10 @@ fn sb_retires_and_needs_its_feature() {
     assert_eq!((Config::max().id_aa64isar1() >> 36) & 0xf, 1);
 }
 
-/// `DC CVAP` at EL1 retires on any part (without FEAT_DPB it is the `SYS`
-/// cache operation it has always been here); at EL0 it is behind
-/// `SCTLR_EL1.UCI`, like `DC CVAC`. With the feature it decodes as itself.
+/// `DC CVAP` is FEAT_DPB's: with the feature it decodes as itself, retires at
+/// EL1 and is behind `SCTLR_EL1.UCI` at EL0, like `DC CVAC`. Without it the
+/// word is an unallocated `SYS` encoding and UNDEFINED at every level, and
+/// so is `DC CVADP`, whose FEAT_DPB2 no part here has.
 #[test]
 fn dc_cvap_is_a_cache_operation_behind_uci() {
     assert!(!undefs_on(Config::max(), dc_cvap(3)));
@@ -24,6 +25,12 @@ fn dc_cvap_is_a_cache_operation_behind_uci() {
     assert_eq!(row.op, isa::Op::DcCvap);
     let row = isa::decode(dc_cvap(3), Config::cortex_a53().features).expect("decodes");
     assert_eq!(row.op, isa::Op::Sys);
+    assert!(undefs_on(Config::cortex_a53(), dc_cvap(3)));
+    assert_eq!(Config::cortex_a53().id_aa64isar1() & 0xf, 0);
+    // `DC CVADP, X3`, and `DC CVAC, X3` beside it, which every part has.
+    assert!(undefs_on(Config::max(), 0xd50b_7d23));
+    assert!(undefs_on(Config::cortex_a53(), 0xd50b_7d23));
+    assert!(!undefs_on(Config::cortex_a53(), 0xd50b_7a23));
 
     for uci in [false, true] {
         let h = Harness::new(Config::max(), &[dc_cvap(3)]);

@@ -442,14 +442,6 @@ fn a_feature_taken_away_takes_every_class_with_it() {
     for &(flag, mnemonic, value, free) in CLASSES {
         let without = flag.clear(max);
         assert_ne!(without, max, "{flag:?} is not a flag of `max`");
-        // `DC CVAP` without `FEAT_DPB` is the `SYS` cache operation every
-        // `SYS` in that space is here: it retires as a no-op rather than
-        // being `UNDEFINED` (`ext::sb_dpb` pins it). Over-acceptance on a
-        // part that does not advertise the feature, so not this file's.
-        if flag == Flag::Dpb {
-            assert!(!undefined(without, value));
-            continue;
-        }
         for word in fills(value, free, 6) {
             assert!(
                 undefined(without, word),

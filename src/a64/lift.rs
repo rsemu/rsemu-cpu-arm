@@ -1790,7 +1790,7 @@ fn is_cache_maintenance(world: &World, word: u32) -> bool {
     let crn = isa::field(word, 15, 12);
     let crm = isa::field(word, 11, 8);
     let op2 = isa::field(word, 7, 5);
-    crn == 7 && !(op1 == 3 && crm == 4 && op2 == 1)
+    crn == 7 && !(op1 == 3 && crm == 4 && op2 == 1) && !isa::is_persistent_clean(word)
 }
 
 /// `DCZID_EL0` as this core reports it at EL1: the block size, with `DZP`
