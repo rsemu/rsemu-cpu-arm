@@ -1242,13 +1242,16 @@ fn small_multiplier_charges_systick_and_carries_debt_across_a_snapshot() {
     // split across two budgets on each engine after a restore.
     assert_eq!(h.cpu.run_budget(63), 63);
     let expected = snapshot(&h.cpu);
-    for engine in [
+    // A named array: without the lifter it has one element, and the loop
+    // over it is still the test.
+    let engines = [
         Engine::Interp,
         #[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
         Engine::Jit,
         #[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
         Engine::JitHost,
-    ] {
+    ];
+    for engine in engines {
         let fresh = Harness::with_engine(st31_config(), &code, engine);
         restore(&fresh.cpu, &saved);
         assert_eq!(snapshot(&fresh.cpu), saved);

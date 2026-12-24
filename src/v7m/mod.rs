@@ -3057,11 +3057,16 @@ impl ArmV7m {
     }
 
     /// The whole architectural state, for a test to arrange.
-    #[cfg(all(test, feature = "cpu-arm-v8m"))]
+    #[cfg(all(test, any(feature = "cpu-arm-v8m", feature = "cpu-arm-v7m-fp")))]
     fn with_state<T>(&self, f: impl FnOnce(&mut State) -> T) -> T {
         let mut session = self.session.lock();
         let out = f(&mut session.state);
-        session.state.sec = exec::tz::SecCache::new();
+        // What the test changed may be what the attribution cache was
+        // computed from.
+        #[cfg(feature = "cpu-arm-v8m")]
+        {
+            session.state.sec = exec::tz::SecCache::new();
+        }
         out
     }
 
