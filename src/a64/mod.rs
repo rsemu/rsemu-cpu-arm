@@ -1389,6 +1389,31 @@ struct Session {
     observe: Option<Box<exec::Observing>>,
 }
 
+impl Session {
+    /// Arm the access pass or take it back (`ExitingCore::set_access_pass`).
+    ///
+    /// The pass lives beside the watch, and with no watch attached what
+    /// holds it is kept for it alone until it is spent — so the one field
+    /// the access path tests says whether there is anything to do.
+    fn set_pass(&mut self, armed: bool) {
+        match self.observe.as_deref_mut() {
+            Some(observe) => observe.set_pass(armed),
+            None => self.observe = exec::Observing::new(None, armed),
+        }
+        Session::settle_observe(&mut self.observe);
+    }
+
+    /// Drop what was kept for a pass alone once the pass is spent, so that
+    /// a core nobody is watching goes back to testing a `None` — and to its
+    /// translating engine.
+    #[inline]
+    fn settle_observe(observe: &mut Option<Box<exec::Observing>>) {
+        if observe.as_deref().is_some_and(exec::Observing::idle) {
+            *observe = None;
+        }
+    }
+}
+
 /// One AArch64 core.
 ///
 /// # Locking
@@ -2080,7 +2105,9 @@ impl Cpu {
             if let Some(jit) = _jit.as_mut() {
                 jit.note_writes(&mut exec);
             }
-            (used, exec.take_exit())
+            let out = (used, exec.take_exit());
+            Session::settle_observe(observe);
+            out
         };
         // Everything outward happens **here**, with the execution lock
         // released. A wire callback reaches another device, that device may
@@ -2427,7 +2454,9 @@ impl Cpu {
         if let Some(jit) = _jit.as_mut() {
             jit.note_writes(&mut exec);
         }
-        (used, exec.take_exit(), exec.room())
+        let out = (used, exec.take_exit(), exec.room());
+        Session::settle_observe(observe);
+        out
     }
 
     /// Execute until at least `budget` accesses have been charged.
@@ -2508,10 +2537,20 @@ impl Cpu {
             // are accounted below as for any budget that ends inside an
             // instruction. Cold: no exit reaches here unless a watch is
             // attached or a mask is armed.
-            if let Some(stop) = stop.filter(|stop| stop.reason == ExitReason::WATCH) {
+            //
+            // One that refused an access stops the same way, on the
+            // boundary before the instruction: it charged nothing, so
+            // `used` does not include it, and the turn is ended there with
+            // the call that can end one that consumed nothing.
+            if let Some(stop) = stop.filter(|stop| stop.reason.is_access_stop()) {
                 self.keep_access_stop(stop);
                 if let Some(live) = &live {
-                    let _ = live.cursor.end_turn(live.base.wrapping_add(used));
+                    let here = live.base.wrapping_add(used);
+                    let _ = if stop.reason == ExitReason::WATCH_BEFORE {
+                        live.cursor.end_turn_before(here)
+                    } else {
+                        live.cursor.end_turn(here)
+                    };
                 }
                 break;
             }
@@ -2883,10 +2922,20 @@ impl Device for Cpu {
         self.access_stop.lock().take()
     }
 
+    fn access_refuse_kinds(&self) -> AccessKinds {
+        ExitingCore::refusable_accesses(self)
+    }
+
+    fn arm_access_pass(&self, armed: bool) -> bool {
+        ExitingCore::set_access_pass(self, armed)
+    }
+
     fn reset(&self, kind: ResetKind) {
         let cfg = self.effective_config();
         let mut session = self.session.lock();
         session.state = State::new(&cfg);
+        // The instruction a pass was armed for is gone. The watch stays.
+        session.set_pass(false);
         // `State::new` drops the architectural reservation; the global half
         // lives in the space and has to be dropped with it.
         if let Some(monitor) = session.monitor.as_ref() {
@@ -3049,6 +3098,9 @@ impl Device for Cpu {
         }
         let mut session = self.session.lock();
         session.state = s;
+        // A pass is not in the chunk, and the instruction it was armed for
+        // is not in the restored machine.
+        session.set_pass(false);
         // `State::exclusive` is in the chunk; the slot this core holds in the
         // space's monitor is derived and is not, so it still carries whatever
         // granule this core last broadcast. Left standing, an `STXR` to the
@@ -3235,10 +3287,22 @@ impl ExitingCore for Cpu {
     /// attached (`Cpu::unit` interprets), and none built under one answer is
     /// kept for the other.
     fn set_access_watch(&self, watch: Option<AccessWatch>) -> bool {
+        if let Some(watch) = &watch
+            && !(self.observable_accesses().contains(watch.set().kinds())
+                && self
+                    .refusable_accesses()
+                    .contains(watch.before_set().kinds()))
+        {
+            return false;
+        }
         let mut session = self.session.lock();
-        session.observe = watch
-            .filter(|watch| !watch.set().is_empty())
-            .map(exec::Observing::new);
+        // An armed pass is the consumer's and outlives the watch it was
+        // armed under.
+        let pass = session
+            .observe
+            .as_deref()
+            .is_some_and(exec::Observing::pass);
+        session.observe = exec::Observing::new(watch, pass);
         #[cfg(all(feature = "cpu-arm-a64-lift", feature = "jit"))]
         if let Some(jit) = session.jit.as_mut() {
             jit.flush();
@@ -3251,7 +3315,30 @@ impl ExitingCore for Cpu {
             .lock()
             .observe
             .as_deref()
-            .map(|observe| observe.watch().clone())
+            .and_then(exec::Observing::watch)
+            .cloned()
+    }
+
+    /// Loads and stores, as for [`observable_accesses`](Self::observable_accesses)
+    /// and for its reason: the interpreter offers every access before it
+    /// makes it and can abandon the instruction, and a translating engine
+    /// interprets for as long as a watch is attached. `docs/cpu/arm.md`
+    /// ("Stopping before an access") has what is offered and when.
+    fn refusable_accesses(&self) -> AccessKinds {
+        AccessKinds::ALL
+    }
+
+    fn set_access_pass(&self, armed: bool) -> bool {
+        self.session.lock().set_pass(armed);
+        true
+    }
+
+    fn access_pass(&self) -> bool {
+        self.session
+            .lock()
+            .observe
+            .as_deref()
+            .is_some_and(exec::Observing::pass)
     }
 }
 

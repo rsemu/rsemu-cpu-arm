@@ -47,10 +47,41 @@
 //! and `Exec::step_once` raises [`ExitReason::WATCH`] for it once the
 //! instruction is complete — unless the instruction took an exception or
 //! left the core some other way, in which case the request is dropped.
+//!
+//! # Stopping before
+//!
+//! A watch with a before-set (`core::exec::observe`, "Stopping before an
+//! access") has each access it covers offered to the observer at the moment
+//! the access would be made: after the alignment check and the translation
+//! of every page it touches, before a byte moves, the reservation is taken
+//! or broken, or a tick is charged for it ([`Exec::offer_load`],
+//! [`Exec::offer_store`], [`Exec::offer_bytes`]). An access that is going to
+//! fault on one of those checks is not offered: the access is then made as
+//! it always was and takes its fault. One offer is one record: the helpers
+//! that move an operand in several transfers offer it whole, ahead of the
+//! first of them, and what is wider than a record (`DC ZVA`) is offered as
+//! its pieces before any of it is written.
+//!
+//! A refusal is remembered here and comes back up the instruction as an
+//! `Err`, the way a data abort does, so the instruction is abandoned exactly
+//! where a data abort abandons it: no write-back, no destination register,
+//! the reservation as a fault would leave it. `Exec::step_once` then takes
+//! the ticks the attempt charged back — and with them the TLB entries its
+//! walks made, so that the attempt let through later walks and is charged
+//! as a core nobody watched would be — leaves the program counter on the
+//! instruction and raises [`ExitReason::WATCH_BEFORE`]. A64 pushes no frame
+//! when it takes an exception, so nothing here is ever unrefusable.
+//!
+//! The **pass** ([`Observing::set_pass`]) suspends the offers until the
+//! next instruction retires or an exception is taken.
 
 use alloc::boxed::Box;
 
-use rsemu_core::exec::observe::{AccessWatch, MemAccess, MemAccessKind};
+use alloc::sync::Arc;
+
+use rsemu_core::exec::observe::{
+    AccessObserver, AccessWatch, MemAccess, MemAccessKind, PendingAccess, Verdict, WatchSet,
+};
 use rsemu_core::exec::{Exit, ExitReason};
 use rsemu_core::value::Width;
 
@@ -65,9 +96,22 @@ use super::{Exec, Trap, debug_translate};
 /// are all back to their resting values between instructions.
 #[derive(Debug)]
 pub(crate) struct Observing {
-    /// The observer and the addresses it is called for. Never an empty set:
-    /// attaching one detaches.
+    /// The observer and the addresses it is called for. Empty only while
+    /// this is kept for an armed pass alone ([`Observing::idle`]).
     watch: AccessWatch,
+    /// Whether accesses are offered before they are made: a before-set is
+    /// attached and no pass is armed. The one test the access path makes.
+    offering: bool,
+    /// The pass (`ExitingCore::set_access_pass`): nothing is offered until
+    /// the next instruction retires or an exception is taken. Never saved.
+    pass: bool,
+    /// The access the observer refused, until `Exec::step_once` turns it
+    /// into the exit: its address, kind and width.
+    refused: Option<(u64, MemAccessKind, u8)>,
+    /// What the TLB slots this instruction's walks filled held before,
+    /// oldest first, kept while accesses are offered: a refused instruction
+    /// is not charged for its walks, so it must not leave their entries.
+    walked: Vec<mmu::Replaced>,
     /// The first access of this instruction whose observer asked the core to
     /// stop: its address, kind and width.
     stop: Option<(u64, MemAccessKind, u8)>,
@@ -79,21 +123,61 @@ pub(crate) struct Observing {
     open: Option<Group>,
 }
 
+/// The observer of a watch nobody attached: what [`Observing`] holds while
+/// it is kept for an armed pass alone.
+#[derive(Debug)]
+struct Nobody;
+
+impl AccessObserver for Nobody {
+    fn access(&self, _: &MemAccess) -> Verdict {
+        Verdict::Continue
+    }
+}
+
 impl Observing {
-    /// `watch`, with nothing under way.
-    pub(crate) fn new(watch: AccessWatch) -> Box<Observing> {
-        Box::new(Observing {
+    /// `watch` and whether a pass is armed, with nothing under way; `None`
+    /// when there is neither a watch that arms something nor a pass, which
+    /// is nothing to keep.
+    pub(crate) fn new(watch: Option<AccessWatch>, pass: bool) -> Option<Box<Observing>> {
+        let watch = watch.filter(|watch| !watch.is_empty());
+        if watch.is_none() && !pass {
+            return None;
+        }
+        let watch = watch.unwrap_or_else(|| AccessWatch::new(WatchSet::new(), Arc::new(Nobody)));
+        let offering = !pass && !watch.before_set().is_empty();
+        Some(Box::new(Observing {
             watch,
+            offering,
+            pass,
+            refused: None,
+            walked: Vec::new(),
             stop: None,
             grouping: 0,
             cut: MemAccess::MAX_WIDTH as u8,
             open: None,
-        })
+        }))
     }
 
-    /// The attached watch.
-    pub(crate) fn watch(&self) -> &AccessWatch {
-        &self.watch
+    /// The attached watch, if one is.
+    pub(crate) fn watch(&self) -> Option<&AccessWatch> {
+        Some(&self.watch).filter(|watch| !watch.is_empty())
+    }
+
+    /// Whether a pass is armed.
+    pub(crate) fn pass(&self) -> bool {
+        self.pass
+    }
+
+    /// Arm the pass, or take it back.
+    pub(crate) fn set_pass(&mut self, armed: bool) {
+        self.pass = armed;
+        self.offering = !armed && !self.watch.before_set().is_empty();
+    }
+
+    /// Whether this holds neither a watch nor a pass any more, and the
+    /// session can drop it.
+    pub(crate) fn idle(&self) -> bool {
+        !self.pass && self.watch.is_empty()
     }
 
     /// Show the observer one record the set covers, and remember the first
@@ -192,6 +276,9 @@ impl Exec<'_> {
     #[cold]
     #[inline(never)]
     pub(super) fn load_observed(&mut self, va: u64, bytes: u64) -> Result<u64, Trap> {
+        if self.offering_singly() {
+            self.offer_load(va, bytes, bytes)?;
+        }
         let value = self.load_plain(va, bytes)?;
         self.observe_transfer(MemAccessKind::Load, va, bytes, value);
         Ok(value)
@@ -208,6 +295,9 @@ impl Exec<'_> {
     #[cold]
     #[inline(never)]
     pub(super) fn store_observed(&mut self, va: u64, bytes: u64, value: u64) -> Result<(), Trap> {
+        if self.offering_singly() {
+            self.offer_store(va, bytes, value)?;
+        }
         self.check_align(va, bytes, Access::Store, false)?;
         self.break_reservation(va);
         if va.is_multiple_of(bytes) {
@@ -226,6 +316,187 @@ impl Exec<'_> {
         }
         self.observe_transfer(MemAccessKind::Store, va, bytes, value);
         Ok(())
+    }
+
+    /// Whether accesses are offered before they are made: a before-set is
+    /// attached and no pass is armed. What a helper that offers for itself
+    /// asks before it goes to the trouble of gathering a store's bytes.
+    #[inline]
+    pub(super) fn offering(&self) -> bool {
+        self.observe
+            .as_deref()
+            .is_some_and(|observe| observe.offering)
+    }
+
+    /// [`Exec::offering`], outside a group: inside one the helper that
+    /// opened it has offered the whole record, and its transfers are not
+    /// offered again a piece at a time.
+    fn offering_singly(&self) -> bool {
+        self.observe
+            .as_deref()
+            .is_some_and(|observe| observe.offering && observe.grouping == 0)
+    }
+
+    /// A load of `len` bytes at `va` is about to be made, in transfers
+    /// checked for alignment against `unit` bytes: offer it to the observer
+    /// if the before-set covers it. `Err` is a refusal, to be handed up the
+    /// instruction as a data abort's would be.
+    pub(super) fn offer_load(&mut self, va: u64, len: u64, unit: u64) -> Result<(), Trap> {
+        if !self.offer_covers(MemAccessKind::Load, va, len) {
+            return Ok(());
+        }
+        let pending = PendingAccess::load(self.this_pc, va, len.clamp(1, 32) as u8);
+        self.offer_pending(pending, unit)
+    }
+
+    /// A store of the low `bytes` bytes (at most eight) of `value` at `va`
+    /// is about to be made: offer it as [`Exec::offer_load`] offers a load.
+    pub(super) fn offer_store(&mut self, va: u64, bytes: u64, value: u64) -> Result<(), Trap> {
+        if !self.offer_covers(MemAccessKind::Store, va, bytes) {
+            return Ok(());
+        }
+        let size = bytes.clamp(1, 8) as u8;
+        let pending = PendingAccess::store_scalar(self.this_pc, va, size, value);
+        self.offer_pending(pending, bytes)
+    }
+
+    /// A store of `data` at `va`, lowest address first, is about to be made
+    /// in transfers checked for alignment against `unit` bytes: offer it.
+    /// For an operand wider than the bus — at most a record's width.
+    pub(super) fn offer_bytes(&mut self, va: u64, unit: u64, data: &[u8]) -> Result<(), Trap> {
+        if !self.offer_covers(MemAccessKind::Store, va, data.len() as u64) {
+            return Ok(());
+        }
+        let pending = PendingAccess::store(self.this_pc, va, data);
+        self.offer_pending(pending, unit)
+    }
+
+    /// Whether an access of `len` bytes at `va` is one to offer.
+    fn offer_covers(&self, kind: MemAccessKind, va: u64, len: u64) -> bool {
+        self.observe
+            .as_deref()
+            .is_some_and(|observe| observe.offering && observe.watch.wants_before(kind, va, len))
+    }
+
+    /// A walk is about to record the translation of `vpn`: remember what
+    /// its slot held, if this instruction can still be refused.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn observe_walk(&mut self, kind: Access, vpn: u64) {
+        if let Some(observe) = self.observe.as_deref_mut()
+            && observe.offering
+        {
+            observe.walked.push(self.tlb.replaced_by(kind, vpn));
+        }
+    }
+
+    /// Take the walks this instruction made since it had made `keep` of
+    /// them back out of the TLB, newest first.
+    fn unwalk(&mut self, keep: usize) {
+        let Some(observe) = self.observe.as_deref_mut() else {
+            return;
+        };
+        while observe.walked.len() > keep {
+            if let Some(was) = observe.walked.pop() {
+                self.tlb.put_back(was);
+            }
+        }
+    }
+
+    /// Offer `pending`, which the before-set covers, once every check the
+    /// access makes before it moves a byte has passed.
+    ///
+    /// Those checks are made here the way the access makes them — the
+    /// alignment `SCTLR_EL1.A` asks of each transfer, and the translation
+    /// of the first byte's page and the last's — and the access makes them
+    /// again, to the same answers: a translation that succeeded is in the
+    /// TLB. One that fails is not this function's to report: the access is
+    /// not offered, what the attempt charged and cached is taken back, and
+    /// the access takes its fault where it always did, after the transfers
+    /// below the faulting one have been made. An external abort is the
+    /// bus's answer to the access itself, so an access that is going to
+    /// take one is offered first.
+    #[cold]
+    #[inline(never)]
+    fn offer_pending(&mut self, pending: PendingAccess, unit: u64) -> Result<(), Trap> {
+        let (kind, va) = (pending.kind(), pending.address());
+        let access = if kind.is_store() {
+            Access::Store
+        } else {
+            Access::Load
+        };
+        if self.check_align(va, unit.max(1), access, false).is_err() {
+            return Ok(());
+        }
+        let before = (self.st.cycles, self.used, self.st.faults);
+        let walked = self
+            .observe
+            .as_deref()
+            .map_or(0, |observe| observe.walked.len());
+        let last = va.wrapping_add(u64::from(pending.width()) - 1);
+        let physical = self.translate(va, access).and_then(|physical| {
+            if (last ^ va) >> mmu::PAGE_BITS != 0 {
+                self.translate(last, access)?;
+            }
+            Ok(physical)
+        });
+        let Ok(physical) = physical else {
+            (self.st.cycles, self.used, self.st.faults) = before;
+            self.unwalk(walked);
+            return Ok(());
+        };
+        let pending = pending.with_physical(physical);
+        let Some(observe) = self.observe.as_deref_mut() else {
+            return Ok(());
+        };
+        if observe.watch.offer_wanted(&pending).is_stop() {
+            observe.refused = Some((va, kind, pending.width()));
+            // Any trap: `Exec::step_once` asks `observe_refused` before it
+            // looks at what came up.
+            return Err(Trap::undefined());
+        }
+        Ok(())
+    }
+
+    /// The instruction came back with an `Err`: whether that was a refusal,
+    /// and if it was, the whole of what a refusal does.
+    ///
+    /// The instruction is abandoned as for a data abort that leaves the
+    /// core — the program counter was never moved off it — and the ticks
+    /// the attempt charged are taken back, so the core stands on the
+    /// boundary before the instruction in time as well. A stop an earlier
+    /// access of the instruction asked for goes with it.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn observe_refused(&mut self) -> bool {
+        let Some(observe) = self.observe.as_deref_mut() else {
+            return false;
+        };
+        let Some((address, kind, width)) = observe.refused.take() else {
+            return false;
+        };
+        observe.grouping = 0;
+        observe.open = None;
+        observe.stop = None;
+        self.st.cycles = self.st.cycles.wrapping_sub(self.used);
+        self.used = 0;
+        self.unwalk(0);
+        self.exit = Some(
+            Exit::new(ExitReason::WATCH_BEFORE, self.this_pc, 4)
+                .with_detail(u64::from(width))
+                .with_access(address, kind.access()),
+        );
+        true
+    }
+
+    /// An exception is being taken between two instructions: it spends the
+    /// pass, which never reaches the handler.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn observe_delivery(&mut self) {
+        if let Some(observe) = self.observe.as_deref_mut() {
+            observe.set_pass(false);
+        }
     }
 
     /// An access that did not come through [`Exec::load`] or [`Exec::store`]
@@ -365,15 +636,23 @@ impl Exec<'_> {
     /// for it, the instruction `completed`, and nothing else is leaving the
     /// core.
     ///
+    /// `spent` is whether the step used up an armed pass: the instruction
+    /// retired, or its exception was taken inside the guest. One that left
+    /// the core still on the instruction keeps it.
+    ///
     /// [`Exit::pc`] and [`Exit::len`] name the instruction, the access is the
     /// first one that asked, and the detail is its width. The core is left
     /// wherever the instruction left it.
     #[cold]
     #[inline(never)]
-    pub(super) fn observe_finish(&mut self, completed: bool) {
+    pub(super) fn observe_finish(&mut self, completed: bool, spent: bool) {
         let Some(observe) = self.observe.as_deref_mut() else {
             return;
         };
+        observe.walked.clear();
+        if spent && observe.pass {
+            observe.set_pass(false);
+        }
         debug_assert!(
             observe.open.is_none() && observe.grouping == 0,
             "an access group outlived its instruction"

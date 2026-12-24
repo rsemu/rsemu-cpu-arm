@@ -515,9 +515,11 @@ impl<'a> Exec<'a> {
 
     /// Execute one instruction, one exception entry, or one stalled `WFI`.
     ///
-    /// Returns the bus accesses charged, which is never zero: a caller can
+    /// Returns the bus accesses charged, which is never zero — a caller can
     /// always make progress, and a stalled core is visible through
-    /// `State::wfi` rather than through a zero return.
+    /// `State::wfi` rather than through a zero return — but for an
+    /// instruction an access observer refused, which is abandoned at no
+    /// cost and leaves an [`ExitReason::WATCH_BEFORE`] exit to say so.
     pub(super) fn step(&mut self) -> u64 {
         let used = self.step_once();
         // Once per step, whatever the step did: a comparator can be reached by
@@ -563,6 +565,10 @@ impl<'a> Exec<'a> {
             let pc = self.st.pc;
             self.enter_exception(kind, None, None, pc);
             self.st.pc = self.next_pc;
+            // A delivery that comes first takes an armed pass.
+            if self.observe.is_some() {
+                self.observe_delivery();
+            }
             return self.used.max(1);
         }
 
@@ -575,14 +581,22 @@ impl<'a> Exec<'a> {
                 // observer that asked for it is owed `ExitReason::WATCH` now
                 // that the instruction is complete.
                 if self.observe.is_some() {
-                    self.observe_finish(true);
+                    self.observe_finish(true, true);
                 }
             }
             Err(trap) => {
+                // An observer refused an access of the instruction
+                // (`core::exec::observe`, "Stopping before an access"): it
+                // is abandoned in place, and it cost nothing.
+                if self.observe.is_some() && self.observe_refused() {
+                    return 0;
+                }
                 let (at, next) = (self.this_pc, self.next_pc);
-                self.take_trap(trap, at, next);
+                let left = self.take_trap(trap, at, next).is_some();
                 if self.observe.is_some() {
-                    self.observe_finish(false);
+                    // An exit that leaves the core on the instruction
+                    // keeps an armed pass; an `SVC` that left retired.
+                    self.observe_finish(false, !left || trap.advance);
                 }
             }
         }
@@ -1260,6 +1274,9 @@ impl<'a> Exec<'a> {
         }
         let t = result?;
         let cached_asid = t.asid.unwrap_or(asid);
+        if self.observe.is_some() {
+            self.observe_walk(kind, vpn);
+        }
         self.tlb.insert(
             kind,
             vpn,
@@ -3335,6 +3352,13 @@ impl<'a> Exec<'a> {
     fn dc_zva(&mut self, word: u32) -> Result<(), Trap> {
         self.check_el0_gate(sctlr::DZE, word, false)?;
         let block = self.read_reg(isa::rd(word), 64, false) & !(sysreg::ZVA_BYTES - 1);
+        // Wider than a record, so offered as its pieces, in ascending order
+        // and all of them before any byte is zeroed.
+        if self.offering() {
+            for at in (0..sysreg::ZVA_BYTES).step_by(32) {
+                self.offer_bytes(block.wrapping_add(at), 8, &[0; 32])?;
+            }
+        }
         self.grouped(32, |exec| {
             for at in (0..sysreg::ZVA_BYTES).step_by(8) {
                 exec.store(block.wrapping_add(at), 8, 0)?;
@@ -3560,6 +3584,9 @@ impl<'a> Exec<'a> {
             // before the read issues: `Exec::reserve_then_read` has the other
             // half of the argument.
             let elem = Width::from_bytes(bytes).ok_or_else(Trap::undefined)?;
+            // Offered before the granule is claimed: a refused load reserves
+            // nothing.
+            self.offer_load(addr, bytes, bytes)?;
             let value = self.reserve_then_read(addr, elem)?;
             self.observed(MemAccessKind::Load, addr, bytes, value);
             // What the store-exclusive will compare the word against
@@ -3612,6 +3639,11 @@ impl<'a> Exec<'a> {
                 if matched && at == addr && read == bytes =>
             {
                 let value = self.read_reg(t, 64, false);
+                // Offered only now that both monitors say it is going to
+                // write: a store-exclusive that fails is not a store. A
+                // refusal leaves the reservation standing and the status
+                // register unwritten, so the instruction can be let through.
+                self.offer_store(addr, bytes, value)?;
                 let stored = self.store_exchange(addr, bytes, expected, value, self.monitor);
                 // A store-exclusive that fails stores nothing, and reports
                 // nothing (`core::exec::observe`).
@@ -3826,9 +3858,16 @@ impl<'a> Exec<'a> {
             // `Exec::reserve_then_read` gives — and here it covers the gap
             // *between* the halves as well, which is the one place a plain
             // store can still reach a pair the bus lock is holding.
+            self.offer_load(addr, elem, elem)?;
             let first = self.reserve_then_read(addr, each)?;
             // One record a register, as for `LDP`.
             self.observed(MemAccessKind::Load, addr, elem, first);
+            // A refusal of the second half leaves what a fault on it does:
+            // the first half read, and the monitor cleared.
+            if let Err(refused) = self.offer_load(addr.wrapping_add(elem), elem, elem) {
+                self.drop_reservation();
+                return Err(refused);
+            }
             let second = match self.read_once(addr.wrapping_add(elem), each, Access::Load) {
                 Ok(value) => value,
                 // A fault on the second half leaves the monitor cleared rather
@@ -3857,6 +3896,11 @@ impl<'a> Exec<'a> {
                     self.read_reg(t2, width, false),
                 ];
                 let each = Width::from_bytes(elem).ok_or_else(Trap::undefined)?;
+                // The pair is committed as one, so both records are offered
+                // before either register is written: a refusal of either
+                // writes neither, and leaves the reservation standing.
+                self.offer_store(addr, elem, values[0])?;
+                self.offer_store(addr.wrapping_add(elem), elem, values[1])?;
                 self.store_exclusive_pair(addr, each, expected, values, None, true)
             }
             _ => Ok(false),
@@ -4002,6 +4046,10 @@ impl<'a> Exec<'a> {
         // one host thread the first trip is the only one.
         if cas {
             let compare = elem(self.read_reg(s, width, false));
+            // Offered once, like the report: the load before it is first
+            // made, and the store once the compare has matched.
+            self.offer_load(addr, bytes, bytes)?;
+            let mut offered = false;
             // `load_plain`, and the report after the loop: an attempt that
             // goes round again did not happen as far as the guest can tell,
             // so an observer is shown the one that stood.
@@ -4011,6 +4059,10 @@ impl<'a> Exec<'a> {
                     break (old, None);
                 }
                 let new = self.read_reg(t, width, false);
+                if !offered {
+                    self.offer_store(addr, bytes, new)?;
+                    offered = true;
+                }
                 if self.store_exchange(addr, bytes, old, new, None)? {
                     break (old, Some(new));
                 }
@@ -4034,6 +4086,11 @@ impl<'a> Exec<'a> {
         // `o3` (bit 15) with `opc == 0` is `SWP`; otherwise `opc` (bits 14:12)
         // names the read-modify-write.
         let swap = isa::bit(word, 15) && isa::field(word, 14, 12) == 0;
+        // The load is offered before it is first made; the store when its
+        // value is known, and again only if a sibling's store in between
+        // changed what it is going to write.
+        self.offer_load(addr, bytes, bytes)?;
+        let mut offered = None;
         let (old, new) = loop {
             let old = self.load_plain(addr, bytes)?;
             let new = if swap {
@@ -4056,6 +4113,10 @@ impl<'a> Exec<'a> {
                     _ => old.min(operand),
                 }
             };
+            if offered != Some(new) {
+                self.offer_store(addr, bytes, new)?;
+                offered = Some(new);
+            }
             if self.store_exchange(addr, bytes, old, new, None)? {
                 break (old, new);
             }
@@ -4131,6 +4192,12 @@ impl<'a> Exec<'a> {
             self.read_reg(t, width, false),
             self.read_reg(t + 1, width, false),
         ];
+        // Both loads are offered before either is made, and both stores —
+        // once, when the compare first matches — before the pair is
+        // committed: the access is one, and nothing of a refused one moves.
+        self.offer_load(addr, elem, elem)?;
+        self.offer_load(second, elem, elem)?;
+        let mut offered = false;
         let mut attempts = 0u32;
         let old = loop {
             let first = self.reserve_then_read(addr, each)?;
@@ -4147,6 +4214,16 @@ impl<'a> Exec<'a> {
                 self.observed(MemAccessKind::Load, addr, elem, old[0]);
                 self.observed(MemAccessKind::Load, second, elem, old[1]);
                 break old;
+            }
+            if !offered {
+                offered = true;
+                let refused = self
+                    .offer_store(addr, elem, new[0])
+                    .and_then(|()| self.offer_store(second, elem, new[1]));
+                if let Err(refused) = refused {
+                    self.drop_reservation();
+                    return Err(refused);
+                }
             }
             attempts = attempts.saturating_add(1);
             let checked = attempts <= CHECKED_ATTEMPTS;
@@ -4591,7 +4668,16 @@ impl<'a> Exec<'a> {
         }
         let kind = if load { Access::Load } else { Access::Store };
         self.check_align(addr, 16, kind, false)?;
-        // Two transfers and one access: an observer is shown sixteen bytes.
+        // Two transfers and one access: an observer is shown sixteen bytes,
+        // and is offered the sixteen before the first eight move.
+        if self.offering() {
+            if load {
+                self.offer_load(addr, 16, 8)?;
+            } else {
+                let value = self.st.v.q(t).to_le_bytes();
+                self.offer_bytes(addr, 8, &value)?;
+            }
+        }
         self.grouped(16, |exec| {
             if load {
                 let lo = exec.load(addr, 8)?;
@@ -6351,14 +6437,45 @@ impl<'a> Exec<'a> {
         let load = isa::bit(word, 22);
         let t = isa::rd(word);
         let mut addr = base;
+        let cut: u64 = if q { 16 } else { 8 };
+        // Each record is offered as its first element is about to move. A
+        // store's bytes are what the elements will make of that stretch of
+        // memory, gathered here before any of them is written: at most four
+        // registers of sixteen bytes.
+        let offering = self.offering();
+        let mut image = [0u8; 64];
+        if offering && !load {
+            let mut at = 0usize;
+            for r in 0..repeats {
+                for e in 0..elements {
+                    for s in 0..selem {
+                        let reg = (t + r * selem + s) % 32;
+                        let lane = u32::try_from(e).unwrap_or(0);
+                        let value = simd::elem(self.st.v.q(reg), size, lane).to_le_bytes();
+                        let end = (at + ebytes as usize).min(image.len());
+                        image[at..end].copy_from_slice(&value[..end - at]);
+                        at = end;
+                    }
+                }
+            }
+        }
         // An element at a time on the bus, and to an observer one record a
         // register's width of memory: one a register for `LD1`/`ST1`, and
         // for the interleaving forms as many records as registers, each
         // holding the bytes as memory has them.
-        self.grouped(if q { 16 } else { 8 }, |exec| {
+        self.grouped(cut as u8, |exec| {
             for r in 0..repeats {
                 for e in 0..elements {
                     for s in 0..selem {
+                        let moved = addr.wrapping_sub(base);
+                        if offering && moved.is_multiple_of(cut) {
+                            if load {
+                                exec.offer_load(addr, cut, ebytes)?;
+                            } else {
+                                let from = (moved as usize).min(image.len() - cut as usize);
+                                exec.offer_bytes(addr, ebytes, &image[from..from + cut as usize])?;
+                            }
+                        }
                         let reg = (t + r * selem + s) % 32;
                         let lane = u32::try_from(e).unwrap_or(0);
                         if load {

@@ -590,6 +590,15 @@ impl Entry {
     const VALID: u64 = 1 << 63;
 }
 
+/// What a slot of the [`Tlb`] held before a translation replaced it
+/// ([`Tlb::replaced_by`]).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Replaced {
+    table: usize,
+    index: usize,
+    entry: Entry,
+}
+
 /// The per-core software TLB.
 ///
 /// Derived state in the strict sense of `ROADMAP.md` §4.5: never serialized,
@@ -909,6 +918,33 @@ impl Tlb {
         let slot = &self.slots[kind.slot()][(vpn as usize) & (TLB_ENTRIES - 1)];
         (slot.vpn == vpn && slot.generation == generation && slot.context == context)
             .then_some(slot.base)
+    }
+
+    /// What the slot a translation of `vpn` is about to be recorded in
+    /// holds now, for [`Tlb::put_back`].
+    pub(crate) fn replaced_by(&self, kind: Access, vpn: u64) -> Replaced {
+        let (table, index) = (kind.slot(), (vpn as usize) & (TLB_ENTRIES - 1));
+        Replaced {
+            table,
+            index,
+            entry: self.slots[table][index],
+        }
+    }
+
+    /// Undo an [`insert`](Tlb::insert): put back what the slot held.
+    ///
+    /// For an instruction that is abandoned as if it had never begun (an
+    /// access observer refused one of its accesses): the walk it made is
+    /// not charged, so the entry the walk left must not be there to spare
+    /// the next attempt its own.
+    pub(crate) fn put_back(&mut self, was: Replaced) {
+        self.slots[was.table][was.index] = was.entry;
+        // An entry there promises a hit here. Emptying it costs a compiled
+        // access one call back and no tick.
+        #[cfg(feature = "jit")]
+        if let Some(shadow) = self.shadow.as_mut() {
+            shadow.flush();
+        }
     }
 
     /// Record a successful translation.

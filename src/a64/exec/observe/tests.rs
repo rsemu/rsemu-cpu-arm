@@ -24,6 +24,8 @@ use crate::a64::{Config, Cpu};
 
 use MemAccessKind::{Load, Store};
 
+mod before;
+
 /// How much RAM a rig has, at physical zero. Nothing is mapped above it, so
 /// an access there takes an external abort.
 const RAM: u64 = 1 << 20;
