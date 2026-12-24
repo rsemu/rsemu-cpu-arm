@@ -104,32 +104,36 @@ load:
 
 | workload | `interp` | `jit-host` |
 | --- | --- | --- |
-| `t2-int` (Thumb-2 integer code, `IT`, calls) | 534 | 109 |
-| `t2-sha` (SHA-256 round) | 565 | 60 |
-| `t2-mem` (loads and stores in a frame) | 695 | 255 |
-| `t2-lz` (byte-wise copy loops) | 603 | 225 |
-| `t2-call` (calls through pointers, `PUSH`/`POP {…, pc}`) | 592 | 231 |
-| `t2-switch` (`TBB`/`TBH` dispatch) | 585 | 219 |
-| `t2-cond` (conditional loads and stores in `IT` blocks) | 557 | 115 |
-| `t2-mul` (`MUL`, `MLA`, `UMULL`, `UDIV`) | 550 | 124 |
-| `call` (ARM, `BL`/`BX lr`, `POP {…, pc}`) | 445 | 162 |
-| `mem` (ARM loads and stores) | 671 | 313 |
-| `a9-alu` (ARM data processing) | 468 | 78 |
+| `t2-int` (Thumb-2 integer code, `IT`, calls) | 531 | 64 |
+| `t2-sha` (SHA-256 round) | 563 | 43 |
+| `t2-mem` (loads and stores in a frame) | 692 | 211 |
+| `t2-lz` (byte-wise copy loops) | 601 | 149 |
+| `t2-call` (calls through pointers, `PUSH`/`POP {…, pc}`) | 590 | 154 |
+| `t2-switch` (`TBB`/`TBH` dispatch) | 582 | 125 |
+| `t2-cond` (conditional loads and stores in `IT` blocks) | 554 | 89 |
+| `t2-mul` (`MUL`, `MLA`, `UMULL`, `UDIV`) | 546 | 92 |
+| `call` (ARM, `BL`/`BX lr`, `POP {…, pc}`) | 446 | 98 |
+| `mem` (ARM loads and stores) | 673 | 270 |
+| `a9-alu` (ARM data processing) | 469 | 52 |
 
-In wall time on a heavily loaded host (medians of five runs of twenty
-million instructions, load average about 55) that was 23 to 47 MIPS for
-`interp` on the Thumb-2 rows, and for `jit-host` 283 (`t2-int`), 281
-(`t2-sha`), 178 (`t2-mul`), 163 (`t2-cond`), 97 (`t2-lz`), 79 (`t2-mem`),
-73 (`t2-call`) and 63 (`t2-switch`).
+In wall time on a loaded host (medians of five runs of twenty million
+instructions, load average 8 to 20) that was 44 to 56 MIPS for `interp` on
+the Thumb-2 rows, and for `jit-host` 837 (`t2-sha`), 486 (`t2-int`), 377
+(`t2-cond`), 322 (`t2-mul`), 204 (`t2-lz`), 202 (`t2-call`), 184
+(`t2-switch`) and 155 (`t2-mem`).
 
 A block is entered after its source bytes are compared with the bytes it
 was made from, once for each run rather than once for each entry: an entry
 the run has already checked is taken again without the comparison until
-the run stores into a page that holds checked code. What bounds the rows
-with short blocks now is the way from one block to the next (the
-dispatcher's lookup for a target that is a value, and the bookkeeping
-around each conditional branch inside a block) and the call each load or
-store makes into the core.
+the run stores into a page that holds checked code. A block the run has
+already entered is entered again from generated code itself, with no call
+into the dispatcher, for as long as nothing stands in the way that the
+dispatcher would have looked at (the tick allowance, an interrupt line, a
+store into checked code, an open `IT` block, a regime another core moved);
+and the ticks a stretch of a block charges are added to the count by the
+block's own code. What bounds the rows with loads and stores now is the
+call each of them makes into the core, and the rows with short blocks the
+bookkeeping around each conditional branch inside a block.
 
 Compare the engines on the same instruction stream and final state with
 

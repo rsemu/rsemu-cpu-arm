@@ -300,13 +300,36 @@ secondary reference for the exception model.
   stamp of the run that last checked it, the host keeps the set of pages
   checked code lies in, and a lifted store into one of them moves the stamp
   so every later entry compares again. Nothing else can change guest memory
-  while the core's own run holds its session. Held to the interpreter's saved state by `aprofile/tests_engine.rs`
+  while the core's own run holds its session. On the native backend the
+  host also opts into `rsemu-jit` 0.2.6's two shortcuts (`FastMem`). A
+  **jump**: a boundary to a block the same entry into generated code has
+  already stepped to is crossed without the dispatcher's step. The key the
+  host gives for it is the instruction set (`CPSR.T`) and a count of the
+  validations of the run's sources, which moves with the stamp, and it gives
+  none -- the step is made -- after a store into checked code, inside an
+  `IT` block, when the run is over (the allowance, a store into the running
+  block, an interrupt line, a hold, a reset), when another core may have
+  moved the translation regime, or when the address map is not the one the
+  run began under. Privilege, mode, `CPSR.E`, the ASID and the tables are
+  not in the key because no block changes them and the table of jumps does
+  not outlive the run; the bytes a block was made from are handed back at a
+  jump, so a store into the running block still ends the run. A source
+  whose slot another entry took is never jumped to stale: taking a slot
+  lifts under a new key, a new key has no block, and the translation that
+  follows leaves generated code, which is the end of the table. The **tick
+  plan**: the count of cycles used and the count it may not reach are two
+  cells of the host that a block's own code compares and adds to, the
+  second zeroed by a store into the running block. Held to the interpreter's saved state by `aprofile/tests_engine.rs`
   and `tests_engine_t2.rs`: every small budget, interrupts at every phase of
   an `IT` block, random streams of lifted, unlifted and UNPREDICTABLE
   Thumb-2 with loads and stores, indirect branches, table branches,
   multiplies and divides, a device's access log, self-modifying code
-  (including a block rewriting one the same run has been through),
-  interworking to every kind of target, the MMU on. The README has what is and is not translated and the
+  (including a block rewriting one the same run has been through, one it
+  has jumped to, and itself after being jumped to),
+  interworking to every kind of target, one address entered in both
+  instruction sets, entries that share a source slot, a call target
+  remapped between runs, the MMU on, and each refusal of a jump key asked
+  of the host directly. The README has what is and is not translated and the
   measurements (`benches/arm32_dispatch`, rows `t2-*`).
 - **The system count can come from outside the core** (`counter.rs`:
   `CounterSource`, `ClockCounter`; `a64::Cpu::attach_counter`,

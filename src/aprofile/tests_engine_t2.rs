@@ -1694,3 +1694,354 @@ fn a_thumb_literal_load_is_from_the_aligned_pc() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// The jump table and the inline tick flush (rsemu-jit 0.2.6)
+// ---------------------------------------------------------------------------
+
+/// Whether this build's `jit-host` runs native code, which is where a jump
+/// table is.
+const NATIVE: bool = cfg!(any(
+    all(
+        feature = "jit-x86",
+        target_os = "linux",
+        target_arch = "x86_64"
+    ),
+    all(
+        feature = "jit-arm64",
+        any(target_os = "linux", target_os = "macos"),
+        target_arch = "aarch64"
+    )
+));
+
+/// That `engine` entered blocks through the jump table, where it has one.
+fn assert_jumped(cpu: &Arm, engine: Engine) {
+    if NATIVE && engine == Engine::JitHost {
+        assert!(cpu.jit_jumped() > 0, "no block was entered by a jump");
+    } else {
+        assert_eq!(cpu.jit_jumped(), 0, "{engine:?} has no jump table");
+    }
+}
+
+/// An IRQ handler out of every program's way, and the vector sent to it.
+fn with_irq_handler(bytes: &mut [u8]) {
+    put_word(bytes, 0x18, 0xea00_00fa); // b 0x408
+    put_word(bytes, 0x408, 0xe289_9001); // add  r9, r9, #1
+    put_word(bytes, 0x40c, 0xe25e_f004); // subs pc, lr, #4
+}
+
+/// Calls, returns and switches -- the exits a jump table serves -- under
+/// every budget from one tick to thirteen, each of them long enough to stop
+/// at every boundary of the program, with an interrupt taken at the
+/// boundary each third budget ends on.
+#[test]
+fn jumps_match_the_interpreter_under_every_small_budget_and_interrupt() {
+    for cfg in parts() {
+        for (n, program) in [call_program(), switch_program(), interworking_program()]
+            .into_iter()
+            .enumerate()
+        {
+            let mut bytes = image(&program);
+            with_irq_handler(&mut bytes);
+            for engine in [Engine::Jit, Engine::JitHost] {
+                let reference = machine(cfg, &bytes, Engine::Interp);
+                let target = machine(cfg, &bytes, engine);
+                // Long runs first: the chains a table is filled and used in.
+                for _ in 0..4 {
+                    compare_with_memory(&reference, &target, 6000);
+                }
+                assert_jumped(&target.cpu, engine);
+                for m in [&reference, &target] {
+                    m.cpu.set_cpsr(m.cpu.cpsr() & !psr::I);
+                }
+                for budget in 1..=13u64 {
+                    for round in 0..90 {
+                        let interrupt = round % 3 == 2;
+                        for m in [&reference, &target] {
+                            m.cpu.set_irq(interrupt);
+                        }
+                        compare(&reference, &target, budget);
+                        if interrupt {
+                            // Entry and no further: the handler would
+                            // otherwise return into the raised line.
+                            for m in [&reference, &target] {
+                                m.cpu.set_irq(false);
+                            }
+                            compare(&reference, &target, 1);
+                        }
+                    }
+                    // And a run that jumps, between the short ones.
+                    compare_with_memory(&reference, &target, 3000 + budget);
+                }
+                assert!(target.cpu.reg(9) > 200, "program {n}: no interrupts");
+                assert_translated(&target.cpu, engine);
+            }
+        }
+    }
+}
+
+/// One address entered in ARM state and in Thumb state, turn about, inside
+/// one run: the word there is an ARM instruction whose low half is a Thumb
+/// one. The two are different blocks, and a jump to the address is to the
+/// one for the state the exit left.
+#[test]
+fn one_address_entered_in_both_states_is_two_blocks() {
+    let bytes = image(&arm(&[
+        0xe285_5001, // 00: add  r5, r5, #1
+        0xeb00_0001, // 04: bl   10          @ ARM state
+        0xfa00_0000, // 08: blx  10          @ Thumb state
+        0xeaff_fffb, // 0c: b    0
+        0xe284_4770, // 10: add  r4, r4, #0x1c00000   @ Thumb: bx lr
+        0xe12f_ff1e, // 14: bx   lr
+    ]));
+    for cfg in parts() {
+        for engine in [Engine::Jit, Engine::JitHost] {
+            let reference = machine(cfg, &bytes, Engine::Interp);
+            let target = machine(cfg, &bytes, engine);
+            for _ in 0..6 {
+                compare(&reference, &target, 5000);
+            }
+            for k in 0..120 {
+                compare(&reference, &target, k % 13 + 1);
+            }
+            compare(&reference, &target, 5000);
+            // Once a round, and never from the Thumb entry.
+            assert_eq!(
+                target.cpu.reg(4),
+                target.cpu.reg(5).wrapping_mul(0x1c0_0000),
+                "r5 = {}",
+                target.cpu.reg(5)
+            );
+            assert!(target.cpu.reg(5) > 1000, "the loop did not run");
+            assert_translated(&target.cpu, engine);
+            assert_jumped(&target.cpu, engine);
+        }
+    }
+}
+
+/// A block the run has jumped to is rewritten by another every fourth
+/// round, and reached again through a third. In the rounds between it is
+/// entered by a jump; in the round of the store the entry between the store
+/// and the rewritten block is the one that learns of the store, and what
+/// was known of the rewritten block before it must not be used after.
+#[test]
+fn a_store_into_a_block_the_run_has_jumped_to_is_seen_through_another_block() {
+    let halves = [
+        0xf04f, 0x0328, // 00: mov.w r3, #40
+        0xf243, 0x0101, // 04: movw  r1, #12289    adds r0, #1
+        0xf243, 0x0202, // 08: movw  r2, #12290    adds r0, #2
+        0x3001, // 0c: adds r0, #1 -- rewritten every fourth round
+        0xe7ff, // 0e: b    10
+        0x3401, // 10: adds r4, #1
+        0xf014, 0x0f03, // 12: tst.w r4, #3
+        0xd105, // 16: bne  24
+        0xf014, 0x0f04, // 18: tst.w r4, #4
+        0xbf14, // 1c: ite  ne
+        0x8199, // 1e: strhne r1, [r3, #12]
+        0x819a, // 20: strheq r2, [r3, #12]
+        0xe7ff, // 22: b    24
+        0x3501, // 24: adds r5, #1
+        0xe7f1, // 26: b    c
+    ];
+    let bytes = image(&thumb(&halves));
+    for cfg in parts() {
+        for engine in [Engine::Jit, Engine::JitHost] {
+            let reference = machine(cfg, &bytes, Engine::Interp);
+            let target = machine(cfg, &bytes, engine);
+            for _ in 0..8 {
+                compare(&reference, &target, 5000);
+            }
+            for k in 0..80 {
+                compare(&reference, &target, k % 13 + 1);
+            }
+            compare(&reference, &target, 5000);
+            assert_translated(&target.cpu, engine);
+            assert_jumped(&target.cpu, engine);
+            let rounds = target.cpu.reg(5);
+            assert!(rounds > 1000, "the loop did not run");
+            // One and two, four rounds each, on top of what the veneer left.
+            let added = target.cpu.reg(0).wrapping_sub(START + 9);
+            assert!(added.abs_diff(rounds / 2 * 3) <= 8, "{added} in {rounds}");
+        }
+    }
+}
+
+/// A block entered by a jump that stores into an instruction of its own,
+/// further on: the run ends at the boundary after the store, as it does
+/// when the block was stepped to, because a jump leaves the host knowing
+/// which bytes the block it entered was made from.
+#[test]
+fn a_block_entered_by_a_jump_that_rewrites_itself_runs_the_new_code() {
+    let halves = [
+        0xf04f, 0x0328, // 00: mov.w r3, #40
+        0xf243, 0x0101, // 04: movw  r1, #12289    adds r0, #1
+        0xf240, 0x0203, // 08: movw  r2, #3        the other is adds r0, #2
+        0x3401, // 0c: adds r4, #1
+        0xf014, 0x0f03, // 0e: tst.w r4, #3
+        0xbf04, // 12: itt  eq
+        0x8319, // 14: strheq r1, [r3, #24]
+        0x4051, // 16: eoreq  r1, r2
+        0x3002, // 18: adds r0, #2 -- rewritten every fourth round, ahead of itself
+        0xe7ff, // 1a: b    1c
+        0x3501, // 1c: adds r5, #1
+        0xe7f5, // 1e: b    c
+    ];
+    let bytes = image(&thumb(&halves));
+    for cfg in parts() {
+        for engine in [Engine::Jit, Engine::JitHost] {
+            let reference = machine(cfg, &bytes, Engine::Interp);
+            let target = machine(cfg, &bytes, engine);
+            for _ in 0..8 {
+                compare(&reference, &target, 5000);
+            }
+            for k in 0..80 {
+                compare(&reference, &target, k % 13 + 1);
+            }
+            compare(&reference, &target, 5000);
+            assert_translated(&target.cpu, engine);
+            assert_jumped(&target.cpu, engine);
+            assert!(target.cpu.reg(5) > 1000, "the loop did not run");
+        }
+    }
+}
+
+/// Two entries whose sources share a slot of the engine's source table put
+/// each other out of it at every call. Whichever way a block is reached, it
+/// is the one for the bytes at its address.
+#[test]
+fn entries_that_share_a_source_slot_do_not_run_each_others_blocks() {
+    let mut bytes = image(&thumb(&[
+        0xf240, 0x1101, // 00: movw  r1, #0x101
+        0xf244, 0x1203, // 04: movw  r2, #0x4103
+        0x3401, // 08: adds  r4, #1
+        0x4788, // 0a: blx   r1
+        0x1836, // 0c: adds  r6, r6, r0
+        0x4790, // 0e: blx   r2
+        0x4046, // 10: eors  r6, r0
+        0xe7f9, // 12: b     8
+    ]));
+    // 0x100 and 0x4102 in Thumb state: one slot.
+    put(&mut bytes, 0x100, &[0xe0, 0x1c, 0x70, 0x47]); // adds r0, r4, #3 ; bx lr
+    put(&mut bytes, 0x4102, &[0xa0, 0x00, 0x70, 0x47]); // lsls r0, r4, #2 ; bx lr
+    for cfg in parts() {
+        for engine in [Engine::Jit, Engine::JitHost] {
+            let reference = machine(cfg, &bytes, Engine::Interp);
+            let target = machine(cfg, &bytes, engine);
+            for _ in 0..6 {
+                compare(&reference, &target, 5000);
+            }
+            for k in 0..120 {
+                compare(&reference, &target, k % 13 + 1);
+            }
+            compare(&reference, &target, 5000);
+            assert!(target.cpu.reg(4) > 500, "the loop did not run");
+            assert_translated(&target.cpu, engine);
+        }
+    }
+}
+
+/// The address a call goes to is mapped to another frame, holding other
+/// code, every eighth round: the translation regime's own change, made by
+/// the program between two runs of blocks. The block for the address is
+/// the one for the frame it is mapped to now.
+#[test]
+fn a_call_target_remapped_between_runs_runs_the_code_it_maps_to() {
+    let mut bytes = image(&arm(&[
+        0xe3a0_0901, // 00: mov   r0, #0x4000
+        0xee02_0f10, // 04: mcr   p15, 0, r0, c2, c0, 0   @ TTBR0
+        0xe3a0_0001, // 08: mov   r0, #1
+        0xee03_0f10, // 0c: mcr   p15, 0, r0, c3, c0, 0   @ domain 0: client
+        0xee11_0f10, // 10: mrc   p15, 0, r0, c1, c0, 0
+        0xe380_0001, // 14: orr   r0, r0, #1
+        0xee01_0f10, // 18: mcr   p15, 0, r0, c1, c0, 0   @ M
+        0xe1a0_0000, // 1c: nop
+        0xe1a0_0000, // 20: nop
+        0xe3a0_a601, // 24: mov   r10, #0x100000
+        0xe3a0_8902, // 28: mov   r8, #0x8000
+        0xe598_2000, // 2c: ldr   r2, [r8]        @ the page's descriptor
+        0xe598_3004, // 30: ldr   r3, [r8, #4]    @ and the next page's
+        0xe284_4001, // 34: add   r4, r4, #1
+        0xe1a0_e00f, // 38: mov   lr, pc
+        0xe12f_ff1a, // 3c: bx    r10
+        0xe086_6000, // 40: add   r6, r6, r0
+        0xe314_0007, // 44: tst   r4, #7
+        0x1aff_fff9, // 48: bne   34
+        0xe588_3000, // 4c: str   r3, [r8]        @ the other frame
+        0xee08_0f17, // 50: mcr   p15, 0, r0, c8, c7, 0   @ invalidate the TLBs
+        0xe022_2003, // 54: eor   r2, r2, r3
+        0xe022_3003, // 58: eor   r3, r2, r3
+        0xe022_2003, // 5c: eor   r2, r2, r3
+        0xeaff_fff3, // 60: b     34
+    ]));
+    tables(&mut bytes, (0b11 << 4) | 0b10);
+    // Page 0 of the megabyte is frame 0x100000 and page 1 is 0x125000.
+    put_word(&mut bytes, 0x10_0000, 0xe284_0001); // add r0, r4, #1
+    put_word(&mut bytes, 0x10_0004, 0xe12f_ff1e); // bx  lr
+    put_word(&mut bytes, 0x12_5000, 0xe264_0007); // rsb r0, r4, #7
+    put_word(&mut bytes, 0x12_5004, 0xe12f_ff1e); // bx  lr
+    for engine in [Engine::Jit, Engine::JitHost] {
+        let reference = Machine::new(Config::ARM926EJS_MMU, &bytes, true);
+        let mut target = Machine::new(Config::ARM926EJS_MMU, &bytes, true);
+        target.cpu = target.cpu.with_engine(engine);
+        for _ in 0..6 {
+            compare(&reference, &target, 5000);
+        }
+        for k in 0..200 {
+            compare(&reference, &target, k % 13 + 1);
+        }
+        compare(&reference, &target, 5000);
+        assert!(target.cpu.reg(4) > 500, "the loop did not run");
+        assert_translated(&target.cpu, engine);
+    }
+}
+
+/// Each thing that makes a block boundary one a jump may not cross, one at
+/// a time, asked of the host itself: several of them only another thread
+/// can bring about in the middle of a run.
+#[cfg(feature = "std")]
+#[test]
+fn a_jump_key_is_refused_wherever_a_step_would_not_go_straight_on() {
+    use super::super::exec::engine::JumpProbe;
+    for cfg in parts() {
+        let m = machine(cfg, &image(&integer_program()), Engine::JitHost);
+        m.cpu.set_cpsr(m.cpu.cpsr() & !(psr::I | psr::F));
+        let ask = |probe| m.cpu.jump_key_probe(probe, &mut || ());
+        let clear = ask(JumpProbe::Clear).expect("nothing in the way");
+        // The instruction set and the validation of the sources are the key.
+        let thumb = ask(JumpProbe::Thumb).expect("Thumb state is a key");
+        assert_ne!(thumb, clear);
+        let later = ask(JumpProbe::NextEpoch).expect("a later epoch is a key");
+        assert_ne!(later, clear);
+        assert_ne!(later, thumb);
+        for probe in [
+            JumpProbe::WroteCode,
+            JumpProbe::InItBlock,
+            JumpProbe::Stopped,
+            JumpProbe::Spent,
+            JumpProbe::RegimeMoved,
+        ] {
+            assert_eq!(ask(probe), None, "{probe:?}");
+        }
+        // The inputs another thread drives while the core runs.
+        let with = |between: &mut dyn FnMut()| m.cpu.jump_key_probe(JumpProbe::Clear, between);
+        assert_eq!(with(&mut || m.cpu.set_irq(true)), None, "IRQ");
+        m.cpu.set_irq(false);
+        assert_eq!(with(&mut || m.cpu.set_fiq(true)), None, "FIQ");
+        m.cpu.set_fiq(false);
+        assert_eq!(with(&mut || m.cpu.send_event()), None, "an event");
+        assert!(m.cpu.event_pending());
+        m.cpu.run_budget(1);
+        // A change of the address map: nothing a block was made from stands.
+        let mut more = Some(Region::ram("more", Arc::new(RamStore::new(0x1000))));
+        let mut map = || {
+            let region = more.take().expect("asked once");
+            // From another thread, as it would be: this one holds the core.
+            std::thread::scope(|scope| {
+                scope.spawn(|| m.space.topology().map(region, 0x4000_0000).expect("maps"));
+            });
+        };
+        assert_eq!(with(&mut map), None, "a remap");
+        // And with all of it over, a boundary is a boundary again.
+        assert_eq!(ask(JumpProbe::Clear), Some(clear));
+    }
+}

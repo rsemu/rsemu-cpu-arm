@@ -40,7 +40,7 @@ exclude = [
 rsemu-float = { version = "0.2", default-features = false, optional = true }
 rsemu-core = { version = "0.2.13", default-features = false }
 rsemu-ir = { version = "0.2", default-features = false, optional = true }
-rsemu-jit = { version = "0.2", default-features = false, optional = true }
+rsemu-jit = { version = "0.2.6", default-features = false, optional = true }
 
 [dev-dependencies]
 rsemu-core = { version = "0.2.13", features = ["test-support"] }

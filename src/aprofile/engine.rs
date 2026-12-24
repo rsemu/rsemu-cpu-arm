@@ -58,7 +58,7 @@ use rsemu_core::space::{AccessSpan, AddressSpace, EntryKind, FlatTarget, MemResu
 use rsemu_ir::{InsnStart, IrHost, MemOp, RegSlot, Stretch};
 use rsemu_jit::{
     BlockCache, Dispatcher, Entry, Epoch, FastMem, Frontend, SlotPlan, SlotStorePlan, Stop,
-    StoreLog, Translation,
+    StoreLog, TickPlan, Translation,
 };
 
 const SLOTS: usize = 8192;
@@ -166,6 +166,12 @@ impl Runtime {
             retired: self.retired,
             interpreted: self.interpreted,
         }
+    }
+
+    /// How many blocks were entered through the backend's jump table.
+    #[cfg(test)]
+    pub(in crate::aprofile) fn jumped(&self) -> u64 {
+        self.disp.jumped()
     }
 
     fn run(&mut self, exec: &mut Exec<'_>, lines: &Lines, remaining: u64) -> Option<u64> {
@@ -439,6 +445,8 @@ impl<'h, 'e> Frontend<Host<'h, 'e>> for Front<'_> {
         let thumb = host.slots[lift::T.0 as usize] != 0;
         if ::core::mem::take(&mut host.wrote_code) {
             *self.stamp = self.stamp.wrapping_add(1);
+            // And no jump of this run stands: `Host::jump_key`.
+            host.epoch = host.epoch.wrapping_add(1);
         }
         // A source this run's guard has passed, with no store into guarded
         // code since: the module's notes say why that is enough.
@@ -504,6 +512,10 @@ struct Host<'a, 'e> {
     slots: [u64; lift::SLOT_COUNT],
     used: u64,
     remaining: u64,
+    /// What `used` may not reach for a block to go on: `remaining`, and
+    /// zero once `stop` is set. A cell of its own, beside `used`, because
+    /// generated code reads the two in place ([`FastMem::tick_plan`]).
+    limit: u64,
     lines: &'a Lines,
     cpsr: u32,
     /// The physical bytes of the block that is running, `[from, to)`.
@@ -514,6 +526,13 @@ struct Host<'a, 'e> {
     guarded: [u64; PAGE_BITS / 64],
     /// A store went into one of them: no stamp of this run stands.
     wrote_code: bool,
+    /// Which validation of this run's sources stands: moved, with the
+    /// stamp, at the first block entry after a store into guarded code.
+    /// Half of the jump key ([`Host::jump_key`]).
+    epoch: u64,
+    /// The topology the run began under, which is the dispatcher's
+    /// [`Epoch`] for it.
+    topology: u64,
     /// Physical addresses `[from, to)` known to be writable RAM and nothing
     /// else, and the topology generation that was true of.
     ram: (u64, u32, u32),
@@ -534,17 +553,21 @@ impl<'a, 'e> Host<'a, 'e> {
         slots[21] = u64::from((regs.cpsr & psr::GE) >> 16);
         slots[lift::T.0 as usize] = u64::from(regs.cpsr & psr::T != 0);
         let cpsr = regs.cpsr;
+        let topology = exec.space.generation();
         let mut host = Host {
             exec,
             slots,
             used: 0,
             remaining,
+            limit: remaining,
             lines,
             cpsr,
             code,
             stop: false,
             guarded: [0; PAGE_BITS / 64],
             wrote_code: false,
+            epoch: 0,
+            topology,
             ram: (0, 0, 0),
         };
         // A block lies within one small page of the TLB, so within one page.
@@ -674,6 +697,9 @@ impl IrHost for Host<'_, '_> {
         let end = pa.wrapping_add(mem.size.bytes() as u32);
         if pa < self.code.1 && end > self.code.0 {
             self.stop = true;
+            // What `headroom` answers from, which generated code reads in
+            // place: nothing more of this block.
+            self.limit = 0;
         }
         // An aligned store lies within one page.
         let (word, bit) = page_bit(pa);
@@ -696,13 +722,13 @@ impl IrHost for Host<'_, '_> {
         self.stop || self.used >= self.remaining || pending(self.lines, self.cpsr)
     }
     fn headroom(&self) -> Option<u64> {
-        if self.stop {
-            return Some(0);
-        }
-        Some(self.remaining.saturating_sub(self.used))
+        // `limit` is `remaining`, or zero once a store has stopped the run.
+        // Exactly the two cells `tick_plan` publishes, and nothing else.
+        Some(self.limit.saturating_sub(self.used))
     }
     fn stretch(&mut self, s: &Stretch<'_>) {
-        self.used += s.before + s.after;
+        // The count moving and nothing more: `tick_plan` promises it.
+        self.used = self.used.wrapping_add(s.before + s.after);
     }
 }
 impl StoreLog for Host<'_, '_> {
@@ -729,5 +755,133 @@ impl FastMem for Host<'_, '_> {
         } else {
             self.remaining.saturating_sub(self.used).min(256)
         }
+    }
+
+    /// A chain may enter a block it has entered before in this run without
+    /// the step: what the stamp on a source already says of an entry — the
+    /// guard passed it in this run, and no store has gone into guarded code
+    /// since — said once more, in the dispatcher's terms.
+    fn jumps(&self) -> bool {
+        true
+    }
+
+    /// The key is the validation of the sources that stands and the
+    /// instruction set the entry is in, which with the PC is everything
+    /// [`Front::enter`]'s stamped path asks of a source.
+    ///
+    /// `None` wherever a step would not have gone straight on to the block
+    /// it went to before:
+    ///
+    /// * a store has gone into a page holding guarded code, and the next
+    ///   entry owes every source a new comparison (`wrote_code`; the entry
+    ///   that pays it moves `epoch`, so what was filled before it is never
+    ///   found again);
+    /// * the block ended inside an `IT` block, which is the interpreter's;
+    /// * the run is over: the allowance, a store into the running block, an
+    ///   interrupt line, a hold or a reset (`spent`);
+    /// * another core may have changed the translation regime, or the
+    ///   address map is not the one the run began under.
+    ///
+    /// Nothing else a block is keyed on can differ between two boundaries
+    /// of one run. A block changes no mode, no mask, no `CPSR.E` and no
+    /// system register, makes no walk and reaches no device, so the
+    /// privilege, the ASID, the tables and the TLB's contents are what they
+    /// were when the run began; a table does not outlive the run.
+    fn jump_key(&mut self, _pc: u64) -> Option<u64> {
+        if self.wrote_code
+            || self.slots[lift::IT.0 as usize] != 0
+            || self.spent()
+            || self.exec.regime_may_have_moved()
+            || self.exec.space.generation() != self.topology
+        {
+            return None;
+        }
+        Some((self.epoch << 1) | u64::from(self.slots[lift::T.0 as usize] != 0))
+    }
+
+    /// What `Front::enter` leaves in this host for a block: the physical
+    /// bytes it was lifted from, which a store is checked against. (The
+    /// page they are in is guarded already: it was when the step that
+    /// filled the entry was made, and the set is emptied only by a store
+    /// that also retires every key.)
+    fn jump_note(&mut self) -> u64 {
+        u64::from(self.code.0) | (u64::from(self.code.1) << 32)
+    }
+
+    fn jump_taken(&mut self, note: u64) {
+        self.code = (note as u32, (note >> 32) as u32);
+    }
+
+    /// The two cells `headroom` and `stretch` are made of.
+    fn tick_plan(&mut self) -> Option<TickPlan> {
+        Some(TickPlan {
+            used: &raw mut self.used,
+            limit: &raw const self.limit,
+        })
+    }
+}
+
+/// What a test arranges before asking a host for its jump key.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::aprofile) enum JumpProbe {
+    /// Nothing: a boundary in the middle of a run.
+    Clear,
+    /// A store went into a page holding guarded code.
+    WroteCode,
+    /// The block ended inside an `IT` block.
+    InItBlock,
+    /// A store went into the running block.
+    Stopped,
+    /// The allowance is used up.
+    Spent,
+    /// Another core moved the translation regime.
+    RegimeMoved,
+    /// An interworking exit left Thumb state.
+    Thumb,
+    /// The sources have been validated again since.
+    NextEpoch,
+}
+
+#[cfg(test)]
+impl Exec<'_> {
+    /// The jump key a host gives at a boundary under `probe`, with `between`
+    /// run after the host is made: what `Host::jump_key`'s guards are held
+    /// to one at a time, the ones only another thread can trip included.
+    pub(in crate::aprofile) fn jump_key_probe(
+        &mut self,
+        lines: &Lines,
+        probe: JumpProbe,
+        between: &mut dyn FnMut(),
+    ) -> Option<u64> {
+        self.sample_regime();
+        let mut host = Host::new(self, 100, lines, (0x1000, 0x1010));
+        between();
+        match probe {
+            JumpProbe::Clear => {}
+            JumpProbe::WroteCode => host.wrote_code = true,
+            JumpProbe::InItBlock => host.slots[lift::IT.0 as usize] = 0b0000_0110,
+            JumpProbe::Stopped => {
+                // What `Host::store` does for a store into the block.
+                host.stop = true;
+                host.limit = 0;
+            }
+            JumpProbe::Spent => host.charge(100),
+            JumpProbe::RegimeMoved => host.exec.sampled = None,
+            JumpProbe::Thumb => host.slots[lift::T.0 as usize] = 1,
+            JumpProbe::NextEpoch => host.epoch += 1,
+        }
+        let key = host.jump_key(0x1000);
+        // The tick cells say what `headroom` says, whatever the probe did.
+        let plan = host.tick_plan().expect("a tick plan");
+        assert!(::core::ptr::eq(plan.used, &raw const host.used));
+        assert!(::core::ptr::eq(plan.limit, &raw const host.limit));
+        assert_eq!(
+            host.headroom(),
+            Some(host.limit.saturating_sub(host.used)),
+            "{probe:?}"
+        );
+        assert_eq!(host.headroom() == Some(0), host.stop || host.used >= 100);
+        key
     }
 }

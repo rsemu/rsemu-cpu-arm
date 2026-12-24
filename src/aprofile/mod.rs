@@ -1830,6 +1830,30 @@ impl Arm {
         self.session.lock().derived.jit.as_ref().map(|j| j.stats())
     }
 
+    /// How many blocks the translating engine entered through its backend's
+    /// jump table.
+    #[cfg(all(test, feature = "cpu-arm-aprofile-lift"))]
+    fn jit_jumped(&self) -> u64 {
+        let session = self.session.lock();
+        session.derived.jit.as_ref().map_or(0, |j| j.jumped())
+    }
+
+    /// The jump key the translating engine's host gives under `probe`.
+    #[cfg(all(test, feature = "cpu-arm-aprofile-lift"))]
+    fn jump_key_probe(
+        &self,
+        probe: exec::engine::JumpProbe,
+        between: &mut dyn FnMut(),
+    ) -> Option<u64> {
+        let cfg = self.config();
+        let mut session = self.session.lock();
+        let mut runner = self.runner(&mut session, &cfg);
+        let Runner::Attached(exec) = &mut runner else {
+            panic!("no address space");
+        };
+        exec.jump_key_probe(&self.lines, probe, between)
+    }
+
     /// This core's configuration, with the bind-time requester folded in.
     #[must_use]
     pub fn config(&self) -> Config {
