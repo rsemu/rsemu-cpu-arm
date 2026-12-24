@@ -118,8 +118,11 @@ mod observe32;
 #[cfg(any(feature = "cpu-arm-a64", feature = "cpu-arm-aprofile"))]
 mod generic_timer;
 
-/// A generic-timer system count that several cores share.
 #[cfg(any(feature = "cpu-arm-a64", feature = "cpu-arm-aprofile"))]
+#[cfg_attr(
+    docsrs,
+    doc(cfg(any(feature = "cpu-arm-a64", feature = "cpu-arm-aprofile")))
+)]
 pub mod counter;
 
 /// Register every Arm core this build has with a
