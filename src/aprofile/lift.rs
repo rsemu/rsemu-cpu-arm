@@ -21,18 +21,32 @@
 //! block is the same operation under the block's condition, except that the
 //! 16-bit encodings which set the flags outside a block do not inside one
 //! (DDI 0406C A8.8, `setflags = !InITBlock()`).
+//!
+//! # Loads and stores
+//!
+//! An unconditional load or store is lifted as the accesses it makes when
+//! every one of them is naturally aligned and reaches plain memory through a
+//! translation the TLB already holds, charged what the interpreter charges
+//! for exactly that: a cycle an access, and one more for a load. The host
+//! refuses any other access before making it (`engine.rs`), which stops the
+//! block in front of the instruction for the interpreter to execute — so the
+//! rotated and byte-split unaligned accesses, the aborts and the devices
+//! never have to be described here. A conditional one is not lifted: a
+//! skipped access must not be made, and a block has no way to skip it.
 
 use super::Arch;
 use super::isa::{
-    self, BitfieldOp, Cond, DpOp, ExtendSize, Insn, Operand, RevOp, Shift, ShiftType,
+    self, BitfieldOp, Cond, DpOp, ExtendSize, ExtraOp, Index, Insn, Offset, Operand, RevOp, Shift,
+    ShiftType,
 };
-use super::thumb::{self, AluOp, HiOp, ImmOp, SmallOperand, Thumb};
+use super::thumb::{self, AluOp, HiOp, ImmOp, MemRegOp, MemSize, SmallOperand, Thumb};
 use super::thumb2;
 use crate::lift32::{IntegerIr, RegShift};
 use crate::t32::ItState;
 use alloc::vec::Vec;
+use rsemu_core::value::Width;
 use rsemu_ir::{
-    Block, BlockBuilder, Cond as IrCond, Const, InsnStart, Opcode, RegSlot, Temp, Type,
+    Block, BlockBuilder, Cond as IrCond, Const, InsnStart, MemOp, Opcode, RegSlot, Temp, Type,
 };
 
 #[path = "lift_media.rs"]
@@ -89,6 +103,25 @@ fn thumb_op(insn: Thumb, pc: u32, in_it: bool) -> Option<(Cond, Insn)> {
         rd,
         rn,
         operand,
+    };
+    // The 16-bit loads and stores: an offset added to the base, no writeback.
+    let plain = Index::Pre { writeback: false };
+    let word = |load, byte, rd, rn, offset| Insn::LoadStore {
+        load,
+        byte,
+        up: true,
+        index: plain,
+        rn,
+        rd,
+        offset,
+    };
+    let extra = |op, rd, rn, offset| Insn::LoadStoreExtra {
+        op,
+        up: true,
+        index: plain,
+        rn,
+        rd,
+        offset,
     };
     let op = match insn {
         Thumb::ShiftImm { ty, rd, rm, imm } => dp(
@@ -205,10 +238,88 @@ fn thumb_op(insn: Thumb, pc: u32, in_it: bool) -> Option<(Cond, Insn)> {
             link: false,
             offset,
         },
+        Thumb::LoadLiteral { rd, imm: k } => {
+            word(true, false, rd, 15, Offset::Imm(u16::from(k) * 4))
+        }
+        Thumb::MemStack { load, rd, imm: k } => {
+            word(load, false, rd, 13, Offset::Imm(u16::from(k) * 4))
+        }
+        Thumb::MemImm {
+            load,
+            size,
+            rd,
+            rn,
+            imm: k,
+        } => {
+            let k = u16::from(k);
+            match size {
+                MemSize::Word => word(load, false, rd, rn, Offset::Imm(k * 4)),
+                MemSize::Byte => word(load, true, rd, rn, Offset::Imm(k)),
+                MemSize::Half => extra(
+                    if load { ExtraOp::Ldrh } else { ExtraOp::Strh },
+                    rd,
+                    rn,
+                    Offset::Imm(k * 2),
+                ),
+            }
+        }
+        Thumb::MemReg { op, rd, rn, rm } => {
+            let index = Offset::Reg {
+                rm,
+                shift: Shift::Imm {
+                    ty: ShiftType::Lsl,
+                    amount: 0,
+                },
+            };
+            match op {
+                MemRegOp::Str => word(false, false, rd, rn, index),
+                MemRegOp::Strb => word(false, true, rd, rn, index),
+                MemRegOp::Ldr => word(true, false, rd, rn, index),
+                MemRegOp::Ldrb => word(true, true, rd, rn, index),
+                MemRegOp::Strh => extra(ExtraOp::Strh, rd, rn, index),
+                MemRegOp::Ldrh => extra(ExtraOp::Ldrh, rd, rn, index),
+                MemRegOp::Ldrsb => extra(ExtraOp::Ldrsb, rd, rn, index),
+                MemRegOp::Ldrsh => extra(ExtraOp::Ldrsh, rd, rn, index),
+            }
+        }
+        // `PUSH` is `STMDB sp!` and `POP` is `LDMIA sp!`; the extra bit is
+        // LR for one and the PC for the other.
+        Thumb::PushPop { load, extra, list } => {
+            let mut full = u16::from(list);
+            if extra {
+                full |= if load { 0x8000 } else { 0x4000 };
+            }
+            Insn::BlockTransfer {
+                load,
+                before: !load,
+                up: load,
+                user: false,
+                writeback: true,
+                rn: 13,
+                list: full,
+            }
+        }
+        Thumb::BlockTransfer { load, rn, list } => Insn::BlockTransfer {
+            load,
+            before: false,
+            up: true,
+            user: false,
+            writeback: true,
+            rn,
+            list: u16::from(list),
+        },
         Thumb::Common(insn) => insn,
         _ => return None,
     };
     Some((Cond::AL, op))
+}
+
+/// Whether a load or store with this addressing is one to lift: not the
+/// unprivileged forms, no writeback into the PC, no offset from it.
+fn addressable(index: Index, rn: u8, offset: Offset) -> bool {
+    !index.is_unprivileged()
+        && !(index.writes_base() && rn == 15)
+        && !matches!(offset, Offset::Reg { rm: 15, .. })
 }
 
 /// A block from `words` — A32 words, or Thumb halfwords — at `start`.
@@ -337,6 +448,48 @@ pub(super) fn lift(
             Insn::DualMulLong { rdhi, rdlo, .. } | Insn::Umaal { rdhi, rdlo, .. }
                 if rdhi != 15 && rdlo != 15 && always => {}
             Insn::Branch { .. } => {}
+            Insn::LoadStore {
+                index,
+                rn,
+                rd,
+                offset,
+                ..
+            }
+            | Insn::LoadStoreExtra {
+                index,
+                rn,
+                rd,
+                offset,
+                ..
+            } if always && rd != 15 && addressable(index, rn, offset) => {
+                // `LDRD` and `STRD` take an even register and its
+                // successor, and not LR with the PC.
+                if let Insn::LoadStoreExtra {
+                    op: ExtraOp::Ldrd | ExtraOp::Strd,
+                    ..
+                } = op
+                    && (rd & 1 != 0 || rd == 14)
+                {
+                    break;
+                }
+            }
+            Insn::LoadStoreDual {
+                rt, rt2, rn, index, ..
+            } if always && rt != 15 && rt2 != 15 && addressable(index, rn, Offset::Imm(0)) => {}
+            // Not the PC, which is a return or a store of an
+            // implementation-defined value; not the user bank; not a base
+            // that is also transferred while it is written back.
+            Insn::BlockTransfer {
+                user: false,
+                writeback,
+                rn,
+                list,
+                ..
+            } if always
+                && rn != 15
+                && list != 0
+                && list & 0x8000 == 0
+                && !(writeback && list & (1 << rn) != 0) => {}
             _ => break,
         }
         let next = pc.wrapping_add(len);
@@ -553,6 +706,159 @@ impl Lifter {
                 }
                 (rd, result)
             }
+            Insn::LoadStore {
+                load,
+                byte,
+                up,
+                index,
+                rn,
+                rd,
+                offset,
+            } => {
+                let width = if byte { Width::U8 } else { Width::U32 };
+                let (address, adjusted) = self.address(rn, up, index, offset, visible);
+                if load {
+                    let value = self.load(address, width);
+                    self.charge(2);
+                    // Writeback first, so a load into the base register wins.
+                    if index.writes_base() {
+                        self.r[rn as usize] = Some(adjusted);
+                    }
+                    self.r[rd as usize] = Some(value);
+                } else {
+                    let value = self.reg(rd, visible);
+                    self.store(address, value, width);
+                    self.charge(1);
+                    if index.writes_base() {
+                        self.r[rn as usize] = Some(adjusted);
+                    }
+                }
+                return;
+            }
+            Insn::LoadStoreExtra {
+                op,
+                up,
+                index,
+                rn,
+                rd,
+                offset,
+            } => {
+                let (address, adjusted) = self.address(rn, up, index, offset, visible);
+                let mut loaded = [None; 2];
+                match op {
+                    ExtraOp::Strh => {
+                        let value = self.reg(rd, visible);
+                        self.store(address, value, Width::U16);
+                        self.charge(1);
+                    }
+                    ExtraOp::Ldrh => {
+                        loaded[0] = Some(self.load(address, Width::U16));
+                        self.charge(2);
+                    }
+                    ExtraOp::Ldrsb => {
+                        let value = self.load(address, Width::U8);
+                        loaded[0] = Some(self.sign_extend(value, 8));
+                        self.charge(2);
+                    }
+                    ExtraOp::Ldrsh => {
+                        let value = self.load(address, Width::U16);
+                        loaded[0] = Some(self.sign_extend(value, 16));
+                        self.charge(2);
+                    }
+                    ExtraOp::Ldrd => {
+                        loaded = self.load_pair(address);
+                    }
+                    ExtraOp::Strd => {
+                        let low = self.reg(rd, visible);
+                        let high = self.reg(rd + 1, visible);
+                        self.store_pair(address, low, high);
+                    }
+                }
+                if index.writes_base() {
+                    self.r[rn as usize] = Some(adjusted);
+                }
+                for (n, value) in loaded.into_iter().enumerate() {
+                    if value.is_some() {
+                        self.r[rd as usize + n] = value;
+                    }
+                }
+                return;
+            }
+            Insn::LoadStoreDual {
+                load,
+                rt,
+                rt2,
+                rn,
+                up,
+                index,
+                imm,
+            } => {
+                let (address, adjusted) = self.address(rn, up, index, Offset::Imm(imm), visible);
+                if load {
+                    let [low, high] = self.load_pair(address);
+                    if index.writes_base() {
+                        self.r[rn as usize] = Some(adjusted);
+                    }
+                    self.r[rt as usize] = low;
+                    self.r[rt2 as usize] = high;
+                } else {
+                    let low = self.reg(rt, visible);
+                    let high = self.reg(rt2, visible);
+                    self.store_pair(address, low, high);
+                    if index.writes_base() {
+                        self.r[rn as usize] = Some(adjusted);
+                    }
+                }
+                return;
+            }
+            Insn::BlockTransfer {
+                load,
+                before,
+                up,
+                writeback,
+                rn,
+                list,
+                ..
+            } => {
+                let base = self.reg(rn, visible);
+                let span = list.count_ones() * 4;
+                // The lowest address transferred, and the base afterwards.
+                let (start, end) = match (before, up) {
+                    (false, true) => (0, span),
+                    (true, true) => (4, span),
+                    (false, false) => (4u32.wrapping_sub(span), span.wrapping_neg()),
+                    (true, false) => (span.wrapping_neg(), span.wrapping_neg()),
+                };
+                let mut loaded = [None; 15];
+                let mut offset = start;
+                for index in 0..15u8 {
+                    if list & (1 << index) == 0 {
+                        continue;
+                    }
+                    let delta = self.k32(offset);
+                    let address = self.bin(Opcode::ADD, base, delta);
+                    if load {
+                        loaded[index as usize] = Some(self.load(address, Width::U32));
+                    } else {
+                        let value = self.reg(index, visible);
+                        self.store(address, value, Width::U32);
+                    }
+                    offset = offset.wrapping_add(4);
+                }
+                self.charge(u64::from(list.count_ones()) + u64::from(load));
+                // Only once every access has been made: one that is refused
+                // leaves the registers as the instruction found them.
+                if writeback {
+                    let delta = self.k32(end);
+                    self.r[rn as usize] = Some(self.bin(Opcode::ADD, base, delta));
+                }
+                for (index, value) in loaded.into_iter().enumerate() {
+                    if value.is_some() {
+                        self.r[index] = value;
+                    }
+                }
+                return;
+            }
             Insn::Clz { rd, rm } => {
                 let v = self.reg(rm, visible);
                 (rd, self.b.unary(Opcode::CLZ, Type::I32, v))
@@ -672,6 +978,81 @@ impl Lifter {
             _ => return self.packed(insn, visible),
         };
         self.r[rd as usize] = Some(result);
+    }
+
+    /// The address a load or store uses and the value its base register is
+    /// left with (`Exec::load_store`).
+    fn address(
+        &mut self,
+        rn: u8,
+        up: bool,
+        index: Index,
+        offset: Offset,
+        visible: u32,
+    ) -> (Temp, Temp) {
+        // In Thumb state the PC as a base is `Align(PC, 4)`.
+        let base = if rn == 15 && self.thumb {
+            self.k32(visible & !3)
+        } else {
+            self.reg(rn, visible)
+        };
+        let delta = match offset {
+            Offset::Imm(k) => self.k32(u32::from(k)),
+            // Addressing mode 2 has no register-controlled shift.
+            Offset::Reg {
+                rm,
+                shift: Shift::Reg { .. },
+            } => self.reg(rm, visible),
+            Offset::Reg { rm, shift } => self.operand(Operand::Reg { rm, shift }, visible, false).0,
+        };
+        let adjusted = self.bin(if up { Opcode::ADD } else { Opcode::SUB }, base, delta);
+        let address = match index {
+            Index::Pre { .. } | Index::Unprivileged => adjusted,
+            Index::Post { .. } => base,
+        };
+        (address, adjusted)
+    }
+
+    /// One access. Volatile: it spends a cycle and can be refused, and
+    /// neither may be removed because the value is unused.
+    fn load(&mut self, address: Temp, width: Width) -> Temp {
+        let mem = MemOp {
+            volatile: true,
+            ..MemOp::load(width)
+        };
+        self.b.load(Type::I32, address, mem)
+    }
+
+    fn store(&mut self, address: Temp, value: Temp, width: Width) {
+        let mem = MemOp {
+            volatile: true,
+            ..MemOp::store(width)
+        };
+        let value = match width {
+            Width::U8 => self.and_k(value, 0xff),
+            Width::U16 => self.and_k(value, 0xffff),
+            _ => value,
+        };
+        self.b.store(Type::I32, address, value, mem);
+    }
+
+    /// `LDRD`: two words and the cycle a load ends with.
+    fn load_pair(&mut self, address: Temp) -> [Option<Temp>; 2] {
+        let four = self.k32(4);
+        let second = self.bin(Opcode::ADD, address, four);
+        let low = self.load(address, Width::U32);
+        let high = self.load(second, Width::U32);
+        self.charge(3);
+        [Some(low), Some(high)]
+    }
+
+    /// `STRD`.
+    fn store_pair(&mut self, address: Temp, low: Temp, high: Temp) {
+        let four = self.k32(4);
+        let second = self.bin(Opcode::ADD, address, four);
+        self.store(address, low, Width::U32);
+        self.store(second, high, Width::U32);
+        self.charge(2);
     }
 
     fn sign_extend(&mut self, v: Temp, bits: u32) -> Temp {

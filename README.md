@@ -64,13 +64,44 @@ arithmetic, `SSAT`/`USAT`, `B`, `B<cond>`, `BL` and `CBZ`/`CBNZ`. `ITSTATE`
 is exact at every instruction boundary, so a budget or an interrupt that
 lands inside an `IT` block leaves what the interpreter leaves.
 
-Data memory accesses, page walks, exceptions, interworking (`BX`, `BLX`,
-a load of the PC), `MUL`, `MLA` and the long multiplies (whose cost
-depends on an operand), divides, table branches, coprocessor, VFP and Advanced SIMD
-instructions are interpreted, and so is a conditional instruction whose
-shift amount is in a register. Single stepping always uses the
-interpreter. Snapshots can be restored on another engine. Workloads dominated
-by short blocks or device accesses may run faster with `interp`.
+Unconditional loads and stores are translated in both instruction sets:
+`LDR`/`STR` of words, halfwords and bytes with every addressing mode and
+writeback, the signed loads, `LDRD`/`STRD`, PC-relative literals, and
+`LDM`/`STM`/`PUSH`/`POP` that do not transfer the PC. A block makes an
+access itself only when it is naturally aligned, translated by an entry
+already in the TLB (or the MMU is off) and lands in plain RAM, or ROM for
+a load. Every other access (a TLB miss, an abort, an unaligned access, a
+device) is left to the interpreter with nothing done, so faults, walks
+and device accesses happen exactly as they do under `interp`. A store
+into the code of the running block ends the run at the next instruction.
+
+Still interpreted: page walks, exceptions, interworking (`BX`, `BLX`, a
+load or `POP` of the PC), conditional loads and stores (including those
+in an `IT` block), the unprivileged and exclusive forms, `MUL`, `MLA` and
+the long multiplies (whose cost depends on an operand), divides, table
+branches, coprocessor, VFP and Advanced SIMD instructions, and a
+conditional instruction whose shift amount is in a register. No block
+runs while an access watch is attached or with `CPSR.E` set. Single
+stepping always uses the interpreter. Snapshots can be restored on
+another engine.
+
+Measured with `benches/arm32_dispatch` on x86-64 (`jit-x86`), as host
+instructions inside `run_budget` per guest instruction under callgrind,
+which does not depend on the host's load:
+
+| workload | `interp` | `jit-host` |
+| --- | --- | --- |
+| `t2-int` (Thumb-2 integer code, `IT`, calls) | 533 | 241 |
+| `t2-sha` (SHA-256 round) | 565 | 114 |
+| `t2-mem` (loads and stores in a frame) | 693 | 368 |
+| `t2-lz` (byte-wise copy loops) | 601 | 339 |
+| `a9-alu` (ARM data processing) | 468 | 138 |
+
+In wall time on a loaded host that was 20 to 30 MIPS for `interp` on the
+Thumb-2 rows and 35 (`t2-mem`, `t2-lz`), 56 (`t2-int`) and 122 (`t2-sha`)
+for `jit-host`. The rows with short blocks are bounded by the cost of
+leaving one block and entering the next, several hundred host
+instructions with the source guard, not by the code in them.
 
 Compare the engines on the same instruction stream and final state with
 

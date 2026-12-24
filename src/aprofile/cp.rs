@@ -1018,6 +1018,19 @@ impl Tlb {
         }
     }
 
+    /// [`lookup`](Tlb::lookup) for a caller that does not walk on a miss
+    /// but hands the access to one that will ask again: a hit is counted
+    /// here, and the miss where the walk is made.
+    #[cfg(feature = "cpu-arm-aprofile-lift")]
+    #[inline]
+    pub(super) fn resident(&mut self, kind: AccessKind, va: Va, privileged: bool) -> Option<Pa> {
+        let found = self.lookup(kind, va, privileged);
+        if found.is_none() {
+            self.misses -= 1;
+        }
+        found
+    }
+
     /// Record a translation a walk just produced.
     #[inline]
     pub fn insert(&mut self, kind: AccessKind, va: Va, privileged: bool, pa: Pa) {

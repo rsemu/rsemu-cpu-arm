@@ -3,20 +3,40 @@
 //! device fetch or transition through flat_fetch gets its exact interpreter
 //! step. Blocks never span more than one 1 KiB TLB entry.
 //!
-//! These operations neither access data memory nor change execution state or
-//! the interrupt masks. Thus the only observable work between their boundaries
-//! is charging cycles. Anything else returns to the interpreter at its own PC.
+//! These operations change neither execution state nor the interrupt masks,
+//! and the only memory they reach is plain RAM. Thus the only observable work
+//! between their boundaries is charging cycles. Anything else returns to the
+//! interpreter at its own PC.
 //! A source guard checks the exact instructions on every dispatch, including
 //! entries chained from other blocks. Rewrites via aliases, DMA, debugger or
 //! snapshot load all get a fresh translation key. Direct self-links are local
-//! to a register-only run, which cannot run another bus master.
+//! to a run that reaches no device, which cannot run another bus master.
+//!
+//! # Loads and stores
+//!
+//! A block's access is served here only when it is the interpreter's plainest
+//! case: naturally aligned, translated by an entry already in the TLB (or
+//! with translation off), and landing in plain memory. Then a load is the
+//! read the interpreter makes and a store is the interpreter's own
+//! `Exec::store_at`. Every other access — a TLB miss, a permission or
+//! alignment fault, an unaligned access that the part splits into bytes, a
+//! device, a hole — is refused before anything has happened: the block stops
+//! at the boundary in front of the instruction, with what that instruction
+//! had been charged taken back, and the interpreter executes it whole, walk,
+//! abort and all. An instruction that makes several accesses may have made
+//! the first of them by then; they were to plain RAM, so making them again
+//! changes nothing.
+//!
+//! A store into the instructions of the block that is running ends the run
+//! at the next boundary, so the next dispatch's source guard sees it. No
+//! block runs while an access watch is attached, or with `CPSR.E` set.
 
 use super::{AccessKind, Endian, Exec, Ordering, Va, Width, psr};
-use crate::aprofile::{Engine, Lines, Regs, cp::TLB_PAGE_BITS, lift};
+use crate::aprofile::{Engine, Lines, cp::TLB_PAGE_BITS, lift};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use rsemu_core::error::{BusError, Result};
-use rsemu_core::space::MemResult;
+use rsemu_core::space::{AccessSpan, AddressSpace, EntryKind, FlatTarget, MemResult, Perms};
 use rsemu_ir::{InsnStart, IrHost, MemOp, RegSlot, Stretch};
 use rsemu_jit::{
     BlockCache, Dispatcher, Entry, Epoch, FastMem, Frontend, SlotPlan, SlotStorePlan, Stop,
@@ -52,6 +72,10 @@ pub(in crate::aprofile) struct Runtime {
     serial: u64,
     retired: u64,
     interpreted: u64,
+    /// Where a block last stopped on an access it could not serve: the
+    /// interpreter has that instruction, and asking the block again first
+    /// would only be refused again. A hint, as `cold` is.
+    refused: Option<u32>,
 }
 
 #[derive(Debug, Default)]
@@ -94,6 +118,7 @@ impl Runtime {
             serial: 0,
             retired: 0,
             interpreted: 0,
+            refused: None,
         }))
     }
 
@@ -116,6 +141,8 @@ impl Runtime {
             || exec.state.halted
             || exec.state.flat_fetch
             || exec.cfg.endian != Endian::Little
+            // A block's loads and stores are little-endian.
+            || exec.data_big_endian()
             // A block is lifted for an entry outside an `IT` block.
             || exec.itstate().in_block()
             || pc & if thumb { 1 } else { 3 } != 0
@@ -127,7 +154,8 @@ impl Runtime {
         exec.tlb
             .sync(exec.regime.generation, exec.space.generation());
         let mut front = Front {
-            exec,
+            arch: exec.cfg.arch,
+            space: exec.space,
             sources: &mut self.sources,
             serial: &mut self.serial,
             slot: 0,
@@ -135,26 +163,35 @@ impl Runtime {
             pending: None,
             first: true,
         };
-        if !front.admit(pc) {
+        if !front.admit(exec, pc) {
             return None;
         }
-        let mut host = Host::new(&front.exec.state.regs, remaining, lines);
+        let code = front.code();
+        let mut host = Host::new(exec, remaining, lines, code);
         let run = self
             .disp
             .run(&mut front, &mut host, u64::from(pc), CHAIN)
             .ok()?;
-        // The host owns only scratch copies. Even a backend refusal leaves
-        // the architectural state untouched and safe to interpret.
-        if run.blocks == 0
-            || host.used == 0
-            || matches!(run.stop, Stop::Fault(_) | Stop::Unsupported { .. })
-        {
+        let mut at = run.pc as u32;
+        if let Stop::Fault(fault) = &run.stop {
+            // An access the block could not serve. The state is the boundary
+            // in front of the instruction; what the instruction had been
+            // charged before the access comes back off, and the interpreter
+            // has it next.
+            host.used -= fault.charged_ticks - fault.retired_ticks;
+            at = fault.pc as u32;
+            self.refused = Some(at);
+        }
+        // Nothing has moved: a refused first instruction, or a backend that
+        // would not run the block.
+        if run.blocks == 0 || host.used == 0 || matches!(run.stop, Stop::Unsupported { .. }) {
             return None;
         }
         self.retired = self.retired.wrapping_add(run.insns as u64);
-        host.publish(&mut exec.state.regs, run.pc as u32);
-        exec.state.cycles = exec.state.cycles.wrapping_add(host.used);
-        Some(host.used)
+        let used = host.used;
+        host.publish(at);
+        exec.state.cycles = exec.state.cycles.wrapping_add(used);
+        Some(used)
     }
 }
 
@@ -168,6 +205,10 @@ impl Exec<'_> {
         }
         let active = self.derived.jit.as_mut()?;
         let pc = self.state.regs.r[15];
+        if active.refused.take() == Some(pc) {
+            active.interpreted = active.interpreted.wrapping_add(1);
+            return None;
+        }
         let index = (((pc >> 1) ^ (pc >> 17)) & 0xffff) as usize;
         if let Some(cold) = &mut active.cold
             && cold[index] != 0
@@ -203,8 +244,9 @@ fn pending(lines: &Lines, cpsr: u32) -> bool {
         || (cpsr & psr::F == 0 && lines.fiq.load(Ordering::Acquire))
 }
 
-struct Front<'a, 'e> {
-    exec: &'a mut Exec<'e>,
+struct Front<'a> {
+    arch: crate::aprofile::Arch,
+    space: &'a AddressSpace,
     sources: &'a mut [Source],
     serial: &'a mut u64,
     slot: usize,
@@ -213,11 +255,72 @@ struct Front<'a, 'e> {
     first: bool,
 }
 
-impl Front<'_, '_> {
-    fn admit(&mut self, pc: u32) -> bool {
-        let e = &mut self.exec;
+/// The writable RAM around `pa`, as `(generation, from, to)`: a mapping whose
+/// writes are stores into a [`RamStore`](rsemu_core::space::RamStore) and
+/// reach nothing else.
+#[cold]
+fn writable_ram(space: &AddressSpace, pa: u32) -> Option<(u64, u32, u32)> {
+    let generation = space.generation();
+    let view = space.try_view()?;
+    let entry = view.flat_view().entry(view.locate(u64::from(pa))?)?;
+    let EntryKind::Single(leaf) = entry.kind() else {
+        return None;
+    };
+    if entry.write_to().is_some()
+        || !matches!(leaf.target(), FlatTarget::Ram(_))
+        || !leaf.perms().contains(Perms::WRITE)
+    {
+        return None;
+    }
+    let from = u32::try_from(entry.start()).ok()?;
+    // The top of a 32-bit space is left to the interpreter rather than
+    // given a bound that does not fit.
+    let to = u32::try_from(entry.end()).unwrap_or(u32::MAX);
+    Some((generation, from, to))
+}
+
+/// The source guard: whether `span` still starts with `words`.
+///
+/// Asked on every dispatch, so the words are compared eight bytes at a read
+/// where the region is little-endian — the same bytes, in fewer reads — and
+/// one at a time otherwise and for what is left over. (Masking a last
+/// eight-byte read to the words left over measured slower than reading them
+/// singly.)
+fn unchanged(span: &AccessSpan<'_>, words: &[u32], width: Width) -> bool {
+    let bytes = width.bytes();
+    let group = (8 / bytes) as usize;
+    let mut at = 0u64;
+    let mut rest = words;
+    if span.endian() == Endian::Little {
+        while rest.len() >= group {
+            let (head, tail) = rest.split_at(group);
+            let want = head
+                .iter()
+                .rev()
+                .fold(0u64, |acc, &word| (acc << (8 * bytes)) | u64::from(word));
+            if span.read_value(at, Width::U64) != Some(want) {
+                return false;
+            }
+            at += 8;
+            rest = tail;
+        }
+    }
+    rest.iter()
+        .enumerate()
+        .all(|(i, &word)| span.read_value(at + i as u64 * bytes, width) == Some(u64::from(word)))
+}
+
+impl Front<'_> {
+    /// The physical bytes the admitted block was lifted from.
+    fn code(&self) -> (u32, u32) {
+        let s = &self.sources[self.slot];
+        let width = if s.thumb { 2 } else { 4 };
+        (s.pa, s.pa.wrapping_add(s.words.len() as u32 * width))
+    }
+
+    fn admit(&mut self, e: &mut Exec<'_>, pc: u32) -> bool {
         let pa = if e.regime.translating {
-            let Some(pa) = e.tlb.lookup(AccessKind::Fetch, Va(pc), e.privileged()) else {
+            let Some(pa) = e.tlb.resident(AccessKind::Fetch, Va(pc), e.privileged()) else {
                 return false;
             };
             pa.0
@@ -245,10 +348,7 @@ impl Front<'_, '_> {
             && s.thumb == self.thumb
             && !s.words.is_empty()
             && s.words.len() <= limit
-            && s.words
-                .iter()
-                .enumerate()
-                .all(|(i, &word)| read(i) == Some(word))
+            && unchanged(&span, &s.words, width)
         {
             return s.ready;
         }
@@ -276,22 +376,24 @@ impl Front<'_, '_> {
     }
 }
 
-impl Frontend<Host<'_>> for Front<'_, '_> {
+impl<'h, 'e> Frontend<Host<'h, 'e>> for Front<'_> {
     fn epoch(&mut self) -> Epoch {
         Epoch {
-            topology: self.exec.space.generation(),
+            topology: self.space.generation(),
             translation: 0,
         }
     }
-    fn enter(&mut self, pc: u64, host: &mut Host<'_>) -> Result<Entry> {
+    fn enter(&mut self, pc: u64, host: &mut Host<'h, 'e>) -> Result<Entry> {
         if ::core::mem::take(&mut self.first)
             // A block that ended inside an `IT` block leaves the rest of it
             // to the interpreter: every block is lifted for an entry outside
             // one.
             || (host.slots[lift::IT.0 as usize] == 0
-                && !self.exec.regime_may_have_moved()
-                && self.admit(pc as u32))
+                && !host.stop
+                && !host.exec.regime_may_have_moved()
+                && self.admit(host.exec, pc as u32))
         {
+            host.code = self.code();
             Ok(Entry::Ready)
         } else {
             Ok(Entry::Leave)
@@ -309,9 +411,8 @@ impl Frontend<Host<'_>> for Front<'_, '_> {
         }
         // Dispatcher eviction can precede eviction of a source guard.
         let s = &self.sources[self.slot];
-        let (block, insns, _) =
-            lift::lift(&self.exec.cfg.arch, pc as u32, self.thumb, s.key, &s.words)
-                .expect("previously admitted instruction");
+        let (block, insns, _) = lift::lift(&self.arch, pc as u32, self.thumb, s.key, &s.words)
+            .expect("previously admitted instruction");
         Ok(Translation {
             block,
             insns,
@@ -320,16 +421,25 @@ impl Frontend<Host<'_>> for Front<'_, '_> {
     }
 }
 
-struct Host<'a> {
+struct Host<'a, 'e> {
+    exec: &'a mut Exec<'e>,
     slots: [u64; lift::SLOT_COUNT],
     used: u64,
     remaining: u64,
     lines: &'a Lines,
     cpsr: u32,
+    /// The physical bytes of the block that is running, `[from, to)`.
+    code: (u32, u32),
+    /// A store changed them: the run ends at the next boundary.
+    stop: bool,
+    /// Physical addresses `[from, to)` known to be writable RAM and nothing
+    /// else, and the topology generation that was true of.
+    ram: (u64, u32, u32),
 }
 
-impl<'a> Host<'a> {
-    fn new(regs: &Regs, remaining: u64, lines: &'a Lines) -> Self {
+impl<'a, 'e> Host<'a, 'e> {
+    fn new(exec: &'a mut Exec<'e>, remaining: u64, lines: &'a Lines, code: (u32, u32)) -> Self {
+        let regs = &exec.state.regs;
         // `ITSTATE` starts clear: `Runtime::run` declines inside a block.
         let mut slots = [0; lift::SLOT_COUNT];
         for (slot, &r) in slots.iter_mut().zip(&regs.r) {
@@ -340,15 +450,21 @@ impl<'a> Host<'a> {
         }
         slots[20] = u64::from(regs.cpsr & psr::Q != 0);
         slots[21] = u64::from((regs.cpsr & psr::GE) >> 16);
+        let cpsr = regs.cpsr;
         Host {
+            exec,
             slots,
             used: 0,
             remaining,
             lines,
-            cpsr: regs.cpsr,
+            cpsr,
+            code,
+            stop: false,
+            ram: (0, 0, 0),
         }
     }
-    fn publish(&self, regs: &mut Regs, pc: u32) {
+    fn publish(self, pc: u32) {
+        let regs = &mut self.exec.state.regs;
         for (reg, &value) in regs.r[..15].iter_mut().zip(&self.slots) {
             *reg = value as u32;
         }
@@ -357,7 +473,8 @@ impl<'a> Host<'a> {
         regs.cpsr |= ((self.slots[20] as u32 & 1) << 27) | ((self.slots[21] as u32 & 15) << 16);
         for (i, &slot) in self.slots[16..20].iter().enumerate() {
             regs.cpsr |= ((slot & 1) as u32) << (31 - i);
-        } // Clear at the entry and on a part without Thumb-2, where nothing
+        }
+        // Clear at the entry and on a part without Thumb-2, where nothing
         // writes it and the bits are not this engine's to touch.
         let it = self.slots[lift::IT.0 as usize] as u32 & 0xff;
         if it != 0 {
@@ -366,18 +483,107 @@ impl<'a> Host<'a> {
     }
 }
 
-impl IrHost for Host<'_> {
+impl Exec<'_> {
+    /// Where an access a block makes lands, if it is one a block may make:
+    /// naturally aligned and translated without a walk.
+    fn lifted_address(&mut self, va: u32, width: Width, kind: AccessKind) -> Option<u32> {
+        // The interpreter settles the regime before every instruction; a
+        // block does at its entry, so an access made after another core has
+        // moved it is not one to make from here.
+        if !width.is_aligned(u64::from(va)) || self.regime_may_have_moved() {
+            return None;
+        }
+        let pa = if self.regime.translating {
+            let privileged = self.privileged();
+            self.tlb.resident(kind, Va(va), privileged)?.0
+        } else {
+            va
+        };
+        // Plain memory, to the end of the operand: a device is the
+        // interpreter's, with the cycle count where the device expects it.
+        let span = self.derived.mem.load_span(self.space, u64::from(pa))?;
+        (span.len() >= width.bytes()).then_some(pa)
+    }
+
+    /// A block's load: the interpreter's `load` where that is one read of
+    /// plain memory, and `None` — with nothing done — where it is not.
+    fn lifted_load(&mut self, va: u32, width: Width) -> Option<u32> {
+        let pa = self.lifted_address(va, width, AccessKind::Read)?;
+        let attrs = self.base_attrs().with_privileged(self.privileged());
+        let value = self
+            .derived
+            .mem
+            .read(self.space, u64::from(pa), width, attrs)
+            .ok()?;
+        Some(value as u32)
+    }
+
+    /// A block's store: the interpreter's own, where it is one write of
+    /// plain RAM. The physical address it wrote, or `None` with nothing
+    /// done.
+    ///
+    /// `ram` is the caller's memo of where RAM is. A store is made here only
+    /// into a mapping that is RAM for writes as well as reads: a ROM whose
+    /// writes go to a device, or are a policy, is the interpreter's, with
+    /// the cycle count where the device expects it.
+    fn lifted_store(
+        &mut self,
+        va: u32,
+        width: Width,
+        value: u32,
+        ram: &mut (u64, u32, u32),
+    ) -> Option<u32> {
+        let pa = self.lifted_address(va, width, AccessKind::Write)?;
+        let generation = self.space.generation();
+        let last = pa.wrapping_add(width.bytes() as u32 - 1);
+        if ram.0 != generation || pa < ram.1 || last >= ram.2 || last < pa {
+            *ram = writable_ram(self.space, pa)?;
+            if last >= ram.2 || last < pa {
+                return None;
+            }
+        }
+        let privileged = self.privileged();
+        // The block charges the access itself, and a refusal is the
+        // interpreter's to count when it makes the access again.
+        let before = (
+            self.state.cycles,
+            self.used,
+            self.state.faults,
+            self.state.last_fault,
+        );
+        let stored = self.store_at::<false>(va, width, value, privileged);
+        (self.state.cycles, self.used) = (before.0, before.1);
+        if stored.is_err() {
+            (self.state.faults, self.state.last_fault) = (before.2, before.3);
+            return None;
+        }
+        Some(pa)
+    }
+}
+
+impl IrHost for Host<'_, '_> {
     fn read_slot(&mut self, slot: RegSlot) -> u128 {
         self.slots[slot.0 as usize].into()
     }
     fn write_slot(&mut self, slot: RegSlot, value: u128) {
         self.slots[slot.0 as usize] = value as u64;
     }
-    fn load(&mut self, _mem: &MemOp, _addr: u64) -> MemResult<u64> {
-        Err(BusError::BadAccess)
+    fn load(&mut self, mem: &MemOp, addr: u64) -> MemResult<u64> {
+        self.exec
+            .lifted_load(addr as u32, mem.size)
+            .map(u64::from)
+            .ok_or(BusError::BadAccess)
     }
-    fn store(&mut self, _mem: &MemOp, _addr: u64, _value: u64) -> MemResult {
-        Err(BusError::BadAccess)
+    fn store(&mut self, mem: &MemOp, addr: u64, value: u64) -> MemResult {
+        let pa = self
+            .exec
+            .lifted_store(addr as u32, mem.size, value as u32, &mut self.ram)
+            .ok_or(BusError::BadAccess)?;
+        let end = pa.wrapping_add(mem.size.bytes() as u32);
+        if pa < self.code.1 && end > self.code.0 {
+            self.stop = true;
+        }
+        Ok(())
     }
     fn charge(&mut self, ticks: u64) {
         self.used += ticks;
@@ -389,19 +595,22 @@ impl IrHost for Host<'_> {
     }
     fn insn_start(&mut self, _mark: &InsnStart) {}
     fn spent(&self) -> bool {
-        self.used >= self.remaining || pending(self.lines, self.cpsr)
+        self.stop || self.used >= self.remaining || pending(self.lines, self.cpsr)
     }
     fn headroom(&self) -> Option<u64> {
+        if self.stop {
+            return Some(0);
+        }
         Some(self.remaining.saturating_sub(self.used))
     }
     fn stretch(&mut self, s: &Stretch<'_>) {
         self.used += s.before + s.after;
     }
 }
-impl StoreLog for Host<'_> {
+impl StoreLog for Host<'_, '_> {
     fn drain_dirty(&mut self, _sink: &mut dyn FnMut(u64)) {}
 }
-impl FastMem for Host<'_> {
+impl FastMem for Host<'_, '_> {
     fn slot_plan(&mut self) -> Option<SlotPlan> {
         Some(SlotPlan {
             base: self.slots.as_ptr(),

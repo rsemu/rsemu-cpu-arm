@@ -264,6 +264,30 @@ secondary reference for the exception model.
   `0b0000` means *supported* in one field and *not supported* in the other. A
   walker that works on the low half of the address space and not the high one
   has usually tripped on the first of those.
+- **The A-profile translating engine lifts Thumb-2 and plain-RAM loads and
+  stores, and nothing that can go wrong** (`aprofile/lift.rs`,
+  `aprofile/engine.rs`; rsemu/rsemu#333). A 32-bit Thumb instruction
+  decodes to the A32 operation it is, so the lifter is one for both
+  instruction sets; `ITSTATE` is a slot of its own, known at every
+  instruction when a block is lifted because a block is entered only outside
+  an `IT` block, and live at every boundary so a budget or an interrupt
+  inside one leaves `CPSR` as the interpreter does. A block's access is made
+  by the block only in the interpreter's plainest case: aligned, a TLB hit
+  (or translation off), plain RAM. The host refuses every other access
+  before making it, the block stops in front of the instruction with that
+  instruction's charges taken back, and the interpreter executes it — walk,
+  abort, byte-split unaligned access or device, with the cycle count where
+  it belongs. That keeps the fault and device paths in one place, and is why
+  the conditional forms, the PC as a destination, the exclusives and the
+  multiplies (data-dependent cost) are simply not lifted. A store that lands
+  in the bytes of the running block ends the run at the next boundary; every
+  dispatch, chained ones included, still compares the block's source bytes
+  first. Held to the interpreter's saved state by `aprofile/tests_engine.rs`
+  and `tests_engine_t2.rs`: every small budget, interrupts at every phase of
+  an `IT` block, random streams of lifted, unlifted and UNPREDICTABLE
+  Thumb-2 with loads and stores, a device's access log, self-modifying code,
+  the MMU on. The README has what is and is not translated and the
+  measurements (`benches/arm32_dispatch`, rows `t2-*`).
 - **The generic timer's outputs are kept with the cycle they next change
   on**, on both the AArch32 Cortex-A53 (`aprofile/timer.rs`) and A64
   (`a64/exec.rs`, `TimerHeld`). A core asks whether a comparator is asserting
