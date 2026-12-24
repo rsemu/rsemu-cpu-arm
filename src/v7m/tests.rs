@@ -3814,6 +3814,71 @@ fn the_bit_band_mapping_is_its_own_inverse() {
     );
 }
 
+/// A core says whether it bit-bands through [`Device::export`], which is the
+/// only door a debugger holding a `dyn Device` has: a part with the windows
+/// publishes the map, a part without them and a board that switched them off
+/// publish nothing, and nothing else is published under any other id.
+#[test]
+fn a_core_publishes_its_bit_band_windows_and_only_if_it_has_them() {
+    use rsemu_core::device::ExportId;
+
+    fn asked(cfg: Config) -> Option<BitBanding> {
+        let cpu = ArmV7m::new(cfg);
+        let device: &dyn Device = &cpu;
+        let handle = device.export(BIT_BAND)?.opaque()?.clone();
+        let map = *handle.downcast::<BitBanding>().expect("a BitBanding");
+        assert_eq!(cpu.bit_banding(), Some(map));
+        Some(map)
+    }
+    for cfg in [Config::CORTEX_M4, Config::CORTEX_M4F] {
+        assert!(asked(cfg).is_some());
+        assert!(asked(cfg.with_bit_band(false)).is_none());
+    }
+    assert!(asked(Config::CORTEX_M7).is_none());
+    assert!(asked(Config::CORTEX_M7.with_bit_band(true)).is_some());
+    let m4 = ArmV7m::new(Config::CORTEX_M4);
+    for other in [ExportId::TIMEBASE, ExportId::RESET_ADDRESS, ExportId(0)] {
+        assert!(Device::export(&m4, other).is_none());
+    }
+
+    // The arithmetic, against the manual's spelling and the core's own
+    // decoder.
+    let map = asked(Config::CORTEX_M4).unwrap();
+    assert_eq!(
+        BitBanding::WINDOWS,
+        [(0x2000_0000, 0x2200_0000), (0x4000_0000, 0x4200_0000)]
+    );
+    for (region, _) in BitBanding::WINDOWS {
+        for byte in [0u32, 1, 3, 0x10, 0x2_0000, 0x000f_ffff] {
+            for bit in 0..8 {
+                let at = map.alias(region + byte, bit).unwrap();
+                assert_eq!(at, alias_of(region + byte, bit));
+                assert_eq!(map.target(at), bit_band_target(at));
+                assert_eq!(map.target(at).unwrap().byte, region + byte);
+            }
+            assert_eq!(map.alias(region + byte, 8), None);
+        }
+        assert_eq!(map.alias(region + 0x0010_0000, 0), None);
+        assert_eq!(map.alias(region - 1, 0), None);
+    }
+    assert_eq!(map.target(0x2000_0000), None);
+
+    // The alias words of a watched range: clipped to each region.
+    assert_eq!(
+        map.alias_spans(0x2000_0010, 0x2000_0013),
+        [Some((0x2200_0200, 0x2200_027f)), None]
+    );
+    assert_eq!(
+        map.alias_spans(0x1fff_fff0, 0x4000_0000),
+        [
+            Some((0x2200_0000, 0x23ff_ffff)),
+            Some((0x4200_0000, 0x4200_001f)),
+        ]
+    );
+    assert_eq!(map.alias_spans(0x2010_0000, 0x3fff_ffff), [None, None]);
+    assert_eq!(map.alias_spans(0, 0x1000), [None, None]);
+}
+
 #[test]
 fn reading_a_bit_band_alias_returns_the_bit() {
     let h = Harness::m4(&[0xbf00]);

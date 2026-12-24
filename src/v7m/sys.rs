@@ -1585,6 +1585,92 @@ pub const fn bit_band_target(addr: u32) -> Option<BitBand> {
     })
 }
 
+/// That a core decodes the bit-band alias windows, and where they are.
+///
+/// What an [`ArmV7m`](super::ArmV7m) built from a part that has the windows
+/// publishes as [`BIT_BAND`](super::BIT_BAND), and what
+/// [`ArmV7m::bit_banding`](super::ArmV7m::bit_banding) returns. A part
+/// without them publishes nothing, so *having one of these* is the answer to
+/// "does this core bit-band", and its methods are the arithmetic for a
+/// consumer that would rather not carry the address map itself. A debugger
+/// is the consumer it exists for: the core reports an access through an
+/// alias at the alias address, and a watchpoint on the byte behind it has to
+/// be armed on, and reported back from, the alias words.
+///
+/// The alias is decoded by the core before the bus is reached, which is why
+/// only the core can say whether it is there: on a Cortex-M7, an ARMv6-M or
+/// an Armv8-M part the same addresses are ordinary bus addresses, and an SoC
+/// may have a peripheral at them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct BitBanding {}
+
+impl BitBanding {
+    /// The two windows as `(region, alias)` base addresses: a megabyte of
+    /// SRAM and a megabyte of peripherals ([`BITBAND_REGION_LEN`]), each bit
+    /// of which is a word of its thirty-two megabyte alias
+    /// ([`BITBAND_ALIAS_LEN`]).
+    pub const WINDOWS: [(u32, u32); 2] = [
+        (SRAM_BITBAND_BASE, SRAM_BITBAND_ALIAS),
+        (PERIPH_BITBAND_BASE, PERIPH_BITBAND_ALIAS),
+    ];
+
+    pub(super) const fn new() -> BitBanding {
+        BitBanding {}
+    }
+
+    /// The byte and bit an alias address names, or `None` outside both
+    /// alias windows: [`bit_band_target`].
+    ///
+    /// The word the core reads and writes back to change the bit is the
+    /// aligned one holding that byte, `byte & !3`, and the bit's position in
+    /// it on a little-endian part is `(byte & 3) * 8 + bit`.
+    #[must_use]
+    pub const fn target(&self, alias: u32) -> Option<BitBand> {
+        bit_band_target(alias)
+    }
+
+    /// The alias word for bit `bit` (0 to 7) of the byte at `byte`, or
+    /// `None` if the byte is in neither bit-band region or the bit is not
+    /// one a byte has. The inverse of [`target`](BitBanding::target).
+    #[must_use]
+    pub const fn alias(&self, byte: u32, bit: u32) -> Option<u32> {
+        if bit > 7 {
+            return None;
+        }
+        let mut i = 0;
+        while i < Self::WINDOWS.len() {
+            let (region, alias) = Self::WINDOWS[i];
+            if byte >= region && byte - region < BITBAND_REGION_LEN {
+                return Some(alias + (byte - region) * 32 + bit * 4);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// The alias words of every bit of the bytes `first..=last`, as inclusive
+    /// address ranges: at most one a window, `None` where the bytes miss the
+    /// window's region. What a watchpoint over those bytes also has to
+    /// cover.
+    #[must_use]
+    pub const fn alias_spans(&self, first: u32, last: u32) -> [Option<(u32, u32)>; 2] {
+        let mut spans = [None; 2];
+        let mut i = 0;
+        while i < Self::WINDOWS.len() {
+            let (region, alias) = Self::WINDOWS[i];
+            let lo = if first > region { first } else { region };
+            let end = region + (BITBAND_REGION_LEN - 1);
+            let hi = if last < end { last } else { end };
+            if lo <= hi {
+                spans[i] = Some((alias + (lo - region) * 32, alias + (hi - region) * 32 + 31));
+            }
+            i += 1;
+        }
+        spans
+    }
+}
+
 /// Base of the private peripheral bus.
 pub const PPB_BASE: u32 = 0xe000_0000;
 /// One byte past the private peripheral bus.

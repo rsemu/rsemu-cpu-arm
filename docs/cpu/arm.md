@@ -108,7 +108,12 @@ secondary reference for the exception model.
   firmware has to describe both windows, and so does ours. A bit-band write
   is a read-modify-write of the target word under the space's `BusLock`, so a
   device sees exactly one read and one write and no other master gets in
-  between.
+  between. Because only the core knows whether the windows are there,
+  it says so: a core that decodes them publishes a `v7m::BitBanding` under
+  `Device::export(v7m::BIT_BAND)` and one that does not publishes nothing.
+  That is the door for a consumer holding a `dyn Device` — a debugger stub
+  arming a watchpoint on the alias words of a watched byte — which until
+  then could only infer the answer from what the board had mapped there.
 - **The M profile's FPU is a different shape too.** FPv4-SP/FPv5 is
   single-precision-only on most parts that matter — the Cortex-M7 with the
   double-precision unit (FPv5-DP-D16, `part = "cortex-m7fd"`, an STM32H7's)

@@ -310,8 +310,41 @@ use exec::{Exec, State, pend_bits, sevonpend_armed, sevonpend_event};
 use sys::{Exception, Sys};
 
 pub use coproc::{COPROCESSOR, Coprocessor, CoprocessorPort};
+pub use sys::{BitBand, BitBanding};
 pub use sys::{CPUID_CORTEX_M4, CPUID_CORTEX_M7, CPUID_SC300, SYST_CALIB_UNKNOWN};
 pub use sys::{Idau, IdauAttr, IdauRegion};
+
+/// The [`Device::export`] under which a core that decodes the bit-band alias
+/// windows publishes a [`BitBanding`], as
+/// [`Export::Opaque`](rsemu_core::device::Export::Opaque).
+///
+/// The way to ask through a `dyn Device`, which is all a debugger stub or a
+/// monitor holds:
+///
+/// ```
+/// use rsemu_core::device::Device;
+/// use rsemu_cpu_arm::v7m::{ArmV7m, BIT_BAND, BitBanding, Config};
+///
+/// fn banding(device: &dyn Device) -> Option<BitBanding> {
+///     let handle = device.export(BIT_BAND)?.opaque()?.clone();
+///     handle.downcast::<BitBanding>().ok().map(|b| *b)
+/// }
+///
+/// let m4 = ArmV7m::new(Config::CORTEX_M4);
+/// let map = banding(&m4).expect("a Cortex-M4 bit-bands");
+/// let bit = map.target(0x2200_0024).unwrap();
+/// assert_eq!((bit.byte, bit.bit), (0x2000_0001, 1));
+/// assert!(banding(&ArmV7m::new(Config::CORTEX_M7)).is_none());
+/// ```
+///
+/// `None` from a core is the answer "no alias here": the part has none
+/// (a Cortex-M7, every ARMv6-M and Armv8-M part) or the board switched it
+/// off (`bit-band = false`, [`Config::with_bit_band`]). Every other device
+/// answers `None` too, by the trait's default.
+///
+/// The number is this crate's, taken from outside the range `rsemu-core`
+/// hands out, because the handle's type is this crate's as well.
+pub const BIT_BAND: rsemu_core::device::ExportId = rsemu_core::device::ExportId(0x4d42);
 
 #[cfg(feature = "cpu-arm-v8m")]
 pub use v8m::{CPUID_CORTEX_M33, CPUID_CORTEX_M35P};
@@ -2582,6 +2615,14 @@ impl ArmV7m {
         self.cfg
     }
 
+    /// The bit-band alias windows, if this core decodes them
+    /// ([`Config::bit_band`]). The same answer a holder of a `dyn Device`
+    /// gets from [`BIT_BAND`].
+    #[must_use]
+    pub fn bit_banding(&self) -> Option<BitBanding> {
+        self.cfg.bit_band.then(BitBanding::new)
+    }
+
     /// Read `S0`–`S31`.
     ///
     /// Separate from [`ArmV7m::regs`] rather than a field of [`Regs`]: a
@@ -4387,6 +4428,14 @@ pub fn register(reg: &mut Registry) -> Result<()> {
 impl Device for ArmV7m {
     fn class(&self) -> &'static DeviceClass {
         &CLASS
+    }
+
+    fn export(&self, which: rsemu_core::device::ExportId) -> Option<rsemu_core::device::Export> {
+        if which != BIT_BAND {
+            return None;
+        }
+        let map: Arc<dyn ::core::any::Any + Send + Sync> = Arc::new(self.bit_banding()?);
+        Some(rsemu_core::device::Export::Opaque(map))
     }
 
     fn set_spin_detector(&self, cpu: u32, detector: Option<Arc<spin::Detector>>) -> bool {
