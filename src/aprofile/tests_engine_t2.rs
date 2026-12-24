@@ -203,6 +203,18 @@ fn random_stream(random: &mut impl FnMut() -> u32) -> Vec<u16> {
             compare: bool,
             skip: usize,
         },
+        /// A branch to an address in a register or on the stack, to the
+        /// start of the instruction `skip` past the next.
+        Indirect {
+            how: u32,
+            skip: usize,
+        },
+        /// `TBB` or `TBH` on a one-bit index, each entry a `skip`.
+        Table {
+            half: bool,
+            rm: u16,
+            skips: [usize; 2],
+        },
     }
     let low = |w: u32| w & 7;
     // Not the stack pointer or r11, which the loads and stores go through.
@@ -310,12 +322,27 @@ fn random_stream(random: &mut impl FnMut() -> u32) -> Vec<u16> {
                     (0xf080 | (rd << 8) | (op << 4) | rm) as u16,
                 ]
             }
-            // `MUL`, `MLA` and `UMULL`: interpreted, their cost being the
-            // multiplier's.
+            // `MUL`, `MLA`, `MLS`, the long multiplies and the divides:
+            // their cost is the multiplier's, and a divisor may be zero.
             21 => {
-                let (a, b) =
-                    [(0xfb00, 0xf000), (0xfb00, 0x0000), (0xfba0, 0x0000)][(x % 3) as usize];
-                let ra = if b == 0 { any(x >> 8) } else { 0 };
+                let (a, b) = [
+                    (0xfb00, 0xf000),
+                    (0xfb00, 0x0000),
+                    (0xfb00, 0x0010),
+                    (0xfba0, 0x0000),
+                    (0xfb80, 0x0000),
+                    (0xfbe0, 0x0000),
+                    (0xfbc0, 0x0000),
+                    (0xfbb0, 0xf0f0),
+                    (0xfb90, 0xf0f0),
+                ][(x % 9) as usize];
+                let ra = if b & 0xf000 == 0 { any(x >> 8) } else { 0 };
+                // The halves of a long result are two registers.
+                let ra = if a >= 0xfb80 && ra == rd {
+                    any(u32::from(ra != 0) ^ 1)
+                } else {
+                    ra
+                };
                 alloc::vec![(a | rn) as u16, (b | (ra << 12) | (rd << 8) | rm) as u16]
             }
             // Loads and stores against the stack pointer, which nothing
@@ -398,12 +425,23 @@ fn random_stream(random: &mut impl FnMut() -> u32) -> Vec<u16> {
                     skip: (w >> 12) as usize % 3,
                 });
             }
+            5 => items.push(Item::Indirect {
+                how: (w >> 4) % 5,
+                skip: (w >> 12) as usize % 3,
+            }),
+            6 if w & 0x10 == 0 => items.push(Item::Table {
+                half: w & 0x20 != 0,
+                rm: low(w >> 8) as u16,
+                skips: [(w >> 12) as usize % 3, (w >> 16) as usize % 3],
+            }),
             _ => items.push(Item::Plain(plain(random))),
         }
     }
     let size = |item: &Item| match item {
         Item::Plain(halves) => halves.len(),
         Item::Forward { .. } => 1,
+        Item::Indirect { how, .. } => [4, 4, 4, 6, 7][*how as usize],
+        Item::Table { half, .. } => 5 + usize::from(*half),
     };
     let mut halves = Vec::new();
     for (n, item) in items.iter().enumerate() {
@@ -423,6 +461,39 @@ fn random_stream(random: &mut impl FnMut() -> u32) -> Vec<u16> {
                 } else {
                     base | distance
                 });
+            }
+            Item::Indirect { how, skip } => {
+                // `mov ip, pc` reads its own address plus four; the group
+                // ends `tail` halfwords after that, and the target is odd:
+                // it is Thumb code.
+                let over: usize = items[n + 1..].iter().take(*skip).map(size).sum();
+                let tail = size(item) - 2;
+                halves.push(0x46fc); // mov ip, pc
+                halves.push(0xf10c); // add.w ip, ip, #...
+                halves.push(0x0c00 | ((tail + over) * 2 + 1) as u16);
+                match how {
+                    0 => halves.push(0x4760),                             // bx ip
+                    1 => halves.push(0x47e0),                             // blx ip
+                    2 => halves.push(0x46e7),                             // mov pc, ip
+                    3 => halves.extend([0xf84d, 0xcd04, 0xbd00]), // str ip, [sp, #-4]! ; pop {pc}
+                    _ => halves.extend([0xf84d, 0xcd04, 0xf85d, 0xfb04]), // ... ; ldr pc, [sp], #4
+                }
+            }
+            Item::Table { half, rm, skips } => {
+                let entries = usize::from(*half) + 1;
+                let over = |skip: usize| -> usize {
+                    items[n + 1..].iter().take(skip).map(size).sum::<usize>() + entries
+                };
+                halves.push(0xf000 | rm); // and.w rm, rm, #1
+                halves.push((rm << 8) | 1);
+                halves.push(0xe8df); // tbb/tbh [pc, rm]
+                halves.push(0xf000 | (u16::from(*half) << 4) | rm);
+                if *half {
+                    halves.push(over(skips[0]) as u16);
+                    halves.push(over(skips[1]) as u16);
+                } else {
+                    halves.push((over(skips[0]) | (over(skips[1]) << 8)) as u16);
+                }
             }
         }
     }
@@ -830,6 +901,713 @@ fn a_store_to_read_only_memory_is_the_interpreters() {
             assert_eq!(target.cpu.reg(1), 0x5a5a_5a5a, "the ROM is unchanged");
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Calls, returns, switches, conditional accesses, multiplies and divides
+// ---------------------------------------------------------------------------
+
+/// Calls with a frame returning through `POP {.., pc}`, leaves returning
+/// with `BX lr`, a call through a register and a return through a reloaded
+/// LR.
+fn call_program() -> Vec<u8> {
+    thumb(&[
+        0xf44f, 0x4000, // 00: mov.w   r0, #32768
+        0x4685, // 04: mov     sp, r0
+        0x2400, // 06: movs    r4, #0
+        0x2600, // 08: movs    r6, #0
+        0xf20f, 0x0732, // 0a: addw    r7, pc, #50
+        0xf047, 0x0701, // 0e: orr.w   r7, r7, #1
+        0x3401, // 12: adds    r4, #1
+        0x4620, // 14: mov     r0, r4
+        0xf000, 0xf808, // 16: bl      2a
+        0x1836, // 1a: adds    r6, r6, r0
+        0xf014, 0x0f03, // 1c: tst.w   r4, #3
+        0xd1f7, // 20: bne.n   12
+        0x4630, // 22: mov     r0, r6
+        0x47b8, // 24: blx     r7
+        0x4046, // 26: eors    r6, r0
+        0xe7f3, // 28: b.n     12
+        0xb530, // 2a: push    {r4, r5, lr}
+        0x4604, // 2c: mov     r4, r0
+        0xf000, 0xf806, // 2e: bl      3e
+        0x4605, // 32: mov     r5, r0
+        0x1ce0, // 34: adds    r0, r4, #3
+        0xf000, 0xf806, // 36: bl      46
+        0x4428, // 3a: add     r0, r5
+        0xbd30, // 3c: pop     {r4, r5, pc}
+        0xea80, 0x00d0, // 3e: eor.w   r0, r0, r0, lsr #3
+        0x3007, // 42: adds    r0, #7
+        0x4770, // 44: bx      lr
+        0xb580, // 46: push    {r7, lr}
+        0x0081, // 48: lsls    r1, r0, #2
+        0x4408, // 4a: add     r0, r1
+        0xf7ff, 0xfff7, // 4c: bl      3e
+        0xf8dd, 0xe004, // 50: ldr.w   lr, [sp, #4]
+        0xf85d, 0x7b08, // 54: ldr.w   r7, [sp], #8
+        0x4770, // 58: bx      lr
+    ])
+}
+
+/// Two dense switches, through `TBB` and through `TBH`.
+fn switch_program() -> Vec<u8> {
+    thumb(&[
+        0x2400, // 00: movs    r4, #0
+        0x2600, // 02: movs    r6, #0
+        0x3401, // 04: adds    r4, #1
+        0xea84, 0x00d4, // 06: eor.w   r0, r4, r4, lsr #3
+        0xf000, 0x0007, // 0a: and.w   r0, r0, #7
+        0xe8df, 0xf000, // 0e: tbb     [pc, r0]
+        0x0604, // 12: (table)
+        0x0b09, // 14: (table)
+        0x060e, // 16: (table)
+        0x0410, // 18: (table)
+        0x3601, // 1a: adds    r6, #1
+        0xe00a, // 1c: b.n     34
+        0xea86, 0x0684, // 1e: eor.w   r6, r6, r4, lsl #2
+        0xe007, // 22: b.n     34
+        0x1b36, // 24: subs    r6, r6, r4
+        0xe005, // 26: b.n     34
+        0xeb06, 0x0646, // 28: add.w   r6, r6, r6, lsl #1
+        0xe002, // 2c: b.n     34
+        0x43f6, // 2e: mvns    r6, r6
+        0xe000, // 30: b.n     34
+        0xba36, // 32: rev     r6, r6
+        0xf3c6, 0x1101, // 34: ubfx    r1, r6, #4, #2
+        0xe8df, 0xf011, // 38: tbh     [pc, r1, lsl #1]
+        0x0004, // 3c: (table)
+        0x0006, // 3e: (table)
+        0x0009, // 40: (table)
+        0x000c, // 42: (table)
+        0x3603, // 44: adds    r6, #3
+        0xe7dd, // 46: b.n     4
+        0xeb06, 0x1674, // 48: add.w   r6, r6, r4, ror #5
+        0xe7da, // 4c: b.n     4
+        0xf486, 0x46aa, // 4e: eor.w   r6, r6, #21760
+        0xe7d7, // 52: b.n     4
+        0x3e01, // 54: subs    r6, #1
+        0xe7d5, // 56: b.n     4
+    ])
+}
+
+/// Conditional loads and stores in `IT` blocks.
+fn conditional_program() -> Vec<u8> {
+    thumb(&[
+        0xf44f, 0x3780, // 00: mov.w   r7, #65536
+        0x2500, // 04: movs    r5, #0
+        0x2600, // 06: movs    r6, #0
+        0x3501, // 08: adds    r5, #1
+        0xf005, 0x00ff, // 0a: and.w   r0, r5, #255
+        0xf857, 0x1020, // 0e: ldr.w   r1, [r7, r0, lsl #2]
+        0xf015, 0x0f04, // 12: tst.w   r5, #4
+        0xbf14, // 16: ite     ne
+        0xf847, 0x5020, // 18: strne.w r5, [r7, r0, lsl #2]
+        0x687a, // 1c: ldreq   r2, [r7, #4]
+        0x4291, // 1e: cmp     r1, r2
+        0xbf84, // 20: itt     hi
+        0x60b9, // 22: strhi   r1, [r7, #8]
+        0x7a7b, // 24: ldrbhi  r3, [r7, #9]
+        0x08a8, // 26: lsrs    r0, r5, #2
+        0xbf2a, // 28: itet    cs
+        0x89b9, // 2a: ldrhcs  r1, [r7, #12]
+        0x743d, // 2c: strbcc  r5, [r7, #16]
+        0x1876, // 2e: addcs   r6, r6, r1
+        0x2b00, // 30: cmp     r3, #0
+        0xbf08, // 32: it      eq
+        0xf8d7, 0x3400, // 34: ldreq.w r3, [r7, #1024]
+        0x441e, // 38: add     r6, r3
+        0xea96, 0x0f45, // 3a: teq     r6, r5, lsl #1
+        0xbf44, // 3e: itt     mi
+        0xf8c7, 0x6400, // 40: strmi.w r6, [r7, #1024]
+        0x81be, // 44: strhmi  r6, [r7, #12]
+        0xe7df, // 46: b.n     8
+    ])
+}
+
+/// `MUL`, `UDIV` with `MLS`, `UMULL`, `MLA`, `SDIV`, `MULS` and `SMULL`.
+fn multiply_program() -> Vec<u8> {
+    thumb(&[
+        0xf647, 0x18b1, // 00: movw    r8, #31153
+        0xf6c9, 0x6837, // 04: movt    r8, #40503
+        0x270a, // 08: movs    r7, #10
+        0x2500, // 0a: movs    r5, #0
+        0x2601, // 0c: movs    r6, #1
+        0x3501, // 0e: adds    r5, #1
+        0xfb05, 0xf008, // 10: mul.w   r0, r5, r8
+        0xea80, 0x30d0, // 14: eor.w   r0, r0, r0, lsr #15
+        0xf240, 0x31e8, // 18: movw    r1, #1000
+        0xfbb0, 0xf2f1, // 1c: udiv    r2, r0, r1
+        0xfb02, 0x0311, // 20: mls     r3, r2, r1, r0
+        0xfba0, 0x1208, // 24: umull   r1, r2, r0, r8
+        0x441e, // 28: add     r6, r3
+        0x4416, // 2a: add     r6, r2
+        0xfb06, 0x1607, // 2c: mla     r6, r6, r7, r1
+        0xfb96, 0xf0f7, // 30: sdiv    r0, r6, r7
+        0x4368, // 34: muls    r0, r5
+        0xfb80, 0x2306, // 36: smull   r2, r3, r0, r6
+        0x405e, // 3a: eors    r6, r3
+        0xe7e7, // 3c: b.n     e
+    ])
+}
+
+/// ARM and Thumb code calling each other every way there is: `BLX` through
+/// a register and to an immediate in both directions, `BX`, a jump table
+/// through the ALU, `MOV pc` and `LDR pc` under a condition, `POP {.., pc}`
+/// into either state, and conditional loads, stores, multiplies and
+/// register-controlled shifts in ARM state.
+fn interworking_program() -> Vec<u8> {
+    let mut program = arm(&[
+        0xe3a0_d902, // 00: mov     sp, #32768
+        0xe3a0_4000, // 04: mov     r4, #0
+        0xe3a0_6000, // 08: mov     r6, #0
+        0xe3a0_7801, // 0c: mov     r7, #65536
+        0xe284_4001, // 10: add     r4, r4, #1
+        0xe28f_00bc, // 14: add     r0, pc, #188
+        0xe380_0001, // 18: orr     r0, r0, #1
+        0xe12f_ff30, // 1c: blx     r0
+        0xe086_6000, // 20: add     r6, r6, r0
+        0xe1a0_0004, // 24: mov     r0, r4
+        0xfa00_002f, // 28: blx     ec
+        0xe026_6000, // 2c: eor     r6, r6, r0
+        0xe28f_106c, // 30: add     r1, pc, #108
+        0xe1a0_e00f, // 34: mov     lr, pc
+        0xe12f_ff11, // 38: bx      r1
+        0xe204_2003, // 3c: and     r2, r4, #3
+        0xe08f_f102, // 40: add     pc, pc, r2, lsl #2
+        0xe320_f000, // 44: nop     {0}
+        0xea00_0002, // 48: b       58
+        0xea00_0003, // 4c: b       60
+        0xea00_0007, // 50: b       74
+        0xea00_000c, // 54: b       8c
+        0xe286_6001, // 58: add     r6, r6, #1
+        0xea00_000b, // 5c: b       90
+        0xe314_0004, // 60: tst     r4, #4
+        0xe28f_3024, // 64: add     r3, pc, #36
+        0x11a0_f003, // 68: movne   pc, r3
+        0xe246_6003, // 6c: sub     r6, r6, #3
+        0xea00_0006, // 70: b       90
+        0xe28f_3014, // 74: add     r3, pc, #20
+        0xe587_3020, // 78: str     r3, [r7, #32]
+        0xe314_0008, // 7c: tst     r4, #8
+        0x0597_f020, // 80: ldreq   pc, [r7, #32]
+        0xe1e0_6006, // 84: mvn     r6, r6
+        0xe597_f020, // 88: ldr     pc, [r7, #32]
+        0xeb00_0009, // 8c: bl      b8
+        0xe356_0000, // 90: cmp     r6, #0
+        0x4587_6004, // 94: strmi   r6, [r7, #4]
+        0x5597_5004, // 98: ldrpl   r5, [r7, #4]
+        0x1006_0694, // 9c: mulne   r6, r4, r6
+        0xeaff_ffda, // a0: b       10
+        0xe310_0001, // a4: tst     r0, #1
+        0x1597_2008, // a8: ldrne   r2, [r7, #8]
+        0x0587_0008, // ac: streq   r0, [r7, #8]
+        0x1086_6012, // b0: addne   r6, r6, r2, lsl r0
+        0xe12f_ff1e, // b4: bx      lr
+        0xe92d_4030, // b8: push    {r4, r5, lr}
+        0xe28f_0014, // bc: add     r0, pc, #20
+        0xe380_0001, // c0: orr     r0, r0, #1
+        0xe1a0_e00f, // c4: mov     lr, pc
+        0xe12f_ff10, // c8: bx      r0
+        0xe085_4096, // cc: umull   r4, r5, r6, r0
+        0xe086_6005, // d0: add     r6, r6, r5
+        0xe8bd_8030, // d4: pop     {r4, r5, pc}
+    ]);
+    let halves: [u16; 16] = [
+        0xb510, // d8: push    {r4, lr}
+        0x4604, // da: mov     r4, r0
+        0xf7ff, 0xefe2, // dc: blx     a4
+        0xf000, 0xf802, // e0: bl      e8
+        0x19a0, // e4: adds    r0, r4, r6
+        0xbd10, // e6: pop     {r4, pc}
+        0x3401, // e8: adds    r4, #1
+        0x46f7, // ea: mov     pc, lr
+        0x0040, // ec: lsls    r0, r0, #1
+        0xbf28, // ee: it      cs
+        0x4770, // f0: bxcs    lr
+        0x3005, // f2: adds    r0, #5
+        0x4770, // f4: bx      lr
+        0xbf00, // f6: nop
+    ];
+    program.extend(halves.iter().flat_map(|h| h.to_le_bytes()));
+    program
+}
+
+#[test]
+fn calls_switches_and_guarded_instructions_match_at_every_cut() {
+    for cfg in parts() {
+        for (n, program) in [
+            call_program(),
+            switch_program(),
+            conditional_program(),
+            multiply_program(),
+            interworking_program(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let bytes = image(&program);
+            for engine in [Engine::Jit, Engine::JitHost] {
+                let reference = machine(cfg, &bytes, Engine::Interp);
+                let target = machine(cfg, &bytes, engine);
+                compare_with_memory(&reference, &target, 4096);
+                // Every phase against every small budget: between the
+                // accesses of a `POP` that returns, between a table load and
+                // its branch, between a multiply's cycles.
+                let mut states = [false; 2];
+                for k in 0..500 {
+                    compare_with_memory(&reference, &target, k % 13 + 1);
+                    states[usize::from(reference.cpu.is_thumb())] = true;
+                }
+                compare_with_memory(&reference, &target, 30_000);
+                // A part without the divide takes the Undefined Instruction
+                // exception and stays in its vector.
+                if reference.cpu.pc() < 0x20 {
+                    assert!(n == 3, "program {n} left for a vector");
+                    continue;
+                }
+                assert!(states[1], "program {n} never stopped in Thumb state");
+                assert!(n != 4 || states[0], "never stopped in ARM state");
+                let stats = target.cpu.jit_stats().unwrap();
+                assert!(
+                    stats.retired > 20 * stats.interpreted,
+                    "program {n} was not translated: {stats:?}"
+                );
+                // The two that keep everything in registers can be put back
+                // where they were: memory is not in a core's snapshot.
+                if n == 1 || n == 3 {
+                    let saved = snapshot(&target.cpu);
+                    target.cpu.run(8192);
+                    restore(&target.cpu, &saved);
+                    restore(&reference.cpu, &saved);
+                    compare(&reference, &target, 8192);
+                }
+            }
+        }
+    }
+}
+
+/// A multiply's cost is the multiplier's: one cycle and one more for each
+/// further byte of `Rs` that is not all sign -- or, for the unsigned long
+/// forms, not all zero. A block charges exactly that.
+#[test]
+fn a_multiply_in_a_block_costs_what_its_multiplier_says() {
+    // muls r0, r1 ; mul r2, r1, r3 ; umull r4, r5, r1, r3 ; smull r6, r7, r1, r3
+    // mla r2, r1, r3, r2 ; mls r2, r1, r3, r2 ; umlal r4, r5, r1, r3 ; b .-26
+    let halves = [
+        0x4348, 0xfb01, 0xf203, 0xfba1, 0x4503, 0xfb81, 0x6703, 0xfb01, 0x2203, 0xfb01, 0x2213,
+        0xfbe1, 0x4503, 0xe7f1,
+    ];
+    let bytes = image(&thumb(&halves));
+    let multipliers = [
+        0u32,
+        1,
+        0x7f,
+        0x80,
+        0xff,
+        0x100,
+        0x7fff,
+        0x8000,
+        0xffff,
+        0x1_0000,
+        0x7f_ffff,
+        0x80_0000,
+        0xff_ffff,
+        0x100_0000,
+        0x7fff_ffff,
+        0x8000_0000,
+        0xff00_0000,
+        0xff80_0000,
+        0xffff_0000,
+        0xffff_8000,
+        0xffff_ff00,
+        0xffff_ff80,
+        0xffff_ffff,
+        0x1234_5678,
+    ];
+    let mut costs = alloc::collections::BTreeSet::new();
+    for cfg in parts() {
+        for engine in [Engine::Jit, Engine::JitHost] {
+            for &rs in &multipliers {
+                let reference = machine(cfg, &bytes, Engine::Interp);
+                let target = machine(cfg, &bytes, engine);
+                // Through the veneer, then the multiplier in every role.
+                compare(&reference, &target, 20);
+                for m in [&reference, &target] {
+                    m.cpu.set_reg(0, rs);
+                    m.cpu.set_reg(1, 0x0003_0201);
+                    m.cpu.set_reg(3, rs);
+                }
+                let before = reference.cpu.cycles();
+                // Often enough for the engine to have translated the loop.
+                compare(&reference, &target, 3000);
+                costs.insert(reference.cpu.cycles() - before);
+                for k in 0..40 {
+                    compare(&reference, &target, k % 5 + 1);
+                }
+                assert_translated(&target.cpu, engine);
+            }
+        }
+    }
+    assert!(
+        costs.len() > 4,
+        "the multipliers all cost the same: {costs:?}"
+    );
+}
+
+/// A divide by zero gives zero and the one signed overflow wraps; neither is
+/// something the host's divide may be asked for.
+#[test]
+fn a_divide_in_a_block_has_the_architectures_corners() {
+    // udiv r2, r0, r1 ; sdiv r3, r0, r1 ; adds r4, r2, r3 ; b .-10
+    let halves = [0xfbb0, 0xf2f1, 0xfb90, 0xf3f1, 0x18d4, 0xe7f9];
+    let bytes = image(&thumb(&halves));
+    let values = [
+        0u32,
+        1,
+        2,
+        7,
+        0x7fff_ffff,
+        0x8000_0000,
+        0xffff_ffff,
+        0xffff_fff9,
+    ];
+    for cfg in parts() {
+        // Not every part with Thumb-2 has the divide.
+        let probe = machine(cfg, &bytes, Engine::Interp);
+        probe.cpu.run(12);
+        if probe.cpu.pc() < 0x20 {
+            continue;
+        }
+        for engine in [Engine::Jit, Engine::JitHost] {
+            for &n in &values {
+                for &m in &values {
+                    let reference = machine(cfg, &bytes, Engine::Interp);
+                    let target = machine(cfg, &bytes, engine);
+                    compare(&reference, &target, 20);
+                    for machine in [&reference, &target] {
+                        machine.cpu.set_reg(0, n);
+                        machine.cpu.set_reg(1, m);
+                    }
+                    compare(&reference, &target, 1000);
+                    let want = n.checked_div(m).unwrap_or(0);
+                    assert_eq!(target.cpu.reg(2), want, "{n:#x} / {m:#x}");
+                    let want = match m {
+                        0 => 0,
+                        _ => (n as i32).wrapping_div(m as i32) as u32,
+                    };
+                    assert_eq!(target.cpu.reg(3), want, "{n:#x} / {m:#x} signed");
+                    assert_translated(&target.cpu, engine);
+                }
+            }
+        }
+    }
+}
+
+/// A return or an indirect call to an address the state it selects cannot
+/// fetch from, into a hole, or into the middle of an `IT` block's code, is
+/// taken by the block and what follows is the interpreter's.
+#[test]
+fn an_indirect_branch_to_anywhere_is_what_the_interpreter_makes_of_it() {
+    // At 0x28, and round again while r1 says so; behind it ARM code that an
+    // unaligned fetch would read as something else.
+    let bytes = image(&thumb(&[
+        0x3001, // 28: adds r0, #1
+        0x4708, // 2a: bx   r1
+        0x2001, 0xe28f, // 2c: add r2, pc, #1
+        0x3001, 0xe283, // 30: add r3, r3, #1
+        0x4002, 0xe084, // 34: add r4, r4, r2
+        0xff15, 0xe12f, // 38: bx  r5 -- back to the loop, so each target is hot
+    ]));
+    for cfg in parts() {
+        for engine in [Engine::Jit, Engine::JitHost] {
+            for target_pc in [
+                0x28u32, // Thumb code, as ARM
+                0x2b,    // the middle of an instruction
+                0x2c,    // ARM code
+                0x2d,    // ARM code, as Thumb
+                0x2e,    // ARM state at an address that is not a word's
+                0x32,
+                0x0010_0000, // past the end of memory
+                0x0010_0001,
+                0xffff_fffe,
+                0xffff_ffff,
+            ] {
+                let reference = machine(cfg, &bytes, Engine::Interp);
+                let target = machine(cfg, &bytes, engine);
+                // Round the loop behind the `BX` until it is translated.
+                for m in [&reference, &target] {
+                    m.cpu.set_reg(1, 0x29);
+                    m.cpu.set_reg(5, 0x29);
+                }
+                compare(&reference, &target, 400);
+                for m in [&reference, &target] {
+                    m.cpu.set_reg(1, target_pc);
+                }
+                for k in 0..24 {
+                    compare(&reference, &target, k % 3 + 1);
+                }
+                compare(&reference, &target, 3000);
+                for k in 0..24 {
+                    compare(&reference, &target, k % 5 + 1);
+                }
+            }
+        }
+    }
+}
+
+/// The flags of a long multiply are the 64-bit result's: a product whose
+/// low word is zero is not zero.
+#[test]
+fn a_long_multiply_sets_its_flags_from_all_sixty_four_bits() {
+    let program = arm(&[
+        0xe094_5391, // 20: umulls r5, r4, r1, r3
+        0x0286_6001, // 24: addeq  r6, r6, #1
+        0x4287_7001, // 28: addmi  r7, r7, #1
+        0xe0d4_5391, // 2c: smulls r5, r4, r1, r3
+        0x0286_6001, // 30: addeq  r6, r6, #1
+        0x4287_7001, // 34: addmi  r7, r7, #1
+        0xeaff_fff8, // 38: b      20
+    ]);
+    let bytes = image(&program);
+    let mut parts = parts();
+    parts.push(Config::ARM1176JZFS);
+    for cfg in parts {
+        for engine in [Engine::Jit, Engine::JitHost] {
+            for (a, b) in [
+                (0x1_0000u32, 0x1_0000u32),
+                (0x8000_0000, 2),
+                (0, 5),
+                (0xffff_ffff, 0xffff_ffff),
+                (0x8000_0000, 0x8000_0000),
+                (0x4000_0000, 0xffff_fffc),
+            ] {
+                let reference = machine(cfg, &bytes, Engine::Interp);
+                let target = machine(cfg, &bytes, engine);
+                for m in [&reference, &target] {
+                    m.cpu.set_reg(1, a);
+                    m.cpu.set_reg(3, b);
+                }
+                compare(&reference, &target, 3000);
+                for k in 0..30 {
+                    compare(&reference, &target, k % 5 + 1);
+                }
+                assert_translated(&target.cpu, engine);
+            }
+        }
+    }
+}
+
+/// A source the guard has passed is entered again in the same run without
+/// being read again -- unless the run stored into it. Here one block rewrites
+/// another, which the run has already been through, and branches to it.
+#[test]
+fn a_store_into_a_block_the_run_has_been_through_is_seen_at_its_next_entry() {
+    let halves = [
+        0xf04f, 0x0328, // 00: mov.w r3, #40       the patched instruction
+        0xf243, 0x0101, // 04: movw  r1, #12289    adds r0, #1
+        0xf243, 0x0202, // 08: movw  r2, #12290    adds r0, #2
+        0x3001, // 0c: adds r0, #1 -- at 0x34, and rewritten each round
+        0xe7ff, // 0e: b    10
+        0x3401, // 10: adds r4, #1
+        0xf014, 0x0f01, // 12: tst.w r4, #1
+        0xbf14, // 16: ite  ne
+        0x8199, // 18: strhne r1, [r3, #12]
+        0x819a, // 1a: strheq r2, [r3, #12]
+        0xe7f6, // 1c: b    c
+    ];
+    let bytes = image(&thumb(&halves));
+    for cfg in parts() {
+        for engine in [Engine::Jit, Engine::JitHost] {
+            let reference = machine(cfg, &bytes, Engine::Interp);
+            let target = machine(cfg, &bytes, engine);
+            // Long budgets: many rounds in one run.
+            for _ in 0..8 {
+                compare(&reference, &target, 5000);
+            }
+            for k in 0..60 {
+                compare(&reference, &target, k % 9 + 1);
+            }
+            compare(&reference, &target, 5000);
+            assert_translated(&target.cpu, engine);
+            assert!(target.cpu.reg(0) > 1000, "the loop did not run");
+        }
+    }
+}
+
+/// ARM state: conditional loads, stores and block transfers, multiplies
+/// under a condition, and every conditional way into the PC, in a random
+/// order under random flags.
+#[test]
+fn random_arm_streams_with_guarded_instructions_match_at_ir_exits() {
+    let mut seed = 0x51c0_ffeeu32;
+    let mut random = move || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        seed >> 4 ^ seed << 9
+    };
+    let mut parts = parts();
+    parts.push(Config::ARM1176JZFS);
+    let mut lifted = 0u64;
+    for round in 0..120 {
+        let mut words: Vec<u32> = Vec::new();
+        while words.len() < 40 {
+            let w = random();
+            let x = random();
+            let cond = if w & 3 == 0 { 14 } else { (w >> 2) % 15 } << 28;
+            let low = |v: u32| v & 7;
+            // Where this group ends, for the ones that jump: a group is
+            // followed by at least four more words.
+            match (w >> 8) % 16 {
+                // Flags to predicate the rest on.
+                0 | 1 => words.push(0xe150_0000 | (low(x) << 16) | low(x >> 4)), // cmp
+                // ldr/str/ldrb/strb, immediate offset from r11.
+                2..=4 => {
+                    let byte = x >> 8 & 1;
+                    let load = x >> 9 & 1;
+                    let offset =
+                        (x >> 16 & 0xff) & if byte == 1 || x & 0x40 != 0 { !0 } else { !3 };
+                    words.push(
+                        cond | 0x0580_b000 | (byte << 22) | (load << 20) | (low(x) << 12) | offset,
+                    );
+                }
+                // ldrh/strh/ldrsb/ldrsh.
+                5 => {
+                    let op = [0x01c0_b0b0u32, 0x01d0_b0b0, 0x01d0_b0d0, 0x01d0_b0f0]
+                        [(x >> 8 & 3) as usize];
+                    words.push(cond | op | (low(x) << 12) | ((x >> 16 & 7) << 1));
+                }
+                // A scaled register offset, post-indexed through r10.
+                6 => {
+                    let load = x >> 9 & 1;
+                    words.push(cond | 0x0680_a100 | (load << 20) | (low(x) << 12) | 9);
+                }
+                // push/pop of low registers.
+                7 => {
+                    let list = (x >> 16 & 0xff).max(1);
+                    words.push(
+                        cond | if x & 0x100 == 0 {
+                            0x092d_0000
+                        } else {
+                            0x08bd_0000
+                        } | list,
+                    );
+                }
+                // mul, mla, umull, smull, umlal, smlal, with and without S.
+                8 | 9 => {
+                    let op = (x >> 8) % 6;
+                    let s = (x >> 12 & 1) << 20;
+                    let (rd, rn) = (low(x), low(x >> 4));
+                    let (rm, rs) = (low(x >> 16), low(x >> 20));
+                    words.push(match op {
+                        0 => cond | s | (rd << 16) | (rs << 8) | 0x90 | rm,
+                        1 => {
+                            cond | 0x0020_0000 | s | (rd << 16) | (rn << 12) | (rs << 8) | 0x90 | rm
+                        }
+                        _ => {
+                            let rdlo = if rd == rn { (rn + 1) & 7 } else { rn };
+                            cond | ((op + 2) << 21)
+                                | s
+                                | (rd << 16)
+                                | (rdlo << 12)
+                                | (rs << 8)
+                                | 0x90
+                                | rm
+                        }
+                    });
+                }
+                // A register-controlled shift under a condition.
+                10 => words.push(
+                    cond | 0x0080_0010
+                        | ((x >> 8 & 1) << 20)
+                        | (low(x) << 16)
+                        | (low(x >> 4) << 12)
+                        | (low(x >> 16) << 8)
+                        | ((x >> 20 & 3) << 5)
+                        | low(x >> 24),
+                ),
+                // add<c> pc, pc, #4*skip: forward through the ALU.
+                11 => words.push(cond | 0x028f_f000 | (((x >> 8) % 3) * 4)),
+                // add ip, pc, #n ; bx<c>/blx<c> ip.
+                12 => {
+                    let skip = (x >> 8) % 3;
+                    words.push(0xe28f_c000 | (skip * 4));
+                    words.push(cond | if x & 1 == 0 { 0x012f_ff1c } else { 0x012f_ff3c });
+                }
+                // ldr<c> pc, [pc] ; b over ; the address.
+                13 => {
+                    let skip = (x >> 8) % 3;
+                    let here = 0x20 + words.len() as u32 * 4;
+                    words.push(cond | 0x059f_f000);
+                    words.push(0xea00_0000);
+                    words.push(here + 12 + skip * 4);
+                }
+                // add ip, pc, #n ; str ip, [sp, #-4]! ; ldm<c> sp!, {pc}.
+                14 => {
+                    let skip = (x >> 8) % 3;
+                    words.push(0xe28f_c004 + skip * 4);
+                    words.push(0xe52d_c004);
+                    words.push(cond | 0x08bd_8000);
+                    // Not taken: drop the word again.
+                    words.push(0xe28d_d004); // add sp, sp, #4
+                }
+                // A plain move or add, so the registers keep moving.
+                _ => words.push(
+                    cond | 0x0080_0000
+                        | (low(x) << 16)
+                        | (low(x >> 4) << 12)
+                        | (x >> 8 & 0xf00)
+                        | low(x >> 24),
+                ),
+            }
+        }
+        // Room for a forward jump from the last group to land in.
+        words.extend([0xe1a0_0000; 4]); // nop
+        let back = (words.len() as u32 + 2).wrapping_neg() & 0x00ff_ffff;
+        words.push(0xea00_0000 | back);
+        let mut bytes = image(&arm(&words));
+        put_word(&mut bytes, 0x80, 0xe289_9001); // irq: add r9,r9,#1
+        put_word(&mut bytes, 0x84, 0xe25e_f004); //      subs pc,lr,#4
+        let cfg = parts[round % parts.len()];
+        for engine in [Engine::Jit, Engine::JitHost] {
+            let reference = machine(cfg, &bytes, Engine::Interp);
+            let target = machine(cfg, &bytes, engine);
+            let mut values = [0u32; 9];
+            for v in &mut values {
+                *v = random();
+            }
+            for m in [&reference, &target] {
+                m.cpu.set_cpsr(m.cpu.cpsr() & !psr::I);
+                for (reg, v) in values.into_iter().enumerate() {
+                    m.cpu.set_reg(reg as u8, v);
+                }
+                m.cpu.set_reg(9, 4);
+                m.cpu.set_reg(10, 0x1_a800);
+                m.cpu.set_reg(11, 0x1_a000);
+                m.cpu.set_reg(13, 0x1_9000);
+            }
+            compare_with_memory(&reference, &target, 2048);
+            for n in 0..40 {
+                if n % 8 == 5 {
+                    for m in [&reference, &target] {
+                        m.cpu.set_irq(true);
+                    }
+                    compare(&reference, &target, 1);
+                    for m in [&reference, &target] {
+                        m.cpu.set_irq(false);
+                    }
+                }
+                compare(&reference, &target, u64::from(random() % 39 + 1));
+            }
+            assert!(
+                memory(&reference) == memory(&target),
+                "round {round}: memory"
+            );
+            lifted += target.cpu.jit_stats().unwrap().retired;
+        }
+    }
+    assert!(
+        lifted > 100_000,
+        "only {lifted} instructions ran translated"
+    );
 }
 
 /// ARM state: the four block-transfer modes, writeback before and after,

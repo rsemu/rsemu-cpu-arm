@@ -3,22 +3,40 @@
 //! device fetch or transition through flat_fetch gets its exact interpreter
 //! step. Blocks never span more than one 1 KiB TLB entry.
 //!
-//! These operations change neither execution state nor the interrupt masks,
-//! and the only memory they reach is plain RAM. Thus the only observable work
-//! between their boundaries is charging cycles. Anything else returns to the
-//! interpreter at its own PC.
+//! These operations change no interrupt mask and no mode, and the only
+//! memory they reach is plain RAM. Thus the only observable work between
+//! their boundaries is charging cycles. Anything else returns to the
+//! interpreter at its own PC. The one piece of execution state a block
+//! changes is `CPSR.T`, at an interworking exit: it is a slot, the next
+//! block is admitted for the state it holds, and it is published with the
+//! registers.
+//!
 //! A source guard checks the exact instructions on every dispatch, including
 //! entries chained from other blocks. Rewrites via aliases, DMA, debugger or
 //! snapshot load all get a fresh translation key. Direct self-links are local
 //! to a run that reaches no device, which cannot run another bus master.
+//!
+//! Within one run the guard is asked once a block rather than once an
+//! entry. A run is one call of the dispatcher: it makes no access but a
+//! block's own loads and stores, to plain RAM through translations already
+//! in the TLB, so nothing can change an instruction or where its address
+//! maps except a store the run itself makes -- and every one of those comes
+//! through here. A source the guard has passed is stamped with the run, and
+//! a later entry to it in the same run is taken on the stamp. A store into
+//! a page that holds stamped code starts a new stamp, so every source is
+//! checked again before it is entered. The pages are kept as a set of hash
+//! bits; a collision costs a recheck and nothing else. This is what makes a
+//! call, a return or a switch -- an exit to an address the block computed,
+//! which no link can be patched for -- cheap enough to be worth a block.
 //!
 //! # Loads and stores
 //!
 //! A block's access is served here only when it is the interpreter's plainest
 //! case: naturally aligned, translated by an entry already in the TLB (or
 //! with translation off), and landing in plain memory. Then a load is the
-//! read the interpreter makes and a store is the interpreter's own
-//! `Exec::store_at`. Every other access — a TLB miss, a permission or
+//! read the interpreter makes and a store is what the interpreter's
+//! `Exec::store_at` does once the address is known: the write, and the
+//! global monitor told of it. Every other access — a TLB miss, a permission or
 //! alignment fault, an unaligned access that the part splits into bytes, a
 //! device, a hole — is refused before anything has happened: the block stops
 //! at the boundary in front of the instruction, with what that instruction
@@ -76,6 +94,9 @@ pub(in crate::aprofile) struct Runtime {
     /// interpreter has that instruction, and asking the block again first
     /// would only be refused again. A hint, as `cold` is.
     refused: Option<u32>,
+    /// What a source is stamped with when the guard passes it: a new value
+    /// each run, and each time a run stores into guarded code.
+    stamp: u64,
 }
 
 #[derive(Debug, Default)]
@@ -86,6 +107,19 @@ struct Source {
     key: u64,
     words: Vec<u32>,
     ready: bool,
+    /// The run whose guard this source last passed ([`Runtime::stamp`]).
+    seen: u64,
+}
+
+/// How many bits the set of pages holding guarded code has.
+const PAGE_BITS: usize = 1024;
+
+/// The bit a physical page has in that set.
+#[inline]
+fn page_bit(pa: u32) -> (usize, u64) {
+    let page = pa >> 12;
+    let bit = (page ^ (page >> 10)) as usize & (PAGE_BITS - 1);
+    (bit / 64, 1 << (bit % 64))
 }
 
 impl Runtime {
@@ -119,6 +153,7 @@ impl Runtime {
             retired: 0,
             interpreted: 0,
             refused: None,
+            stamp: 0,
         }))
     }
 
@@ -153,11 +188,13 @@ impl Runtime {
         exec.sample_regime();
         exec.tlb
             .sync(exec.regime.generation, exec.space.generation());
+        self.stamp = self.stamp.wrapping_add(1);
         let mut front = Front {
             arch: exec.cfg.arch,
             space: exec.space,
             sources: &mut self.sources,
             serial: &mut self.serial,
+            stamp: &mut self.stamp,
             slot: 0,
             thumb,
             pending: None,
@@ -249,6 +286,7 @@ struct Front<'a> {
     space: &'a AddressSpace,
     sources: &'a mut [Source],
     serial: &'a mut u64,
+    stamp: &'a mut u64,
     slot: usize,
     thumb: bool,
     pending: Option<Translation>,
@@ -310,6 +348,13 @@ fn unchanged(span: &AccessSpan<'_>, words: &[u32], width: Width) -> bool {
         .all(|(i, &word)| span.read_value(at + i as u64 * bytes, width) == Some(u64::from(word)))
 }
 
+/// Where the source for an entry at `pc` is kept.
+#[inline]
+fn source_slot(pc: u32, thumb: bool) -> usize {
+    let address = (pc >> 1) ^ (pc >> 14) ^ u32::from(thumb);
+    address as usize & (SLOTS - 1)
+}
+
 impl Front<'_> {
     /// The physical bytes the admitted block was lifted from.
     fn code(&self) -> (u32, u32) {
@@ -340,8 +385,7 @@ impl Front<'_> {
             span.read_value(i as u64 * width.bytes(), width)
                 .map(|x| x as u32)
         };
-        let address = (pc >> 1) ^ (pc >> 14) ^ u32::from(self.thumb);
-        self.slot = address as usize & (SLOTS - 1);
+        self.slot = source_slot(pc, self.thumb);
         let s = &mut self.sources[self.slot];
         if s.pc == pc
             && s.pa == pa
@@ -350,6 +394,7 @@ impl Front<'_> {
             && s.words.len() <= limit
             && unchanged(&span, &s.words, width)
         {
+            s.seen = *self.stamp;
             return s.ready;
         }
         s.pc = pc;
@@ -367,6 +412,7 @@ impl Front<'_> {
         };
         s.words.truncate(used);
         s.ready = true;
+        s.seen = *self.stamp;
         self.pending = Some(Translation {
             block,
             insns,
@@ -384,16 +430,48 @@ impl<'h, 'e> Frontend<Host<'h, 'e>> for Front<'_> {
         }
     }
     fn enter(&mut self, pc: u64, host: &mut Host<'h, 'e>) -> Result<Entry> {
-        if ::core::mem::take(&mut self.first)
-            // A block that ended inside an `IT` block leaves the rest of it
-            // to the interpreter: every block is lifted for an entry outside
-            // one.
-            || (host.slots[lift::IT.0 as usize] == 0
-                && !host.stop
-                && !host.exec.regime_may_have_moved()
-                && self.admit(host.exec, pc as u32))
+        if ::core::mem::take(&mut self.first) {
+            host.code = self.code();
+            return Ok(Entry::Ready);
+        }
+        // An interworking exit chose the state; an address that state cannot
+        // fetch from is the interpreter's to make what it will of.
+        let thumb = host.slots[lift::T.0 as usize] != 0;
+        if ::core::mem::take(&mut host.wrote_code) {
+            *self.stamp = self.stamp.wrapping_add(1);
+        }
+        // A source this run's guard has passed, with no store into guarded
+        // code since: the module's notes say why that is enough.
+        let at = pc as u32;
+        let slot = source_slot(at, thumb);
+        let s = &self.sources[slot];
+        if s.seen == *self.stamp
+            && s.pc == at
+            && s.thumb == thumb
+            && s.ready
+            && host.slots[lift::IT.0 as usize] == 0
+            && !host.stop
+            && !host.exec.regime_may_have_moved()
+        {
+            self.slot = slot;
+            self.thumb = thumb;
+            host.code = self.code();
+            return Ok(Entry::Ready);
+        }
+        // A block that ended inside an `IT` block leaves the rest of it
+        // to the interpreter: every block is lifted for an entry outside
+        // one.
+        if host.slots[lift::IT.0 as usize] == 0
+            && !host.stop
+            && pc as u32 & if thumb { 1 } else { 3 } == 0
+            && !host.exec.regime_may_have_moved()
+            && {
+                self.thumb = thumb;
+                self.admit(host.exec, pc as u32)
+            }
         {
             host.code = self.code();
+            host.guard(host.code.0);
             Ok(Entry::Ready)
         } else {
             Ok(Entry::Leave)
@@ -411,7 +489,7 @@ impl<'h, 'e> Frontend<Host<'h, 'e>> for Front<'_> {
         }
         // Dispatcher eviction can precede eviction of a source guard.
         let s = &self.sources[self.slot];
-        let (block, insns, _) = lift::lift(&self.arch, pc as u32, self.thumb, s.key, &s.words)
+        let (block, insns, _) = lift::lift(&self.arch, pc as u32, s.thumb, s.key, &s.words)
             .expect("previously admitted instruction");
         Ok(Translation {
             block,
@@ -432,6 +510,10 @@ struct Host<'a, 'e> {
     code: (u32, u32),
     /// A store changed them: the run ends at the next boundary.
     stop: bool,
+    /// The pages holding code this run's guard has passed ([`page_bit`]).
+    guarded: [u64; PAGE_BITS / 64],
+    /// A store went into one of them: no stamp of this run stands.
+    wrote_code: bool,
     /// Physical addresses `[from, to)` known to be writable RAM and nothing
     /// else, and the topology generation that was true of.
     ram: (u64, u32, u32),
@@ -450,8 +532,9 @@ impl<'a, 'e> Host<'a, 'e> {
         }
         slots[20] = u64::from(regs.cpsr & psr::Q != 0);
         slots[21] = u64::from((regs.cpsr & psr::GE) >> 16);
+        slots[lift::T.0 as usize] = u64::from(regs.cpsr & psr::T != 0);
         let cpsr = regs.cpsr;
-        Host {
+        let mut host = Host {
             exec,
             slots,
             used: 0,
@@ -460,8 +543,20 @@ impl<'a, 'e> Host<'a, 'e> {
             cpsr,
             code,
             stop: false,
+            guarded: [0; PAGE_BITS / 64],
+            wrote_code: false,
             ram: (0, 0, 0),
-        }
+        };
+        // A block lies within one small page of the TLB, so within one page.
+        host.guard(code.0);
+        host
+    }
+
+    /// Note that the page at `pa` holds code the guard has passed.
+    #[inline]
+    fn guard(&mut self, pa: u32) {
+        let (word, bit) = page_bit(pa);
+        self.guarded[word] |= bit;
     }
     fn publish(self, pc: u32) {
         let regs = &mut self.exec.state.regs;
@@ -473,6 +568,12 @@ impl<'a, 'e> Host<'a, 'e> {
         regs.cpsr |= ((self.slots[20] as u32 & 1) << 27) | ((self.slots[21] as u32 & 15) << 16);
         for (i, &slot) in self.slots[16..20].iter().enumerate() {
             regs.cpsr |= ((slot & 1) as u32) << (31 - i);
+        }
+        // What an interworking exit left; the entry's otherwise.
+        if self.slots[lift::T.0 as usize] & 1 != 0 {
+            regs.cpsr |= psr::T;
+        } else {
+            regs.cpsr &= !psr::T;
         }
         // Clear at the entry and on a part without Thumb-2, where nothing
         // writes it and the bits are not this engine's to touch.
@@ -486,6 +587,7 @@ impl<'a, 'e> Host<'a, 'e> {
 impl Exec<'_> {
     /// Where an access a block makes lands, if it is one a block may make:
     /// naturally aligned and translated without a walk.
+    #[inline]
     fn lifted_address(&mut self, va: u32, width: Width, kind: AccessKind) -> Option<u32> {
         // The interpreter settles the regime before every instruction; a
         // block does at its entry, so an access made after another core has
@@ -493,29 +595,23 @@ impl Exec<'_> {
         if !width.is_aligned(u64::from(va)) || self.regime_may_have_moved() {
             return None;
         }
-        let pa = if self.regime.translating {
+        if self.regime.translating {
             let privileged = self.privileged();
-            self.tlb.resident(kind, Va(va), privileged)?.0
+            Some(self.tlb.resident(kind, Va(va), privileged)?.0)
         } else {
-            va
-        };
-        // Plain memory, to the end of the operand: a device is the
-        // interpreter's, with the cycle count where the device expects it.
-        let span = self.derived.mem.load_span(self.space, u64::from(pa))?;
-        (span.len() >= width.bytes()).then_some(pa)
+            Some(va)
+        }
     }
 
     /// A block's load: the interpreter's `load` where that is one read of
     /// plain memory, and `None` — with nothing done — where it is not.
     fn lifted_load(&mut self, va: u32, width: Width) -> Option<u32> {
         let pa = self.lifted_address(va, width, AccessKind::Read)?;
-        let attrs = self.base_attrs().with_privileged(self.privileged());
-        let value = self
-            .derived
-            .mem
-            .read(self.space, u64::from(pa), width, attrs)
-            .ok()?;
-        Some(value as u32)
+        // Plain memory, to the end of the operand: a device is the
+        // interpreter's, with the cycle count where the device expects it.
+        // The span's read is the space's own for memory it covers.
+        let span = self.derived.mem.load_span(self.space, u64::from(pa))?;
+        Some(span.read_value(0, width)? as u32)
     }
 
     /// A block's store: the interpreter's own, where it is one write of
@@ -542,20 +638,16 @@ impl Exec<'_> {
                 return None;
             }
         }
-        let privileged = self.privileged();
-        // The block charges the access itself, and a refusal is the
-        // interpreter's to count when it makes the access again.
-        let before = (
-            self.state.cycles,
-            self.used,
-            self.state.faults,
-            self.state.last_fault,
-        );
-        let stored = self.store_at::<false>(va, width, value, privileged);
-        (self.state.cycles, self.used) = (before.0, before.1);
-        if stored.is_err() {
-            (self.state.faults, self.state.last_fault) = (before.2, before.3);
-            return None;
+        // `Exec::store_at` from the write on: the address is aligned and
+        // translated, the block charges the cycle, and a block runs
+        // little-endian with no watch attached.
+        let attrs = self.base_attrs().with_privileged(self.privileged());
+        self.derived
+            .mem
+            .write(self.space, u64::from(pa), width, u64::from(value), attrs)
+            .ok()?;
+        if let Some(global) = self.global {
+            global.observe_store(self.cfg.requester, u64::from(pa), width.bytes() as u32);
         }
         Some(pa)
     }
@@ -582,6 +674,12 @@ impl IrHost for Host<'_, '_> {
         let end = pa.wrapping_add(mem.size.bytes() as u32);
         if pa < self.code.1 && end > self.code.0 {
             self.stop = true;
+        }
+        // An aligned store lies within one page.
+        let (word, bit) = page_bit(pa);
+        if self.guarded[word] & bit != 0 {
+            self.wrote_code = true;
+            self.guarded = [0; PAGE_BITS / 64];
         }
         Ok(())
     }

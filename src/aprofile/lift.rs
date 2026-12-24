@@ -31,8 +31,43 @@
 //! refuses any other access before making it (`engine.rs`), which stops the
 //! block in front of the instruction for the interpreter to execute — so the
 //! rotated and byte-split unaligned accesses, the aborts and the devices
-//! never have to be described here. A conditional one is not lifted: a
-//! skipped access must not be made, and a block has no way to skip it.
+//! never have to be described here.
+//!
+//! # Conditions, and cycles that depend on data
+//!
+//! An instruction that only writes registers and flags for the cycle its
+//! fetch costs is computed whether or not its condition holds, and the
+//! result selected: no branch, so the block's bookkeeping stays one region.
+//! One that makes an access or spends cycles of its own — a load or store, a
+//! multiply, a divide, a register-controlled shift — must do neither when
+//! skipped, so under a condition it is branched over, forward, and what it
+//! left in registers is selected at the join as for the others. A temporary
+//! defined on the path that was skipped is read there only by that select,
+//! which discards it.
+//!
+//! A multiply costs one cycle and one more for each further byte of its
+//! multiplier that is not all sign (`Exec::multiply_cycles`; ARM DDI 0100I
+//! A4.1.40's "early termination"). A block charges exactly that, with the
+//! same forward branches: the first test that holds skips the charges left.
+//! The tick count a boundary records is the charges ahead of it in the
+//! block's order, an upper bound here as it is past a conditional exit; the
+//! count the guest sees is what the host was charged.
+//!
+//! # Writing the PC
+//!
+//! `BX`, `BLX`, a load or `LDM`/`POP` of the PC, `TBB`/`TBH`, and the ALU
+//! forms that are plain branches end a block as `B` does: under a condition
+//! the failed case leaves first, for the next instruction. The target is a
+//! value, so the exit names the PC slot and the dispatcher looks the
+//! successor up. One that interworks also names slot 23, `CPSR.T`: bit 0 of
+//! the value, which is then not part of the address (A2.3.2 `BXWritePC`).
+//! The host enters the successor in that state, and publishes it.
+//!
+//! Left to the interpreter: a write of the PC that may restore `CPSR` (the
+//! `S` forms, `LDM` with `^`), one before ARMv7 through the ALU in ARM state
+//! (the low bits stay in `R15`), `ADD pc, Rm` in Thumb state, a store of the
+//! PC, the user-bank and base-in-list block transfers, the unprivileged and
+//! exclusive accesses, and everything that is not integer code.
 
 use super::Arch;
 use super::isa::{
@@ -57,8 +92,11 @@ pub(super) const MAX: usize = 32;
 pub(super) const PC: RegSlot = RegSlot(15);
 /// `ITSTATE`, as [`ItState`] holds it.
 pub(super) const IT: RegSlot = RegSlot(22);
+/// `CPSR.T`, as zero or one. Named only by an exit that interworks; every
+/// other exit leaves the state the block was lifted for.
+pub(super) const T: RegSlot = RegSlot(23);
 /// How many slots a host of these blocks keeps.
-pub(super) const SLOT_COUNT: usize = 23;
+pub(super) const SLOT_COUNT: usize = 24;
 const FLAG_SLOTS: [RegSlot; 6] = [
     RegSlot(16),
     RegSlot(17),
@@ -172,6 +210,19 @@ fn thumb_op(insn: Thumb, pc: u32, in_it: bool) -> Option<(Cond, Insn)> {
                 AluOp::Orr => Orr,
                 AluOp::Bic => Bic,
                 AluOp::Mvn => Mvn,
+                // `MULS Rd, Rm`: the multiplier's early termination is on
+                // what `Rd` held (`Exec::thumb_alu`).
+                AluOp::Mul => {
+                    let mul = Insn::Mul {
+                        accumulate: false,
+                        s: flags,
+                        rd,
+                        rn: 0,
+                        rm,
+                        rs: rd,
+                    };
+                    return Some((Cond::AL, mul));
+                }
                 AluOp::Lsl | AluOp::Lsr | AluOp::Asr | AluOp::Ror => {
                     let ty = match op {
                         AluOp::Lsl => ShiftType::Lsl,
@@ -308,6 +359,8 @@ fn thumb_op(insn: Thumb, pc: u32, in_it: bool) -> Option<(Cond, Insn)> {
             rn,
             list: u16::from(list),
         },
+        Thumb::BranchExchange { link: false, rm } => Insn::Bx { rm },
+        Thumb::BranchExchange { link: true, rm } => Insn::BlxReg { rm },
         Thumb::Common(insn) => insn,
         _ => return None,
     };
@@ -320,6 +373,163 @@ fn addressable(index: Index, rn: u8, offset: Offset) -> bool {
     !index.is_unprivileged()
         && !(index.writes_base() && rn == 15)
         && !matches!(offset, Offset::Reg { rm: 15, .. })
+}
+
+/// How an instruction sits in a block.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// Registers and flags only, for the cycle its fetch costs: under a
+    /// condition it is computed and selected.
+    Plain,
+    /// It makes an access or spends cycles of its own, which a failed
+    /// condition must not: under one it is branched over.
+    Guarded,
+    /// It writes the PC, and ends the block.
+    Jump,
+}
+
+/// Whether `op` is one a block holds, and how. `None` is the interpreter's:
+/// a PC written by anything but the forms below may restore a banked `SPSR`
+/// or is UNPREDICTABLE.
+fn classify(arch: &Arch, thumb: bool, op: Insn) -> Option<Kind> {
+    let kind = match op {
+        Insn::DataProc {
+            rd, op, operand, ..
+        } if !op.writes_result() || rd != 15 => {
+            // A register-controlled shift spends a cycle.
+            if operand.is_register_shifted() {
+                Kind::Guarded
+            } else {
+                Kind::Plain
+            }
+        }
+        // A branch through the ALU: `MOV pc, lr` in Thumb state, where it
+        // stays there (A8.8.103 `BranchWritePC`), and any of them in ARM
+        // state on ARMv7, where it interworks (A2.3.2 `ALUWritePC`). Before
+        // ARMv7 the low bits stay in `R15` and that is the interpreter's.
+        Insn::DataProc {
+            op: dp,
+            s: false,
+            operand,
+            ..
+        } if !operand.is_register_shifted()
+            && if thumb {
+                dp == DpOp::Mov && matches!(operand, Operand::Reg { rm, .. } if rm != 15)
+            } else {
+                arch.alu_write_pc_interworks()
+            } =>
+        {
+            Kind::Jump
+        }
+        Insn::Clz { rd, .. }
+        | Insn::Reverse { rd, .. }
+        | Insn::Pack { rd, .. }
+        | Insn::MovWide { rd, .. }
+        | Insn::Bitfield { rd, .. }
+        | Insn::Extend {
+            rd,
+            size: ExtendSize::Byte | ExtendSize::Half,
+            ..
+        } if rd != 15 => Kind::Plain,
+        Insn::Parallel { rd, .. }
+        | Insn::Sel { rd, .. }
+        | Insn::Saturate { rd, .. }
+        | Insn::Saturate16 { rd, .. }
+        | Insn::Usad8 { rd, .. }
+        | Insn::Extend {
+            rd,
+            size: ExtendSize::Byte16,
+            ..
+        } if rd != 15 => Kind::Plain,
+        Insn::DualMul { rd, .. } | Insn::MulHigh { rd, .. } if rd != 15 => Kind::Guarded,
+        Insn::DualMulLong { rdhi, rdlo, .. } | Insn::Umaal { rdhi, rdlo, .. }
+            if rdhi != 15 && rdlo != 15 =>
+        {
+            Kind::Guarded
+        }
+        // The multiplies and divides, none of them on the PC: it reads
+        // twelve bytes on under a multiply and writing it is a branch.
+        Insn::Mul {
+            accumulate,
+            rd,
+            rn,
+            rm,
+            rs,
+            ..
+        } if ![rd, rm, rs].contains(&15) && !(accumulate && rn == 15) => Kind::Guarded,
+        Insn::MulLong {
+            rdhi, rdlo, rm, rs, ..
+        } if ![rdhi, rdlo, rm, rs].contains(&15) => Kind::Guarded,
+        Insn::Mls { rd, rn, rm, ra } if ![rd, rn, rm, ra].contains(&15) => Kind::Guarded,
+        Insn::Divide { rd, rn, rm, .. } if ![rd, rn, rm].contains(&15) => Kind::Guarded,
+        Insn::Branch { .. } => Kind::Plain,
+        Insn::Bx { .. } | Insn::BlxImm { .. } => Kind::Jump,
+        Insn::BlxReg { rm } if rm != 15 => Kind::Jump,
+        Insn::TableBranch { rm, .. } if rm != 15 => Kind::Jump,
+        // A word loaded into the PC is an interworking branch.
+        Insn::LoadStore {
+            load: true,
+            byte: false,
+            index,
+            rn,
+            rd: 15,
+            offset,
+            ..
+        } if addressable(index, rn, offset) => Kind::Jump,
+        Insn::LoadStore {
+            index,
+            rn,
+            rd,
+            offset,
+            ..
+        }
+        | Insn::LoadStoreExtra {
+            index,
+            rn,
+            rd,
+            offset,
+            ..
+        } if rd != 15 && addressable(index, rn, offset) => {
+            // `LDRD` and `STRD` take an even register and its
+            // successor, and not LR with the PC.
+            if let Insn::LoadStoreExtra {
+                op: ExtraOp::Ldrd | ExtraOp::Strd,
+                ..
+            } = op
+                && (rd & 1 != 0 || rd == 14)
+            {
+                return None;
+            }
+            Kind::Guarded
+        }
+        Insn::LoadStoreDual {
+            rt, rt2, rn, index, ..
+        } if rt != 15 && rt2 != 15 && addressable(index, rn, Offset::Imm(0)) => Kind::Guarded,
+        // Not a store of the PC, which is an implementation-defined value;
+        // not the user bank or an exception return; not a base that is also
+        // transferred while it is written back. A load of the PC is a
+        // return.
+        Insn::BlockTransfer {
+            load,
+            user: false,
+            writeback,
+            rn,
+            list,
+            ..
+        } if rn != 15
+            && list != 0
+            && (load || list & 0x8000 == 0)
+            && !(writeback && list & (1 << rn) != 0) =>
+        {
+            if list & 0x8000 != 0 {
+                Kind::Jump
+            } else {
+                Kind::Guarded
+            }
+        }
+        _ => return None,
+    };
+    Some(kind)
 }
 
 /// A block from `words` — A32 words, or Thumb halfwords — at `start`.
@@ -416,82 +626,9 @@ pub(super) fn lift(
         } else {
             cond
         };
-        let always = cond == Cond::AL;
-        // PC writes may restore a banked SPSR or change execution state.
-        // Register shifts charge a cycle only when their condition passes.
-        match op {
-            Insn::DataProc {
-                rd, op, operand, ..
-            } if (!op.writes_result() || rd != 15)
-                && (always || !operand.is_register_shifted()) => {}
-            Insn::Clz { rd, .. }
-            | Insn::Reverse { rd, .. }
-            | Insn::Pack { rd, .. }
-            | Insn::MovWide { rd, .. }
-            | Insn::Bitfield { rd, .. }
-            | Insn::Extend {
-                rd,
-                size: ExtendSize::Byte | ExtendSize::Half,
-                ..
-            } if rd != 15 => {}
-            Insn::Parallel { rd, .. }
-            | Insn::Sel { rd, .. }
-            | Insn::Saturate { rd, .. }
-            | Insn::Saturate16 { rd, .. }
-            | Insn::Usad8 { rd, .. }
-            | Insn::Extend {
-                rd,
-                size: ExtendSize::Byte16,
-                ..
-            } if rd != 15 => {}
-            Insn::DualMul { rd, .. } | Insn::MulHigh { rd, .. } if rd != 15 && always => {}
-            Insn::DualMulLong { rdhi, rdlo, .. } | Insn::Umaal { rdhi, rdlo, .. }
-                if rdhi != 15 && rdlo != 15 && always => {}
-            Insn::Branch { .. } => {}
-            Insn::LoadStore {
-                index,
-                rn,
-                rd,
-                offset,
-                ..
-            }
-            | Insn::LoadStoreExtra {
-                index,
-                rn,
-                rd,
-                offset,
-                ..
-            } if always && rd != 15 && addressable(index, rn, offset) => {
-                // `LDRD` and `STRD` take an even register and its
-                // successor, and not LR with the PC.
-                if let Insn::LoadStoreExtra {
-                    op: ExtraOp::Ldrd | ExtraOp::Strd,
-                    ..
-                } = op
-                    && (rd & 1 != 0 || rd == 14)
-                {
-                    break;
-                }
-            }
-            Insn::LoadStoreDual {
-                rt, rt2, rn, index, ..
-            } if always && rt != 15 && rt2 != 15 && addressable(index, rn, Offset::Imm(0)) => {}
-            // Not the PC, which is a return or a store of an
-            // implementation-defined value; not the user bank; not a base
-            // that is also transferred while it is written back.
-            Insn::BlockTransfer {
-                user: false,
-                writeback,
-                rn,
-                list,
-                ..
-            } if always
-                && rn != 15
-                && list != 0
-                && list & 0x8000 == 0
-                && !(writeback && list & (1 << rn) != 0) => {}
-            _ => break,
-        }
+        let Some(kind) = classify(arch, thumb, op) else {
+            break;
+        };
         let next = pc.wrapping_add(len);
         // What `R15` reads as: two instructions on in ARM state, four bytes
         // in Thumb state whatever the instruction's width.
@@ -537,8 +674,32 @@ pub(super) fn lift(
             );
             return Some((l.finish(), count, used));
         }
+        if kind == Kind::Jump {
+            // As a branch: the failed condition falls through first.
+            if let Some(test) = pass {
+                let taken =
+                    l.b.emit_raw(Opcode::BRCOND, Type::I1, None, None, &[test], None, None, 0);
+                l.exit(next, it);
+                l.b.patch_aux(taken, l.b.next_index() as u32);
+            }
+            l.jump(op, pc, next, visible);
+            return Some((l.finish(), count, used));
+        }
         let before = (l.r, l.flags);
+        // What a skipped instruction must not do -- make an access, spend a
+        // cycle -- is branched over. Everything else is computed either way
+        // and selected below, which costs a block no boundary.
+        let over = match pass {
+            Some(test) if kind == Kind::Guarded => {
+                let fail = l.b.unary(Opcode::NOT, Type::I1, test);
+                Some(l.skip_if(fail))
+            }
+            _ => None,
+        };
         l.instruction(op, visible);
+        if let Some(over) = over {
+            l.land(over);
+        }
         if let Some(pass) = pass {
             l.predicate(pass, before);
         }
@@ -600,15 +761,20 @@ impl Lifter {
     }
 
     fn boundary(&mut self, pc: u32, next: u32, target: Option<Temp>) {
+        match target {
+            Some(t) => self.boundary_with(pc, next, &[(PC, t)]),
+            None => self.boundary_with(pc, next, &[]),
+        }
+    }
+
+    fn boundary_with(&mut self, pc: u32, next: u32, extra: &[(RegSlot, Temp)]) {
         let mut live = Vec::new();
         for (i, t) in self.r.iter().enumerate() {
             if let Some(t) = t {
                 live.push((reg_slot(i as u8), *t));
             }
         }
-        if let Some(t) = target {
-            live.push((PC, t));
-        }
+        live.extend_from_slice(extra);
         if let Some(it) = self.it {
             let t = self.k32(u32::from(it.0));
             live.push((IT, t));
@@ -647,6 +813,231 @@ impl Lifter {
         }
     }
 
+    /// Branch over what follows, to [`Lifter::land`], when `test` holds.
+    fn skip_if(&mut self, test: Temp) -> usize {
+        self.b
+            .emit_raw(Opcode::BRCOND, Type::I1, None, None, &[test], None, None, 0)
+    }
+
+    fn land(&mut self, branch: usize) {
+        let here = self.b.next_index() as u32;
+        self.b.patch_aux(branch, here);
+    }
+
+    /// Leave for an address in a register. `state` is the new `CPSR.T` where
+    /// the branch interworks. `at` is the instruction that branches, which
+    /// is all a boundary whose successor is computed can say.
+    fn leave(&mut self, at: u32, target: Temp, state: Option<Temp>) {
+        let mut extra = Vec::new();
+        extra.push((PC, target));
+        if let Some(state) = state {
+            extra.push((T, state));
+        }
+        self.boundary_with(at, at, &extra);
+        self.b.exit_tb();
+    }
+
+    /// `BXWritePC` (A2.3.2): bit 0 selects the instruction set and is not
+    /// part of the address (`Exec::branch_exchange`).
+    fn exchange(&mut self, at: u32, value: Temp) {
+        self.charge(2);
+        let state = self.and_k(value, 1);
+        let target = self.and_k(value, !1);
+        self.leave(at, target, Some(state));
+    }
+
+    /// The return address `BL` and `BLX` leave: bit 0 says Thumb.
+    fn link(&mut self, next: u32) {
+        self.r[14] = Some(self.k32(next | u32::from(self.thumb)));
+    }
+
+    /// An instruction that writes the PC, and the exit it takes. `at` is its
+    /// address and `next` the one after it.
+    fn jump(&mut self, insn: Insn, at: u32, next: u32, visible: u32) {
+        match insn {
+            Insn::Bx { rm } => {
+                let target = self.reg(rm, visible);
+                self.exchange(at, target);
+            }
+            Insn::BlxReg { rm } => {
+                let target = self.reg(rm, visible);
+                self.link(next);
+                self.exchange(at, target);
+            }
+            // The immediate form always changes state: from Thumb to a word
+            // from `Align(PC, 4)`, from ARM to wherever the offset lands
+            // (A8.8.25).
+            Insn::BlxImm { offset } => {
+                self.link(next);
+                self.charge(2);
+                let target = if self.thumb {
+                    (visible & !3).wrapping_add_signed(offset) & !3
+                } else {
+                    visible.wrapping_add_signed(offset) & !1
+                };
+                let target = self.k32(target);
+                let state = self.k32(u32::from(!self.thumb));
+                self.leave(at, target, Some(state));
+            }
+            Insn::DataProc {
+                op, rn, operand, ..
+            } => {
+                let result = self.data_proc(op, false, rn, operand, visible);
+                if self.thumb {
+                    self.charge(2);
+                    let target = self.and_k(result, !1);
+                    self.leave(at, target, None);
+                } else {
+                    self.exchange(at, result);
+                }
+            }
+            Insn::LoadStore {
+                up,
+                index,
+                rn,
+                offset,
+                ..
+            } => {
+                let (address, adjusted) = self.address(rn, up, index, offset, visible);
+                let value = self.load(address, Width::U32);
+                self.charge(2);
+                if index.writes_base() {
+                    self.r[rn as usize] = Some(adjusted);
+                }
+                self.exchange(at, value);
+            }
+            Insn::BlockTransfer { .. } => {
+                let value = self
+                    .block_transfer(insn, visible)
+                    .expect("classified as loading the PC");
+                self.exchange(at, value);
+            }
+            // `TBB` and `TBH` (A8.8.411): forward by twice a table entry,
+            // from the PC as the instruction reads it.
+            Insn::TableBranch { half, rn, rm } => {
+                let base = self.reg(rn, visible);
+                let index = self.reg(rm, visible);
+                let index = self.shl_k(index, u32::from(half));
+                let address = self.bin(Opcode::ADD, base, index);
+                let entry = self.load(address, if half { Width::U16 } else { Width::U8 });
+                self.charge(4);
+                let twice = self.shl_k(entry, 1);
+                let from = self.k32(visible);
+                let target = self.bin(Opcode::ADD, from, twice);
+                self.leave(at, target, None);
+            }
+            _ => unreachable!("not a jump"),
+        }
+    }
+
+    /// The cycles a multiply spends on `rs`, as `Exec::multiply_cycles`: one,
+    /// and one more for each further byte of it that is not all sign (or all
+    /// zero, unsigned). The three tests nest, so the first that holds skips
+    /// the rest.
+    fn charge_multiply(&mut self, rs: Temp, signed: bool) {
+        self.charge(1);
+        let mut done = Vec::new();
+        // The bytes above the first are all zero below `1 << bits`, and all
+        // ones with the sign of the byte under them from `-1 << (bits - 1)`.
+        for bits in [8u32, 16, 24] {
+            let limit = self.k32(1 << bits);
+            let mut ends = self.b.setcond(IrCond::LtU, Type::I32, rs, limit);
+            if signed {
+                let from = self.k32(u32::MAX << (bits - 1));
+                let negative = self.b.setcond(IrCond::GeU, Type::I32, rs, from);
+                ends = self.b.binary(Opcode::OR, Type::I1, ends, negative);
+            }
+            done.push(self.skip_if(ends));
+            self.charge(1);
+        }
+        for branch in done {
+            self.land(branch);
+        }
+    }
+
+    fn set_nz(&mut self, result: Temp) {
+        let zero = self.k32(0);
+        self.flags[0] = Some(self.b.setcond(IrCond::LtS, Type::I32, result, zero));
+        self.flags[1] = Some(self.b.setcond(IrCond::Eq, Type::I32, result, zero));
+    }
+
+    /// `LDM` and `STM`. The word loaded for the PC, where the list has it.
+    fn block_transfer(&mut self, insn: Insn, visible: u32) -> Option<Temp> {
+        let Insn::BlockTransfer {
+            load,
+            before,
+            up,
+            writeback,
+            rn,
+            list,
+            ..
+        } = insn
+        else {
+            return None;
+        };
+        let base = self.reg(rn, visible);
+        let span = list.count_ones() * 4;
+        // The lowest address transferred, and the base afterwards.
+        let (start, end) = match (before, up) {
+            (false, true) => (0, span),
+            (true, true) => (4, span),
+            (false, false) => (4u32.wrapping_sub(span), span.wrapping_neg()),
+            (true, false) => (span.wrapping_neg(), span.wrapping_neg()),
+        };
+        let mut loaded = [None; 16];
+        let mut offset = start;
+        for index in 0..16u8 {
+            if list & (1 << index) == 0 {
+                continue;
+            }
+            let delta = self.k32(offset);
+            let address = self.bin(Opcode::ADD, base, delta);
+            if load {
+                loaded[index as usize] = Some(self.load(address, Width::U32));
+            } else {
+                let value = self.reg(index, visible);
+                self.store(address, value, Width::U32);
+            }
+            offset = offset.wrapping_add(4);
+        }
+        self.charge(u64::from(list.count_ones()) + u64::from(load));
+        // Only once every access has been made: one that is refused
+        // leaves the registers as the instruction found them.
+        if writeback {
+            let delta = self.k32(end);
+            self.r[rn as usize] = Some(self.bin(Opcode::ADD, base, delta));
+        }
+        for (index, value) in loaded[..15].iter().enumerate() {
+            if value.is_some() {
+                self.r[index] = *value;
+            }
+        }
+        loaded[15]
+    }
+
+    /// A data-processing instruction's result, with the flags it sets.
+    fn data_proc(&mut self, op: DpOp, s: bool, rn: u8, operand: Operand, visible: u32) -> Temp {
+        let extra = if operand.is_register_shifted() {
+            self.charge(1);
+            4
+        } else {
+            0
+        };
+        let pc = visible.wrapping_add(extra);
+        let a = if !op.reads_rn() {
+            self.k32(0)
+        } else if rn == 15 && self.thumb {
+            // T32's `ADR`: the one Thumb data-processing read of
+            // the PC as a first operand, and it is `Align(PC, 4)`.
+            self.k32(visible & !3)
+        } else {
+            self.reg(rn, pc)
+        };
+        let set = s || !op.writes_result();
+        let (b, carry) = self.operand(operand, pc, set && op.is_logical());
+        self.alu(op, a, b, set, carry)
+    }
+
     fn predicate(&mut self, pass: Temp, (regs, flags): ([Option<Temp>; 15], [Option<Temp>; 6])) {
         for (n, prior) in regs.into_iter().enumerate() {
             if let Some(now) = self.r[n]
@@ -682,29 +1073,109 @@ impl Lifter {
                 rn,
                 operand,
             } => {
-                let extra = if operand.is_register_shifted() {
-                    self.charge(1);
-                    4
-                } else {
-                    0
-                };
-                let pc = visible.wrapping_add(extra);
-                let a = if !op.reads_rn() {
-                    self.k32(0)
-                } else if rn == 15 && self.thumb {
-                    // T32's `ADR`: the one Thumb data-processing read of
-                    // the PC as a first operand, and it is `Align(PC, 4)`.
-                    self.k32(visible & !3)
-                } else {
-                    self.reg(rn, pc)
-                };
-                let set = s || !op.writes_result();
-                let (b, carry) = self.operand(operand, pc, set && op.is_logical());
-                let result = self.alu(op, a, b, set, carry);
+                let result = self.data_proc(op, s, rn, operand, visible);
                 if !op.writes_result() {
                     return;
                 }
                 (rd, result)
+            }
+            Insn::Mul {
+                accumulate,
+                s,
+                rd,
+                rn,
+                rm,
+                rs,
+            } => {
+                let a = self.reg(rm, visible);
+                let b = self.reg(rs, visible);
+                self.charge_multiply(b, true);
+                let mut result = self.bin(Opcode::MUL, a, b);
+                if accumulate {
+                    self.charge(1);
+                    let acc = self.reg(rn, visible);
+                    result = self.bin(Opcode::ADD, result, acc);
+                }
+                // `C` is left alone from ARMv5 on.
+                if s {
+                    self.set_nz(result);
+                }
+                (rd, result)
+            }
+            Insn::Mls { rd, rn, rm, ra } => {
+                let b = self.reg(rm, visible);
+                self.charge_multiply(b, true);
+                self.charge(1);
+                let a = self.reg(rn, visible);
+                let product = self.bin(Opcode::MUL, a, b);
+                let acc = self.reg(ra, visible);
+                (rd, self.bin(Opcode::SUB, acc, product))
+            }
+            Insn::MulLong {
+                signed,
+                accumulate,
+                s,
+                rdhi,
+                rdlo,
+                rm,
+                rs,
+            } => {
+                let a = self.reg(rm, visible);
+                let b = self.reg(rs, visible);
+                self.charge_multiply(b, signed);
+                self.charge(1);
+                let widen = if signed { Opcode::EXT_S } else { Opcode::EXT_Z };
+                let a = self.b.unary(widen, Type::I64, a);
+                let b = self.b.unary(widen, Type::I64, b);
+                let mut result = self.b.binary(Opcode::MUL, Type::I64, a, b);
+                let k32 = self.b.imm(Type::I64, Const::Int(32));
+                if accumulate {
+                    self.charge(1);
+                    let high = self.reg(rdhi, visible);
+                    let low = self.reg(rdlo, visible);
+                    let high = self.b.unary(Opcode::EXT_Z, Type::I64, high);
+                    let low = self.b.unary(Opcode::EXT_Z, Type::I64, low);
+                    let high = self.b.binary(Opcode::SHL, Type::I64, high, k32);
+                    let acc = self.b.binary(Opcode::OR, Type::I64, high, low);
+                    result = self.b.binary(Opcode::ADD, Type::I64, result, acc);
+                }
+                let low = self.b.unary(Opcode::TRUNC, Type::I32, result);
+                let high = self.b.binary(Opcode::SHR, Type::I64, result, k32);
+                let high = self.b.unary(Opcode::TRUNC, Type::I32, high);
+                // The low half first: where the two are one register the
+                // high half is what it keeps.
+                self.r[rdlo as usize] = Some(low);
+                self.r[rdhi as usize] = Some(high);
+                if s {
+                    let zero = self.b.imm(Type::I64, Const::Int(0));
+                    self.flags[0] = Some(self.b.setcond(IrCond::LtS, Type::I64, result, zero));
+                    self.flags[1] = Some(self.b.setcond(IrCond::Eq, Type::I64, result, zero));
+                }
+                return;
+            }
+            // A8.8.165 and A8.8.248: a zero divisor gives zero in the A
+            // profile, and the one signed overflow wraps. The IR's divide
+            // defines neither, so it is never asked for either.
+            Insn::Divide { signed, rd, rn, rm } => {
+                self.charge(4);
+                let n = self.reg(rn, visible);
+                let m = self.reg(rm, visible);
+                let zero = self.k32(0);
+                let one = self.k32(1);
+                let by_zero = self.b.setcond(IrCond::Eq, Type::I32, m, zero);
+                let result = if signed {
+                    let minus = self.k32(u32::MAX);
+                    let by_minus = self.b.setcond(IrCond::Eq, Type::I32, m, minus);
+                    let special = self.b.binary(Opcode::OR, Type::I1, by_zero, by_minus);
+                    let divisor = self.select(Type::I32, special, one, m);
+                    let quotient = self.bin(Opcode::DIV_S, n, divisor);
+                    let negated = self.bin(Opcode::SUB, zero, n);
+                    self.select(Type::I32, by_minus, negated, quotient)
+                } else {
+                    let divisor = self.select(Type::I32, by_zero, one, m);
+                    self.bin(Opcode::DIV_U, n, divisor)
+                };
+                (rd, self.select(Type::I32, by_zero, zero, result))
             }
             Insn::LoadStore {
                 load,
@@ -811,52 +1282,8 @@ impl Lifter {
                 }
                 return;
             }
-            Insn::BlockTransfer {
-                load,
-                before,
-                up,
-                writeback,
-                rn,
-                list,
-                ..
-            } => {
-                let base = self.reg(rn, visible);
-                let span = list.count_ones() * 4;
-                // The lowest address transferred, and the base afterwards.
-                let (start, end) = match (before, up) {
-                    (false, true) => (0, span),
-                    (true, true) => (4, span),
-                    (false, false) => (4u32.wrapping_sub(span), span.wrapping_neg()),
-                    (true, false) => (span.wrapping_neg(), span.wrapping_neg()),
-                };
-                let mut loaded = [None; 15];
-                let mut offset = start;
-                for index in 0..15u8 {
-                    if list & (1 << index) == 0 {
-                        continue;
-                    }
-                    let delta = self.k32(offset);
-                    let address = self.bin(Opcode::ADD, base, delta);
-                    if load {
-                        loaded[index as usize] = Some(self.load(address, Width::U32));
-                    } else {
-                        let value = self.reg(index, visible);
-                        self.store(address, value, Width::U32);
-                    }
-                    offset = offset.wrapping_add(4);
-                }
-                self.charge(u64::from(list.count_ones()) + u64::from(load));
-                // Only once every access has been made: one that is refused
-                // leaves the registers as the instruction found them.
-                if writeback {
-                    let delta = self.k32(end);
-                    self.r[rn as usize] = Some(self.bin(Opcode::ADD, base, delta));
-                }
-                for (index, value) in loaded.into_iter().enumerate() {
-                    if value.is_some() {
-                        self.r[index] = value;
-                    }
-                }
+            Insn::BlockTransfer { .. } => {
+                self.block_transfer(insn, visible);
                 return;
             }
             Insn::Clz { rd, rm } => {
