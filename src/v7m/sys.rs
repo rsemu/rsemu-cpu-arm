@@ -1585,11 +1585,43 @@ pub const fn bit_band_target(addr: u32) -> Option<BitBand> {
     })
 }
 
+/// The two alias windows as `rsemu-core` describes them
+/// ([`rsemu_core::bitband`]): what a core that decodes them publishes under
+/// the core-owned [`ExportId::BIT_BAND`](rsemu_core::device::ExportId::BIT_BAND),
+/// so that a debugger holding a `dyn Device` can ask
+/// [`BitBands::of`](rsemu_core::bitband::BitBands::of) without naming this crate. The same windows as
+/// [`BitBanding::WINDOWS`], a megabyte each.
+pub const BIT_BANDS: rsemu_core::bitband::BitBands = {
+    use rsemu_core::bitband::{BitBandWindow, BitBands};
+    let sram = BitBandWindow::new(
+        SRAM_BITBAND_BASE as u64,
+        SRAM_BITBAND_ALIAS as u64,
+        BITBAND_REGION_LEN as u64,
+    );
+    let periph = BitBandWindow::new(
+        PERIPH_BITBAND_BASE as u64,
+        PERIPH_BITBAND_ALIAS as u64,
+        BITBAND_REGION_LEN as u64,
+    );
+    // Checked when the constant is evaluated: the two standard windows are
+    // well formed and do not collide.
+    match (sram, periph) {
+        (Some(sram), Some(periph)) => match BitBands::new(&[sram, periph]) {
+            Some(bands) => bands,
+            None => panic!("the bit-band windows collide"),
+        },
+        _ => panic!("a bit-band window is malformed"),
+    }
+};
+
 /// That a core decodes the bit-band alias windows, and where they are.
 ///
 /// What an [`ArmV7m`](super::ArmV7m) built from a part that has the windows
 /// publishes as [`BIT_BAND`](super::BIT_BAND), and what
-/// [`ArmV7m::bit_banding`](super::ArmV7m::bit_banding) returns. A part
+/// [`ArmV7m::bit_banding`](super::ArmV7m::bit_banding) returns; the same
+/// core publishes the same windows as an `rsemu-core`
+/// [`BitBands`](rsemu_core::bitband::BitBands) ([`BIT_BANDS`]) under the core-owned id, which is the one a
+/// consumer independent of this crate asks for. A part
 /// without them publishes nothing, so *having one of these* is the answer to
 /// "does this core bit-band", and its methods are the arithmetic for a
 /// consumer that would rather not carry the address map itself. A debugger
@@ -1617,6 +1649,15 @@ impl BitBanding {
 
     pub(super) const fn new() -> BitBanding {
         BitBanding {}
+    }
+
+    /// These windows in `rsemu-core`'s spelling: [`BIT_BANDS`], which is
+    /// what the core publishes under
+    /// [`ExportId::BIT_BAND`](rsemu_core::device::ExportId::BIT_BAND) and
+    /// what a consumer that names no CPU family reads.
+    #[must_use]
+    pub const fn to_core(&self) -> rsemu_core::bitband::BitBands {
+        BIT_BANDS
     }
 
     /// The byte and bit an alias address names, or `None` outside both

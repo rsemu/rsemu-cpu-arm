@@ -3879,6 +3879,119 @@ fn a_core_publishes_its_bit_band_windows_and_only_if_it_has_them() {
     assert_eq!(map.alias_spans(0, 0x1000), [None, None]);
 }
 
+/// The same answer under `rsemu-core`'s own id, which is what a debugger
+/// that depends on no CPU family asks: the windows are there exactly when
+/// the crate's own handle is, and the two agree on the arithmetic.
+#[test]
+fn a_core_publishes_its_bit_band_windows_under_the_core_owned_id() {
+    use rsemu_core::bitband::BitBands;
+    use rsemu_core::device::ExportId;
+
+    fn asked(cfg: Config) -> Option<BitBands> {
+        let cpu = ArmV7m::new(cfg);
+        let bands = BitBands::of(&cpu);
+        assert_eq!(bands.is_some(), cpu.bit_banding().is_some());
+        assert_eq!(
+            bands.is_some(),
+            Device::export(&cpu, BIT_BAND).is_some(),
+            "the crate's own id answers on the same cores"
+        );
+        bands
+    }
+    let bands = asked(Config::CORTEX_M4).expect("a Cortex-M4 bit-bands");
+    assert_eq!(bands, BIT_BANDS);
+    assert_eq!(asked(Config::CORTEX_M4F), Some(BIT_BANDS));
+    assert_eq!(asked(Config::CORTEX_M4.with_bit_band(false)), None);
+    assert_eq!(asked(Config::CORTEX_M7), None);
+    assert_eq!(
+        asked(Config::CORTEX_M7.with_bit_band(true)),
+        Some(BIT_BANDS)
+    );
+    #[cfg(feature = "cpu-arm-v6m")]
+    for cfg in [Config::CORTEX_M0, Config::CORTEX_M0PLUS] {
+        assert_eq!(asked(cfg), None, "ARMv6-M has no bit-band");
+    }
+    #[cfg(feature = "cpu-arm-v8m")]
+    assert_eq!(asked(Config::CORTEX_M33), None, "Armv8-M has no bit-band");
+    assert_eq!(ExportId::BIT_BAND, ExportId(29));
+    assert_ne!(ExportId::BIT_BAND, BIT_BAND);
+
+    // The windows, and the crate's own handle in the core's spelling.
+    let map = ArmV7m::new(Config::CORTEX_M4).bit_banding().unwrap();
+    assert_eq!(map.to_core(), bands);
+    assert_eq!(bands.count(), BitBanding::WINDOWS.len());
+    for (window, (region, alias)) in bands.windows().zip(BitBanding::WINDOWS) {
+        assert_eq!(window.region(), u64::from(region));
+        assert_eq!(window.alias(), u64::from(alias));
+        assert_eq!(window.region_len(), 0x10_0000);
+        assert_eq!(window.alias_len(), 0x200_0000);
+    }
+
+    // The arithmetic agrees with `BitBanding` and with the decoder the core
+    // itself runs, on samples in, at the edges of and outside each window.
+    let mut samples = alloc::vec![
+        0u32,
+        0x1fff_ffff,
+        0x2000_0000,
+        0x21ff_ffff,
+        0xe000_e000,
+        u32::MAX
+    ];
+    for (region, alias) in BitBanding::WINDOWS {
+        for offset in [
+            0u32, 1, 3, 4, 0x1f, 0x20, 0x24, 0x12_3456, 0x1ff_fffc, 0x1ff_ffff,
+        ] {
+            samples.push(alias + offset);
+        }
+        samples.extend([alias - 1, alias + 0x200_0000]);
+        samples.extend([
+            region,
+            region + 1,
+            region + 0xf_ffff,
+            region + 0x10_0000,
+            region - 1,
+        ]);
+    }
+    for &at in &samples {
+        let theirs = bands.target(u64::from(at));
+        let ours = map.target(at).map(|t| (u64::from(t.byte), t.bit));
+        assert_eq!(theirs, ours, "target of {at:#x}");
+        assert_eq!(
+            ours,
+            bit_band_target(at).map(|t| (u64::from(t.byte), t.bit))
+        );
+        for bit in [0, 1, 7, 8] {
+            assert_eq!(
+                bands.alias(u64::from(at), bit),
+                map.alias(at, bit).map(u64::from),
+                "alias of {at:#x} bit {bit}"
+            );
+        }
+    }
+    for (first, last) in [
+        (0x2000_0010u32, 0x2000_0013u32),
+        (0x2000_0001, 0x2000_0001),
+        (0x1fff_fff0, 0x4000_0000),
+        (0x200f_ffff, 0x2fff_ffff),
+        (0x4000_0010, 0x400f_ffff),
+        (0x2010_0000, 0x3fff_ffff),
+        (0, 0x1000),
+        (0, u32::MAX),
+        (0x2000_0004, 0x2000_0003),
+    ] {
+        let theirs = bands.alias_spans(u64::from(first), u64::from(last));
+        let ours = map.alias_spans(first, last);
+        for (i, span) in ours.iter().enumerate() {
+            assert_eq!(
+                theirs[i],
+                span.map(|(lo, hi)| (u64::from(lo), u64::from(hi))),
+                "spans of {first:#x}..={last:#x}"
+            );
+        }
+        assert!(theirs[ours.len()..].iter().all(Option::is_none));
+    }
+}
+
 #[test]
 fn reading_a_bit_band_alias_returns_the_bit() {
     let h = Harness::m4(&[0xbf00]);

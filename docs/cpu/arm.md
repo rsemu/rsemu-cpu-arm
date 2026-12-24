@@ -111,6 +111,10 @@ secondary reference for the exception model.
   between. Because only the core knows whether the windows are there,
   it says so: a core that decodes them publishes a `v7m::BitBanding` under
   `Device::export(v7m::BIT_BAND)` and one that does not publishes nothing.
+  The same core publishes the same two windows as an
+  `rsemu_core::bitband::BitBands` under the core-owned
+  `ExportId::BIT_BAND`, which is the id a consumer that depends on no CPU
+  family asks (`BitBands::of(device)`); the crate's own id stays answered.
   That is the door for a consumer holding a `dyn Device` — a debugger stub
   arming a watchpoint on the alias words of a watched byte — which until
   then could only infer the answer from what the board had mapped there.

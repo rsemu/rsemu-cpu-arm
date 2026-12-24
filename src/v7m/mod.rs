@@ -310,7 +310,7 @@ use exec::{Exec, State, pend_bits, sevonpend_armed, sevonpend_event};
 use sys::{Exception, Sys};
 
 pub use coproc::{COPROCESSOR, Coprocessor, CoprocessorPort};
-pub use sys::{BitBand, BitBanding};
+pub use sys::{BIT_BANDS, BitBand, BitBanding};
 pub use sys::{CPUID_CORTEX_M4, CPUID_CORTEX_M7, CPUID_SC300, SYST_CALIB_UNKNOWN};
 pub use sys::{Idau, IdauAttr, IdauRegion};
 
@@ -344,6 +344,14 @@ pub use sys::{Idau, IdauAttr, IdauRegion};
 ///
 /// The number is this crate's, taken from outside the range `rsemu-core`
 /// hands out, because the handle's type is this crate's as well.
+///
+/// **A consumer that should not depend on this crate asks for the
+/// core-owned id instead**:
+/// [`ExportId::BIT_BAND`](rsemu_core::device::ExportId::BIT_BAND), read with
+/// [`BitBands::of`](rsemu_core::bitband::BitBands::of), under which the same
+/// core publishes the same two windows ([`BIT_BANDS`]) as plain
+/// `rsemu-core` data. Both ids answer on the same cores and stay answered;
+/// this one is kept for the holders of a [`BitBanding`].
 pub const BIT_BAND: rsemu_core::device::ExportId = rsemu_core::device::ExportId(0x4d42);
 
 #[cfg(feature = "cpu-arm-v8m")]
@@ -4479,6 +4487,11 @@ impl Device for ArmV7m {
     }
 
     fn export(&self, which: rsemu_core::device::ExportId) -> Option<rsemu_core::device::Export> {
+        if which == rsemu_core::device::ExportId::BIT_BAND {
+            // The core-owned spelling of the same answer, for a consumer
+            // that names no CPU family (`rsemu_core::bitband`).
+            return self.bit_banding().map(|_| BIT_BANDS.export());
+        }
         if which != BIT_BAND {
             return None;
         }
