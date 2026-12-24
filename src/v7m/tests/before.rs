@@ -16,6 +16,7 @@ use rsemu_core::exec::observe::{
 use rsemu_core::exec::{Access as ExitAccess, ExitMask, ExitReason, ExitingCore};
 use rsemu_core::sched::{Budget, Consumed};
 
+#[cfg(feature = "cpu-arm-v7m-fp")]
 use super::sys::fpccr;
 use super::*;
 use MemAccessKind::{Load, Store};
@@ -1068,6 +1069,7 @@ fn refusing_and_passing_changes_nothing_the_guest_can_see() {
             }
         }
     }
+    #[allow(unused_mut)]
     let mut parts = vec![Config::CORTEX_M4];
     #[cfg(feature = "cpu-arm-v8m")]
     parts.push(Config::CORTEX_M33);
@@ -1130,6 +1132,7 @@ fn every_access_refused_in_turn_changes_nothing_the_guest_can_see() {
             Verdict::Stop
         }
     }
+    #[allow(unused_mut)]
     let mut parts = vec![Config::CORTEX_M4, Config::CORTEX_M7];
     #[cfg(feature = "cpu-arm-v8m")]
     parts.push(Config::CORTEX_M33);
