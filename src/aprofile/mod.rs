@@ -2900,10 +2900,20 @@ impl Device for Arm {
     /// the way out. An address above 4 GiB cannot be mapped by anything an
     /// ARMv5 has, so it is refused rather than silently wrapped into the low
     /// four gigabytes and answered as if it were a different address.
+    ///
+    /// With the MMU off the answer is [`DebugTranslation::Identity`], as the
+    /// A64 core's is and every core without an MMU's: nothing translates,
+    /// which is not the same statement as "this address maps to itself". A
+    /// debugger asks the first to decide whether the bus's own map describes
+    /// the addresses the guest uses, and `Mapped(va)` told it that
+    /// translation was in force when none was.
     fn debug_translate(&self, va: u64) -> DebugTranslation {
         let Ok(va) = u32::try_from(va) else {
             return DebugTranslation::Unmapped;
         };
+        if !self.session.lock().mmu.regime().translating {
+            return DebugTranslation::Identity;
+        }
         match self.translate_debug(va) {
             Some(pa) => DebugTranslation::Mapped(u64::from(pa)),
             None => DebugTranslation::Unmapped,

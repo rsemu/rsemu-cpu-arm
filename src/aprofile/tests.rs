@@ -2968,6 +2968,57 @@ fn a_debug_translation_disturbs_neither_the_core_nor_the_tables() {
     );
 }
 
+/// What a debugger is told through [`Device::debug_translate`]: with the MMU
+/// off, that nothing translates -- `Identity`, as the A64 core and every
+/// core without an MMU answer, and not `Mapped(va)`, which says translation
+/// is in force. With it on, where the tables put the address or that they
+/// put it nowhere.
+#[test]
+fn the_device_answers_identity_until_the_mmu_is_on() {
+    use rsemu_core::device::DebugTranslation;
+
+    let h = with_cp15();
+    h.boot(0x1000);
+    section(&h, 0, 0, 0b11, 0);
+    section(&h, 0x1000_0000, 0x0000_0000, 0b11, 0);
+    for va in [0u64, 0x1234, 0x1000_1000, 0x0040_0000, 0xffff_fffc] {
+        assert_eq!(
+            Device::debug_translate(&*h.cpu, va),
+            DebugTranslation::Identity,
+            "{va:#x} with the MMU off"
+        );
+    }
+    // The inherent form keeps its answer: the address itself.
+    assert_eq!(h.cpu.translate_debug(0x0040_0000), Some(0x0040_0000));
+    // Not an address this core has, translated or not.
+    assert_eq!(
+        Device::debug_translate(&*h.cpu, 1 << 32),
+        DebugTranslation::Unmapped
+    );
+
+    enable_mmu(&h, 0x5555_5555);
+    assert_eq!(
+        Device::debug_translate(&*h.cpu, 0x1000_1000),
+        DebugTranslation::Mapped(0x0000_1000)
+    );
+    // A flat section is a translation all the same.
+    assert_eq!(
+        Device::debug_translate(&*h.cpu, 0x1234),
+        DebugTranslation::Mapped(0x1234)
+    );
+    assert_eq!(
+        Device::debug_translate(&*h.cpu, 0x0040_0000),
+        DebugTranslation::Unmapped
+    );
+
+    // A core with no system coprocessor has nothing that could translate.
+    let bare = Harness::with_config(Config::ARM926EJS);
+    assert_eq!(
+        Device::debug_translate(&*bare.cpu, 0x1234),
+        DebugTranslation::Identity
+    );
+}
+
 #[test]
 fn a_debug_translation_sees_a_page_the_permissions_hide() {
     // Domain 0 set to "no access" refuses every access the guest makes — and a
