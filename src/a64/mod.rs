@@ -917,6 +917,15 @@ pub struct Lines {
     /// `Exec::new` an argument for the sake of one instruction. The roster
     /// holds `Weak<Lines>` back, so there is no cycle.
     cluster: Option<Arc<psci::Cluster>>,
+    /// The system counter the embedder attached
+    /// ([`Cpu::attach_counter`]). Wiring, here with the rest of it: a reset
+    /// leaves it attached and a snapshot does not carry it. Changed only
+    /// under the core's session lock, and locked by the core only where it
+    /// asks the source, never once an instruction.
+    counter: sync::Mutex<Option<Arc<dyn CounterSource>>>,
+    /// Whether `counter` holds one: what the core tests before it would
+    /// lock.
+    counter_attached: AtomicBool,
     /// Exceptions taken, for the `exc` trace channel ([`Lines::count_exception`]).
     ///
     /// Here for the reason `cluster` is: this is the one piece of wiring
@@ -1000,6 +1009,8 @@ impl Default for Lines {
             start_context: AtomicU64::new(0),
             start_pending: AtomicBool::new(false),
             cluster: None,
+            counter: sync::Mutex::new(None),
+            counter_attached: AtomicBool::new(false),
             exceptions: rsemu_core::trace::Exceptions::new(Lines::EXCEPTION_CODES),
         }
     }
@@ -1143,6 +1154,49 @@ impl Lines {
     /// wire. Called from `Device::connect`, once, before the core runs.
     pub fn route_timer(&self, which: u64) {
         self.timer_routed.fetch_or(which, Ordering::Relaxed);
+    }
+
+    /// Whether a system counter is attached.
+    #[inline]
+    fn has_counter(&self) -> bool {
+        self.counter_attached.load(Ordering::Relaxed)
+    }
+
+    /// The attached counter's count now, or `None` on a core that counts
+    /// for itself.
+    ///
+    /// The test is inline and the asking is not: a core that counts for
+    /// itself keeps the code it had around every place this is called from.
+    #[inline]
+    fn counter_ticks(&self) -> Option<u64> {
+        if !self.has_counter() {
+            return None;
+        }
+        self.ask_counter()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn ask_counter(&self) -> Option<u64> {
+        self.counter.lock().as_deref().map(CounterSource::ticks)
+    }
+
+    /// The attached counter's rate, if there is one and it knows.
+    #[cold]
+    #[inline(never)]
+    fn counter_hz(&self) -> Option<u32> {
+        self.counter.lock().as_deref().and_then(CounterSource::hz)
+    }
+
+    /// Replace the attached counter, returning the one it replaces.
+    fn set_counter(
+        &self,
+        source: Option<Arc<dyn CounterSource>>,
+    ) -> Option<Arc<dyn CounterSource>> {
+        let mut slot = self.counter.lock();
+        self.counter_attached
+            .store(source.is_some(), Ordering::Relaxed);
+        ::core::mem::replace(&mut *slot, source)
     }
 
     /// Which timer outputs the board took out of the core.
@@ -1323,10 +1377,6 @@ struct Session {
     /// while leaving the core plugged into the same memory. `None` if the
     /// space had no free slot, which leaves the reservation core-local.
     monitor: Option<MonitorSlot>,
-    /// The system counter the embedder attached
-    /// ([`Cpu::attach_counter`]). Wiring, like the space: a reset leaves it
-    /// attached and a snapshot does not carry it.
-    counter: Option<Arc<dyn CounterSource>>,
     /// The translation state, built on first use because §4.4 says `new`
     /// performs no outward action — and a 256 MiB code buffer is an outward
     /// action.
@@ -1457,7 +1507,6 @@ impl Cpu {
                     tlb: Tlb::new(),
                     space: None,
                     monitor: None,
-                    counter: None,
                     #[cfg(all(feature = "cpu-arm-a64-lift", feature = "jit"))]
                     jit: None,
                     observe: None,
@@ -1801,8 +1850,8 @@ impl Cpu {
     pub fn counter(&self) -> u64 {
         let cfg = self.effective_config();
         let session = self.session.lock();
-        match &session.counter {
-            Some(source) => source.ticks(),
+        match self.lines.counter_ticks() {
+            Some(ticks) => ticks,
             None => cfg.counter_at(session.state.cycles),
         }
     }
@@ -1817,9 +1866,14 @@ impl Cpu {
     /// and so must every engine, so that instruction is the interpreter's.
     /// It is also the interpreter's whenever the held outputs have run out,
     /// which is where it looks.
+    ///
+    /// Out of line, and asked only of a core with a counter attached, so the
+    /// run loop of one that counts for itself is the code it was.
     #[cfg(all(feature = "cpu-arm-a64-lift", feature = "jit"))]
+    #[cold]
+    #[inline(never)]
     fn timer_wire_is_behind(&self, session: &Session) -> bool {
-        if session.counter.is_none() || self.lines.routed_timers() == 0 {
+        if self.lines.routed_timers() == 0 {
             return false;
         }
         let state = &session.state;
@@ -1884,8 +1938,10 @@ impl Cpu {
     /// # }
     /// ```
     pub fn attach_counter(&self, source: Arc<dyn CounterSource>) {
-        let mut session = self.session.lock();
-        session.counter = Some(source);
+        // Under the session lock: no run is under way, so every run sees
+        // one answer from start to end.
+        let session = self.session.lock();
+        self.lines.set_counter(Some(source));
         session.state.timer_held.set(exec::TimerHeld::NONE);
     }
 
@@ -1898,9 +1954,9 @@ impl Cpu {
     /// about to be reset or thrown away, not one whose guest is watching the
     /// time.
     pub fn detach_counter(&self) -> Option<Arc<dyn CounterSource>> {
-        let mut session = self.session.lock();
+        let session = self.session.lock();
         session.state.timer_held.set(exec::TimerHeld::NONE);
-        session.counter.take()
+        self.lines.set_counter(None)
     }
 
     /// How many accesses the address space refused.
@@ -1990,12 +2046,11 @@ impl Cpu {
                 tlb,
                 space,
                 monitor,
-                counter,
                 #[cfg(all(feature = "cpu-arm-a64-lift", feature = "jit"))]
                     jit: _jit,
                 observe,
             } = &mut *session;
-            if counter.is_some() {
+            if self.lines.has_counter() {
                 // A step is a run of its own: see `advance`.
                 state.timer_held.set(exec::TimerHeld::NONE);
             }
@@ -2014,7 +2069,6 @@ impl Cpu {
                 exits,
                 monitor.as_ref(),
             )
-            .with_counter(counter.as_deref())
             .with_watch(observe.as_deref_mut());
             let used = exec.step();
             // What one interpreted instruction wrote, handed to the block
@@ -2205,7 +2259,7 @@ impl Cpu {
         let mut driven: Option<u64> = None;
         loop {
             let mut session = self.session.lock();
-            if session.counter.is_some() {
+            if self.lines.has_counter() {
                 // The count is not this core's, so nothing says the timer
                 // outputs held from the last run still hold: every run
                 // begins with a look at the source. The same look under
@@ -2306,7 +2360,7 @@ impl Cpu {
         #[cfg(all(feature = "cpu-arm-a64-lift", feature = "jit"))]
         if self.engine.translates()
             && session.observe.is_none()
-            && !self.timer_wire_is_behind(session)
+            && !(self.lines.has_counter() && self.timer_wire_is_behind(session))
         {
             if session.jit.is_none() {
                 session.jit = Some(Box::new(engine::Jit::new(self.engine == Engine::JitHost)));
@@ -2327,7 +2381,6 @@ impl Cpu {
                 tlb,
                 space,
                 monitor,
-                counter,
                 jit,
                 observe: _,
             } = session;
@@ -2347,7 +2400,6 @@ impl Cpu {
                 &self.lines,
                 exits,
                 monitor.as_ref(),
-                counter.as_deref(),
                 pos,
                 remaining,
             );
@@ -2357,7 +2409,6 @@ impl Cpu {
             tlb,
             space,
             monitor,
-            counter,
             #[cfg(all(feature = "cpu-arm-a64-lift", feature = "jit"))]
                 jit: _jit,
             observe,
@@ -2367,7 +2418,6 @@ impl Cpu {
             return (0, None, remaining);
         };
         let mut exec = Exec::new(state, tlb, space, cfg, &self.lines, exits, monitor.as_ref())
-            .with_counter(counter.as_deref())
             .with_position(pos, remaining)
             .with_watch(observe.as_deref_mut());
         let used = exec.step();
@@ -2794,8 +2844,8 @@ impl Device for Cpu {
             let cfg = self.effective_config();
             let levels = {
                 let session = self.session.lock();
-                let count = match &session.counter {
-                    Some(source) => source.ticks(),
+                let count = match self.lines.counter_ticks() {
+                    Some(ticks) => ticks,
                     None => cfg.counter_at(session.state.cycles),
                 };
                 session.state.sys.timer_levels(count)

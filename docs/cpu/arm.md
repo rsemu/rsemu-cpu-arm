@@ -308,9 +308,13 @@ secondary reference for the exception model.
   `CounterSource`, `ClockCounter`; `a64::Cpu::attach_counter`,
   `aprofile::Arm::attach_counter`). A count derived from one core's cycles
   cannot be the one counter several cores share, so an embedder attaches a
-  source to each. It is wiring held beside the address space in the
-  session, never in `State`, so reset keeps it and the saved bytes do not
-  change. The held timer outputs (next bullet) keep their shape: with a
+  source to each. It is wiring, held with the rest of it (A64's `Lines`,
+  the AArch32 session beside the address space) and never in `State`, so
+  reset keeps it and the saved bytes do not change. A core with none pays
+  for the possibility with a flag tested where a run begins and nothing an
+  instruction: the source is asked for out of line, from the places that
+  already were (a counter or timer register access, the held outputs
+  running out). The held timer outputs (next bullet) keep their shape: with a
   source the cycle they are held until is not an edge, which the core
   cannot compute for a count it does not produce, but `counter::POLL`
   cycles on when a timer is enabled and unmasked, and never otherwise; and

@@ -2097,7 +2097,11 @@ impl Arm {
     pub fn step(&self) -> u64 {
         let cfg = self.config();
         let mut session = self.session.lock();
-        let cycles = self.step_runner(&mut self.runner(&mut session, &cfg));
+        let cycles = {
+            let mut runner = self.runner(&mut session, &cfg);
+            let counter = runner.counter();
+            self.step_runner(&mut runner, counter)
+        };
         let Session { state, counter, .. } = &mut *session;
         if let Some((output, levels)) = self.changed_timer(counter.as_deref(), state) {
             drop(session);
@@ -2176,7 +2180,7 @@ impl Arm {
 
     /// One reset sequence, one exception entry, or one instruction, on a
     /// session the caller holds: [`step`](Arm::step) without the lock.
-    fn step_runner(&self, runner: &mut Runner<'_>) -> u64 {
+    fn step_runner(&self, runner: &mut Runner<'_>, counter: timer::Counter<'_>) -> u64 {
         let (state, tlb) = runner.parts();
         if self.lines.hold.load(Ordering::Acquire) {
             // Held in reset: no fetch, no state change, and the latch a release
@@ -2215,7 +2219,7 @@ impl Arm {
             return 0;
         };
         let resetting = exec.state().reset_pending;
-        let irq = irq || self.direct_timer(exec.counter(), exec.state());
+        let irq = irq || self.direct_timer(counter, exec.state());
         let used = exec.step(irq, fiq);
         let state = exec.state();
         if resetting {
@@ -2232,25 +2236,39 @@ impl Arm {
         used
     }
 
+    /// Whether a routed timer output differs from what its wire was last
+    /// driven to, on a core with a counter attached.
+    ///
+    /// A routed output found changed by a look at an attached counter has
+    /// changed already: the interpreter executes one instruction and the
+    /// caller then drives the wire, so no chain of blocks comes between. A
+    /// core counting for itself has its chains cut at the cycle an output
+    /// changes on instead, and never asks. Out of line, so that the run
+    /// loop of such a core is the code it was.
+    #[cfg(feature = "cpu-arm-aprofile-lift")]
+    #[cold]
+    #[inline(never)]
+    fn timer_wire_is_behind(&self, exec: &mut Exec<'_>) -> bool {
+        self.changed_timer(exec.counter(), exec.state()).is_some()
+    }
+
     /// Run a chain of translated blocks, or one interpreter step.
-    #[inline]
-    fn advance_runner(&self, runner: &mut Runner<'_>, remaining: u64) -> u64 {
+    ///
+    /// `inline(always)`: this is the body of the run loops, and out of line
+    /// each interpreted instruction pays a call for it.
+    #[inline(always)]
+    fn advance_runner(
+        &self,
+        runner: &mut Runner<'_>,
+        counter: timer::Counter<'_>,
+        remaining: u64,
+    ) -> u64 {
         #[cfg(feature = "cpu-arm-aprofile-lift")]
-        let remaining = self.edge_room(runner.counter(), runner.parts().0, remaining);
-        // A routed output found changed by a look at an attached counter
-        // has changed already: the interpreter executes one instruction and
-        // the caller then drives the wire, so no chain of blocks comes
-        // between. A core counting for itself has its chains cut at the
-        // cycle an output changes on instead, and never gets here.
-        #[cfg(feature = "cpu-arm-aprofile-lift")]
-        let behind = runner.counter().is_some()
-            && self
-                .changed_timer(runner.counter(), runner.parts().0)
-                .is_some();
+        let remaining = self.edge_room(counter, runner.parts().0, remaining);
         #[cfg(feature = "cpu-arm-aprofile-lift")]
         if let Runner::Attached(exec) = runner
-            && !behind
-            && !self.direct_timer(exec.counter(), exec.state())
+            && !(counter.is_some() && self.timer_wire_is_behind(exec))
+            && !self.direct_timer(counter, exec.state())
             && let Some(used) = exec.translated(&self.lines, remaining)
         {
             self.idle.store(false, Ordering::Relaxed);
@@ -2258,7 +2276,7 @@ impl Arm {
         }
         #[cfg(not(feature = "cpu-arm-aprofile-lift"))]
         let _ = remaining;
-        self.step_runner(runner)
+        self.step_runner(runner, counter)
     }
 
     /// Execute until at least `budget` cycles have been charged.
@@ -2273,20 +2291,23 @@ impl Arm {
         let cfg = self.config();
         let mut session = self.session.lock();
         let mut runner = self.runner(&mut session, &cfg);
+        // Read once a lock scope, not once an instruction.
+        let mut counter = runner.counter();
         let mut used = 0;
         while used < budget {
-            let n = self.advance_runner(&mut runner, budget - used);
+            let n = self.advance_runner(&mut runner, counter, budget - used);
             if n == 0 {
                 break;
             }
             used += n;
-            if let Some((output, levels)) = self.changed_timer(runner.counter(), runner.parts().0) {
+            if let Some((output, levels)) = self.changed_timer(counter, runner.parts().0) {
                 // A routed comparator can synchronously raise an interrupt
                 // through another device. Publish outside the session lock.
                 drop(session);
                 output.drive(levels);
                 session = self.session.lock();
                 runner = self.runner(&mut session, &cfg);
+                counter = runner.counter();
             }
         }
         used
@@ -2353,6 +2374,8 @@ impl Arm {
         // too: one flag for both, worked out once.
         let exits_armed = self.exits.load(Ordering::Relaxed) != 0 || session.observe.is_some();
         let mut runner = self.runner(&mut session, &cfg);
+        // Read once a lock scope, not once an instruction.
+        let mut counter = runner.counter();
         let mut used = 0u64;
         let mut stopped = None;
         while used < allowance {
@@ -2363,7 +2386,7 @@ impl Arm {
                 here = offset.wrapping_add(runner.parts().0.cycles);
                 cursor.set(here);
             }
-            let n = self.advance_runner(&mut runner, allowance - used);
+            let n = self.advance_runner(&mut runner, counter, allowance - used);
             if n == 0 {
                 // No address space. Stop — retrying would spin.
                 break;
@@ -2386,15 +2409,16 @@ impl Arm {
             if self.idle.load(Ordering::Relaxed) && used < allowance {
                 // Sleep until the end of the budget or the first timer
                 // comparator edge. A pending IRQ may wake a masked WFI.
-                used += self.idle_skip(runner.counter(), runner.parts().0, allowance - used);
+                used += self.idle_skip(counter, runner.parts().0, allowance - used);
             }
-            if let Some((output, levels)) = self.changed_timer(runner.counter(), runner.parts().0) {
+            if let Some((output, levels)) = self.changed_timer(counter, runner.parts().0) {
                 // A routed comparator can synchronously raise an interrupt
                 // through another device. Publish outside the session lock.
                 drop(session);
                 output.drive(levels);
                 session = self.session.lock();
                 runner = self.runner(&mut session, &cfg);
+                counter = runner.counter();
             }
         }
         if let Some(stop) = stopped {
@@ -2461,10 +2485,12 @@ impl Arm {
         }
         let allowance = ticks - owed;
         let mut runner = self.runner(&mut session, &cfg);
+        // Read once a lock scope, not once an instruction.
+        let mut counter = runner.counter();
         let mut used = 0u64;
         let mut exit = None;
         while used < allowance {
-            let n = self.advance_runner(&mut runner, allowance - used);
+            let n = self.advance_runner(&mut runner, counter, allowance - used);
             used += n;
             // The exit is collected *before* a zero-cycle step is read as
             // "no address space", because a step can exit having charged
@@ -2484,15 +2510,16 @@ impl Arm {
             if self.idle.load(Ordering::Relaxed) && used < allowance {
                 // Halted with nothing to wake it: the rest of the budget
                 // passes at once, as in `run_budget`.
-                used += self.idle_skip(runner.counter(), runner.parts().0, allowance - used);
+                used += self.idle_skip(counter, runner.parts().0, allowance - used);
             }
-            if let Some((output, levels)) = self.changed_timer(runner.counter(), runner.parts().0) {
+            if let Some((output, levels)) = self.changed_timer(counter, runner.parts().0) {
                 // A routed comparator can synchronously raise an interrupt
                 // through another device. Publish outside the session lock.
                 drop(session);
                 output.drive(levels);
                 session = self.session.lock();
                 runner = self.runner(&mut session, &cfg);
+                counter = runner.counter();
             }
         }
         let total = owed + used;

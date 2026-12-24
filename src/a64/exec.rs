@@ -44,7 +44,6 @@ use super::psci;
 use super::simd::{self, Arrangement, FpCmp};
 use super::sysreg::{self, El, SysReg, SysRegs, VectorKind, cntctl, daif, ec, sctlr};
 use super::{Config, Lines, PowerRequest};
-use crate::counter::CounterSource;
 
 /// What a `CNT{P,V}_TVAL_EL0` read reports: the comparator minus the count,
 /// truncated to 32 bits.
@@ -391,11 +390,6 @@ pub(super) struct Exec<'a> {
     /// for the borrow by [`Exec::with_watch`]. `None` on a core nobody is
     /// watching, which is the one test the load and store paths make.
     observe: Option<&'a mut Observing>,
-    /// The system counter the embedder attached
-    /// ([`Cpu::attach_counter`](super::Cpu::attach_counter)), lent for the
-    /// borrow by [`Exec::with_counter`]. `None` on a core that counts for
-    /// itself.
-    counter: Option<&'a dyn CounterSource>,
 }
 
 /// A scheduled budget's wiring, lent to an [`Exec`] for the borrow.
@@ -449,17 +443,7 @@ impl<'a> Exec<'a> {
             pos: None,
             room: u64::MAX,
             observe: None,
-            counter: None,
         }
-    }
-
-    /// Read the system count from `source` rather than from this core's
-    /// cycles, when there is one.
-    ///
-    #[inline]
-    pub(super) fn with_counter(mut self, source: Option<&'a dyn CounterSource>) -> Exec<'a> {
-        self.counter = source;
-        self
     }
 
     /// Lend this borrow a scheduled budget's wiring, with `room` ticks of
@@ -803,8 +787,8 @@ impl<'a> Exec<'a> {
     /// is.
     #[inline]
     fn counter(&self) -> u64 {
-        match self.counter {
-            Some(source) => source.ticks(),
+        match self.lines.counter_ticks() {
+            Some(ticks) => ticks,
             None => self.cfg.counter_at(self.st.cycles),
         }
     }
@@ -815,7 +799,7 @@ impl<'a> Exec<'a> {
     /// time, and a source may be a host clock.
     #[inline]
     fn counter_for(&self, reg: SysReg) -> u64 {
-        if self.counter.is_some()
+        if self.lines.has_counter()
             && !matches!(
                 reg,
                 SysReg::Cntpct
@@ -881,12 +865,14 @@ impl<'a> Exec<'a> {
         let s = &self.st.sys;
         let cycles = self.st.cycles;
         let levels = s.timer_levels(self.counter());
-        let edge = match self.counter {
+        let edge = if !self.lines.has_counter() {
+            s.timer_edge(cycles, self.cfg.cntdiv)
+        } else if s.timers_armed() != 0 {
             // The next edge of a count this core does not produce is not
             // this core's to know: look again in a while.
-            Some(_) if s.timers_armed() != 0 => cycles.saturating_add(crate::counter::POLL),
-            Some(_) => u64::MAX,
-            None => s.timer_edge(cycles, self.cfg.cntdiv),
+            cycles.saturating_add(crate::counter::POLL)
+        } else {
+            u64::MAX
         };
         self.st.timer_held.set(TimerHeld {
             from: cycles,
@@ -957,7 +943,7 @@ impl<'a> Exec<'a> {
     /// this as dead code.
     #[cfg(all(feature = "cpu-arm-a64-lift", feature = "jit"))]
     pub(super) fn timer_edge(&self) -> u64 {
-        if self.counter.is_some() {
+        if self.lines.has_counter() {
             // With an attached counter the edge is where the held levels
             // run out and the source is asked again.
             if self.st.sys.timers_armed() == 0 {
@@ -2925,7 +2911,11 @@ impl<'a> Exec<'a> {
         self.check_sctlr_gate(spec.reg, word, true)?;
         // Read before the borrow below, because it needs `self.cfg` too.
         let count = self.counter_for(spec.reg);
-        let source_hz = self.counter.and_then(CounterSource::hz);
+        let source_hz = if matches!(spec.reg, SysReg::Cntfrq) && self.lines.has_counter() {
+            self.lines.counter_hz()
+        } else {
+            None
+        };
         let s = &self.st.sys;
         Ok(match spec.reg {
             SysReg::Midr => self.cfg.midr,
