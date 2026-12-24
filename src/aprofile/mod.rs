@@ -1220,6 +1220,10 @@ struct Session {
     /// [`Device::take_access_stop`] takes it. Wiring, not guest state: never
     /// saved, and a reset leaves it.
     access_stop: Option<Exit>,
+    /// The system counter the embedder attached
+    /// ([`Arm::attach_counter`]). Wiring: a reset leaves it attached and a
+    /// snapshot does not carry it.
+    counter: Option<Arc<dyn crate::counter::CounterSource>>,
 }
 
 impl fmt::Debug for Session {
@@ -1326,10 +1330,22 @@ enum Runner<'a> {
         state: &'a mut State,
         /// The software TLB, which a reset empties.
         tlb: &'a mut Tlb,
+        /// The attached system counter, if any.
+        counter: timer::Counter<'a>,
     },
 }
 
-impl Runner<'_> {
+impl<'a> Runner<'a> {
+    /// The attached system counter, with the session's lifetime so it can be
+    /// passed beside [`parts`](Runner::parts).
+    #[inline]
+    fn counter(&self) -> timer::Counter<'a> {
+        match self {
+            Runner::Attached(exec) => exec.counter(),
+            Runner::Detached { counter, .. } => *counter,
+        }
+    }
+
     /// The exit the last step produced, if it produced one.
     #[inline]
     fn take_exit(&mut self) -> Option<rsemu_core::exec::Exit> {
@@ -1344,7 +1360,7 @@ impl Runner<'_> {
     fn parts(&mut self) -> (&mut State, &mut Tlb) {
         match self {
             Runner::Attached(exec) => exec.parts(),
-            Runner::Detached { state, tlb } => (state, tlb),
+            Runner::Detached { state, tlb, .. } => (state, tlb),
         }
     }
 }
@@ -1471,6 +1487,7 @@ impl Arm {
                     slot: None,
                     observe: None,
                     access_stop: None,
+                    counter: None,
                 },
             ),
             reset_address: Arc::new(AtomicU64::new(NO_RESET_ADDRESS)),
@@ -2081,7 +2098,8 @@ impl Arm {
         let cfg = self.config();
         let mut session = self.session.lock();
         let cycles = self.step_runner(&mut self.runner(&mut session, &cfg));
-        if let Some((output, levels)) = self.changed_timer(&mut session.state) {
+        let Session { state, counter, .. } = &mut *session;
+        if let Some((output, levels)) = self.changed_timer(counter.as_deref(), state) {
             drop(session);
             output.drive(levels);
         }
@@ -2114,7 +2132,19 @@ impl Arm {
             slot,
             observe,
             access_stop: _,
+            counter,
         } = session;
+        let counter = counter.as_deref();
+        if counter.is_some()
+            && let Some(timer) = state.timer.as_mut()
+        {
+            // The count is not this core's, so nothing says the outputs
+            // held from the last run still hold: every run begins with a
+            // look at the source. The same look under every engine, which
+            // is what keeps them identical as long as the source stands
+            // still while the core runs.
+            timer.forget();
+        }
         // All borrowed rather than cloned: the session lock is held for as
         // long as the runner lives, so none of them can go away, and each
         // `Arc` clone is two locked operations.
@@ -2133,9 +2163,14 @@ impl Arm {
                     &self.lines,
                     ExitMask::from_bits(self.exits.load(Ordering::Relaxed)),
                 )
+                .with_counter(counter)
                 .with_watch(observe.as_deref_mut()),
             ),
-            None => Runner::Detached { state, tlb },
+            None => Runner::Detached {
+                state,
+                tlb,
+                counter,
+            },
         }
     }
 
@@ -2180,7 +2215,7 @@ impl Arm {
             return 0;
         };
         let resetting = exec.state().reset_pending;
-        let irq = irq || self.direct_timer(exec.state());
+        let irq = irq || self.direct_timer(exec.counter(), exec.state());
         let used = exec.step(irq, fiq);
         let state = exec.state();
         if resetting {
@@ -2201,10 +2236,21 @@ impl Arm {
     #[inline]
     fn advance_runner(&self, runner: &mut Runner<'_>, remaining: u64) -> u64 {
         #[cfg(feature = "cpu-arm-aprofile-lift")]
-        let remaining = self.edge_room(runner.parts().0, remaining);
+        let remaining = self.edge_room(runner.counter(), runner.parts().0, remaining);
+        // A routed output found changed by a look at an attached counter
+        // has changed already: the interpreter executes one instruction and
+        // the caller then drives the wire, so no chain of blocks comes
+        // between. A core counting for itself has its chains cut at the
+        // cycle an output changes on instead, and never gets here.
+        #[cfg(feature = "cpu-arm-aprofile-lift")]
+        let behind = runner.counter().is_some()
+            && self
+                .changed_timer(runner.counter(), runner.parts().0)
+                .is_some();
         #[cfg(feature = "cpu-arm-aprofile-lift")]
         if let Runner::Attached(exec) = runner
-            && !self.direct_timer(exec.state())
+            && !behind
+            && !self.direct_timer(exec.counter(), exec.state())
             && let Some(used) = exec.translated(&self.lines, remaining)
         {
             self.idle.store(false, Ordering::Relaxed);
@@ -2234,7 +2280,7 @@ impl Arm {
                 break;
             }
             used += n;
-            if let Some((output, levels)) = self.changed_timer(runner.parts().0) {
+            if let Some((output, levels)) = self.changed_timer(runner.counter(), runner.parts().0) {
                 // A routed comparator can synchronously raise an interrupt
                 // through another device. Publish outside the session lock.
                 drop(session);
@@ -2340,9 +2386,9 @@ impl Arm {
             if self.idle.load(Ordering::Relaxed) && used < allowance {
                 // Sleep until the end of the budget or the first timer
                 // comparator edge. A pending IRQ may wake a masked WFI.
-                used += self.idle_skip(runner.parts().0, allowance - used);
+                used += self.idle_skip(runner.counter(), runner.parts().0, allowance - used);
             }
-            if let Some((output, levels)) = self.changed_timer(runner.parts().0) {
+            if let Some((output, levels)) = self.changed_timer(runner.counter(), runner.parts().0) {
                 // A routed comparator can synchronously raise an interrupt
                 // through another device. Publish outside the session lock.
                 drop(session);
@@ -2438,9 +2484,9 @@ impl Arm {
             if self.idle.load(Ordering::Relaxed) && used < allowance {
                 // Halted with nothing to wake it: the rest of the budget
                 // passes at once, as in `run_budget`.
-                used += self.idle_skip(runner.parts().0, allowance - used);
+                used += self.idle_skip(runner.counter(), runner.parts().0, allowance - used);
             }
-            if let Some((output, levels)) = self.changed_timer(runner.parts().0) {
+            if let Some((output, levels)) = self.changed_timer(runner.counter(), runner.parts().0) {
                 // A routed comparator can synchronously raise an interrupt
                 // through another device. Publish outside the session lock.
                 drop(session);

@@ -118,6 +118,10 @@ mod observe32;
 #[cfg(any(feature = "cpu-arm-a64", feature = "cpu-arm-aprofile"))]
 mod generic_timer;
 
+/// A generic-timer system count that several cores share.
+#[cfg(any(feature = "cpu-arm-a64", feature = "cpu-arm-aprofile"))]
+pub mod counter;
+
 /// Register every Arm core this build has with a
 /// [`Catalog`](rsemu_core::machine::Catalog), under the family key `cpu-arm`: its
 /// classes, bindings, schemas and snapshot migrations (`docs/split/design.md`

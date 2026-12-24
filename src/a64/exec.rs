@@ -44,6 +44,7 @@ use super::psci;
 use super::simd::{self, Arrangement, FpCmp};
 use super::sysreg::{self, El, SysReg, SysRegs, VectorKind, cntctl, daif, ec, sctlr};
 use super::{Config, Lines, PowerRequest};
+use crate::counter::CounterSource;
 
 /// What a `CNT{P,V}_TVAL_EL0` read reports: the comparator minus the count,
 /// truncated to 32 bits.
@@ -210,6 +211,12 @@ pub(super) struct TimerHeld {
 }
 
 impl TimerHeld {
+    /// The outputs at `cycles`, if they are still held there.
+    #[cfg(all(feature = "cpu-arm-a64-lift", feature = "jit"))]
+    pub(super) fn at(&self, cycles: u64) -> Option<u64> {
+        (cycles.wrapping_sub(self.from) < self.span).then_some(self.levels)
+    }
+
     /// Holds for no cycle: the next question computes.
     pub(super) const NONE: TimerHeld = TimerHeld {
         from: 0,
@@ -384,6 +391,11 @@ pub(super) struct Exec<'a> {
     /// for the borrow by [`Exec::with_watch`]. `None` on a core nobody is
     /// watching, which is the one test the load and store paths make.
     observe: Option<&'a mut Observing>,
+    /// The system counter the embedder attached
+    /// ([`Cpu::attach_counter`](super::Cpu::attach_counter)), lent for the
+    /// borrow by [`Exec::with_counter`]. `None` on a core that counts for
+    /// itself.
+    counter: Option<&'a dyn CounterSource>,
 }
 
 /// A scheduled budget's wiring, lent to an [`Exec`] for the borrow.
@@ -437,7 +449,17 @@ impl<'a> Exec<'a> {
             pos: None,
             room: u64::MAX,
             observe: None,
+            counter: None,
         }
+    }
+
+    /// Read the system count from `source` rather than from this core's
+    /// cycles, when there is one.
+    ///
+    #[inline]
+    pub(super) fn with_counter(mut self, source: Option<&'a dyn CounterSource>) -> Exec<'a> {
+        self.counter = source;
+        self
     }
 
     /// Lend this borrow a scheduled budget's wiring, with `room` ticks of
@@ -774,9 +796,39 @@ impl<'a> Exec<'a> {
     /// instructions executed, which a scheduler-published tick would not be:
     /// `CNTPCT_EL0` would then depend on the quantum size and two runs with
     /// different scheduling would hash differently.
+    ///
+    /// Unless the embedder attached a counter of its own
+    /// ([`CounterSource`]): then the count is that one's, shared with every
+    /// other core it was given to, and reproducible exactly when the source
+    /// is.
     #[inline]
     fn counter(&self) -> u64 {
-        self.cfg.counter_at(self.st.cycles)
+        match self.counter {
+            Some(source) => source.ticks(),
+            None => self.cfg.counter_at(self.st.cycles),
+        }
+    }
+
+    /// The count for a system-register access to `reg`: [`Exec::counter`],
+    /// but an attached source is asked only for a register that shows the
+    /// count. A user-mode guest reads `TPIDR_EL0` far more often than the
+    /// time, and a source may be a host clock.
+    #[inline]
+    fn counter_for(&self, reg: SysReg) -> u64 {
+        if self.counter.is_some()
+            && !matches!(
+                reg,
+                SysReg::Cntpct
+                    | SysReg::Cntvct
+                    | SysReg::CntpCtl
+                    | SysReg::CntpTval
+                    | SysReg::CntvCtl
+                    | SysReg::CntvTval
+            )
+        {
+            return 0;
+        }
+        self.counter()
     }
 
     /// Whether the generic timer is asserting an interrupt the **core itself**
@@ -829,7 +881,13 @@ impl<'a> Exec<'a> {
         let s = &self.st.sys;
         let cycles = self.st.cycles;
         let levels = s.timer_levels(self.counter());
-        let edge = s.timer_edge(cycles, self.cfg.cntdiv);
+        let edge = match self.counter {
+            // The next edge of a count this core does not produce is not
+            // this core's to know: look again in a while.
+            Some(_) if s.timers_armed() != 0 => cycles.saturating_add(crate::counter::POLL),
+            Some(_) => u64::MAX,
+            None => s.timer_edge(cycles, self.cfg.cntdiv),
+        };
         self.st.timer_held.set(TimerHeld {
             from: cycles,
             span: edge.saturating_sub(cycles),
@@ -899,6 +957,16 @@ impl<'a> Exec<'a> {
     /// this as dead code.
     #[cfg(all(feature = "cpu-arm-a64-lift", feature = "jit"))]
     pub(super) fn timer_edge(&self) -> u64 {
+        if self.counter.is_some() {
+            // With an attached counter the edge is where the held levels
+            // run out and the source is asked again.
+            if self.st.sys.timers_armed() == 0 {
+                return u64::MAX;
+            }
+            self.timer_levels();
+            let held = self.st.timer_held.get();
+            return held.from.saturating_add(held.span);
+        }
         self.st.sys.timer_edge(self.st.cycles, self.cfg.cntdiv)
     }
 
@@ -2856,7 +2924,8 @@ impl<'a> Exec<'a> {
         self.check_cnt_gate(spec, word, true)?;
         self.check_sctlr_gate(spec.reg, word, true)?;
         // Read before the borrow below, because it needs `self.cfg` too.
-        let count = self.counter();
+        let count = self.counter_for(spec.reg);
+        let source_hz = self.counter.and_then(CounterSource::hz);
         let s = &self.st.sys;
         Ok(match spec.reg {
             SysReg::Midr => self.cfg.midr,
@@ -2943,7 +3012,9 @@ impl<'a> Exec<'a> {
             SysReg::Mdscr => s.mdscr,
             SysReg::Fpcr => s.fpcr,
             SysReg::Fpsr => s.fpsr,
-            SysReg::Cntfrq => s.cntfrq,
+            // An attached counter that knows its rate is the rate: the
+            // register is what the guest scales the count by.
+            SysReg::Cntfrq => source_hz.map_or(s.cntfrq, u64::from),
             // Without EL2 there is no `CNTVOFF_EL2`, so the virtual count is
             // the physical one. Reporting them as one value rather than
             // keeping a second counter is not a simplification: the offset is
@@ -2977,7 +3048,7 @@ impl<'a> Exec<'a> {
         self.check_fp_sysreg(spec.reg)?;
         self.check_cnt_gate(spec, word, false)?;
         self.check_sctlr_gate(spec.reg, word, false)?;
-        let count = self.counter();
+        let count = self.counter_for(spec.reg);
         if matches!(
             spec.reg,
             SysReg::CntpCtl

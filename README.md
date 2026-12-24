@@ -169,6 +169,34 @@ interrupt controller. Set a distinct `cpu-id` on each sibling.
 Cores in the same machine and `cluster-id` exchange SEV events and
 inner-shareable TLB invalidations.
 
+### A counter several cores share
+
+Each core derives the count from its own cycles, which is reproducible
+and right for one core. An embedder whose guest expects one system
+counter across cores (the threads of a user-mode process, each on a core
+of its own) attaches the same `counter::CounterSource` to every one, with
+`a64::Cpu::attach_counter` or `aprofile::Arm::attach_counter`:
+
+```rust,ignore
+use rsemu_cpu_arm::counter::ClockCounter;
+
+// `clock` is the embedder's `rsemu_core::sched::HostClock`: the host's
+// monotonic clock, or one it steps itself for a run that must repeat.
+let counter = Arc::new(ClockCounter::new(clock, 24_000_000));
+for cpu in &cores {
+    cpu.attach_counter(counter.clone());
+}
+```
+
+`CNTPCT`/`CNTVCT` then read the source, `CNTFRQ` reads its rate when it
+has one (`ClockCounter` does; a plain `AtomicU64` the embedder advances
+does not, and the configured `cntfrq` stands), and `cntdiv` is unused.
+The timers compare against the source's count: the core looks when a run
+begins, when a timer register is written and every `counter::POLL` (1024)
+cycles while a timer is enabled and unmasked, the same places under every
+engine. The crate reads no host clock of its own, and the source is
+wiring: snapshots are byte-identical with and without one.
+
 ### Optional AArch32 Advanced SIMD
 
 Enable `cpu-arm-aprofile-neon` and select `cpu = "cortex-a53-a32-simd"`

@@ -442,6 +442,7 @@ use rsemu_core::sync::{self, AtomicBool, AtomicU32, AtomicU64, LockRank, Orderin
 use rsemu_core::value::Width;
 use rsemu_core::wire::{FanIn, Level, Resolve, WireId, WireSink, WireSource};
 
+use crate::counter::CounterSource;
 use exec::{Exec, State};
 use isa::Features;
 use mmu::Tlb;
@@ -1322,6 +1323,10 @@ struct Session {
     /// while leaving the core plugged into the same memory. `None` if the
     /// space had no free slot, which leaves the reservation core-local.
     monitor: Option<MonitorSlot>,
+    /// The system counter the embedder attached
+    /// ([`Cpu::attach_counter`]). Wiring, like the space: a reset leaves it
+    /// attached and a snapshot does not carry it.
+    counter: Option<Arc<dyn CounterSource>>,
     /// The translation state, built on first use because §4.4 says `new`
     /// performs no outward action — and a 256 MiB code buffer is an outward
     /// action.
@@ -1452,6 +1457,7 @@ impl Cpu {
                     tlb: Tlb::new(),
                     space: None,
                     monitor: None,
+                    counter: None,
                     #[cfg(all(feature = "cpu-arm-a64-lift", feature = "jit"))]
                     jit: None,
                     observe: None,
@@ -1787,10 +1793,114 @@ impl Cpu {
     }
 
     /// The generic timer's system count now — what `CNTPCT_EL0` would read.
+    ///
+    /// The attached source's count if there is one
+    /// ([`attach_counter`](Cpu::attach_counter)), and otherwise this core's
+    /// cycles over the board's `cntdiv`.
     #[must_use]
     pub fn counter(&self) -> u64 {
         let cfg = self.effective_config();
-        cfg.counter_at(self.session.lock().state.cycles)
+        let session = self.session.lock();
+        match &session.counter {
+            Some(source) => source.ticks(),
+            None => cfg.counter_at(session.state.cycles),
+        }
+    }
+
+    /// Whether a routed timer output may differ from what its wire was last
+    /// driven to, with a counter attached.
+    ///
+    /// A core counting for itself cuts a chain of blocks at the cycle an
+    /// output changes on, so the wire is driven when the chain ends. A
+    /// change found by looking at an attached counter has already happened:
+    /// the interpreter executes one instruction and then drives the wire,
+    /// and so must every engine, so that instruction is the interpreter's.
+    /// It is also the interpreter's whenever the held outputs have run out,
+    /// which is where it looks.
+    #[cfg(all(feature = "cpu-arm-a64-lift", feature = "jit"))]
+    fn timer_wire_is_behind(&self, session: &Session) -> bool {
+        if session.counter.is_none() || self.lines.routed_timers() == 0 {
+            return false;
+        }
+        let state = &session.state;
+        if state.sys.timers_armed() == 0 {
+            return self.lines.timer_level() != 0;
+        }
+        state.timer_held.get().at(state.cycles) != Some(self.lines.timer_level())
+    }
+
+    /// Read the system count from `source` instead of deriving it from this
+    /// core's own cycles.
+    ///
+    /// For an embedder running several cores that the guest believes share
+    /// one counter: the threads of a user-mode process, or a board that
+    /// wants its counter to follow a clock. Give every core the same source
+    /// and each reads the same count at the same instant, in `CNTPCT_EL0`
+    /// and `CNTVCT_EL0` alike (this model has no `CNTVOFF_EL2`). See
+    /// [`counter`](crate::counter) for why one core's cycles cannot be that
+    /// count.
+    ///
+    /// # What changes while a source is attached
+    ///
+    /// - **The count** is [`CounterSource::ticks`], asked at every read.
+    ///   [`Config::cntdiv`] is unused: it relates the count to this core's
+    ///   cycles, and the count no longer comes from them.
+    /// - **`CNTFRQ_EL0`** reads [`CounterSource::hz`] when the source gives
+    ///   one. When it does not (a plain [`AtomicU64`]) the register stays
+    ///   what [`Config::with_counter`] or the guest made it, and it is the
+    ///   embedder's to configure the rate its source counts at. A guest
+    ///   write is kept and shows again once the source is detached.
+    /// - **The timers** compare `CNTP_CVAL_EL0` and `CNTV_CVAL_EL0` against
+    ///   the source's count, and `TVAL` and `ISTATUS` are computed from it at
+    ///   the access. The core cannot know when a count it does not produce
+    ///   reaches a comparator, so it looks: when a run begins, when a timer
+    ///   register is written, and every [`POLL`](crate::counter::POLL) cycles
+    ///   while a timer is enabled and unmasked. An interrupt is therefore
+    ///   taken at the first of those looks after the count gets there, not
+    ///   on the instruction it gets there. Every engine looks at the same
+    ///   places, so with a source that moves only between runs they stay
+    ///   identical. With no timer enabled the source is not asked at all.
+    /// - **Nothing saved.** The source is wiring: a snapshot holds the same
+    ///   bytes with or without one, a reset leaves it attached, and an
+    ///   embedder restoring a machine puts the count back itself
+    ///   ([`ClockCounter::set_at`](crate::counter::ClockCounter::set_at)).
+    ///
+    /// The core reads no clock of its own. A source that follows the host
+    /// makes the run as reproducible as the host is; one the embedder steps
+    /// keeps it exact.
+    ///
+    /// ```
+    /// # #[cfg(target_has_atomic = "64")] {
+    /// use rsemu_core::sync::{AtomicU64, Ordering};
+    /// use rsemu_cpu_arm::a64::{Config, Cpu};
+    /// use std::sync::Arc;
+    ///
+    /// let count = Arc::new(AtomicU64::new(0));
+    /// let (a, b) = (Cpu::new(Config::cortex_a53()), Cpu::new(Config::cortex_a53()));
+    /// a.attach_counter(count.clone());
+    /// b.attach_counter(count.clone());
+    /// count.store(1234, Ordering::Relaxed);
+    /// assert_eq!((a.counter(), b.counter()), (1234, 1234));
+    /// # }
+    /// ```
+    pub fn attach_counter(&self, source: Arc<dyn CounterSource>) {
+        let mut session = self.session.lock();
+        session.counter = Some(source);
+        session.state.timer_held.set(exec::TimerHeld::NONE);
+    }
+
+    /// Take the counter source away again, and hand it back.
+    ///
+    /// The count is this core's cycles over `cntdiv` from here on, as if no
+    /// source had been attached. That is a step in what the guest reads —
+    /// the two counts are unrelated, and the core keeps no offset that could
+    /// join them without becoming saved state — so detach a core that is
+    /// about to be reset or thrown away, not one whose guest is watching the
+    /// time.
+    pub fn detach_counter(&self) -> Option<Arc<dyn CounterSource>> {
+        let mut session = self.session.lock();
+        session.state.timer_held.set(exec::TimerHeld::NONE);
+        session.counter.take()
     }
 
     /// How many accesses the address space refused.
@@ -1880,10 +1990,15 @@ impl Cpu {
                 tlb,
                 space,
                 monitor,
+                counter,
                 #[cfg(all(feature = "cpu-arm-a64-lift", feature = "jit"))]
                     jit: _jit,
                 observe,
             } = &mut *session;
+            if counter.is_some() {
+                // A step is a run of its own: see `advance`.
+                state.timer_held.set(exec::TimerHeld::NONE);
+            }
             // Borrowed, not cloned: the session lock is held for the whole
             // of this block, so the `Arc` cannot go away under it, and a
             // clone is two locked operations per interpreted instruction.
@@ -1899,6 +2014,7 @@ impl Cpu {
                 exits,
                 monitor.as_ref(),
             )
+            .with_counter(counter.as_deref())
             .with_watch(observe.as_deref_mut());
             let used = exec.step();
             // What one interpreted instruction wrote, handed to the block
@@ -2089,6 +2205,14 @@ impl Cpu {
         let mut driven: Option<u64> = None;
         loop {
             let mut session = self.session.lock();
+            if session.counter.is_some() {
+                // The count is not this core's, so nothing says the timer
+                // outputs held from the last run still hold: every run
+                // begins with a look at the source. The same look under
+                // every engine, which is what keeps them identical as long
+                // as the source stands still while the core runs.
+                session.state.timer_held.set(exec::TimerHeld::NONE);
+            }
             let (exit, done) = loop {
                 cfg.requester = RequesterId(self.requester.load(Ordering::Relaxed));
                 if let Some((entry, context)) = self.lines.take_start() {
@@ -2180,7 +2304,10 @@ impl Cpu {
         // is what makes the records the interpreter's under every engine
         // (`core::exec::observe`, "What an engine has to do").
         #[cfg(all(feature = "cpu-arm-a64-lift", feature = "jit"))]
-        if self.engine.translates() && session.observe.is_none() {
+        if self.engine.translates()
+            && session.observe.is_none()
+            && !self.timer_wire_is_behind(session)
+        {
             if session.jit.is_none() {
                 session.jit = Some(Box::new(engine::Jit::new(self.engine == Engine::JitHost)));
             }
@@ -2200,6 +2327,7 @@ impl Cpu {
                 tlb,
                 space,
                 monitor,
+                counter,
                 jit,
                 observe: _,
             } = session;
@@ -2219,6 +2347,7 @@ impl Cpu {
                 &self.lines,
                 exits,
                 monitor.as_ref(),
+                counter.as_deref(),
                 pos,
                 remaining,
             );
@@ -2228,6 +2357,7 @@ impl Cpu {
             tlb,
             space,
             monitor,
+            counter,
             #[cfg(all(feature = "cpu-arm-a64-lift", feature = "jit"))]
                 jit: _jit,
             observe,
@@ -2237,6 +2367,7 @@ impl Cpu {
             return (0, None, remaining);
         };
         let mut exec = Exec::new(state, tlb, space, cfg, &self.lines, exits, monitor.as_ref())
+            .with_counter(counter.as_deref())
             .with_position(pos, remaining)
             .with_watch(observe.as_deref_mut());
         let used = exec.step();
@@ -2663,7 +2794,10 @@ impl Device for Cpu {
             let cfg = self.effective_config();
             let levels = {
                 let session = self.session.lock();
-                let count = cfg.counter_at(session.state.cycles);
+                let count = match &session.counter {
+                    Some(source) => source.ticks(),
+                    None => cfg.counter_at(session.state.cycles),
+                };
                 session.state.sys.timer_levels(count)
             };
             self.lines.set_timer_level(levels);

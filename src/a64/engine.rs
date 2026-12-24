@@ -1010,6 +1010,7 @@ pub(super) fn advance(
     lines: &Lines,
     exits: ExitMask,
     monitor: Option<&MonitorSlot>,
+    counter: Option<&dyn crate::counter::CounterSource>,
     pos: Option<Position<'_>>,
     remaining: u64,
 ) -> (u64, Option<Exit>, u64) {
@@ -1020,8 +1021,9 @@ pub(super) fn advance(
         interpreted,
         smc,
     } = jit;
-    let mut exec =
-        Exec::new(state, tlb, space, cfg, lines, exits, monitor).with_position(pos, remaining);
+    let mut exec = Exec::new(state, tlb, space, cfg, lines, exits, monitor)
+        .with_counter(counter)
+        .with_position(pos, remaining);
     let pc = exec.st.pc;
 
     // The entry work for the *first* block, done here rather than through

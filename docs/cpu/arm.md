@@ -299,6 +299,26 @@ secondary reference for the exception model.
   (including a block rewriting one the same run has been through),
   interworking to every kind of target, the MMU on. The README has what is and is not translated and the
   measurements (`benches/arm32_dispatch`, rows `t2-*`).
+- **The system count can come from outside the core** (`counter.rs`:
+  `CounterSource`, `ClockCounter`; `a64::Cpu::attach_counter`,
+  `aprofile::Arm::attach_counter`). A count derived from one core's cycles
+  cannot be the one counter several cores share, so an embedder attaches a
+  source to each. It is wiring held beside the address space in the
+  session, never in `State`, so reset keeps it and the saved bytes do not
+  change. The held timer outputs (next bullet) keep their shape: with a
+  source the cycle they are held until is not an edge, which the core
+  cannot compute for a count it does not produce, but `counter::POLL`
+  cycles on when a timer is enabled and unmasked, and never otherwise; and
+  they are dropped when a run begins. The engines cut their chains at the
+  same cycle and look at the same places, so a source that moves only
+  between runs (or only when looked at) leaves them bit-identical. One
+  thing differs from a core counting for itself: a routed output found
+  changed by a look has changed already, so the instruction after it is
+  the interpreter's on every engine and the wire is driven behind it.
+  Detaching puts the count back on the core's cycles, a step in what the
+  guest reads, because an offset that joined the two would be saved
+  state. `a64/tests/counter.rs` and `aprofile/tests_a53.rs`
+  (`attached_counter`) hold both cores to this on every engine.
 - **The generic timer's outputs are kept with the cycle they next change
   on**, on both the AArch32 Cortex-A53 (`aprofile/timer.rs`) and A64
   (`a64/exec.rs`, `TimerHeld`). A core asks whether a comparator is asserting

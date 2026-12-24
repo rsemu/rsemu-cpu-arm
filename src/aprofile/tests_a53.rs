@@ -825,3 +825,263 @@ fn an_expiry_is_taken_on_the_same_cycle_under_every_budget_and_engine() {
         }
     }
 }
+
+/// A system counter the embedder attaches ([`Arm::attach_counter`]): several
+/// cores reading one count, the timers compared against it, and nothing of
+/// it in the saved state.
+#[cfg(target_has_atomic = "64")]
+mod attached_counter {
+    use super::*;
+    use crate::counter::{ClockCounter, CounterSource, POLL};
+
+    fn engines() -> Vec<Engine> {
+        #[cfg(feature = "cpu-arm-aprofile-lift")]
+        let engines = alloc::vec![Engine::Interp, Engine::Jit, Engine::JitHost];
+        #[cfg(not(feature = "cpu-arm-aprofile-lift"))]
+        let engines = alloc::vec![Engine::Interp];
+        engines
+    }
+
+    /// Reads both counts and the frequency, round and round.
+    fn reader(engine: Engine, divisor: u32) -> Arm {
+        let mut cfg = Config::CORTEX_A53_A32;
+        cfg.cpu_id = 2;
+        let bytes = image(&arm(&[
+            0xec53_2f1e, // 1: mrrc p15,1,r2,r3,c14   CNTVCT
+            0xec51_0f0e, //    mrrc p15,0,r0,r1,c14   CNTPCT
+            0xee1e_5f10, //    mrc  p15,0,r5,c14,c0,0 CNTFRQ
+            0xe284_4001, //    add  r4,r4,#1
+            0xeaff_fffa, //    b    1b
+        ]));
+        Machine::new(cfg, &bytes, true)
+            .cpu
+            .with_engine(engine)
+            .with_counter(19_200_000, divisor)
+            .unwrap()
+    }
+
+    /// Two cores handed one source read one count, whatever each has run:
+    /// the second never reads less than the first just did, on any engine.
+    #[test]
+    fn two_cores_sharing_a_source_read_one_monotonic_count() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for engine in engines() {
+            // Past 32 bits, so both halves of the pair are looked at.
+            let source = Arc::new(AtomicU64::new(0xffff_f000));
+            let a = reader(Engine::Interp, 1);
+            let b = reader(engine, 52);
+            a.attach_counter(source.clone());
+            b.attach_counter(source.clone());
+            let mut last = 0u64;
+            for round in 0..400 {
+                for (cpu, long) in [(&a, 2000), (&b, 40)] {
+                    let count = source.load(Ordering::Relaxed) + 1 + next() % 1000;
+                    source.store(count, Ordering::Relaxed);
+                    // At least one whole turn of the loop.
+                    cpu.run_budget(40 + next() % long);
+                    let virt = u64::from(cpu.reg(2)) | (u64::from(cpu.reg(3)) << 32);
+                    let phys = u64::from(cpu.reg(0)) | (u64::from(cpu.reg(1)) << 32);
+                    assert_eq!(virt, count, "{engine:?} round {round}: CNTVCT");
+                    assert_eq!(phys, count, "{engine:?} round {round}: CNTPCT");
+                    assert!(virt >= last, "{engine:?} round {round}: went backwards");
+                    last = virt;
+                    assert_eq!(a.counter(), Some(count));
+                    assert_eq!(b.counter(), Some(count));
+                    // A cell has no rate: the register is the board's.
+                    assert_eq!(cpu.reg(5), 19_200_000);
+                }
+            }
+            assert_ne!(a.cycles(), b.cycles());
+            assert!(a.reg(4) > 0 && b.reg(4) > 0);
+        }
+    }
+
+    /// A source that knows its rate is what `CNTFRQ` reads while it is
+    /// attached, and the count follows the clock it was given.
+    #[test]
+    fn a_clock_counter_gives_the_count_and_the_frequency() {
+        #[derive(Debug, Default)]
+        struct Stepped(AtomicU64);
+        impl rsemu_core::sched::HostClock for Stepped {
+            fn monotonic_nanos(&self) -> u64 {
+                self.0.load(Ordering::Relaxed)
+            }
+        }
+        for engine in engines() {
+            let clock = Arc::new(Stepped::default());
+            let source = Arc::new(ClockCounter::new(clock.clone(), 24_000_000));
+            let cpu = reader(engine, 52);
+            cpu.attach_counter(source.clone());
+            clock.0.store(2_000_000_000, Ordering::Relaxed);
+            cpu.run_budget(100);
+            assert_eq!(cpu.reg(2), 48_000_000, "{engine:?}");
+            assert_eq!(cpu.reg(5), 24_000_000, "{engine:?}");
+            assert_eq!(cpu.counter(), Some(source.ticks()));
+            let back = cpu.detach_counter().expect("the source");
+            assert_eq!(back.hz(), Some(24_000_000));
+            assert!(cpu.detach_counter().is_none());
+            cpu.run_budget(100);
+            assert_eq!(cpu.reg(5), 19_200_000, "{engine:?}");
+            assert_eq!(cpu.counter(), Some(cpu.cycles() / 52));
+            assert!(u64::from(cpu.reg(2)) <= cpu.cycles() / 52, "{engine:?}");
+        }
+        // A part with no generic timer has no count to give.
+        let plain = Machine::new(Config::CORTEX_A9, &image(&arm(&[0xeaff_fffe])), true).cpu;
+        plain.attach_counter(Arc::new(AtomicU64::new(5)));
+        assert_eq!(plain.counter(), None);
+        plain.run_budget(10);
+    }
+
+    /// With a source attached a timer fires when the *source's* count
+    /// reaches the comparator: not while it stands still, however long the
+    /// core runs, and at once when it gets there. Every engine takes the
+    /// interrupt where the interpreter does and saves what it saves, with
+    /// the output taken by the core itself or routed through a wire.
+    #[test]
+    fn a_timer_fires_against_the_attached_count_under_every_engine() {
+        for (timer, routed) in [(0, false), (1, false), (1, true), (0, true)] {
+            let source = Arc::new(AtomicU64::new(1000));
+            let cores: Vec<Arm> = engines()
+                .into_iter()
+                .map(|engine| {
+                    let cpu = expiring(timer, 40, engine, routed);
+                    cpu.attach_counter(source.clone());
+                    cpu
+                })
+                .collect();
+            // Derived from its own cycles, forty counts of fifty-two cycles
+            // would have passed in the first of these.
+            for count in [1000u64, 1000, 1010, 1039, 1039, 1040, 1040, 5000] {
+                source.store(count, Ordering::Relaxed);
+                // A run begins with a look at the source, so the first of
+                // these is enough to take the interrupt, short as it is.
+                for (nth, ticks) in [7, 3 * POLL + 5, 1, POLL - 1, 2 * POLL, 64]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let mut want = None;
+                    for (engine, cpu) in engines().into_iter().zip(&cores) {
+                        assert_eq!(cpu.run_budget(ticks), ticks);
+                        let got = (cpu.regs(), cpu.cycles(), snapshot(cpu));
+                        let want = want.get_or_insert_with(|| got.clone());
+                        assert!(
+                            got == *want,
+                            "{engine:?}, timer {timer}, routed {routed}, count {count}, \
+                             budget {ticks}: r9 {} at cycle {} against r9 {} at {}",
+                            cpu.reg(9),
+                            got.1,
+                            cores[0].reg(9),
+                            want.1,
+                        );
+                    }
+                    let fired = cores[0].mode() == Mode::IRQ || cores[0].reg(10) == 42;
+                    assert_eq!(
+                        fired,
+                        count >= 1040,
+                        "timer {timer}, routed {routed}, count {count}, run {nth}"
+                    );
+                }
+            }
+            #[cfg(feature = "cpu-arm-aprofile-lift")]
+            for cpu in &cores[1..] {
+                let stats = cpu.jit_stats().expect("a translating engine");
+                assert!(stats.retired > 0, "nothing ran translated: {stats:?}");
+            }
+        }
+    }
+
+    /// The source is wiring. A core that never has one, one that had one
+    /// and lost it before running, and one that keeps one its guest never
+    /// asks save the same bytes; and the first two stay identical with a
+    /// timer armed.
+    #[test]
+    fn a_source_is_not_in_the_saved_state_and_its_absence_changes_nothing() {
+        let quiet = |engine| {
+            let mut cfg = Config::CORTEX_A53_A32;
+            cfg.cpu_id = 2;
+            let bytes = image(&arm(&[
+                0xe281_1001, // 1: add r1,r1,#1
+                0xe082_3001, //    add r3,r2,r1
+                0xeaff_fffc, //    b   1b
+            ]));
+            Machine::new(cfg, &bytes, true)
+                .cpu
+                .with_engine(engine)
+                .with_counter(19_200_000, 52)
+                .unwrap()
+        };
+        for engine in engines() {
+            let source = Arc::new(AtomicU64::new(77));
+            let (plain, lost, kept) = (quiet(engine), quiet(engine), quiet(engine));
+            lost.attach_counter(source.clone());
+            lost.detach_counter();
+            kept.attach_counter(source.clone());
+            assert_eq!(snapshot(&plain), snapshot(&kept));
+            for ticks in [1, 5, 300, 4000, 2] {
+                source.fetch_add(1000, Ordering::Relaxed);
+                for cpu in [&plain, &lost, &kept] {
+                    cpu.run_budget(ticks);
+                }
+                assert_eq!(snapshot(&plain), snapshot(&lost), "{engine:?}");
+                assert_eq!(snapshot(&plain), snapshot(&kept), "{engine:?}");
+            }
+
+            let plain = expiring(1, 40, engine, false);
+            let lost = expiring(1, 40, engine, false);
+            lost.attach_counter(source.clone());
+            lost.detach_counter();
+            for ticks in [1, 5, 30, 4000, 2] {
+                plain.run_budget(ticks);
+                lost.run_budget(ticks);
+                assert_eq!(snapshot(&plain), snapshot(&lost), "{engine:?}");
+            }
+            assert_eq!(plain.reg(10), 42, "the core's own count fired the timer");
+        }
+    }
+
+    /// A source that counts the times it is asked.
+    #[derive(Debug)]
+    struct Looks(AtomicU64);
+
+    impl CounterSource for Looks {
+        fn ticks(&self) -> u64 {
+            self.0.fetch_add(1, Ordering::Relaxed)
+        }
+    }
+
+    /// A count that reaches the comparator in the middle of a run is
+    /// noticed in that run: with a timer enabled the source is asked every
+    /// [`POLL`] cycles, by the interpreter and by a chain of blocks alike,
+    /// and not at all once the handler has disabled the timers.
+    ///
+    /// The looks are at the same cycles under every engine, so even this
+    /// source, which moves because it is looked at, leaves them identical.
+    #[test]
+    fn a_run_looks_at_the_source_every_poll_while_a_timer_is_enabled() {
+        let mut want = None;
+        for engine in engines() {
+            let source = Arc::new(Looks(AtomicU64::new(1000)));
+            let cpu = expiring(1, 40, engine, false);
+            cpu.attach_counter(source.clone());
+            cpu.run_budget(30 * POLL);
+            assert_ne!(cpu.reg(10), 42, "{engine:?}: forty looks have not passed");
+            cpu.run_budget(30 * POLL);
+            assert_eq!(cpu.reg(10), 42, "{engine:?}: the timer never fired");
+            let asked = source.0.load(Ordering::Relaxed);
+            assert!((1040..1050).contains(&asked), "{engine:?}: {asked} looks");
+            cpu.run_budget(30 * POLL);
+            assert_eq!(source.0.load(Ordering::Relaxed), asked, "{engine:?}");
+            let got = (asked, cpu.reg(8), cpu.reg(9), snapshot(&cpu));
+            assert!(
+                *want.get_or_insert_with(|| got.clone()) == got,
+                "{engine:?}"
+            );
+        }
+    }
+}

@@ -590,9 +590,27 @@ pub(super) struct Exec<'a> {
     /// for as long as the session is (`watch`). `None` on a core nobody
     /// attached anything to, which is the one test an access makes.
     observe: Option<&'a mut Observing>,
+    /// The system counter the embedder attached
+    /// ([`Arm::attach_counter`](super::Arm::attach_counter)), lent for the
+    /// borrow. `None` on a core that counts for itself.
+    counter: super::timer::Counter<'a>,
 }
 
 impl<'a> Exec<'a> {
+    /// Read the generic timer's count from `source`, when there is one.
+    #[inline]
+    pub(super) fn with_counter(mut self, source: super::timer::Counter<'a>) -> Exec<'a> {
+        self.counter = source;
+        self
+    }
+
+    /// The attached counter, with the session's lifetime rather than this
+    /// borrow's.
+    #[inline]
+    pub(super) fn counter(&self) -> super::timer::Counter<'a> {
+        self.counter
+    }
+
     /// Borrow a core for as long as its session stays locked.
     ///
     /// One borrow per piece of the session and the wiring it needs, from a
@@ -638,6 +656,7 @@ impl<'a> Exec<'a> {
             exit: None,
             insn_len: 0,
             observe: None,
+            counter: None,
         }
     }
 
@@ -2424,7 +2443,7 @@ impl<'a> Exec<'a> {
                 let value =
                     (!load).then(|| (u64::from(self.reg(rn)) << 32) | u64::from(self.reg(rd)));
                 let timer = self.state.timer.as_mut().expect("timer present");
-                match timer.pair(self.state.cycles, opc, privileged, value) {
+                match timer.pair(self.state.cycles, self.counter, opc, privileged, value) {
                     Ok(v) if load => {
                         self.set_reg(rd, v as u32);
                         self.set_reg(rn, (v >> 32) as u32);
@@ -3060,7 +3079,7 @@ impl<'a> Exec<'a> {
         if cp == 15 && crn == 14 && self.state.timer.is_some() {
             let value = (!load).then(|| self.reg(rd));
             let timer = self.state.timer.as_mut().expect("timer present");
-            match timer.single(self.state.cycles, op, value) {
+            match timer.single(self.state.cycles, self.counter, op, value) {
                 Ok(v) if load && rd == 15 => {
                     self.state.regs.cpsr = (self.state.regs.cpsr & 0x0fff_ffff) | (v & 0xf000_0000)
                 }
