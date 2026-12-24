@@ -10,6 +10,24 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.4.19](https://github.com/rsemu/rsemu-cpu-arm/compare/v0.4.18...v0.4.19) - 2026-12-24
+
+### Added
+
+- *(cpu-arm)* the reciprocal family, FCVTXN and the last scalar forms of base A64 Advanced SIMD
+
+### Fixed
+
+- *(cpu-arm)* keep the A64 operation numbering when rows are added
+- *(cpu-arm)* DC CVAP is UNDEFINED on an A64 part without FEAT_DPB
+
+### Other
+
+- *(cpu-arm)* loads and stores in translated A-profile blocks
+- *(cpu-arm)* translate Thumb-2 blocks on the A profile
+- *(cpu-arm)* Thumb-2 workloads on the Cortex-A53 SIMD preset
+- *(cpu-arm)* keep the A64 generic timer's outputs until the cycle they change on
+- *(cpu-arm)* keep the AArch32 generic timer's outputs until the cycle they change on
 ## [0.4.18](https://github.com/rsemu/rsemu-cpu-arm/compare/v0.4.17...v0.4.18) - 2026-12-23
 
 ### Added
