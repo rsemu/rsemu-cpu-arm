@@ -2306,8 +2306,6 @@ a64! {
     0xbfa0fc00 0x2e20f400 FmaxpVec "fmaxp" VecThreeSameFp AdvSimd "pairwise maximum, propagating a NaN";
     0xbfa0fc00 0x2ea0f400 FminpVec "fminp" VecThreeSameFp AdvSimd "pairwise minimum, propagating a NaN";
     0xbfa0fc00 0x2e20fc00 FdivVec "fdiv" VecThreeSameFp AdvSimd "lanewise divide";
-    0xbfa0fc00 0x0e20fc00 FrecpsVec "frecps" VecThreeSameFp AdvSimd "lanewise reciprocal step";
-    0xbfa0fc00 0x0ea0fc00 FrsqrtsVec "frsqrts" VecThreeSameFp AdvSimd "lanewise reciprocal square root step";
 
     // -- Advanced SIMD: two registers, miscellaneous -------------------------
     0xbf3ffc00 0x0e200800 Rev64Vec "rev64" VecTwoMisc AdvSimd "reverse the elements in each doubleword";
@@ -2334,9 +2332,6 @@ a64! {
     0xbf3ffc00 0x0e214800 SqxtnVec "sqxtn" VecNarrow AdvSimd "extract narrower lanes, saturating signed";
     0xbf3ffc00 0x2e214800 UqxtnVec "uqxtn" VecNarrow AdvSimd "extract narrower lanes, saturating unsigned";
     0xbfbffc00 0x0e216800 FcvtnVec "fcvtn" VecNarrow AdvSimd "convert lanes to a narrower floating-point format";
-    // `FCVTXN` narrows a double and nothing else: `sz` clear is unallocated,
-    // and the mask pins it.
-    0xbffffc00 0x2e616800 FcvtxnVec "fcvtxn" VecNarrow AdvSimd "convert double lanes to single, rounding to odd";
     0xbfbffc00 0x0e217800 FcvtlVec "fcvtl" VecWiden AdvSimd "convert lanes to a wider floating-point format";
     0xbfbffc00 0x0ea0c800 FcmgtZeroVec "fcmgt" VecCmpZeroFp AdvSimd "compare lanes greater than zero";
     0xbfbffc00 0x0ea0d800 FcmeqZeroVec "fcmeq" VecCmpZeroFp AdvSimd "compare lanes equal to zero";
@@ -2346,13 +2341,6 @@ a64! {
     0xbfbffc00 0x0ea0f800 FabsVec "fabs" VecTwoMiscFp AdvSimd "absolute value lanewise";
     0xbfbffc00 0x2ea0f800 FnegVec "fneg" VecTwoMiscFp AdvSimd "negate lanewise";
     0xbfbffc00 0x2ea1f800 FsqrtVec "fsqrt" VecTwoMiscFp AdvSimd "square root lanewise";
-    0xbfbffc00 0x0ea1d800 FrecpeVec "frecpe" VecTwoMiscFp AdvSimd "reciprocal estimate lanewise";
-    0xbfbffc00 0x2ea1d800 FrsqrteVec "frsqrte" VecTwoMiscFp AdvSimd "reciprocal square root estimate lanewise";
-    // The unsigned estimates take a 32-bit fixed-point lane and no other, so
-    // `sz` is pinned clear and they print through the floating-point
-    // arrangement, which is `2S`/`4S` there.
-    0xbffffc00 0x0ea1c800 UrecpeVec "urecpe" VecTwoMiscFp AdvSimd "unsigned fixed-point reciprocal estimate lanewise";
-    0xbffffc00 0x2ea1c800 UrsqrteVec "ursqrte" VecTwoMiscFp AdvSimd "unsigned fixed-point reciprocal square root estimate lanewise";
     0xbfbffc00 0x0e218800 FrintnVec "frintn" VecTwoMiscFp AdvSimd "round lanes to an integral value, ties to even";
     0xbfbffc00 0x0e219800 FrintmVec "frintm" VecTwoMiscFp AdvSimd "round lanes toward -infinity";
     0xbfbffc00 0x0ea18800 FrintpVec "frintp" VecTwoMiscFp AdvSimd "round lanes toward +infinity";
@@ -2495,9 +2483,6 @@ a64! {
     0xffa0fc00 0x7e20e400 FcmgeScalar "fcmge" SimdScalarThree AdvSimd "compare scalars greater or equal";
     0xffa0fc00 0x7ea0e400 FcmgtScalar "fcmgt" SimdScalarThree AdvSimd "compare scalars greater than";
     0xffa0fc00 0x7ea0d400 FabdScalar "fabd" SimdScalarThree AdvSimd "absolute difference of two scalars";
-    0xffe0fc00 0x5ee08c00 CmtstScalar "cmtst" SimdScalarThree AdvSimd "compare scalars for a common set bit";
-    0xffa0fc00 0x5e20fc00 FrecpsScalar "frecps" SimdScalarThree AdvSimd "reciprocal step of two scalars";
-    0xffa0fc00 0x5ea0fc00 FrsqrtsScalar "frsqrts" SimdScalarThree AdvSimd "reciprocal square root step of two scalars";
     0xfffffc00 0x5ee0b800 AbsScalar "abs" SimdScalarTwo AdvSimd "absolute value of a doubleword scalar";
     0xfffffc00 0x7ee0b800 NegScalar "neg" SimdScalarTwo AdvSimd "negate a doubleword scalar";
     0xfffffc00 0x5ee08800 CmgtZeroScalar "cmgt" SimdScalarCmpZero AdvSimd "compare a scalar greater than zero";
@@ -2514,8 +2499,6 @@ a64! {
     0xffbffc00 0x7e30d800 FaddpScalar "faddp" SimdScalarPair AdvSimd "add the two lanes of a vector";
     0xffbffc00 0x7e30f800 FmaxpScalar "fmaxp" SimdScalarPair AdvSimd "maximum of the two lanes of a vector";
     0xffbffc00 0x7eb0f800 FminpScalar "fminp" SimdScalarPair AdvSimd "minimum of the two lanes of a vector";
-    0xffbffc00 0x7e30c800 FmaxnmpScalar "fmaxnmp" SimdScalarPair AdvSimd "maximum of the two lanes of a vector, preferring a number";
-    0xffbffc00 0x7eb0c800 FminnmpScalar "fminnmp" SimdScalarPair AdvSimd "minimum of the two lanes of a vector, preferring a number";
 
     // -- Advanced SIMD: the scalar saturating forms --------------------------
     //
@@ -2619,12 +2602,6 @@ a64! {
     0xffbffc00 0x7e21d800 UcvtfScalar "ucvtf" SimdScalarCvtFp AdvSimd "convert an unsigned integer scalar to floating point";
     0xffbffc00 0x5ea1b800 FcvtzsScalar "fcvtzs" SimdScalarCvtFp AdvSimd "convert a scalar to a signed integer, toward zero";
     0xffbffc00 0x7ea1b800 FcvtzuScalar "fcvtzu" SimdScalarCvtFp AdvSimd "convert a scalar to an unsigned integer, toward zero";
-    0xffbffc00 0x5ea1d800 FrecpeScalar "frecpe" SimdScalarCvtFp AdvSimd "reciprocal estimate of a scalar";
-    0xffbffc00 0x7ea1d800 FrsqrteScalar "frsqrte" SimdScalarCvtFp AdvSimd "reciprocal square root estimate of a scalar";
-    0xffbffc00 0x5ea1f800 FrecpxScalar "frecpx" SimdScalarCvtFp AdvSimd "reciprocal exponent of a scalar";
-    // `FCVTXN Sd, Dn`: the one row of this format whose two registers differ
-    // in width, with `sz` pinned set.
-    0xfffffc00 0x7e616800 FcvtxnScalar "fcvtxn" SimdScalarCvtFp AdvSimd "convert a double scalar to single, rounding to odd";
     0xffbffc00 0x5e21a800 FcvtnsScalar "fcvtns" SimdScalarCvtFp AdvSimd "convert a scalar to a signed integer, ties to even";
     0xffbffc00 0x7e21a800 FcvtnuScalar "fcvtnu" SimdScalarCvtFp AdvSimd "convert a scalar to an unsigned integer, ties to even";
     0xffbffc00 0x5e21b800 FcvtmsScalar "fcvtms" SimdScalarCvtFp AdvSimd "convert a scalar to a signed integer, toward -infinity";
@@ -3056,6 +3033,33 @@ a64! {
     // pairs lack is.
     0xffa17c01 0x08207c00 CaspW   "casp"   AtomicPair Lse "compare and swap a pair of words";
     0xffa17c01 0x48207c00 CaspX   "casp"   AtomicPair Lse "compare and swap a pair of doublewords";
+    // -- Advanced SIMD: the reciprocal family and the last scalar forms -----
+    // At the end of the list rather than beside their neighbours in the
+    // encoding: `Op`'s discriminants follow this order, and a row added in
+    // the middle renumbers every operation after it.
+    0xbfa0fc00 0x0e20fc00 FrecpsVec "frecps" VecThreeSameFp AdvSimd "lanewise reciprocal step";
+    0xbfa0fc00 0x0ea0fc00 FrsqrtsVec "frsqrts" VecThreeSameFp AdvSimd "lanewise reciprocal square root step";
+    // `FCVTXN` narrows a double and nothing else: `sz` clear is unallocated,
+    // and the mask pins it.
+    0xbffffc00 0x2e616800 FcvtxnVec "fcvtxn" VecNarrow AdvSimd "convert double lanes to single, rounding to odd";
+    0xbfbffc00 0x0ea1d800 FrecpeVec "frecpe" VecTwoMiscFp AdvSimd "reciprocal estimate lanewise";
+    0xbfbffc00 0x2ea1d800 FrsqrteVec "frsqrte" VecTwoMiscFp AdvSimd "reciprocal square root estimate lanewise";
+    // The unsigned estimates take a 32-bit fixed-point lane and no other, so
+    // `sz` is pinned clear and they print through the floating-point
+    // arrangement, which is `2S`/`4S` there.
+    0xbffffc00 0x0ea1c800 UrecpeVec "urecpe" VecTwoMiscFp AdvSimd "unsigned fixed-point reciprocal estimate lanewise";
+    0xbffffc00 0x2ea1c800 UrsqrteVec "ursqrte" VecTwoMiscFp AdvSimd "unsigned fixed-point reciprocal square root estimate lanewise";
+    0xffe0fc00 0x5ee08c00 CmtstScalar "cmtst" SimdScalarThree AdvSimd "compare scalars for a common set bit";
+    0xffa0fc00 0x5e20fc00 FrecpsScalar "frecps" SimdScalarThree AdvSimd "reciprocal step of two scalars";
+    0xffa0fc00 0x5ea0fc00 FrsqrtsScalar "frsqrts" SimdScalarThree AdvSimd "reciprocal square root step of two scalars";
+    0xffbffc00 0x7e30c800 FmaxnmpScalar "fmaxnmp" SimdScalarPair AdvSimd "maximum of the two lanes of a vector, preferring a number";
+    0xffbffc00 0x7eb0c800 FminnmpScalar "fminnmp" SimdScalarPair AdvSimd "minimum of the two lanes of a vector, preferring a number";
+    0xffbffc00 0x5ea1d800 FrecpeScalar "frecpe" SimdScalarCvtFp AdvSimd "reciprocal estimate of a scalar";
+    0xffbffc00 0x7ea1d800 FrsqrteScalar "frsqrte" SimdScalarCvtFp AdvSimd "reciprocal square root estimate of a scalar";
+    0xffbffc00 0x5ea1f800 FrecpxScalar "frecpx" SimdScalarCvtFp AdvSimd "reciprocal exponent of a scalar";
+    // `FCVTXN Sd, Dn`: the one row of this format whose two registers differ
+    // in width, with `sz` pinned set.
+    0xfffffc00 0x7e616800 FcvtxnScalar "fcvtxn" SimdScalarCvtFp AdvSimd "convert a double scalar to single, rounding to odd";
 }
 
 // ---------------------------------------------------------------------------
