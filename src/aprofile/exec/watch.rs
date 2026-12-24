@@ -54,11 +54,20 @@
 //! complete.
 
 use rsemu_core::exec::ExitReason;
-use rsemu_core::exec::observe::MemAccessKind;
+use rsemu_core::exec::observe::{MemAccessKind, PendingAccess};
 use rsemu_core::value::{Endian, Width};
 
-use super::{Ex, Exec};
-use crate::observe32::Observing;
+use super::super::cp::{AccessKind, Fault};
+use super::{Abort, Ex, Exec};
+use crate::observe32::{Observing, Offered};
+
+/// What a refused access hands up the instruction in an abort's place. It
+/// is never taken as one: [`Exec::take_abort`] asks the watch first.
+const REFUSED: Abort = Abort {
+    kind: AccessKind::Read,
+    va: 0,
+    fault: Fault::EXTERNAL,
+};
 
 impl<'a> Exec<'a> {
     /// Lend this borrow the access watch a consumer attached, if there is
@@ -108,8 +117,210 @@ impl Exec<'_> {
         }
     }
 
-    /// [`Exec::store`] with a watch attached: the same store, reported once
-    /// the bytes are in memory. One that faults is not reported.
+    /// A data access of `width` at `va`, which translation put at `pa`, is
+    /// about to be made — a store of `value` as the instruction holds it,
+    /// or a load: offer it to the observer if the before-set covers it.
+    /// `Err` is a refusal, to be handed up the instruction as an abort's
+    /// would be; `Ok(true)` is a rehearsal's piece, which is not to be
+    /// made at all ([`Exec::observe_group`]).
+    ///
+    /// Also `Err`, without asking anybody, once an access of this
+    /// instruction has been refused: nothing more of it reaches the bus.
+    /// Inside a group nothing is offered here; its records were, before
+    /// the group began.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn observe_before(
+        &mut self,
+        kind: MemAccessKind,
+        va: u32,
+        pa: u32,
+        width: Width,
+        value: u32,
+    ) -> Ex<bool> {
+        let big = (self.cfg.endian == Endian::Big) != self.data_big_endian();
+        let pc = u64::from(self.insn_addr);
+        let Some(observe) = self.observe.as_deref_mut() else {
+            return Ok(false);
+        };
+        if observe.refused() {
+            return Err(REFUSED);
+        }
+        let bytes = (width.bytes() as usize).clamp(1, 4);
+        let le = value.to_le_bytes();
+        let be = value.to_be_bytes();
+        let held = if big { &be[4 - bytes..] } else { &le[..bytes] };
+        if observe.rehearsing() {
+            let _ = observe.transfer(kind, pc, va, Some(u64::from(pa)), held);
+            return Ok(true);
+        }
+        if observe.grouped() || !observe.wants_before(kind, va, bytes as u32) {
+            return Ok(false);
+        }
+        let at = u64::from(va);
+        let pending = match kind {
+            MemAccessKind::Store => PendingAccess::store(pc, at, held),
+            _ => PendingAccess::load(pc, at, bytes as u8),
+        };
+        match observe.offer(pending.with_physical(u64::from(pa))) {
+            Offered::Refused => Err(REFUSED),
+            Offered::Make | Offered::StopAfter => Ok(false),
+        }
+    }
+
+    /// Run `body`, whose transfers make records of up to `cut` bytes
+    /// ([`Exec::observe_open`]), with a watch attached.
+    ///
+    /// When an access could be refused the group is first **rehearsed**:
+    /// `body` runs with every transfer handed to the watch's bookkeeping
+    /// and none made, which gives the records — a store's bytes included —
+    /// and says whether any piece would fault. The core is then put back
+    /// exactly as it stood, and the records are offered, all of them before
+    /// the first byte moves. A group that would fault is offered nothing
+    /// and runs into its fault as it always did.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn observe_group<T>(
+        &mut self,
+        cut: u8,
+        mut body: impl FnMut(&mut Self) -> Ex<T>,
+    ) -> Ex<T> {
+        let pc = u64::from(self.insn_addr);
+        let rehearse = self
+            .observe
+            .as_deref()
+            .is_some_and(|o| o.refusing() && !o.grouped() && !o.refused());
+        if rehearse {
+            let state = *self.state;
+            let kept = (self.used, self.branched, self.it_done, self.exit);
+            let walked = self.walked.len();
+            if let Some(observe) = self.observe.as_deref_mut() {
+                observe.rehearse(cut);
+            }
+            let dry = body(self);
+            *self.state = state;
+            (self.used, self.branched, self.it_done, self.exit) = kept;
+            self.unwalk(walked);
+            let offered = self
+                .observe
+                .as_deref_mut()
+                .map_or(Offered::Make, |o| o.rehearsed(pc, dry.is_ok()));
+            if offered == Offered::Refused {
+                return Err(REFUSED);
+            }
+        }
+        self.observe_open(cut);
+        let done = body(self);
+        self.observe_close(done.is_ok());
+        done
+    }
+
+    /// Whether a group is being rehearsed ([`Exec::observe_group`]).
+    #[cold]
+    #[inline(never)]
+    pub(super) fn observe_rehearsing(&self) -> bool {
+        self.observe.as_deref().is_some_and(Observing::rehearsing)
+    }
+
+    /// Whether an access of the instruction under way has been refused.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn observe_refused(&self) -> bool {
+        self.observe.as_deref().is_some_and(Observing::refused)
+    }
+
+    /// Take back the translations walked since the journal was `keep`
+    /// entries long, latest first: the TLB is what it was, so the walks are
+    /// made — and charged — again by whoever needs them next.
+    fn unwalk(&mut self, keep: usize) {
+        while self.walked.len() > keep {
+            if let Some(replaced) = self.walked.pop() {
+                self.tlb.put_back(replaced);
+            }
+        }
+    }
+
+    /// [`Exec::step`] with a watch attached or a pass armed.
+    ///
+    /// An instruction that is refused an access is abandoned as one that
+    /// took a Data Abort is, and then further: the whole of the core's
+    /// state is put back as the step found it — registers of every mode,
+    /// the `CPSR`, the floating-point registers, the exclusive monitor and
+    /// the cycle count — and so are the translations it walked, so that
+    /// running it again costs what running it the first time would have.
+    /// The step charges nothing and leaves
+    /// [`ExitReason::WATCH_BEFORE`]. A wake from `WFI` the same step made
+    /// stands.
+    ///
+    /// The pass is spent by the step unless nothing retired and nothing
+    /// was delivered: the instruction left the core on a fault or a
+    /// breakpoint, or the core sat halted.
+    #[cold]
+    #[inline(never)]
+    pub(in super::super) fn step_observed(&mut self, irq: bool, fiq: bool) -> u64 {
+        let Some(observe) = self.observe.as_deref() else {
+            return self.step(irq, fiq);
+        };
+        let passing = observe.pass();
+        let before = observe.refusing().then_some(*self.state);
+        let halted = self.state.halted;
+        self.walked.clear();
+        let used = self.step(irq, fiq);
+        let refused = self
+            .observe
+            .as_deref_mut()
+            .and_then(Observing::take_refused);
+        if let (Some(stop), Some(before)) = (refused, before) {
+            let woken = (
+                self.state.halted,
+                self.state.waiting_for_event,
+                self.state.event,
+            );
+            *self.state = before;
+            (
+                self.state.halted,
+                self.state.waiting_for_event,
+                self.state.event,
+            ) = woken;
+            self.unwalk(0);
+            self.used = 0;
+            self.exit = Some(stop.exit_before(self.insn_len));
+            return 0;
+        }
+        self.walked.clear();
+        if passing {
+            let standing = self.exit.is_some_and(|exit| {
+                exit.reason == ExitReason::FAULT || exit.reason == ExitReason::BREAKPOINT
+            });
+            let idle = halted && self.state.halted;
+            if !(standing || idle)
+                && let Some(observe) = self.observe.as_deref_mut()
+            {
+                observe.set_pass(false);
+            }
+        }
+        used
+    }
+
+    /// [`Exec::load`] with a watch attached: the same load, offered before
+    /// it is made and reported once the operand is read. One that faults
+    /// is neither.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn load_observed(&mut self, va: u32, width: Width, privileged: bool) -> Ex<u32> {
+        self.load_at::<true>(va, width, privileged)
+    }
+
+    /// Whether a watch is attached or a pass armed: whether
+    /// [`Exec::step_observed`] is the step to make.
+    #[inline]
+    pub(in super::super) fn observed_step(&self) -> bool {
+        self.observe.is_some()
+    }
+
+    /// [`Exec::store`] with a watch attached: the same store, offered
+    /// before it is made and reported once the bytes are in memory. One
+    /// that faults is neither.
     #[cold]
     #[inline(never)]
     pub(super) fn store_observed(

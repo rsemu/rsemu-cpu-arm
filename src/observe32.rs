@@ -24,6 +24,7 @@
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 
 use rsemu_core::exec::observe::{
     AccessObserver, AccessWatch, MemAccess, MemAccessKind, PendingAccess, Verdict, WatchSet,
@@ -123,6 +124,10 @@ pub(crate) struct Observing {
     cut: u8,
     /// The transfers gathered so far that have not made a record yet.
     held: Option<Group>,
+    /// The records a rehearsal has made so far
+    /// ([`Observing::rehearse`]): while it is `Some` nothing is reported,
+    /// and what would be is kept here to be offered.
+    rehearsal: Option<Vec<Group>>,
 }
 
 impl Observing {
@@ -146,6 +151,7 @@ impl Observing {
             grouping: 0,
             cut: MemAccess::MAX_WIDTH as u8,
             held: None,
+            rehearsal: None,
         }))
     }
 
@@ -256,9 +262,68 @@ impl Observing {
         let refused = self.refused.take()?;
         self.grouping = 0;
         self.held = None;
+        self.rehearsal = None;
         self.frame_pc = None;
         self.stop = None;
         Some(refused)
+    }
+
+    /// Begin a rehearsal of a group of records of up to `cut` bytes: the
+    /// core runs the group's transfers without making them, handing each to
+    /// [`transfer`](Observing::transfer) as it would have, and the records
+    /// they make are kept instead of reported. It is how a core whose
+    /// operand moves in pieces learns the records — a store's bytes
+    /// included — before the first piece moves.
+    #[cfg_attr(not(feature = "cpu-arm-aprofile"), allow(dead_code))]
+    pub(crate) fn rehearse(&mut self, cut: u8) {
+        debug_assert!(self.grouping == 0 && self.held.is_none());
+        self.rehearsal = Some(Vec::new());
+        self.open(cut);
+    }
+
+    /// Whether a rehearsal is under way: a transfer is to be handed over
+    /// and not made.
+    #[cfg_attr(not(feature = "cpu-arm-aprofile"), allow(dead_code))]
+    pub(crate) fn rehearsing(&self) -> bool {
+        self.rehearsal.is_some()
+    }
+
+    /// End the rehearsal. When it `completed` — no transfer of it would
+    /// fault — offer the records it made, in the order they would be made,
+    /// until one is refused; one that would fault offers nothing, and the
+    /// fault is the core's to take.
+    #[cfg_attr(not(feature = "cpu-arm-aprofile"), allow(dead_code))]
+    pub(crate) fn rehearsed(&mut self, pc: u64, completed: bool) -> Offered {
+        let mut records = self.rehearsal.take().unwrap_or_default();
+        records.extend(self.held.take());
+        self.grouping = 0;
+        if !completed {
+            return Offered::Make;
+        }
+        let mut answer = Offered::Make;
+        for group in &records {
+            if !self.wants_before(group.kind, group.address, u32::from(group.len)) {
+                continue;
+            }
+            let (at, held) = (
+                u64::from(group.address),
+                &group.bytes[..usize::from(group.len)],
+            );
+            let pending = match group.kind {
+                MemAccessKind::Store => PendingAccess::store(pc, at, held),
+                _ => PendingAccess::load(pc, at, group.len),
+            };
+            let pending = match group.physical {
+                Some(physical) => pending.with_physical(physical),
+                None => pending,
+            };
+            match self.offer(pending) {
+                Offered::Make => {}
+                Offered::Refused => return Offered::Refused,
+                Offered::StopAfter => answer = Offered::StopAfter,
+            }
+        }
+        answer
     }
 
     /// Attribute the accesses that follow to the instruction at `pc` rather
@@ -374,6 +439,10 @@ impl Observing {
     /// Hand one finished record to the observer, if the watch covers it,
     /// and remember the first one it wants the core to stop for.
     fn emit(&mut self, group: &Group, pc: u64) {
+        if let Some(records) = self.rehearsal.as_mut() {
+            records.push(*group);
+            return;
+        }
         let len = u64::from(group.len);
         let first = u64::from(group.address);
         // Addresses wrap at four gibibytes and the set's do not: an access

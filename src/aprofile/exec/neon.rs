@@ -710,6 +710,7 @@ fn immediate(word: u32, u: bool) -> Option<Operation> {
     Some(Operation::Immediate { op, value })
 }
 
+#[derive(Clone, Copy)]
 struct Memory {
     load: bool,
     rn: u8,
@@ -1892,13 +1893,9 @@ impl Exec<'_> {
                         Transfer::Interleaved { .. } | Transfer::Multiple => 8,
                         Transfer::Lane { .. } | Transfer::All { .. } => 1 << memory.size.min(2),
                     };
-                    self.observe_open(cut);
+                    return self.observe_group(cut, |exec| exec.neon_memory(memory, d, regs));
                 }
-                let done = self.neon_memory(memory, d, regs);
-                if self.observe.is_some() {
-                    self.observe_close(done.is_ok());
-                }
-                return done;
+                return self.neon_memory(memory, d, regs);
             }
         }
         Ok(())

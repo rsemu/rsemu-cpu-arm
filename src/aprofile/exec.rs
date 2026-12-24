@@ -590,6 +590,10 @@ pub(super) struct Exec<'a> {
     /// for as long as the session is (`watch`). `None` on a core nobody
     /// attached anything to, which is the one test an access makes.
     observe: Option<&'a mut Observing>,
+    /// The TLB entries this instruction's walks have replaced, kept while a
+    /// watch is attached for an instruction that is refused an access
+    /// (`watch`, "Stopping before").
+    walked: Vec<super::cp::Replaced>,
     /// The system counter the embedder attached
     /// ([`Arm::attach_counter`](super::Arm::attach_counter)), lent for the
     /// borrow. `None` on a core that counts for itself.
@@ -656,6 +660,7 @@ impl<'a> Exec<'a> {
             exit: None,
             insn_len: 0,
             observe: None,
+            walked: Vec::new(),
             counter: None,
         }
     }
@@ -1101,6 +1106,11 @@ impl<'a> Exec<'a> {
         // The code is the vector offset over four; reset is the core coming
         // up rather than an exception the guest took, and is left out.
         if kind != Exception::Reset {
+            // An exception the rehearsal of an access group ran into is not
+            // taken: the group is about to be run for real (`watch`).
+            if self.observe.is_some() && self.observe_rehearsing() {
+                return;
+            }
             self.lines.exceptions.count(kind.vector() / 4);
         }
         // The SPSR keeps the IT state this instruction ran under, so the
@@ -1153,8 +1163,13 @@ impl<'a> Exec<'a> {
     /// could read them, and the same values travel in the exit's `detail`.
     fn take_abort(&mut self, abort: Abort) {
         // An instruction that aborts did not complete: an observer's stop
-        // for what it had already done is dropped (`watch`).
+        // for what it had already done is dropped (`watch`). And one that
+        // was refused an access did not abort at all: what came up as an
+        // abort is the refusal, which `Exec::step_observed` unwinds.
         if self.observe.is_some() {
+            if self.observe_refused() {
+                return;
+            }
             self.observe_drop();
         }
         if self.exits.contains(ExitReason::FAULT) {
@@ -1304,6 +1319,9 @@ impl<'a> Exec<'a> {
         self.cycle(u64::from(walker.reads.get()));
         match result {
             Ok(pa) => {
+                if self.observe.is_some() {
+                    self.walked.push(self.tlb.replaced_by(kind, va));
+                }
                 self.tlb.insert(kind, va, privileged, pa);
                 Ok(pa.0)
             }
@@ -1365,9 +1383,28 @@ impl<'a> Exec<'a> {
         attrs
     }
 
+    /// One load of an operand, or of one piece of it.
+    ///
+    /// With a watch attached (`core::exec::observe`) it is the same load,
+    /// offered before it is made and reported once it is
+    /// (`Exec::load_observed`); the test of that field is all a core nobody
+    /// watches does for it.
     fn load(&mut self, va: u32, width: Width, privileged: bool) -> Ex<u32> {
+        if self.observe.is_some() {
+            return self.load_observed(va, width, privileged);
+        }
+        self.load_at::<false>(va, width, privileged)
+    }
+
+    /// [`Exec::load`] itself, written once for its two callers, as
+    /// [`Exec::store_at`] is and `inline(always)` for its reason.
+    #[inline(always)]
+    fn load_at<const REPORT: bool>(&mut self, va: u32, width: Width, privileged: bool) -> Ex<u32> {
         self.check_alignment(va, width, AccessKind::Read)?;
         let pa = self.translate(va, AccessKind::Read, privileged)?;
+        if REPORT && self.observe_before(MemAccessKind::Load, va, pa, width, 0)? {
+            return Ok(0);
+        }
         self.cycle(1);
         let attrs = self.base_attrs().with_privileged(privileged);
         match self
@@ -1377,7 +1414,7 @@ impl<'a> Exec<'a> {
         {
             Ok(v) => {
                 let value = self.data_order(width, self.to_cpu_order(pa, width, v as u32));
-                if self.observe.is_some() {
+                if REPORT {
                     self.observed(MemAccessKind::Load, va, pa, width, value);
                 }
                 Ok(value)
@@ -1422,6 +1459,9 @@ impl<'a> Exec<'a> {
     ) -> Ex {
         self.check_alignment(va, width, AccessKind::Write)?;
         let pa = self.translate(va, AccessKind::Write, privileged)?;
+        if REPORT && self.observe_before(MemAccessKind::Store, va, pa, width, value)? {
+            return Ok(());
+        }
         self.cycle(1);
         let attrs = self.base_attrs().with_privileged(privileged);
         let stored = value;
@@ -1525,23 +1565,19 @@ impl<'a> Exec<'a> {
         }
         // To an observer the bytes are one access of the operand's width.
         if self.observe.is_some() {
-            self.observe_open(width.bytes() as u8);
+            return self.observe_group(width.bytes() as u8, |exec| {
+                exec.load_bytes(va, width, privileged)
+            });
         }
+        self.load_bytes(va, width, privileged)
+    }
+
+    /// An unaligned load, a byte at a time.
+    fn load_bytes(&mut self, va: u32, width: Width, privileged: bool) -> Ex<u32> {
         let mut value = 0u32;
-        let mut done = Ok(());
         for i in 0..width.bytes() as u32 {
-            match self.load(va.wrapping_add(i), Width::U8, privileged) {
-                Ok(byte) => value |= byte << (8 * i),
-                Err(abort) => {
-                    done = Err(abort);
-                    break;
-                }
-            }
+            value |= self.load(va.wrapping_add(i), Width::U8, privileged)? << (8 * i);
         }
-        if self.observe.is_some() {
-            self.observe_close(done.is_ok());
-        }
-        done?;
         Ok(self.composed_order(width, value))
     }
 
@@ -1553,24 +1589,24 @@ impl<'a> Exec<'a> {
         }
         let value = self.composed_order(width, value);
         if self.observe.is_some() {
-            self.observe_open(width.bytes() as u8);
+            return self.observe_group(width.bytes() as u8, |exec| {
+                exec.store_bytes(va, width, value, privileged)
+            });
         }
-        let mut done = Ok(());
+        self.store_bytes(va, width, value, privileged)
+    }
+
+    /// An unaligned store, a byte at a time.
+    fn store_bytes(&mut self, va: u32, width: Width, value: u32, privileged: bool) -> Ex {
         for i in 0..width.bytes() as u32 {
-            done = self.store(
+            self.store(
                 va.wrapping_add(i),
                 Width::U8,
                 (value >> (8 * i)) & 0xff,
                 privileged,
-            );
-            if done.is_err() {
-                break;
-            }
+            )?;
         }
-        if self.observe.is_some() {
-            self.observe_close(done.is_ok());
-        }
-        done
+        Ok(())
     }
 
     /// A word store: aligned down on ARMv5, performed unaligned on ARMv7.

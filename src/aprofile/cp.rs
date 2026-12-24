@@ -889,6 +889,16 @@ struct Entry {
     valid: bool,
 }
 
+/// The entry a walk's translation is about to replace
+/// ([`Tlb::replaced_by`]), kept by a core that may have to take the walk
+/// back ([`Tlb::put_back`]).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Replaced {
+    kind: usize,
+    index: usize,
+    entry: Entry,
+}
+
 /// The core's software TLB.
 ///
 /// Derived state in the strict sense of `ROADMAP.md` §4.5: never serialized,
@@ -1029,6 +1039,25 @@ impl Tlb {
             self.misses -= 1;
         }
         found
+    }
+
+    /// What [`insert`](Tlb::insert) for this page is about to overwrite.
+    pub(super) fn replaced_by(&self, kind: AccessKind, va: Va) -> Replaced {
+        let page = va.0 >> TLB_PAGE_BITS;
+        let (kind, index) = (kind.slot(), (page as usize) & (TLB_ENTRIES - 1));
+        Replaced {
+            kind,
+            index,
+            entry: self.slots[kind][index],
+        }
+    }
+
+    /// Undo an [`insert`](Tlb::insert): the slot is what it was, so the
+    /// walk that filled it is made again — and charged again — by the next
+    /// access to the page. An entry from before an invalidation comes back
+    /// as stale as it was.
+    pub(super) fn put_back(&mut self, replaced: Replaced) {
+        self.slots[replaced.kind][replaced.index] = replaced.entry;
     }
 
     /// Record a translation a walk just produced.

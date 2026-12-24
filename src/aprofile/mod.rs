@@ -1226,6 +1226,39 @@ struct Session {
     counter: Option<Arc<dyn crate::counter::CounterSource>>,
 }
 
+impl Session {
+    /// Whether an access pass is armed (`ExitingCore::access_pass`).
+    fn access_pass(&self) -> bool {
+        self.observe
+            .as_deref()
+            .is_some_and(crate::observe32::Observing::pass)
+    }
+
+    /// Arm the access pass or take it back.
+    ///
+    /// The pass lives beside the watch, and with no watch attached what
+    /// holds it is kept for it alone until it is spent — so the one field
+    /// a step tests says whether there is anything to do.
+    fn set_access_pass(&mut self, armed: bool) {
+        match self.observe.as_deref_mut() {
+            Some(observe) => observe.set_pass(armed),
+            None => self.observe = crate::observe32::Observing::new(None, armed),
+        }
+        self.settle_observe();
+    }
+
+    /// Drop what was kept for a pass alone once the pass is spent.
+    fn settle_observe(&mut self) {
+        if self
+            .observe
+            .as_deref()
+            .is_some_and(crate::observe32::Observing::idle)
+        {
+            self.observe = None;
+        }
+    }
+}
+
 impl fmt::Debug for Session {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Session")
@@ -1321,6 +1354,11 @@ pub struct Arm {
 /// and then there is nothing for an interpreter to borrow: the inputs are
 /// still sampled and a held core still counts its cycle, but nothing
 /// executes.
+///
+/// The interpreter is held in place, large as it is beside the other
+/// shape: there is one `Runner` a run, on the stack, and a box would put a
+/// pointer between every step and the borrows it works through.
+#[allow(clippy::large_enum_variant)]
 enum Runner<'a> {
     /// The ordinary case: an interpreter over the session.
     Attached(Exec<'a>),
@@ -2102,6 +2140,7 @@ impl Arm {
             let counter = runner.counter();
             self.step_runner(&mut runner, counter)
         };
+        session.settle_observe();
         let Session { state, counter, .. } = &mut *session;
         if let Some((output, levels)) = self.changed_timer(counter.as_deref(), state) {
             drop(session);
@@ -2220,7 +2259,11 @@ impl Arm {
         };
         let resetting = exec.state().reset_pending;
         let irq = irq || self.direct_timer(counter, exec.state());
-        let used = exec.step(irq, fiq);
+        let used = if exec.observed_step() {
+            exec.step_observed(irq, fiq)
+        } else {
+            exec.step(irq, fiq)
+        };
         let state = exec.state();
         if resetting {
             // The reset sequence put the PC on the vector; a board that says
@@ -2388,7 +2431,12 @@ impl Arm {
             }
             let n = self.advance_runner(&mut runner, counter, allowance - used);
             if n == 0 {
-                // No address space. Stop — retrying would spin.
+                // No address space, and retrying would spin — or an
+                // instruction refused an access, which charges nothing
+                // (`core::exec::observe`, "Stopping before an access").
+                if exits_armed {
+                    let _ = Self::collect_exit(&mut runner, &mut stopped);
+                }
                 break;
             }
             // A write that armed a timer: the device's new event is where
@@ -2421,12 +2469,15 @@ impl Arm {
                 counter = runner.counter();
             }
         }
+        session.settle_observe();
         if let Some(stop) = stopped {
             // `run_to_exit` would return the exit here. This call keeps it,
             // ends the turn on this instruction boundary and has executed
             // no more; the ticks are reported as for a budget that ends
             // inside an instruction — never more than the budget, the rest
-            // carried.
+            // carried. A refused instruction is not among what was
+            // executed: the turn ends before it.
+            let before = stop.reason == ExitReason::WATCH_BEFORE;
             session.access_stop = Some(stop);
             let total = owed + used;
             session.state.debt = total.saturating_sub(ticks);
@@ -2438,7 +2489,11 @@ impl Arm {
             // session released.
             drop(session);
             if let Some((cursor, here)) = ending {
-                let _ = cursor.end_turn(here);
+                let _ = if before {
+                    cursor.end_turn_before(here)
+                } else {
+                    cursor.end_turn(here)
+                };
             }
             return total.min(ticks);
         }
@@ -2455,7 +2510,8 @@ impl Arm {
 
     /// Whether the step just made raised an exit, for a budget that is
     /// collecting them, and into `stopped` the one a machine-level host is
-    /// owed: an observer asked the core to stop after this instruction
+    /// owed: an observer asked the core to stop after this instruction, or
+    /// refused it an access
     /// (`core::exec::observe`, "Stopping a core the machine runs"). Any
     /// other exit ends the budget as it always did.
     #[cold]
@@ -2464,7 +2520,7 @@ impl Arm {
         let Some(exit) = runner.take_exit() else {
             return false;
         };
-        *stopped = Some(exit).filter(|exit| exit.reason == ExitReason::WATCH);
+        *stopped = Some(exit).filter(|exit| exit.reason.is_access_stop());
         true
     }
 
@@ -2522,6 +2578,7 @@ impl Arm {
                 counter = runner.counter();
             }
         }
+        session.settle_observe();
         let total = owed + used;
         session.state.debt = total.saturating_sub(ticks);
         let consumed = Consumed::new(total.min(ticks));
@@ -2972,6 +3029,8 @@ impl Device for Arm {
             let mut session = self.session.lock();
             // Derived state, and the cheapest correct thing to do with it.
             session.tlb.flush();
+            // A pass armed for an instruction the reset has overtaken.
+            session.set_access_pass(false);
             if kind.is_power_on() {
                 session.state = State::new();
                 session.state.timer = self.timers.as_ref().map(timer::Outputs::initial);
@@ -3158,6 +3217,8 @@ impl Device for Arm {
         {
             let mut session = self.session.lock();
             session.state = state;
+            // Never saved, and not owed to the machine that was restored.
+            session.set_access_pass(false);
             // Whatever the TLB held describes the machine we are replacing.
             session.tlb.flush();
         }
@@ -3245,6 +3306,14 @@ impl Device for Arm {
         self.session.lock().access_stop.take()
     }
 
+    fn access_refuse_kinds(&self) -> AccessKinds {
+        ExitingCore::refusable_accesses(self)
+    }
+
+    fn arm_access_pass(&self, armed: bool) -> bool {
+        ExitingCore::set_access_pass(self, armed)
+    }
+
     fn attach_cursor(&self, cursor: TickCursor) {
         // Every budget ends at an event a device takes on while this core
         // runs, so the scheduler builds it the means to ask
@@ -3303,9 +3372,23 @@ impl ExitingCore for Arm {
         AccessKinds::ALL
     }
 
-    /// Attach `watch`, or detach. Always in force afterwards.
+    /// Attach `watch`, or detach. In force afterwards unless it names a
+    /// kind this core cannot report or cannot refuse, which nothing here
+    /// does.
     fn set_access_watch(&self, watch: Option<AccessWatch>) -> bool {
-        self.session.lock().observe = crate::observe32::Observing::new(watch, false);
+        if let Some(watch) = &watch
+            && !(self.observable_accesses().contains(watch.set().kinds())
+                && self
+                    .refusable_accesses()
+                    .contains(watch.before_set().kinds()))
+        {
+            return false;
+        }
+        let mut session = self.session.lock();
+        // An armed pass is the consumer's and outlives the watch it was
+        // armed under.
+        let pass = session.access_pass();
+        session.observe = crate::observe32::Observing::new(watch, pass);
         true
     }
 
@@ -3316,6 +3399,25 @@ impl ExitingCore for Arm {
             .as_deref()
             .and_then(crate::observe32::Observing::watch)
             .cloned()
+    }
+
+    /// Loads and stores, on every part and under every engine, as for
+    /// [`observable_accesses`](Self::observable_accesses) and for its
+    /// reason: a translating engine interprets for as long as a watch is
+    /// attached or a pass armed. `docs/cpu/arm.md` ("Stopping before an
+    /// access") says what is offered and when. Nothing this core writes is
+    /// unrefusable: an exception entry here pushes no frame.
+    fn refusable_accesses(&self) -> AccessKinds {
+        AccessKinds::ALL
+    }
+
+    fn set_access_pass(&self, armed: bool) -> bool {
+        self.session.lock().set_access_pass(armed);
+        true
+    }
+
+    fn access_pass(&self) -> bool {
+        self.session.lock().access_pass()
     }
 }
 

@@ -17,6 +17,8 @@ use rsemu_core::space::{AddressSpace, RamStore, Region};
 use super::*;
 use MemAccessKind::{Load, Store};
 
+mod before;
+
 const RAM: u64 = 0x2_0000;
 const CODE: u32 = 0x1000;
 const BUF: u32 = 0x8000;

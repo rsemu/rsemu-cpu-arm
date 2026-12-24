@@ -516,13 +516,12 @@ impl Exec<'_> {
                 // To an observer a doubleword is one access of eight bytes
                 // (`core::exec::observe`), though it moves as two words.
                 if self.observe.is_some() {
-                    self.observe_open(if dp { 8 } else { 4 });
+                    self.observe_group(if dp { 8 } else { 4 }, |exec| {
+                        exec.vfp_mem(load, dp, d, address)
+                    })?;
+                } else {
+                    self.vfp_mem(load, dp, d, address)?;
                 }
-                let done = self.vfp_mem(load, dp, d, address);
-                if self.observe.is_some() {
-                    self.observe_close(done.is_ok());
-                }
-                done?;
             }
             VfpInsn::Multi {
                 load,
@@ -537,13 +536,11 @@ impl Exec<'_> {
                 // A record a register: four bytes, or the eight of a
                 // doubleword (`core::exec::observe`).
                 if self.observe.is_some() {
-                    self.observe_open(if dp { 8 } else { 4 });
+                    return self.observe_group(if dp { 8 } else { 4 }, |exec| {
+                        exec.vfp_multi(load, dp, d, rn, count, add, writeback, words)
+                    });
                 }
-                let done = self.vfp_multi(load, dp, d, rn, count, add, writeback, words);
-                if self.observe.is_some() {
-                    self.observe_close(done.is_ok());
-                }
-                return done;
+                return self.vfp_multi(load, dp, d, rn, count, add, writeback, words);
             }
         }
         Ok(())

@@ -611,6 +611,12 @@ impl Exec<'_> {
         // pseudocode's `ExclusiveMonitorsPass` translates before it looks at
         // either monitor.
         let pa = self.exclusive_pa(address, size.bytes(), AccessKind::Write)?;
+        // One that is going to store is offered to an attached watch here,
+        // before either monitor has been asked anything it cannot be asked
+        // twice (`watch`, "Stopping before").
+        if self.observe.is_some() {
+            self.offer_exclusive(address, pa, size, (rt, rt2))?;
+        }
         let passed = self.state.monitor.covers(pa)
             && self.slot.is_none_or(MonitorSlot::holds)
             && self.global.is_none_or(|global| {
@@ -622,7 +628,13 @@ impl Exec<'_> {
         let read = self.state.exclusive_read.take();
         // Keep the shared slot live through the guarded RAM commit. Even
         // on a device fault the attempt consumes the reservation.
-        let stored = if passed {
+        let stored = if passed && self.observe.is_some() {
+            // Offered above: what the commit stores is not offered again.
+            self.observe_open(4);
+            let stored = self.commit_exclusive(address, pa, size, (rt, rt2), read);
+            self.observe_close(stored.is_ok());
+            stored
+        } else if passed {
             self.commit_exclusive(address, pa, size, (rt, rt2), read)
         } else {
             Ok(false)
@@ -631,6 +643,41 @@ impl Exec<'_> {
             slot.clear();
         }
         self.set_reg(rd, u32::from(!stored?));
+        Ok(())
+    }
+
+    /// Offer the store a store-exclusive is about to make, if as far as
+    /// this core can tell it is going to make one: its own monitor covers
+    /// the address, its slot in the space's monitor still holds, and the
+    /// load-exclusive it pairs with was of this address and size. One that
+    /// is going to fail is not offered. A record a register, as it is
+    /// reported, and both of a doubleword's before either is written.
+    ///
+    /// The machine's shared monitor is not asked, because asking it spends
+    /// the reservation: a store-exclusive another core has just beaten is
+    /// offered and then fails.
+    #[cold]
+    #[inline(never)]
+    fn offer_exclusive(&mut self, va: u32, pa: u32, size: ExSize, (rt, rt2): (u8, u8)) -> Ex {
+        use rsemu_core::exec::observe::MemAccessKind::Store;
+        let paired = self
+            .state
+            .exclusive_read
+            .is_some_and(|read| read.pa == pa && read.size == size);
+        if !(paired && self.state.monitor.covers(pa) && self.slot.is_none_or(MonitorSlot::holds)) {
+            return Ok(());
+        }
+        let (value, high) = (self.reg(rt), self.reg(rt2));
+        match size {
+            ExSize::Byte => self.observe_before(Store, va, pa, Width::U8, value & 0xff)?,
+            ExSize::Half => self.observe_before(Store, va, pa, Width::U16, value & 0xffff)?,
+            ExSize::Word => self.observe_before(Store, va, pa, Width::U32, value)?,
+            ExSize::Double => {
+                self.observe_before(Store, va, pa, Width::U32, value)?;
+                let (va, pa) = (va.wrapping_add(4), pa.wrapping_add(4));
+                self.observe_before(Store, va, pa, Width::U32, high)?
+            }
+        };
         Ok(())
     }
 
