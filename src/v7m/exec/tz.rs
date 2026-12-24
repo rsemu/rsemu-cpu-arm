@@ -670,7 +670,7 @@ impl Exec<'_> {
                 return self.function_return();
             }
             if self.state.in_handler() && target >> 24 == 0xff {
-                return self.exception_return(target);
+                return self.exception_return_from(target, None);
             }
             self.branch_to_ns(target);
             return Ok(());

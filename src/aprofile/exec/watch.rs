@@ -82,7 +82,7 @@
 //! state back as it found it — the registers of every mode, the `CPSR` and
 //! its `IT` state, the extension registers, the exclusive monitor, the
 //! cycle count — and takes back the TLB entries the instruction's walks
-//! made (`Exec::walked`), so that the instruction let through later walks
+//! made (`Derived::walked`), so that the instruction let through later walks
 //! again and is charged as a core nobody watched would be. The step
 //! charges nothing and leaves
 //! [`ExitReason::WATCH_BEFORE`](rsemu_core::exec::ExitReason::WATCH_BEFORE).
@@ -235,7 +235,7 @@ impl Exec<'_> {
         if rehearse {
             let state = *self.state;
             let kept = (self.used, self.branched, self.it_done, self.exit);
-            let walked = self.walked.len();
+            let walked = self.derived.walked.len();
             if let Some(observe) = self.observe.as_deref_mut() {
                 observe.rehearse(cut);
             }
@@ -275,8 +275,8 @@ impl Exec<'_> {
     /// entries long, latest first: the TLB is what it was, so the walks are
     /// made — and charged — again by whoever needs them next.
     fn unwalk(&mut self, keep: usize) {
-        while self.walked.len() > keep {
-            if let Some(replaced) = self.walked.pop() {
+        while self.derived.walked.len() > keep {
+            if let Some(replaced) = self.derived.walked.pop() {
                 self.tlb.put_back(replaced);
             }
         }
@@ -306,7 +306,7 @@ impl Exec<'_> {
         let passing = observe.pass();
         let before = observe.refusing().then_some(*self.state);
         let halted = self.state.halted;
-        self.walked.clear();
+        self.derived.walked.clear();
         let used = self.step(irq, fiq);
         let refused = self
             .observe
@@ -329,7 +329,7 @@ impl Exec<'_> {
             self.exit = Some(stop.exit_before(self.insn_len));
             return 0;
         }
-        self.walked.clear();
+        self.derived.walked.clear();
         if passing {
             let standing = self.exit.is_some_and(|exit| {
                 exit.reason == ExitReason::FAULT || exit.reason == ExitReason::BREAKPOINT

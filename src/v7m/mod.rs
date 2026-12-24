@@ -3540,8 +3540,11 @@ impl ArmV7m {
                 break Paused { stop, flush, idle };
             }
         };
-        *allowance = exec.room();
+        // In this order: taking the exit is also where a stretch an access
+        // pass cut to one step gets the rest of its allowance back
+        // (`Exec::access_finish`).
         let taken = exec.take_exit();
+        *allowance = exec.room();
         // What was kept for an access pass alone goes once the pass is
         // spent, and the next stretch is an unwatched core's again.
         if access

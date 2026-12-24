@@ -715,5 +715,10 @@ depend on the engine.
 
 **Cost.** With nothing attached, on A64 and the M profile nothing was added
 to an instruction's path: the offer sits behind the test the report already
-made. On the A profile one test of the same `Option` was added per
-instruction, where the step is chosen. `benches/` measures all three.
+made, and the M profile's pass is a stretch cut to one step by its
+allowance rather than a question asked of each step. On the A profile one
+test of the same `Option` was added per instruction, where the step is
+chosen. `benches/` measures all three; counted in host instructions with
+nothing attached, the interpreters moved by nothing on A64, by a tenth of a
+percent either way on the M profile, and by about two instructions in a
+thousand on the A profile.

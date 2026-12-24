@@ -1247,7 +1247,10 @@ impl Session {
         self.settle_observe();
     }
 
-    /// Drop what was kept for a pass alone once the pass is spent.
+    /// Drop what was kept for a pass alone once the pass is spent. Asked a
+    /// budget at a time and where a pass is armed, never an instruction at
+    /// a time: until then a core stepped by hand keeps an empty watch,
+    /// which costs it the observed path and changes nothing it does.
     fn settle_observe(&mut self) {
         if self
             .observe
@@ -1354,11 +1357,6 @@ pub struct Arm {
 /// and then there is nothing for an interpreter to borrow: the inputs are
 /// still sampled and a held core still counts its cycle, but nothing
 /// executes.
-///
-/// The interpreter is held in place, large as it is beside the other
-/// shape: there is one `Runner` a run, on the stack, and a box would put a
-/// pointer between every step and the borrows it works through.
-#[allow(clippy::large_enum_variant)]
 enum Runner<'a> {
     /// The ordinary case: an interpreter over the session.
     Attached(Exec<'a>),
@@ -2140,7 +2138,6 @@ impl Arm {
             let counter = runner.counter();
             self.step_runner(&mut runner, counter)
         };
-        session.settle_observe();
         let Session { state, counter, .. } = &mut *session;
         if let Some((output, levels)) = self.changed_timer(counter.as_deref(), state) {
             drop(session);

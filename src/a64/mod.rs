@@ -2105,9 +2105,7 @@ impl Cpu {
             if let Some(jit) = _jit.as_mut() {
                 jit.note_writes(&mut exec);
             }
-            let out = (used, exec.take_exit());
-            Session::settle_observe(observe);
-            out
+            (used, exec.take_exit())
         };
         // Everything outward happens **here**, with the execution lock
         // released. A wire callback reaches another device, that device may
@@ -2350,6 +2348,12 @@ impl Cpu {
             // while holding its own `BUS`-ranked lock would be the deadlock
             // the ranked order exists to prevent (`CLAUDE.md`, the
             // re-entrancy contract).
+            //
+            // First, what was kept for a pass alone goes once the pass is
+            // spent: here, a stretch at a time, and not an instruction at a
+            // time, so a core nobody watches pays nothing for it. Until then
+            // the stretch interprets, which costs it time and no ticks.
+            Session::settle_observe(&mut session.observe);
             drop(session);
             driven = Some(self.drive_outputs());
             if done {
@@ -2454,9 +2458,7 @@ impl Cpu {
         if let Some(jit) = _jit.as_mut() {
             jit.note_writes(&mut exec);
         }
-        let out = (used, exec.take_exit(), exec.room());
-        Session::settle_observe(observe);
-        out
+        (used, exec.take_exit(), exec.room())
     }
 
     /// Execute until at least `budget` accesses have been charged.

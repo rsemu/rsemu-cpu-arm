@@ -1652,6 +1652,32 @@ impl<'a> Exec<'a> {
         self.room
     }
 
+    /// A branch watch has ended the stretch and kept its allowance to
+    /// resume with: the whole of it, where an access pass had the stretch
+    /// cut to one step.
+    #[cold]
+    #[inline(never)]
+    fn access_resume(&mut self) {
+        if let Some(kept) = self.access.as_deref().and_then(Observing::kept_room)
+            && let Some(watch) = self.branch_watch.as_mut()
+        {
+            watch.resume = Some(kept);
+        }
+    }
+
+    /// The scheduler moved the end of the budget in to `bound`: the
+    /// stretch's allowance comes down to it, and so does the one put aside
+    /// while an access pass has the stretch cut to one step (`watch`, "The
+    /// pass"). Only the rare halves of the two questions call this.
+    #[cold]
+    #[inline(never)]
+    fn lower_room(&mut self, bound: u64) {
+        self.room = self.room.min(bound);
+        if let Some(access) = self.access.as_deref_mut() {
+            access.lower_room(bound);
+        }
+    }
+
     /// Ask the scheduler whether the access just made moved where this
     /// stretch has to end, immediately after a data access comes back from
     /// the address space.
@@ -1712,7 +1738,7 @@ impl<'a> Exec<'a> {
         if let Some(at) = stops.settle_touched(here) {
             // What is left to the stop is what is left of the allowance.
             let used = self.spent.wrapping_add(self.state.cycles);
-            self.room = self.room.min(used.saturating_add(at.saturating_sub(here)));
+            self.lower_room(used.saturating_add(at.saturating_sub(here)));
         }
     }
 
@@ -1737,7 +1763,7 @@ impl<'a> Exec<'a> {
         let here = offset.wrapping_add(self.state.cycles);
         if let Some(at) = stops.park(here) {
             let used = self.spent.wrapping_add(self.state.cycles);
-            self.room = self.room.min(used.saturating_add(at.saturating_sub(here)));
+            self.lower_room(used.saturating_add(at.saturating_sub(here)));
         }
     }
 
@@ -1938,31 +1964,7 @@ impl<'a> Exec<'a> {
                 return None;
             }
         }
-        // The step is an instruction. With an access pass armed it is the
-        // one the pass is for, and it is run from here so that the step
-        // after it comes back through this function (`watch`, "The pass").
-        if self.access.is_some() && self.access_passing() {
-            self.step_passed(pends);
-            return None;
-        }
         Some(pends)
-    }
-
-    /// The instruction an armed access pass lets through, as
-    /// [`Exec::step`] runs one after its prologue, and then the pass spent
-    /// — unless the instruction left the core still standing on it.
-    #[cold]
-    #[inline(never)]
-    fn step_passed(&mut self, pends: Option<Pends>) {
-        let _ = self.execute_one();
-        self.tick_time();
-        self.note_pends(pends.as_ref());
-        let stayed = self.exit.as_ref().is_some_and(|exit| {
-            exit.reason == ExitReason::FAULT || exit.reason == ExitReason::BREAKPOINT
-        });
-        if !stayed {
-            self.access_pass_spent();
-        }
     }
 
     /// A translated step always checks for new pending exceptions.
@@ -2279,6 +2281,17 @@ impl<'a> Exec<'a> {
     /// an exception return instead (DDI 0403 A2.3.1, B1.5.8; DDI 0419E
     /// A2.3.1).
     fn bx_write_pc(&mut self, target: u32) -> Ex {
+        self.bx_write_pc_as(target, None)
+    }
+
+    /// [`Exec::bx_write_pc`], written once for the callers that have
+    /// nothing to say and for the one that has: `written` is the base
+    /// register a `POP` or `LDM` into the `PC` has already written back and
+    /// what it held, which an exception return an access observer refuses
+    /// has to put back ([`Exec::exception_return_from`]). It goes nowhere
+    /// but to the return, so a branch is the same code either way.
+    #[inline(always)]
+    fn bx_write_pc_as(&mut self, target: u32, written: Option<(u8, u32)>) -> Ex {
         #[cfg(feature = "cpu-arm-v8m")]
         if target >= tz::FNC_RETURN & !1 && self.state.sys.tz {
             // `FNC_RETURN`, or an `EXC_RETURN`, which on Armv8-M is the top
@@ -2287,14 +2300,14 @@ impl<'a> Exec<'a> {
                 return self.function_return();
             }
             if self.state.in_handler() && target >> 24 == 0xff {
-                return self.exception_return(target);
+                return self.exception_return_from(target, written);
             }
         } else if self.state.in_handler() && exc_return::is_magic(target) {
-            return self.exception_return(target);
+            return self.exception_return_from(target, written);
         }
         #[cfg(not(feature = "cpu-arm-v8m"))]
         if self.state.in_handler() && exc_return::is_magic(target) {
-            return self.exception_return(target);
+            return self.exception_return_from(target, written);
         }
         if target & 1 == 0 {
             self.state.xpsr &= !xpsr::T;
@@ -2566,11 +2579,39 @@ impl<'a> Exec<'a> {
     /// hook that will eventually be four different hooks. A fault reports
     /// nothing: the guest did not get a value, so there is no value for a
     /// streak to be made of.
+    ///
+    /// With an access watch attached it is the same load, offered before
+    /// it is made and reported after ([`Exec::read_mem_watched`]); the test
+    /// of that field is all a core nobody watches does for it.
     #[inline(never)]
     fn read_mem_checked(&mut self, addr: u32, bytes: u32, privileged: bool) -> Ex<u32> {
+        if self.access.is_some() {
+            return self.read_mem_watched(addr, bytes, privileged);
+        }
+        self.read_mem_checked_at::<false>(addr, bytes, privileged)
+    }
+
+    /// [`Exec::read_mem_checked`] with an access watch attached.
+    #[cold]
+    #[inline(never)]
+    fn read_mem_watched(&mut self, addr: u32, bytes: u32, privileged: bool) -> Ex<u32> {
+        self.read_mem_checked_at::<true>(addr, bytes, privileged)
+    }
+
+    /// [`Exec::read_mem_checked`] itself, written once for its two callers:
+    /// `WATCHED` is whether the load is offered to the attached watch
+    /// before it is made and reported once it has been, and the copy that
+    /// is not carries nothing for either.
+    #[inline(always)]
+    fn read_mem_checked_at<const WATCHED: bool>(
+        &mut self,
+        addr: u32,
+        bytes: u32,
+        privileged: bool,
+    ) -> Ex<u32> {
         // Offered first, before anything is told of the load: a refused one
         // was never made (`watch`, "Stopping before").
-        if self.access.is_some() {
+        if WATCHED {
             self.access_offer(MemAccessKind::Load, addr, bytes, 0, privileged)?;
         }
         let tracked = self.idle.recording();
@@ -2591,7 +2632,7 @@ impl<'a> Exec<'a> {
             self.idle.load(u64::from(addr), steady);
         }
         let value = self.read_data(addr, bytes, privileged)?;
-        if self.access.is_some() {
+        if WATCHED {
             self.access_report(MemAccessKind::Load, addr, bytes, value);
         }
         if tracked {
@@ -2750,12 +2791,38 @@ impl<'a> Exec<'a> {
 
     /// [`Exec::write_mem`] in full, after the spin hook: every store the
     /// short form above does not make itself.
+    ///
+    /// With an access watch attached it is the same store, offered before
+    /// it is made and reported after ([`Exec::write_mem_watched`]).
     #[inline(never)]
     fn write_mem_checked(&mut self, addr: u32, bytes: u32, value: u32, privileged: bool) -> Ex {
         // Noted here as well as in `store_mem`: the exception entry's
         // stacking and the other stores that do not start there arrive here.
         self.note_written(addr, bytes);
         if self.access.is_some() {
+            return self.write_mem_watched(addr, bytes, value, privileged);
+        }
+        self.write_mem_checked_at::<false>(addr, bytes, value, privileged)
+    }
+
+    /// [`Exec::write_mem_checked`] with an access watch attached.
+    #[cold]
+    #[inline(never)]
+    fn write_mem_watched(&mut self, addr: u32, bytes: u32, value: u32, privileged: bool) -> Ex {
+        self.write_mem_checked_at::<true>(addr, bytes, value, privileged)
+    }
+
+    /// [`Exec::write_mem_checked`] itself, written once for its two
+    /// callers, as [`Exec::read_mem_checked_at`] is.
+    #[inline(always)]
+    fn write_mem_checked_at<const WATCHED: bool>(
+        &mut self,
+        addr: u32,
+        bytes: u32,
+        value: u32,
+        privileged: bool,
+    ) -> Ex {
+        if WATCHED {
             self.access_offer(MemAccessKind::Store, addr, bytes, value, privileged)?;
         }
         if self.idle.watching_stores() {
@@ -2780,7 +2847,7 @@ impl<'a> Exec<'a> {
                 .store(u64::from(addr), bytes as u8, kind, self.space);
         }
         let wrote = self.write_data(addr, bytes, value, privileged);
-        if wrote.is_ok() && self.access.is_some() {
+        if WATCHED && wrote.is_ok() {
             self.access_report(MemAccessKind::Store, addr, bytes, value);
         }
         wrote
@@ -3860,14 +3927,22 @@ impl<'a> Exec<'a> {
     /// frame. None of that can be run again, so with a refusal possible
     /// the whole state is kept across the return and put back on one
     /// ([`Exec::exception_return_offered`]).
-    fn exception_return(&mut self, magic: u32) -> Ex {
+    ///
+    /// `written` is for an instruction that wrote a base register back
+    /// before it turned out to be a return: the register and what it held
+    /// (`watch`, "What stands").
+    #[inline(always)]
+    fn exception_return_from(&mut self, magic: u32, written: Option<(u8, u32)>) -> Ex {
         if self.access.is_some() {
+            if let Some((rn, base)) = written {
+                self.access_written(rn, base);
+            }
             return self.exception_return_offered(magic);
         }
         self.exception_return_made(magic)
     }
 
-    /// [`Exec::exception_return`] itself.
+    /// [`Exec::exception_return_from`] itself.
     fn exception_return_made(&mut self, magic: u32) -> Ex {
         #[cfg(feature = "cpu-arm-v7m-observe")]
         {
@@ -3906,7 +3981,7 @@ impl<'a> Exec<'a> {
         }
     }
 
-    /// [`Exec::exception_return`], without the sleep: the return itself.
+    /// [`Exec::exception_return_from`], without the sleep: the return itself.
     fn return_from_exception(&mut self, magic: u32) -> Ex {
         let returning = self.state.current_exception();
         // ARMv7-M's integrity checks fail *in place*: `ExceptionReturn()`
@@ -4419,8 +4494,11 @@ impl<'a> Exec<'a> {
                 {
                     // Use the same budget guard as raise_exit. Only this
                     // stretch ends, so keep the allowance for run_steps.
+                    // The whole of it, where a pass has cut the stretch
+                    // short (`watch`, "The pass").
                     watch.resume = Some(self.room);
                     self.room = 0;
+                    self.access_resume();
                     self.publish_position();
                 }
                 Ok(true)
@@ -5273,17 +5351,19 @@ impl<'a> Exec<'a> {
             let raw = self.load_mem(addr, size.bytes(), privileged)?;
             let value = extend(raw, size, signed);
             if wback {
+                // A load into PC can be an exception return — whose frame
+                // an access observer may refuse to have popped, and then
+                // the instruction is to run again from where it started:
+                // the base is noted before it is written back, read from
+                // the register so that nothing has to be kept for it.
+                if rt == 15 && exc_return::is_magic(value) && self.access.is_some() {
+                    self.access_written(rn, self.state.r[usize::from(rn & 0xf)]);
+                }
                 self.set_reg(rn, offset_addr);
             }
             if rt == 15 {
-                // A load into PC can be an exception return — whose frame
-                // an access observer may refuse to have popped, and then
-                // the instruction is to run again from where it started.
-                let out = self.bx_write_pc(value).map(|()| false);
-                if wback && out.is_err() && self.access.is_some() {
-                    self.access_unwritten(rn, base);
-                }
-                return out;
+                // A load into PC can be an exception return.
+                return self.bx_write_pc(value).map(|()| false);
             }
             self.set_reg(rt, value);
         } else {
@@ -5376,11 +5456,7 @@ impl<'a> Exec<'a> {
             // from a handler that pushed `LR` gets home. A frame an access
             // observer refuses to have popped leaves the base where the
             // instruction found it, as a fault on one of its own words does.
-            let out = self.bx_write_pc(value);
-            if out.is_err() && self.access.is_some() {
-                self.access_unwritten(rn, base);
-            }
-            return out;
+            return self.bx_write_pc_as(value, Some((rn, base)));
         }
         Ok(())
     }

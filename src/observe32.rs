@@ -128,6 +128,13 @@ pub(crate) struct Observing {
     /// ([`Observing::rehearse`]): while it is `Some` nothing is reported,
     /// and what would be is kept here to be offered.
     rehearsal: Option<Vec<Group>>,
+    /// A base register an instruction has written back and the value it
+    /// held before, under a key that names the instruction
+    /// ([`Observing::keep_base`]).
+    base: Option<(u64, u8, u32)>,
+    /// What a core put aside to give an armed pass a stretch of its own
+    /// ([`Observing::keep_room`]).
+    room: Option<(u64, u8)>,
 }
 
 impl Observing {
@@ -152,6 +159,8 @@ impl Observing {
             cut: MemAccess::MAX_WIDTH as u8,
             held: None,
             rehearsal: None,
+            base: None,
+            room: None,
         }))
     }
 
@@ -266,6 +275,55 @@ impl Observing {
         self.frame_pc = None;
         self.stop = None;
         Some(refused)
+    }
+
+    /// An instruction, which `key` names, has written its base register
+    /// `rn` back over `base` and is about to do something an observer may
+    /// refuse: keep what it takes to put the register back
+    /// ([`Observing::take_base`]). The key is the core's to choose; it has
+    /// to differ between two instructions that both complete.
+    #[cfg_attr(not(feature = "cpu-arm-v7m"), allow(dead_code))]
+    pub(crate) fn keep_base(&mut self, key: u64, rn: u8, base: u32) {
+        self.base = Some((key, rn, base));
+    }
+
+    /// The base register kept for the instruction `key` names and the
+    /// value to put back in it, taken; nothing if what is kept was another
+    /// instruction's.
+    #[cfg_attr(not(feature = "cpu-arm-v7m"), allow(dead_code))]
+    pub(crate) fn take_base(&mut self, key: u64) -> Option<(u8, u32)> {
+        self.base
+            .take()
+            .and_then(|(kept, rn, base)| (kept == key).then_some((rn, base)))
+    }
+
+    /// Put aside the allowance `room` of a stretch a core is cutting to
+    /// the one step an armed pass is for, with `flags` of its own about
+    /// how the stretch began.
+    #[cfg_attr(not(feature = "cpu-arm-v7m"), allow(dead_code))]
+    pub(crate) fn keep_room(&mut self, room: u64, flags: u8) {
+        self.room = Some((room, flags));
+    }
+
+    /// The allowance put aside comes down to `bound`, as the stretch's own
+    /// would have.
+    #[cfg_attr(not(feature = "cpu-arm-v7m"), allow(dead_code))]
+    pub(crate) fn lower_room(&mut self, bound: u64) {
+        if let Some((room, _)) = self.room.as_mut() {
+            *room = (*room).min(bound);
+        }
+    }
+
+    /// The allowance put aside, if one is.
+    #[cfg_attr(not(feature = "cpu-arm-v7m"), allow(dead_code))]
+    pub(crate) fn kept_room(&self) -> Option<u64> {
+        self.room.map(|(room, _)| room)
+    }
+
+    /// The allowance put aside and its flags, taken.
+    #[cfg_attr(not(feature = "cpu-arm-v7m"), allow(dead_code))]
+    pub(crate) fn take_room(&mut self) -> Option<(u64, u8)> {
+        self.room.take()
     }
 
     /// Begin a rehearsal of a group of records of up to `cut` bytes: the

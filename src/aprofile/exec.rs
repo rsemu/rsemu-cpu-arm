@@ -451,6 +451,11 @@ pub(super) struct Derived {
     arm: Memo<Decoded>,
     /// 32-bit Thumb-2 instructions, keyed `hw1:hw2`.
     thumb2: Memo<Decoded>,
+    /// The TLB entries the instruction under way has replaced by walking,
+    /// kept only while a watch is attached: an instruction that is refused
+    /// an access takes its walks back (`watch`, "Stopping before"). Empty
+    /// between instructions.
+    walked: Vec<super::cp::Replaced>,
 }
 
 impl Derived {
@@ -590,10 +595,6 @@ pub(super) struct Exec<'a> {
     /// for as long as the session is (`watch`). `None` on a core nobody
     /// attached anything to, which is the one test an access makes.
     observe: Option<&'a mut Observing>,
-    /// The TLB entries this instruction's walks have replaced, kept while a
-    /// watch is attached for an instruction that is refused an access
-    /// (`watch`, "Stopping before").
-    walked: Vec<super::cp::Replaced>,
     /// The system counter the embedder attached
     /// ([`Arm::attach_counter`](super::Arm::attach_counter)), lent for the
     /// borrow. `None` on a core that counts for itself.
@@ -660,7 +661,6 @@ impl<'a> Exec<'a> {
             exit: None,
             insn_len: 0,
             observe: None,
-            walked: Vec::new(),
             counter: None,
         }
     }
@@ -1320,7 +1320,7 @@ impl<'a> Exec<'a> {
         match result {
             Ok(pa) => {
                 if self.observe.is_some() {
-                    self.walked.push(self.tlb.replaced_by(kind, va));
+                    self.derived.walked.push(self.tlb.replaced_by(kind, va));
                 }
                 self.tlb.insert(kind, va, privileged, pa);
                 Ok(pa.0)

@@ -95,7 +95,7 @@
 //! had stored, and the registers `POP`, `LDM` and `VLDM` had loaded. Every
 //! form can be run again from there: a base register is written back after
 //! the last access or restored (`Exec::block_transfer`,
-//! [`Exec::access_unwritten`]), `LDRD` writes its registers after both
+//! [`Exec::access_written`]), `LDRD` writes its registers after both
 //! loads, a store-exclusive is offered only when it is going to store and
 //! leaves the monitor alone until it has.
 //!
@@ -116,13 +116,17 @@
 //! # The pass
 //!
 //! `ExitingCore::set_access_pass` suspends the refusable offers for one
-//! instruction. `Exec::step_prologue` runs that instruction itself
-//! (`Exec::step_passed`) and spends the pass when it has retired or taken
-//! its exception inside the guest; a `FAULT` or `BREAKPOINT` exit, which
-//! leaves the core on the instruction, keeps it, and so does a cycle asleep
-//! or locked up. An exception entry spends it wherever it comes from, and
-//! so does the reset sequence.
+//! instruction. A stretch that begins with one armed is cut to one step
+//! ([`Exec::access_begin`]) by lowering its allowance, the rest put aside
+//! and handed back when the stretch is over ([`Exec::access_finish`]) —
+//! which is also where the pass is spent, when the step was an instruction
+//! that retired or took its exception inside the guest. A `FAULT` or
+//! `BREAKPOINT` exit, which leaves the core on the instruction, keeps it,
+//! and so does a cycle asleep, locked up or held. An exception entry
+//! spends it wherever it comes from, and so does the reset sequence.
+//! Neither the step loop nor the step is asked anything for it.
 
+use rsemu_core::exec::ExitReason;
 use rsemu_core::exec::observe::{MemAccessKind, PendingAccess};
 use rsemu_core::value::Endian;
 
@@ -138,11 +142,53 @@ impl<'a> Exec<'a> {
         if access.is_some() {
             self.sec_window = (0, 1 << 32);
             self.access = access;
+            self.access_begin();
         }
     }
 }
 
 impl Exec<'_> {
+    /// A stretch begins with something attached. With an access pass armed
+    /// it is cut to one step, the rest of its allowance put aside until
+    /// [`Exec::access_finish`] — which is how the pass comes to cover one
+    /// instruction without the step loop or the step being asked about it
+    /// ("The pass").
+    #[cold]
+    #[inline(never)]
+    fn access_begin(&mut self) {
+        let used = self.spent.wrapping_add(self.state.cycles);
+        let flags = u8::from(self.state.asleep) | (u8::from(self.state.locked_up) << 1);
+        let Some(access) = self.access.as_deref_mut() else {
+            return;
+        };
+        if access.pass() {
+            access.keep_room(self.room, flags);
+            self.room = self.room.min(used.saturating_add(1));
+        }
+    }
+
+    /// The key [`Observing::keep_base`] knows the instruction under way
+    /// by: the cycle count it started on, which a step that completes
+    /// moves on from.
+    fn access_key(&self) -> u64 {
+        self.state.cycles.wrapping_sub(self.used)
+    }
+
+    /// A load into the `PC` that has written `rn` back over `base` turned
+    /// out to be an exception return's magic value: keep the base, so that
+    /// a return refused one of its frame's words puts it back
+    /// ([`Exec::exception_return_offered`]) and the instruction runs again
+    /// from where it started. Called before the branch, so that the branch
+    /// stays the tail call it is with nothing attached.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn access_written(&mut self, rn: u8, base: u32) {
+        let key = self.access_key();
+        if let Some(access) = self.access.as_deref_mut() {
+            access.keep_base(key, rn & 0xf, base);
+        }
+    }
+
     /// The data addresses, as `(first, length)`, that cannot take the short
     /// load and store paths (`Exec::plain`): every one of them while a watch
     /// is attached, and otherwise what the state says
@@ -388,19 +434,7 @@ impl Exec<'_> {
         true
     }
 
-    /// An instruction wrote its base register back and was then refused an
-    /// access: put `base` back in `rn`, so that it runs again from where it
-    /// started. Written directly, as `Exec::block_transfer` restores one:
-    /// the value was the register's own.
-    #[cold]
-    #[inline(never)]
-    pub(super) fn access_unwritten(&mut self, rn: u8, base: u32) {
-        if self.access.as_deref().is_some_and(Observing::refused) {
-            self.state.r[usize::from(rn & 0xf)] = base;
-        }
-    }
-
-    /// [`Exec::exception_return`] with a watch attached: when an access of
+    /// [`Exec::exception_return_from`] with a watch attached: when an access of
     /// it can be refused, keep the state and put it back if one is.
     ///
     /// The return mutates before it reads and gathers what it cannot read
@@ -413,11 +447,22 @@ impl Exec<'_> {
         if !self.access.as_deref().is_some_and(Observing::refusing) {
             return self.exception_return_made(magic);
         }
+        // The base a `POP` or a load into the PC wrote back before it got
+        // here goes back on top of the state kept: that state is from after
+        // the write-back.
+        let key = self.access_key();
+        let written = self
+            .access
+            .as_deref_mut()
+            .and_then(|access| access.take_base(key));
         let kept = (self.state.clone(), self.used, self.counted);
         let out = self.exception_return_made(magic);
         if self.access.as_deref().is_some_and(Observing::refused) {
             *self.state = kept.0;
             (self.used, self.counted) = (kept.1, kept.2);
+            if let Some((rn, base)) = written {
+                self.state.r[usize::from(rn)] = base;
+            }
             return Err(Trap::UNDEFINED);
         }
         out
@@ -442,12 +487,6 @@ impl Exec<'_> {
             access.unrefusable(false);
             access.set_pass(false);
         }
-    }
-
-    /// Whether an access pass is armed.
-    #[inline]
-    pub(super) fn access_passing(&self) -> bool {
-        self.access.as_deref().is_some_and(Observing::pass)
     }
 
     /// The pass is spent, if one was armed.
@@ -513,6 +552,26 @@ impl Exec<'_> {
     #[cold]
     #[inline(never)]
     pub(super) fn access_finish(&mut self) {
+        // The one step of a stretch an access pass cut short has been
+        // made, or was not: a cycle held. The pass is spent by an
+        // instruction that retired or took its exception in the guest, and
+        // kept by one that left the core standing on it and by a cycle
+        // asleep or locked up; an exception entry and the reset sequence
+        // spent it themselves. And the stretch has its allowance back,
+        // unless something has ended it for good.
+        if let Some((room, flags)) = self.access.as_deref_mut().and_then(Observing::take_room) {
+            let stayed = self.exit.as_ref().is_some_and(|exit| {
+                exit.reason == ExitReason::FAULT || exit.reason == ExitReason::BREAKPOINT
+            });
+            let idle =
+                (flags & 1 != 0 && self.state.asleep) || (flags & 2 != 0 && self.state.locked_up);
+            if self.used > 0 && !stayed && !idle {
+                self.access_pass_spent();
+            }
+            if self.room != 0 {
+                self.room = room;
+            }
+        }
         // A refusal nothing unwound would be a form that swallowed the
         // `Err`: none does, and if one ever did, the core at least stops.
         let swallowed = self.access.as_deref_mut().and_then(Observing::take_refused);
