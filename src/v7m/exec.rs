@@ -1938,7 +1938,31 @@ impl<'a> Exec<'a> {
                 return None;
             }
         }
+        // The step is an instruction. With an access pass armed it is the
+        // one the pass is for, and it is run from here so that the step
+        // after it comes back through this function (`watch`, "The pass").
+        if self.access.is_some() && self.access_passing() {
+            self.step_passed(pends);
+            return None;
+        }
         Some(pends)
+    }
+
+    /// The instruction an armed access pass lets through, as
+    /// [`Exec::step`] runs one after its prologue, and then the pass spent
+    /// — unless the instruction left the core still standing on it.
+    #[cold]
+    #[inline(never)]
+    fn step_passed(&mut self, pends: Option<Pends>) {
+        let _ = self.execute_one();
+        self.tick_time();
+        self.note_pends(pends.as_ref());
+        let stayed = self.exit.as_ref().is_some_and(|exit| {
+            exit.reason == ExitReason::FAULT || exit.reason == ExitReason::BREAKPOINT
+        });
+        if !stayed {
+            self.access_pass_spent();
+        }
     }
 
     /// A translated step always checks for new pending exceptions.
@@ -2071,6 +2095,10 @@ impl<'a> Exec<'a> {
     /// The reset sequence: `SP` from vector zero, `PC` from vector one
     /// (DDI 0403 B1.5.5).
     fn reset_sequence(&mut self) {
+        // The instruction a pass was armed for is gone.
+        if self.access.is_some() {
+            self.access_pass_spent();
+        }
         self.idle.taint();
         self.state.reset_pending = false;
         self.state.asleep = false;
@@ -2540,6 +2568,11 @@ impl<'a> Exec<'a> {
     /// streak to be made of.
     #[inline(never)]
     fn read_mem_checked(&mut self, addr: u32, bytes: u32, privileged: bool) -> Ex<u32> {
+        // Offered first, before anything is told of the load: a refused one
+        // was never made (`watch`, "Stopping before").
+        if self.access.is_some() {
+            self.access_offer(MemAccessKind::Load, addr, bytes, 0, privileged)?;
+        }
         let tracked = self.idle.recording();
         if tracked {
             // Asked before the read, which is when a side effect would
@@ -2722,6 +2755,9 @@ impl<'a> Exec<'a> {
         // Noted here as well as in `store_mem`: the exception entry's
         // stacking and the other stores that do not start there arrive here.
         self.note_written(addr, bytes);
+        if self.access.is_some() {
+            self.access_offer(MemAccessKind::Store, addr, bytes, value, privileged)?;
+        }
         if self.idle.watching_stores() {
             // Asked before the write, so the tracker can keep what the
             // location held (`core::idle`: an iteration must put back what
@@ -3469,6 +3505,12 @@ impl<'a> Exec<'a> {
     /// Record a fault's status bits and take it, escalating where the
     /// architecture says to (DDI 0403 B1.5.4).
     fn take_trap(&mut self, trap: Trap, return_address: u32) {
+        // Not a fault at all when an observer refused one of the
+        // instruction's accesses: the instruction is abandoned, and what
+        // came up as `trap` only carried that here (`watch`).
+        if self.access.is_some() && self.access_refusal(return_address) {
+            return;
+        }
         if self.exits.contains(ExitReason::FAULT) {
             let exit = self.fault_exit(&trap, return_address);
             self.state.r[15] = return_address;
@@ -3523,7 +3565,22 @@ impl<'a> Exec<'a> {
     }
 
     /// Push the exception frame and vector to a handler (DDI 0403 B1.5.6).
+    ///
+    /// To an access observer the frame is something that happens whatever
+    /// it answers: its words are offered as unrefusable, and the delivery
+    /// spends an armed pass (`watch`, "Stopping before").
     fn exception_entry(&mut self, exc: Exception, return_address: u32) {
+        if self.access.is_some() {
+            self.access_unrefusable(true);
+        }
+        self.exception_entry_made(exc, return_address);
+        if self.access.is_some() {
+            self.access_delivered();
+        }
+    }
+
+    /// [`Exec::exception_entry`] itself.
+    fn exception_entry_made(&mut self, exc: Exception, return_address: u32) {
         #[cfg(feature = "cpu-arm-v7m-observe")]
         {
             self.instruction_data = false;
@@ -3795,7 +3852,23 @@ impl<'a> Exec<'a> {
 
     /// Return from an exception (DDI 0403 B1.5.8), and with
     /// `SCR.SLEEPONEXIT` set, from the last handler straight back to sleep.
+    ///
+    /// The frame it pops belongs to the instruction that returns, so an
+    /// access observer can refuse a word of it — and the return has by
+    /// then deactivated the exception, dropped the masks and changed
+    /// stacks, and answers a word it cannot read by taking a fault on the
+    /// frame. None of that can be run again, so with a refusal possible
+    /// the whole state is kept across the return and put back on one
+    /// ([`Exec::exception_return_offered`]).
     fn exception_return(&mut self, magic: u32) -> Ex {
+        if self.access.is_some() {
+            return self.exception_return_offered(magic);
+        }
+        self.exception_return_made(magic)
+    }
+
+    /// [`Exec::exception_return`] itself.
+    fn exception_return_made(&mut self, magic: u32) -> Ex {
         #[cfg(feature = "cpu-arm-v7m-observe")]
         {
             self.instruction_data = false;
@@ -5203,8 +5276,14 @@ impl<'a> Exec<'a> {
                 self.set_reg(rn, offset_addr);
             }
             if rt == 15 {
-                // A load into PC can be an exception return.
-                return self.bx_write_pc(value).map(|()| false);
+                // A load into PC can be an exception return — whose frame
+                // an access observer may refuse to have popped, and then
+                // the instruction is to run again from where it started.
+                let out = self.bx_write_pc(value).map(|()| false);
+                if wback && out.is_err() && self.access.is_some() {
+                    self.access_unwritten(rn, base);
+                }
+                return out;
             }
             self.set_reg(rt, value);
         } else {
@@ -5294,8 +5373,14 @@ impl<'a> Exec<'a> {
         }
         if let Some(value) = pc_value {
             // `POP {..., pc}` interworks, which is how an exception return
-            // from a handler that pushed `LR` gets home.
-            return self.bx_write_pc(value);
+            // from a handler that pushed `LR` gets home. A frame an access
+            // observer refuses to have popped leaves the base where the
+            // instruction found it, as a fault on one of its own words does.
+            let out = self.bx_write_pc(value);
+            if out.is_err() && self.access.is_some() {
+                self.access_unwritten(rn, base);
+            }
+            return out;
         }
         Ok(())
     }
@@ -6535,6 +6620,7 @@ impl Exec<'_> {
                 if self.access.is_some() {
                     let cut = if double { 8 } else { 4 };
                     return self.access_grouped(cut, |this| {
+                        this.access_offer_fp(load, d, addr, cut / 4, privileged)?;
                         this.fp_mem(load, d, addr, double, privileged)
                     });
                 }
@@ -6564,7 +6650,19 @@ impl Exec<'_> {
                 if self.access.is_some() {
                     let cut = if double { 8 } else { 4 };
                     self.access_grouped(cut, |this| {
-                        this.fp_multi(load, d, start, count, privileged)
+                        // A record at a time: each offered as it is about
+                        // to be made, the ones before it standing.
+                        let each = cut / 4;
+                        let mut done = 0;
+                        while done < count {
+                            let n = each.min(count - done);
+                            let at = start.wrapping_add(u32::from(done) * 4);
+                            let s = d.wrapping_add(done);
+                            this.access_offer_fp(load, s, at, n, privileged)?;
+                            this.fp_multi(load, s, at, n, privileged)?;
+                            done += n;
+                        }
+                        Ok(())
                     })?;
                 } else {
                     self.fp_multi(load, d, start, count, privileged)?;
@@ -6786,6 +6884,21 @@ impl Exec<'_> {
         if self.state.sys.fpccr & fpccr::LSPACT == 0 {
             return Ok(());
         }
+        // The deferred half of an exception frame: `LSPACT` is cleared
+        // before the first word is written, so the push cannot be run
+        // again, and an access observer is offered it as unrefusable.
+        if self.access.is_some() {
+            self.access_unrefusable(true);
+        }
+        let out = self.preserve_fp_state_made();
+        if self.access.is_some() {
+            self.access_unrefusable(false);
+        }
+        out
+    }
+
+    /// [`Exec::preserve_fp_state`] with `LSPACT` set.
+    fn preserve_fp_state_made(&mut self) -> Ex {
         let base = self.state.sys.fpcar;
         let privileged = self.state.sys.fpccr & fpccr::USER == 0;
         self.state.sys.fpccr &= !fpccr::LSPACT;

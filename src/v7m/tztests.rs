@@ -1040,3 +1040,280 @@ mod watch {
         assert_eq!(seen[1].address(), u64::from(MSP_S - 4));
     }
 }
+
+/// Stopping before an access on a part with both security states
+/// (`core::exec::observe`, "Stopping before an access"): every scenario
+/// above that moves between the states, run with each refusable access of
+/// each instruction refused in turn — the first, then with that one let
+/// through the second, and so on until the instruction completes — ends
+/// exactly where it ends on a core nobody watches: the registers, the
+/// cycles and memory. That is what makes a `BLXNS`, a function return, an
+/// exception return, a `VLSTM` or a `VLLDM` refused at any of its accesses
+/// something that can be run again.
+mod before {
+    use rsemu_core::exec::observe::{
+        AccessKinds, AccessObserver, AccessWatch, MemAccess, PendingAccess, Verdict, WatchSet,
+    };
+    use rsemu_core::exec::{ExitReason, ExitingCore};
+
+    use ::core::sync::atomic::AtomicU32;
+    use ::core::sync::atomic::Ordering::Relaxed;
+
+    use super::*;
+
+    /// Lets the first `allow` refusable accesses it is offered through and
+    /// refuses the next, and counts what it refused and what it was
+    /// offered as unrefusable.
+    #[derive(Debug, Default)]
+    struct Never {
+        allow: AtomicU32,
+        offered: AtomicU32,
+        refused: AtomicU32,
+        unrefusable: AtomicU32,
+    }
+
+    impl AccessObserver for Never {
+        fn access(&self, _: &MemAccess) -> Verdict {
+            Verdict::Continue
+        }
+        fn before(&self, access: &PendingAccess) -> Verdict {
+            if !access.can_refuse() {
+                self.unrefusable.fetch_add(1, Relaxed);
+                return Verdict::Continue;
+            }
+            if self.offered.fetch_add(1, Relaxed) < self.allow.load(Relaxed) {
+                return Verdict::Continue;
+            }
+            self.refused.fetch_add(1, Relaxed);
+            Verdict::Stop
+        }
+    }
+
+    /// Everything a guest could tell the two runs apart by.
+    fn outcome(h: &Harness) -> (Regs, u64, bool, Vec<u8>, [u32; 4]) {
+        let ram = (0..0x8000).map(|at| h.ram.read_u8(at).unwrap()).collect();
+        let sys = h.cpu.with_sys(|s| [s.cfsr, s.sfsr, s.fpccr, s.bank.fpccr]);
+        (h.cpu.regs(), h.cpu.cycles(), h.cpu.non_secure(), ram, sys)
+    }
+
+    /// Run `steps` steps of the scenario `build` builds, plainly and with
+    /// every access of every step refused in turn, and check the two agree. `during` is
+    /// called on both before step `at`. Returns what was refused and what
+    /// was offered as unrefusable.
+    fn agree(
+        name: &str,
+        build: &dyn Fn() -> Harness,
+        steps: u32,
+        at: u32,
+        during: &dyn Fn(&Harness),
+    ) -> (u32, u32) {
+        let plain = build();
+        let gated = build();
+        let never = Arc::new(Never::default());
+        let watch = AccessWatch::new(WatchSet::new(), never.clone())
+            .with_before_set(WatchSet::everything(AccessKinds::ALL));
+        assert!(gated.cpu.set_access_watch(Some(watch)));
+        for step in 0..steps {
+            if step == at {
+                during(&plain);
+                during(&gated);
+            }
+            let used = plain.cpu.step();
+            let before = (gated.cpu.pc(), gated.cpu.cycles());
+            let mut allow = 0;
+            let got = loop {
+                never.allow.store(allow, Relaxed);
+                never.offered.store(0, Relaxed);
+                let (got, exit) = gated.cpu.step_to_exit();
+                let Some(refusal) = exit else {
+                    break got;
+                };
+                assert_eq!(refusal.reason, ExitReason::WATCH_BEFORE, "{name}");
+                assert_eq!(got, 0, "{name}: a refusal costs nothing");
+                assert_eq!(
+                    (gated.cpu.pc(), gated.cpu.cycles()),
+                    before,
+                    "{name}: step {step}, refused at {:#x}",
+                    refusal.address
+                );
+                allow += 1;
+                assert!(allow < 64, "{name}: step {step} never completes");
+            };
+            assert_eq!(got, used, "{name}: step {step}");
+            assert_eq!(outcome(&gated), outcome(&plain), "{name}: step {step}");
+        }
+        // And the pass lets a whole instruction through, whatever it does.
+        never.allow.store(0, Relaxed);
+        assert!(gated.cpu.set_access_pass(true));
+        let (used, exit) = gated.cpu.step_to_exit();
+        assert_eq!((used, exit), (plain.cpu.step(), None), "{name}");
+        assert_eq!(outcome(&gated), outcome(&plain), "{name}: passed");
+        (never.refused.load(Relaxed), never.unrefusable.load(Relaxed))
+    }
+
+    #[test]
+    fn a_refused_access_between_the_states_leaves_nothing_behind() {
+        let nothing = |_: &Harness| {};
+        let irq3 = |h: &Harness| {
+            // Interrupt 3 targets Non-secure state.
+            h.ppb_write(0xe000_e380, 1 << 3);
+            h.ppb_write(0xe000_e100, 1 << 3);
+            h.cpu.pend_irq(3);
+        };
+        // `BLXNS` pushing the return state and `FNC_RETURN` popping it.
+        let (refused, _) = agree(
+            "blxns",
+            &|| {
+                let h = Harness::m33();
+                h.go(S_CALL_NS);
+                h
+            },
+            10,
+            u32::MAX,
+            &nothing,
+        );
+        assert!(refused >= 5, "a load, two pushes and two pops: {refused}");
+        // A gateway call from Non-secure state and `BXNS` back.
+        agree(
+            "gateway",
+            &|| {
+                let h = Harness::m33();
+                h.go_ns(NS_CALL_GATEWAY);
+                h
+            },
+            10,
+            u32::MAX,
+            &nothing,
+        );
+        // An `SVC` in Non-secure state and its return.
+        let (refused, frames) = agree(
+            "svc",
+            &|| {
+                let h = Harness::m33();
+                h.go_ns(NS_SVC_CALL);
+                h
+            },
+            8,
+            u32::MAX,
+            &nothing,
+        );
+        assert!(refused >= 8, "the frame its return pops: {refused}");
+        assert!(frames >= 8, "the frame its entry pushes: {frames}");
+        // A Non-secure interrupt over Secure code: the Secure frame with
+        // its integrity signature and callee registers, pushed unrefusably
+        // and popped — refusably — by the return.
+        let (refused, frames) = agree(
+            "interrupt",
+            &|| {
+                let h = Harness::m33();
+                h.set_word(NS_VECTORS + 4 * 19, NS_IRQ_PLAIN | 1);
+                h.go(S_SPIN);
+                h
+            },
+            16,
+            6,
+            &irq3,
+        );
+        assert!(
+            refused >= 17,
+            "signature, callee registers, frame: {refused}"
+        );
+        assert!(frames >= 17, "{frames}");
+    }
+
+    #[cfg(feature = "cpu-arm-v7m-fp")]
+    #[test]
+    fn a_refused_floating_point_access_between_the_states_leaves_nothing_behind() {
+        let m33f = || {
+            let h = Harness::new(Config::CORTEX_M33F);
+            h.cpu.with_sys(|s| {
+                s.cpacr = 0xf << 20;
+                s.bank.cpacr = 0xf << 20;
+            });
+            h.ppb_write(0xe000_ed8c, 0xc00);
+            h
+        };
+        let nothing = |_: &Harness| {};
+        // A Secure floating-point context across a call out and back.
+        agree(
+            "fp call",
+            &|| {
+                let h = m33f();
+                h.go(S_FP_CALL);
+                let mut regs = h.cpu.regs();
+                regs.r[1] = 0x3f80_0000;
+                h.cpu.set_regs(regs);
+                h
+            },
+            14,
+            u32::MAX,
+            &nothing,
+        );
+        // `VLSTM` and `VLLDM`, lazily and with the registers written at
+        // once.
+        for lazy in [true, false] {
+            let (refused, _) = agree(
+                "vlstm",
+                &|| {
+                    let h = m33f();
+                    if !lazy {
+                        h.cpu
+                            .with_sys(|s| s.fpccr &= !crate::v7m::sys::fpccr::LSPEN);
+                    }
+                    h.go(S_VLSTM);
+                    let mut regs = h.cpu.regs();
+                    regs.r[1] = 0x4000_0000;
+                    regs.r[2] = 0x6100;
+                    h.cpu.set_regs(regs);
+                    h
+                },
+                6,
+                u32::MAX,
+                &nothing,
+            );
+            assert_eq!(refused >= 34, !lazy, "lazy {lazy}: {refused}");
+        }
+        // The whole Secure context, `S16`-`S31` included, pushed by an
+        // interrupt and popped by its return.
+        agree(
+            "ts frame",
+            &|| {
+                let h = m33f();
+                h.cpu.with_sys(|s| {
+                    s.fpccr |= crate::v7m::tz::fpccr_s::TS;
+                    s.fpccr &= !crate::v7m::sys::fpccr::LSPEN;
+                });
+                h.go(S_FP_CALL);
+                let mut regs = h.cpu.regs();
+                regs.r[1] = 0x3f80_0000;
+                h.cpu.set_regs(regs);
+                h
+            },
+            8,
+            2,
+            &|h: &Harness| {
+                h.ppb_write(0xe000_e100, 1 << 4);
+                h.cpu.pend_irq(4);
+            },
+        );
+        // A lazily reserved Secure context a Non-secure handler's first
+        // floating-point instruction has to push.
+        agree(
+            "lazy",
+            &|| {
+                let h = m33f();
+                h.go(S_FP_CALL);
+                let mut regs = h.cpu.regs();
+                regs.r[1] = 0x3f80_0000;
+                h.cpu.set_regs(regs);
+                h
+            },
+            12,
+            2,
+            &|h: &Harness| {
+                h.ppb_write(0xe000_e100, 1 << 4);
+                h.cpu.pend_irq(4);
+            },
+        );
+    }
+}

@@ -3305,7 +3305,7 @@ impl ExitingCore for Arm {
 
     /// Attach `watch`, or detach. Always in force afterwards.
     fn set_access_watch(&self, watch: Option<AccessWatch>) -> bool {
-        self.session.lock().observe = crate::observe32::Observing::new(watch);
+        self.session.lock().observe = crate::observe32::Observing::new(watch, false);
         true
     }
 
@@ -3314,7 +3314,8 @@ impl ExitingCore for Arm {
             .lock()
             .observe
             .as_deref()
-            .map(|observing| observing.watch().clone())
+            .and_then(crate::observe32::Observing::watch)
+            .cloned()
     }
 }
 

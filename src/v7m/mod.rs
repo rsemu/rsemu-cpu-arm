@@ -2155,6 +2155,34 @@ struct Session {
     exit: Option<Exit>,
 }
 
+impl Session {
+    /// Whether an access pass is armed (`ExitingCore::access_pass`).
+    fn access_pass(&self) -> bool {
+        self.access
+            .as_deref()
+            .is_some_and(crate::observe32::Observing::pass)
+    }
+
+    /// Arm the access pass or take it back.
+    ///
+    /// The pass lives beside the watch, and with no watch attached what
+    /// holds it is kept for it alone until it is spent — so the one field
+    /// a stretch tests says whether there is anything to do.
+    fn set_access_pass(&mut self, armed: bool) {
+        match self.access.as_deref_mut() {
+            Some(access) => access.set_pass(armed),
+            None => self.access = crate::observe32::Observing::new(None, armed),
+        }
+        if self
+            .access
+            .as_deref()
+            .is_some_and(crate::observe32::Observing::idle)
+        {
+            self.access = None;
+        }
+    }
+}
+
 impl fmt::Debug for Session {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Session")
@@ -3513,7 +3541,16 @@ impl ArmV7m {
             }
         };
         *allowance = exec.room();
-        if let Some(taken) = exec.take_exit() {
+        let taken = exec.take_exit();
+        // What was kept for an access pass alone goes once the pass is
+        // spent, and the next stretch is an unwatched core's again.
+        if access
+            .as_deref()
+            .is_some_and(crate::observe32::Observing::idle)
+        {
+            *access = None;
+        }
+        if let Some(taken) = taken {
             // The exit lowered the allowance to nothing to end the stretch
             // (`Exec::raise_exit`); what was really consumed is what was
             // charged, and the caller stops here.
@@ -3926,9 +3963,7 @@ impl ArmV7m {
             // A watch exit nobody collected from a call that had no way to
             // hand it over (`run`, `step`) is not this call's stop.
             if session.access.is_some() {
-                session
-                    .exit
-                    .take_if(|exit| exit.reason == ExitReason::WATCH);
+                session.exit.take_if(|exit| exit.reason.is_access_stop());
             }
             let owed = session.state.debt;
             // Where this core stands in its own domain is where the forest
@@ -3965,11 +4000,12 @@ impl ArmV7m {
         // boundary and has executed no more. The ticks are reported as for a
         // budget that ends inside an instruction: never more than the
         // budget, the rest carried. Cold: only with a watch attached.
-        if session.access.is_some()
-            && let Some(stop) = session
-                .exit
-                .take_if(|exit| exit.reason == ExitReason::WATCH)
-        {
+        //
+        // One that refused an access stops the same way, on the boundary
+        // before the instruction: the refused step charged nothing, so
+        // `used` does not include it, and the turn is ended there with the
+        // call that can end one that consumed nothing.
+        if let Some(stop) = session.exit.take_if(|exit| exit.reason.is_access_stop()) {
             session.access_stop = Some(stop);
             let ending = session
                 .cursor
@@ -3985,7 +4021,11 @@ impl ArmV7m {
             // session released, as `TickCursor::stops` is.
             drop(session);
             if let Some((cursor, here)) = ending {
-                let _ = cursor.end_turn(here);
+                let _ = if stop.reason == ExitReason::WATCH_BEFORE {
+                    cursor.end_turn_before(here)
+                } else {
+                    cursor.end_turn(here)
+                };
             }
             return total.min(ticks);
         }
@@ -4556,6 +4596,8 @@ impl Device for ArmV7m {
         {
             let mut session = self.session.lock();
             session.idle.reset();
+            // The instruction a pass was armed for is gone. The watch stays.
+            session.set_access_pass(false);
             #[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
             {
                 session.jit = None;
@@ -4785,6 +4827,9 @@ impl Device for ArmV7m {
         {
             let mut session = self.session.lock();
             session.state = state;
+            // A pass is not in the chunk, and the instruction it was armed
+            // for is not in the restored machine.
+            session.set_access_pass(false);
             session.idle.reset();
             // A restore is how a debugger's write into guest code reaches
             // the core (`MachineTarget::invalidate_translations`), and the
@@ -4839,6 +4884,14 @@ impl Device for ArmV7m {
 
     fn take_access_stop(&self) -> Option<Exit> {
         self.session.lock().access_stop.take()
+    }
+
+    fn access_refuse_kinds(&self) -> AccessKinds {
+        ExitingCore::refusable_accesses(self)
+    }
+
+    fn arm_access_pass(&self, armed: bool) -> bool {
+        ExitingCore::set_access_pass(self, armed)
     }
 }
 
@@ -5157,8 +5210,19 @@ impl ExitingCore for ArmV7m {
     /// skipped iteration's accesses would go unreported; time asleep is
     /// still skipped.
     fn set_access_watch(&self, watch: Option<AccessWatch>) -> bool {
+        if let Some(watch) = &watch
+            && !(self.observable_accesses().contains(watch.set().kinds())
+                && self
+                    .refusable_accesses()
+                    .contains(watch.before_set().kinds()))
+        {
+            return false;
+        }
         let mut session = self.session.lock();
-        session.access = crate::observe32::Observing::new(watch);
+        // An armed pass is the consumer's and outlives the watch it was
+        // armed under.
+        let pass = session.access_pass();
+        session.access = crate::observe32::Observing::new(watch, pass);
         session.idle.restart();
         #[cfg(all(feature = "cpu-arm-v7m-lift", feature = "jit"))]
         {
@@ -5172,7 +5236,27 @@ impl ExitingCore for ArmV7m {
             .lock()
             .access
             .as_deref()
-            .map(|observing| observing.watch().clone())
+            .and_then(crate::observe32::Observing::watch)
+            .cloned()
+    }
+
+    /// Loads and stores, on every part and under every engine, as for
+    /// [`observable_accesses`](Self::observable_accesses) and for its
+    /// reason. `docs/cpu/arm.md` ("Stopping before an access") says what is
+    /// offered and when, and what is offered as unrefusable: the frame an
+    /// exception entry pushes and the floating-point context pushed lazily
+    /// for it.
+    fn refusable_accesses(&self) -> AccessKinds {
+        AccessKinds::ALL
+    }
+
+    fn set_access_pass(&self, armed: bool) -> bool {
+        self.session.lock().set_access_pass(armed);
+        true
+    }
+
+    fn access_pass(&self) -> bool {
+        self.session.lock().access_pass()
     }
 }
 

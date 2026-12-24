@@ -10,10 +10,24 @@
 //! interpreter moves in several pieces, gathered into the one record the
 //! contract asks for. Where a core makes its reports, and what counts as an
 //! access there, is that core's own (`v7m::exec`, `aprofile::exec`).
+//!
+//! # Stopping before
+//!
+//! The before-set's half of the contract ("Stopping before an access") is
+//! here too: [`Observing::wants_before`] and [`Observing::offer`] are what a
+//! core asks at the moment it is about to make an access, the refusal is
+//! kept until the core has unwound the instruction
+//! ([`Observing::take_refused`]), and the **pass** that suspends the offers
+//! for one instruction lives beside the watch ([`Observing::set_pass`]) —
+//! with nothing attached, in an `Observing` kept for it alone. What a core
+//! checks before it offers, and how it unwinds, is again that core's own.
 
 use alloc::boxed::Box;
+use alloc::sync::Arc;
 
-use rsemu_core::exec::observe::{AccessWatch, MemAccess, MemAccessKind};
+use rsemu_core::exec::observe::{
+    AccessObserver, AccessWatch, MemAccess, MemAccessKind, PendingAccess, Verdict, WatchSet,
+};
 use rsemu_core::exec::{Exit, ExitReason};
 
 /// The access an observer asked the core to stop for.
@@ -37,6 +51,39 @@ impl Stop {
             .with_detail(u64::from(self.width))
             .with_access(self.address, self.kind.access())
     }
+
+    /// The [`ExitReason::WATCH_BEFORE`] exit for an access that was refused:
+    /// the same fields, for an instruction the core is still on.
+    pub(crate) fn exit_before(&self, len: u8) -> Exit {
+        Exit::new(ExitReason::WATCH_BEFORE, self.pc, len)
+            .with_detail(u64::from(self.width))
+            .with_access(self.address, self.kind.access())
+    }
+}
+
+/// What an observer said of an access it was offered
+/// ([`Observing::offer`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Offered {
+    /// Make it.
+    Make,
+    /// Do not: abandon the instruction. [`Observing::take_refused`] has the
+    /// access.
+    Refused,
+    /// It could not be refused and the observer wants the core stopped
+    /// once it is made: the stop is kept as one asked for after the fact.
+    StopAfter,
+}
+
+/// The observer of a watch nobody attached: what an [`Observing`] holds
+/// while it is kept for an armed pass alone.
+#[derive(Debug)]
+struct Nobody;
+
+impl AccessObserver for Nobody {
+    fn access(&self, _: &MemAccess) -> Verdict {
+        Verdict::Continue
+    }
 }
 
 /// The watch a consumer attached, and what an interpreter keeps beside it
@@ -47,9 +94,22 @@ impl Stop {
 /// are all back to their resting values between instructions.
 #[derive(Debug)]
 pub(crate) struct Observing {
-    /// The observer and the addresses it is called for. Never an empty set:
-    /// attaching one detaches.
+    /// The observer and the addresses it is called for. Empty only while
+    /// this is kept for an armed pass alone ([`Observing::idle`]).
     watch: AccessWatch,
+    /// Whether the watch has a before-set: whether anything is ever
+    /// offered.
+    offers: bool,
+    /// The pass (`ExitingCore::set_access_pass`): nothing that can be
+    /// refused is offered until the next instruction retires or an
+    /// exception is taken. Never saved.
+    pass: bool,
+    /// How many deliveries are under way ([`Observing::unrefusable`]): what
+    /// is offered meanwhile cannot be refused.
+    delivering: u8,
+    /// The access the observer refused, until the core has unwound the
+    /// instruction and raised the exit.
+    refused: Option<Stop>,
     /// The first access of this instruction whose observer asked the core to
     /// stop.
     stop: Option<Stop>,
@@ -66,12 +126,21 @@ pub(crate) struct Observing {
 }
 
 impl Observing {
-    /// `watch`, with nothing under way; `None` for a set that arms nothing,
-    /// which is no watch at all.
-    pub(crate) fn new(watch: Option<AccessWatch>) -> Option<Box<Observing>> {
-        let watch = watch.filter(|watch| !watch.set().is_empty())?;
+    /// `watch` and whether a pass is armed, with nothing under way; `None`
+    /// when there is neither a watch that arms something nor a pass, which
+    /// is nothing to keep.
+    pub(crate) fn new(watch: Option<AccessWatch>, pass: bool) -> Option<Box<Observing>> {
+        let watch = watch.filter(|watch| !watch.is_empty());
+        if watch.is_none() && !pass {
+            return None;
+        }
+        let watch = watch.unwrap_or_else(|| AccessWatch::new(WatchSet::new(), Arc::new(Nobody)));
         Some(Box::new(Observing {
+            offers: !watch.before_set().is_empty(),
             watch,
+            pass,
+            delivering: 0,
+            refused: None,
             stop: None,
             frame_pc: None,
             grouping: 0,
@@ -80,9 +149,116 @@ impl Observing {
         }))
     }
 
-    /// The attached watch.
-    pub(crate) fn watch(&self) -> &AccessWatch {
-        &self.watch
+    /// The attached watch, if one is.
+    pub(crate) fn watch(&self) -> Option<&AccessWatch> {
+        Some(&self.watch).filter(|watch| !watch.is_empty())
+    }
+
+    /// Whether a pass is armed.
+    pub(crate) fn pass(&self) -> bool {
+        self.pass
+    }
+
+    /// Arm the pass, or take it back.
+    pub(crate) fn set_pass(&mut self, armed: bool) {
+        self.pass = armed;
+    }
+
+    /// Whether this holds neither a watch nor a pass any more, and the
+    /// session can drop it.
+    pub(crate) fn idle(&self) -> bool {
+        !self.pass && self.watch.is_empty()
+    }
+
+    /// Whether an access the instruction makes now could be refused: a
+    /// before-set is attached, no pass is armed and no delivery is under
+    /// way. What a core asks before it goes to any trouble on behalf of a
+    /// refusal that cannot come.
+    pub(crate) fn refusing(&self) -> bool {
+        self.offers && !self.pass && self.delivering == 0
+    }
+
+    /// Whether a group is open: its transfers are offered by whoever opened
+    /// it, a record at a time, and not one by one.
+    pub(crate) fn grouped(&self) -> bool {
+        self.grouping != 0
+    }
+
+    /// A delivery starts (`true`) or ends: an exception entry's frame, or
+    /// anything else the core writes that no instruction can be abandoned
+    /// to prevent. What is offered meanwhile is offered as unrefusable,
+    /// whatever the pass says. Nests.
+    #[cfg_attr(not(feature = "cpu-arm-v7m"), allow(dead_code))]
+    pub(crate) fn unrefusable(&mut self, on: bool) {
+        self.delivering = if on {
+            self.delivering.saturating_add(1)
+        } else {
+            self.delivering.saturating_sub(1)
+        };
+    }
+
+    /// Whether an access of `len` bytes at `address` is one to offer now:
+    /// the before-set covers it, and it is either unrefusable or not under
+    /// a pass.
+    pub(crate) fn wants_before(&self, kind: MemAccessKind, address: u32, len: u32) -> bool {
+        if !self.offers || (self.pass && self.delivering == 0) {
+            return false;
+        }
+        // As `emit`: an access that runs off the top is asked about as its
+        // two pieces.
+        let (first, len) = (u64::from(address), u64::from(len));
+        let room = (1u64 << 32) - first;
+        if len > room {
+            self.watch.wants_before(kind, first, room)
+                || self.watch.wants_before(kind, 0, len - room)
+        } else {
+            self.watch.wants_before(kind, first, len)
+        }
+    }
+
+    /// Offer `pending`, which [`wants_before`](Observing::wants_before)
+    /// said to, and keep what the observer answers.
+    pub(crate) fn offer(&mut self, pending: PendingAccess) -> Offered {
+        let pending = if self.delivering != 0 {
+            pending.unrefusable()
+        } else {
+            pending
+        };
+        if !self.watch.offer_wanted(&pending).is_stop() {
+            return Offered::Make;
+        }
+        let stop = Stop {
+            pc: pending.pc(),
+            address: pending.address(),
+            kind: pending.kind(),
+            width: pending.width(),
+        };
+        if pending.can_refuse() {
+            self.refused = Some(stop);
+            return Offered::Refused;
+        }
+        if self.stop.is_none() {
+            self.stop = Some(stop);
+        }
+        Offered::StopAfter
+    }
+
+    /// Whether an access of the instruction under way has been refused and
+    /// the instruction not yet unwound: nothing more of it is to be made.
+    pub(crate) fn refused(&self) -> bool {
+        self.refused.is_some()
+    }
+
+    /// The refused access, taken, with the scratch state back at rest: the
+    /// instruction is abandoned, and a stop an earlier access of it asked
+    /// for goes with it.
+    pub(crate) fn take_refused(&mut self) -> Option<Stop> {
+        let refused = self.refused.take()?;
+        self.grouping = 0;
+        self.held = None;
+        self.frame_pc = None;
+        self.stop = None;
+        Some(refused)
     }
 
     /// Attribute the accesses that follow to the instruction at `pc` rather
@@ -292,15 +468,67 @@ mod tests {
 
     fn watching(set: WatchSet) -> (Box<Observing>, Arc<AccessLog>) {
         let log = Arc::new(AccessLog::new());
-        let observing = Observing::new(Some(AccessWatch::new(set, log.clone())));
+        let observing = Observing::new(Some(AccessWatch::new(set, log.clone())), false);
         (observing.expect("the set arms something"), log)
     }
 
     #[test]
     fn an_empty_set_is_no_watch() {
         let log = Arc::new(AccessLog::new());
-        assert!(Observing::new(Some(AccessWatch::new(WatchSet::new(), log))).is_none());
-        assert!(Observing::new(None).is_none());
+        assert!(Observing::new(Some(AccessWatch::new(WatchSet::new(), log)), false).is_none());
+        assert!(Observing::new(None, false).is_none());
+    }
+
+    #[test]
+    fn a_pass_is_kept_with_nothing_attached_and_is_no_watch() {
+        let mut o = Observing::new(None, true).expect("kept for the pass");
+        assert!(o.pass() && !o.idle());
+        assert!(o.watch().is_none());
+        assert!(!o.wants_before(MemAccessKind::Store, 0, 4));
+        o.set_pass(false);
+        assert!(o.idle());
+    }
+
+    /// Refuses everything: `AccessObserver::before`'s default.
+    #[derive(Debug)]
+    struct Never;
+
+    impl AccessObserver for Never {
+        fn access(&self, _: &MemAccess) -> Verdict {
+            Verdict::Continue
+        }
+    }
+
+    #[test]
+    fn an_offer_is_refused_unless_passed_and_a_delivery_cannot_be() {
+        let mut first = WatchSet::new();
+        first.watch(AccessKinds::STORE, 0u64..2);
+        let watch = AccessWatch::new(WatchSet::new(), Arc::new(Never)).with_before_set(first);
+        let mut o = Observing::new(Some(watch), false).expect("a before-set is a watch");
+        assert!(o.watch().is_some() && o.refusing());
+        assert!(!o.wants_before(MemAccessKind::Load, 0, 4), "stores only");
+        assert!(!o.wants_before(MemAccessKind::Store, 4, 4));
+        // Off the top and round to the bottom, as a record is.
+        assert!(o.wants_before(MemAccessKind::Store, 0xffff_fffe, 4));
+        let pending = PendingAccess::store(0x20, 0, &[1, 2]);
+        assert_eq!(o.offer(pending), Offered::Refused);
+        assert!(o.refused());
+        let stop = o.take_refused().expect("kept");
+        assert_eq!(stop.exit_before(2).reason, ExitReason::WATCH_BEFORE);
+        assert_eq!(stop.exit_before(2).pc, 0x20);
+        assert!(!o.refused() && o.finish().is_none());
+
+        // A pass suspends the offers, but not what cannot be refused: that
+        // is offered regardless and stops the core after the fact.
+        o.set_pass(true);
+        assert!(!o.refusing());
+        assert!(!o.wants_before(MemAccessKind::Store, 0, 4));
+        o.unrefusable(true);
+        assert!(o.wants_before(MemAccessKind::Store, 0, 4));
+        assert_eq!(o.offer(pending), Offered::StopAfter);
+        o.unrefusable(false);
+        assert!(!o.refused());
+        assert_eq!(o.finish().expect("asked").exit(2).reason, ExitReason::WATCH);
     }
 
     #[test]

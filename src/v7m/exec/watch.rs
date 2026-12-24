@@ -68,14 +68,67 @@
 //! exception entry — a fault's, an interrupt's — still stops, with the
 //! handler's first instruction next.
 
-use rsemu_core::exec::observe::MemAccessKind;
+//!
+//! # Stopping before
+//!
+//! A watch with a before-set has each access it covers offered to the
+//! observer first ([`Exec::access_offer`]): on the long path, after the
+//! instruction's alignment check and after the checks the core itself makes
+//! of the address — the PPB's privilege rule, the security attribution, the
+//! MPU — and before the bus is asked anything. An access one of those is
+//! going to fault is not offered; it is made as it always was and takes its
+//! fault. A bus error is the bus's answer to the access itself, so an
+//! access that is going to take one is offered first.
+//!
+//! A refusal comes back up the instruction as an `Err`, the way a fault
+//! does, and `Exec::take_trap` asks [`Exec::access_refusal`] before it
+//! looks at what came up: the program counter goes back on the
+//! instruction, `ITSTATE` has not advanced, the cycles the step charged
+//! are taken back, and the stretch ends on
+//! [`ExitReason::WATCH_BEFORE`](rsemu_core::exec::ExitReason::WATCH_BEFORE).
+//! Until then every further access of the instruction fails the same way
+//! without reaching the bus, so the forms that gather their faults and
+//! carry on come to a stop as well.
+//!
+//! **What stands.** The accesses the instruction made before the refused
+//! one, as on a fault part-way: the words `PUSH`, `STM`, `STRD` and `VSTM`
+//! had stored, and the registers `POP`, `LDM` and `VLDM` had loaded. Every
+//! form can be run again from there: a base register is written back after
+//! the last access or restored (`Exec::block_transfer`,
+//! [`Exec::access_unwritten`]), `LDRD` writes its registers after both
+//! loads, a store-exclusive is offered only when it is going to store and
+//! leaves the monitor alone until it has.
+//!
+//! **An exception return** pops its frame as part of the instruction that
+//! returns, and by then has deactivated the exception and changed stacks.
+//! With a refusal possible the state is kept across it and put back
+//! ([`Exec::exception_return_offered`]), so a refused return leaves the
+//! handler exactly where it was, about to return.
+//!
+//! **What cannot be refused.** The frame an exception entry pushes — an
+//! interrupt's between two instructions, a fault's, an `SVC`'s — and the
+//! floating-point context a later instruction pushes for it lazily, whose
+//! `LSPACT` is cleared before the first word. These are offered with
+//! `PendingAccess::can_refuse` false, whatever the pass says, and a `Stop`
+//! for one is a [`WATCH`](rsemu_core::exec::ExitReason::WATCH) exit once
+//! the step is over.
+//!
+//! # The pass
+//!
+//! `ExitingCore::set_access_pass` suspends the refusable offers for one
+//! instruction. `Exec::step_prologue` runs that instruction itself
+//! (`Exec::step_passed`) and spends the pass when it has retired or taken
+//! its exception inside the guest; a `FAULT` or `BREAKPOINT` exit, which
+//! leaves the core on the instruction, keeps it, and so does a cycle asleep
+//! or locked up. An exception entry spends it wherever it comes from, and
+//! so does the reset sequence.
+
+use rsemu_core::exec::observe::{MemAccessKind, PendingAccess};
 use rsemu_core::value::Endian;
 
 use super::super::sys::in_ppb;
-#[cfg(feature = "cpu-arm-v7m-fp")]
-use super::Ex;
-use super::Exec;
-use crate::observe32::Observing;
+use super::{Access, Ex, Exec, Trap};
+use crate::observe32::{Observing, Offered};
 
 impl<'a> Exec<'a> {
     /// Lend this borrow the access watch a consumer attached, if there is
@@ -162,6 +215,250 @@ impl Exec<'_> {
         }
     }
 
+    /// A data access of `bytes` bytes at `addr` is about to be made —
+    /// a store of `value`, in the core's byte order, or a load: offer it to
+    /// the observer if the before-set covers it. `Err` is a refusal, to be
+    /// handed up the instruction as a fault's would be.
+    ///
+    /// Also `Err`, without asking anybody, once an access of this
+    /// instruction has been refused: nothing more of it reaches the bus.
+    /// Inside a group nothing is offered here; whoever opened the group
+    /// offers its records ([`Exec::access_offer_fp`]).
+    #[cold]
+    #[inline(never)]
+    pub(super) fn access_offer(
+        &mut self,
+        kind: MemAccessKind,
+        addr: u32,
+        bytes: u32,
+        value: u32,
+        privileged: bool,
+    ) -> Ex {
+        let Some(access) = self.access.as_deref() else {
+            return Ok(());
+        };
+        if access.refused() {
+            return Err(Trap::UNDEFINED);
+        }
+        let bytes = bytes.clamp(1, 4);
+        if access.grouped()
+            || !access.wants_before(kind, addr, bytes)
+            || !self.access_allowed(kind, addr, bytes, privileged)
+        {
+            return Ok(());
+        }
+        let little = self.cfg.endian == Endian::Little || in_ppb(addr);
+        let (le, be) = (value.to_le_bytes(), value.to_be_bytes());
+        let held = if little {
+            &le[..bytes as usize]
+        } else {
+            &be[4 - bytes as usize..]
+        };
+        self.access_offer_record(kind, addr, held)
+    }
+
+    /// Whether the checks this core makes of a data access before it goes
+    /// to the bus allow one of `bytes` bytes at `addr`: the PPB's privilege
+    /// rule, the security attribution and the MPU, asked as
+    /// `Exec::read_data` and `Exec::write_data` ask them and leaving no
+    /// trace of having been asked.
+    fn access_allowed(
+        &mut self,
+        kind: MemAccessKind,
+        addr: u32,
+        bytes: u32,
+        privileged: bool,
+    ) -> bool {
+        let access = match kind {
+            MemAccessKind::Store => Access::Write,
+            _ => Access::Read,
+        };
+        if in_ppb(addr) {
+            // A refusal there counts a bus fault; this one did not happen.
+            let kept = (self.state.faults, self.state.last_fault);
+            let allowed = self.check_ppb_privilege(addr, access, privileged).is_ok();
+            (self.state.faults, self.state.last_fault) = kept;
+            return allowed;
+        }
+        #[cfg(feature = "cpu-arm-v8m")]
+        if self.sec_data(addr, bytes).is_err() {
+            return false;
+        }
+        self.check_mpu(addr, bytes, access, privileged).is_ok()
+    }
+
+    /// Offer one record: `held` at `addr`, lowest address first — the bytes
+    /// a store is about to write, or as many as a load is about to read.
+    fn access_offer_record(&mut self, kind: MemAccessKind, addr: u32, held: &[u8]) -> Ex {
+        let executing = u64::from(self.insn_addr);
+        let Some(access) = self.access.as_deref_mut() else {
+            return Ok(());
+        };
+        let pc = access.pc(executing);
+        let at = u64::from(addr);
+        let pending = match kind {
+            MemAccessKind::Store => PendingAccess::store(pc, at, held),
+            _ => PendingAccess::load(pc, at, held.len() as u8),
+        };
+        match access.offer(pending.with_physical(at)) {
+            Offered::Make => Ok(()),
+            // Unrefusable, and the observer wants the core stopped: the
+            // stretch ends on this step, as for a stop asked after the fact.
+            Offered::StopAfter => {
+                self.room = 0;
+                Ok(())
+            }
+            Offered::Refused => {
+                // The stretch ends here whatever becomes of the `Err`.
+                self.room = 0;
+                Err(Trap::UNDEFINED)
+            }
+        }
+    }
+
+    /// Offer the record a group is about to make of `words` (one or two)
+    /// single-precision registers from `s` at `addr`: a load of them, or
+    /// the store of what they hold.
+    #[cfg(feature = "cpu-arm-v7m-fp")]
+    #[cold]
+    #[inline(never)]
+    pub(super) fn access_offer_fp(
+        &mut self,
+        load: bool,
+        s: u8,
+        addr: u32,
+        words: u8,
+        privileged: bool,
+    ) -> Ex {
+        let kind = if load {
+            MemAccessKind::Load
+        } else {
+            MemAccessKind::Store
+        };
+        let Some(access) = self.access.as_deref() else {
+            return Ok(());
+        };
+        if access.refused() {
+            return Err(Trap::UNDEFINED);
+        }
+        let words = words.clamp(1, 2);
+        if !access.wants_before(kind, addr, u32::from(words) * 4) {
+            return Ok(());
+        }
+        let mut held = [0u8; 8];
+        for k in 0..words {
+            let at = addr.wrapping_add(u32::from(k) * 4);
+            if !self.access_allowed(kind, at, 4, privileged) {
+                return Ok(());
+            }
+            let value = self.state.fp.s(s.wrapping_add(k));
+            let word = if self.cfg.endian == Endian::Little || in_ppb(at) {
+                value.to_le_bytes()
+            } else {
+                value.to_be_bytes()
+            };
+            held[usize::from(k) * 4..][..4].copy_from_slice(&word);
+        }
+        self.access_offer_record(kind, addr, &held[..usize::from(words) * 4])
+    }
+
+    /// The instruction came back with a fault: whether that was a refusal,
+    /// and if it was, the whole of what a refusal does.
+    ///
+    /// The program counter goes back on the instruction, as for a fault
+    /// that leaves the core; the cycles the step charged are taken back,
+    /// so the core stands on the boundary before the instruction in time as
+    /// well; and the stretch ends on
+    /// [`WATCH_BEFORE`](rsemu_core::exec::ExitReason::WATCH_BEFORE). The
+    /// cycles a SysTick register read of the instruction has already shown
+    /// the counter are the one thing kept: that read was made, and stands.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn access_refusal(&mut self, return_address: u32) -> bool {
+        let Some(stop) = self.access.as_deref_mut().and_then(Observing::take_refused) else {
+            return false;
+        };
+        self.state.r[15] = return_address;
+        self.branched = true;
+        let back = self.used - self.counted;
+        self.state.cycles = self.state.cycles.wrapping_sub(back);
+        self.used = self.counted;
+        let exit = stop.exit_before(self.insn_len(stop.pc as u32));
+        self.raise_exit(exit);
+        true
+    }
+
+    /// An instruction wrote its base register back and was then refused an
+    /// access: put `base` back in `rn`, so that it runs again from where it
+    /// started. Written directly, as `Exec::block_transfer` restores one:
+    /// the value was the register's own.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn access_unwritten(&mut self, rn: u8, base: u32) {
+        if self.access.as_deref().is_some_and(Observing::refused) {
+            self.state.r[usize::from(rn & 0xf)] = base;
+        }
+    }
+
+    /// [`Exec::exception_return`] with a watch attached: when an access of
+    /// it can be refused, keep the state and put it back if one is.
+    ///
+    /// The return mutates before it reads and gathers what it cannot read
+    /// into a fault on the frame, so a refused word leaves it part-way
+    /// through or on its way into a handler. Both are undone here, with
+    /// the cycles the return charged, and the refusal handed up.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn exception_return_offered(&mut self, magic: u32) -> Ex {
+        if !self.access.as_deref().is_some_and(Observing::refusing) {
+            return self.exception_return_made(magic);
+        }
+        let kept = (self.state.clone(), self.used, self.counted);
+        let out = self.exception_return_made(magic);
+        if self.access.as_deref().is_some_and(Observing::refused) {
+            *self.state = kept.0;
+            (self.used, self.counted) = (kept.1, kept.2);
+            return Err(Trap::UNDEFINED);
+        }
+        out
+    }
+
+    /// What is offered from here on cannot be refused (`true`), or can
+    /// again: around a frame the core pushes for itself.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn access_unrefusable(&mut self, on: bool) {
+        if let Some(access) = self.access.as_deref_mut() {
+            access.unrefusable(on);
+        }
+    }
+
+    /// An exception entry is over: its frame is pushed, and it has spent an
+    /// armed pass.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn access_delivered(&mut self) {
+        if let Some(access) = self.access.as_deref_mut() {
+            access.unrefusable(false);
+            access.set_pass(false);
+        }
+    }
+
+    /// Whether an access pass is armed.
+    #[inline]
+    pub(super) fn access_passing(&self) -> bool {
+        self.access.as_deref().is_some_and(Observing::pass)
+    }
+
+    /// The pass is spent, if one was armed.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn access_pass_spent(&mut self) {
+        if let Some(access) = self.access.as_deref_mut() {
+            access.set_pass(false);
+        }
+    }
+
     /// Make the word transfers `access` issues records of up to `cut`
     /// bytes: a double-precision register, which this core moves as two
     /// words, is one record of eight.
@@ -216,10 +513,15 @@ impl Exec<'_> {
     #[cold]
     #[inline(never)]
     pub(super) fn access_finish(&mut self) {
+        // A refusal nothing unwound would be a form that swallowed the
+        // `Err`: none does, and if one ever did, the core at least stops.
+        let swallowed = self.access.as_deref_mut().and_then(Observing::take_refused);
+        debug_assert!(swallowed.is_none(), "a refused access was not unwound");
         let stop = self
             .access
             .as_deref_mut()
-            .and_then(|access| access.finish());
+            .and_then(|access| access.finish())
+            .or(swallowed);
         if let Some(stop) = stop
             && self.exit.is_none()
         {

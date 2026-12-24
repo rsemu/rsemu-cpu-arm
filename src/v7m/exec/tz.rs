@@ -910,7 +910,21 @@ impl Exec<'_> {
     /// DDI 0553 `ExceptionEntry`: push the frame on the current state's
     /// stack (`PushStack`), then enter the handler in the state it targets
     /// (`ExceptionTaken`).
+    ///
+    /// Unrefusable to an access observer, and the end of an armed pass, as
+    /// `Exec::exception_entry` is.
     pub(super) fn tz_entry(&mut self, exc: Exception, to_secure: bool, return_address: u32) {
+        if self.access.is_some() {
+            self.access_unrefusable(true);
+        }
+        self.tz_entry_made(exc, to_secure, return_address);
+        if self.access.is_some() {
+            self.access_delivered();
+        }
+    }
+
+    /// [`Exec::tz_entry`] itself.
+    fn tz_entry_made(&mut self, exc: Exception, to_secure: bool, return_address: u32) {
         #[cfg(feature = "cpu-arm-v7m-observe")]
         {
             self.instruction_data = false;
@@ -1502,6 +1516,19 @@ impl Exec<'_> {
     /// address, privilege and security state recorded when the frame was
     /// reserved.
     fn preserve_fp_tz(&mut self) -> Ex {
+        // Unrefusable, as `Exec::preserve_fp_state` is and for its reason.
+        if self.access.is_some() {
+            self.access_unrefusable(true);
+        }
+        let out = self.preserve_fp_tz_made();
+        if self.access.is_some() {
+            self.access_unrefusable(false);
+        }
+        out
+    }
+
+    /// [`Exec::preserve_fp_tz`] itself.
+    fn preserve_fp_tz_made(&mut self) -> Ex {
         let owner = self.state.sys.fpccr & fpccr_s::S != 0;
         let word = self.state.sys.fpccr_of(owner);
         let privileged = word & fpccr::USER == 0;
