@@ -187,8 +187,8 @@ cpu-arm-a64-lift = ["cpu-arm-a64", "rsemu-ir", "rsemu-ir/ir", "rsemu-float", "rs
 # Adds no dependencies and is `no_std + alloc`.
 cpu-arm-aprofile = []
 
-# A32 and Thumb-1 translation using the A-profile decoder and the shared
-# dispatcher. jit-x86 or jit-arm64 adds native code on supported hosts.
+# A32, Thumb-1 and Thumb-2 translation using the A-profile decoder and the
+# shared dispatcher. jit-x86 or jit-arm64 adds native code on supported hosts.
 cpu-arm-aprofile-lift = ["cpu-arm-aprofile", "jit"]
 
 # VFPv2/VFPv3 floating point for `cpu-arm-aprofile` (src/cpu/arm/aprofile/

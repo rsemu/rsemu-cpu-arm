@@ -277,16 +277,27 @@ secondary reference for the exception model.
   before making it, the block stops in front of the instruction with that
   instruction's charges taken back, and the interpreter executes it — walk,
   abort, byte-split unaligned access or device, with the cycle count where
-  it belongs. That keeps the fault and device paths in one place, and is why
-  the conditional forms, the PC as a destination, the exclusives and the
-  multiplies (data-dependent cost) are simply not lifted. A store that lands
-  in the bytes of the running block ends the run at the next boundary; every
-  dispatch, chained ones included, still compares the block's source bytes
-  first. Held to the interpreter's saved state by `aprofile/tests_engine.rs`
+  it belongs. That keeps the fault and device paths in one place. An
+  instruction that makes an access or spends cycles of its own is branched
+  over, forward, when its condition fails, and anything else is computed and
+  selected; a multiply charges the one to four cycles its multiplier costs
+  the interpreter with the same forward branches, so the count is exact.
+  What writes the PC from a value (`BX`, `BLX`, a load or `LDM` of the PC,
+  `TBB`/`TBH`, `MOV pc`) ends the block with the PC slot as its exit, and an
+  interworking one sets a slot for `CPSR.T` that the dispatcher admits the
+  next block under. A store that lands in the bytes of the running block
+  ends the run at the next boundary. A block's source bytes are compared
+  before it is entered once a run, not once an entry: a source carries the
+  stamp of the run that last checked it, the host keeps the set of pages
+  checked code lies in, and a lifted store into one of them moves the stamp
+  so every later entry compares again. Nothing else can change guest memory
+  while the core's own run holds its session. Held to the interpreter's saved state by `aprofile/tests_engine.rs`
   and `tests_engine_t2.rs`: every small budget, interrupts at every phase of
   an `IT` block, random streams of lifted, unlifted and UNPREDICTABLE
-  Thumb-2 with loads and stores, a device's access log, self-modifying code,
-  the MMU on. The README has what is and is not translated and the
+  Thumb-2 with loads and stores, indirect branches, table branches,
+  multiplies and divides, a device's access log, self-modifying code
+  (including a block rewriting one the same run has been through),
+  interworking to every kind of target, the MMU on. The README has what is and is not translated and the
   measurements (`benches/arm32_dispatch`, rows `t2-*`).
 - **The generic timer's outputs are kept with the cycle they next change
   on**, on both the AArch32 Cortex-A53 (`aprofile/timer.rs`) and A64

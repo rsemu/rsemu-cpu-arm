@@ -51,7 +51,7 @@ The rsemu dependencies declared by this crate are `rsemu-float`, `rsemu-core`,
 
 The default `cpu.arm` engine is `interp`. Enable `cpu-arm-aprofile-lift`
 and set `engine = "jit-host"` to translate hot ARM, Thumb-1 and Thumb-2
-arithmetic and branch sequences, including ARMv6 media operations. Add
+integer code, including ARMv6 media operations. Add
 `jit-x86` on x86-64 Linux or `jit-arm64` on AArch64 Linux or macOS for
 native code. Without a native backend the same IR runs portably, which is
 slower than the interpreter and is there to be compared with, not to be
@@ -64,44 +64,72 @@ arithmetic, `SSAT`/`USAT`, `B`, `B<cond>`, `BL` and `CBZ`/`CBNZ`. `ITSTATE`
 is exact at every instruction boundary, so a budget or an interrupt that
 lands inside an `IT` block leaves what the interpreter leaves.
 
-Unconditional loads and stores are translated in both instruction sets:
-`LDR`/`STR` of words, halfwords and bytes with every addressing mode and
-writeback, the signed loads, `LDRD`/`STRD`, PC-relative literals, and
-`LDM`/`STM`/`PUSH`/`POP` that do not transfer the PC. A block makes an
-access itself only when it is naturally aligned, translated by an entry
-already in the TLB (or the MMU is off) and lands in plain RAM, or ROM for
-a load. Every other access (a TLB miss, an abort, an unaligned access, a
-device) is left to the interpreter with nothing done, so faults, walks
-and device accesses happen exactly as they do under `interp`. A store
-into the code of the running block ends the run at the next instruction.
+Loads and stores are translated in both instruction sets, conditional
+ones and those in an `IT` block included: `LDR`/`STR` of words, halfwords
+and bytes with every addressing mode and writeback, the signed loads,
+`LDRD`/`STRD`, PC-relative literals, and `LDM`/`STM`/`PUSH`/`POP`. A block
+makes an access itself only when it is naturally aligned, translated by an
+entry already in the TLB (or the MMU is off) and lands in plain RAM, or
+ROM for a load. Every other access (a TLB miss, an abort, an unaligned
+access, a device) is left to the interpreter with nothing done, so faults,
+walks and device accesses happen exactly as they do under `interp`. A
+store into the code of the running block ends the run at the next
+instruction.
 
-Still interpreted: page walks, exceptions, interworking (`BX`, `BLX`, a
-load or `POP` of the PC), conditional loads and stores (including those
-in an `IT` block), the unprivileged and exclusive forms, `MUL`, `MLA` and
-the long multiplies (whose cost depends on an operand), divides, table
-branches, coprocessor, VFP and Advanced SIMD instructions, and a
-conditional instruction whose shift amount is in a register. No block
-runs while an access watch is attached or with `CPSR.E` set. Single
-stepping always uses the interpreter. Snapshots can be restored on
-another engine.
+What writes the PC ends a block and is part of it: `BX`, `BLX`, `LDR pc`,
+`POP {…, pc}` and `LDM` with the PC, `TBB`/`TBH`, and `MOV pc, Rm` (in ARM
+state the ALU forms from ARMv7 on). An interworking one leaves in the
+state bit 0 of its target selects, and the next block is looked up for
+that state. `MUL`, `MLA`, `MLS` and the long multiplies charge the cycles
+their multiplier costs the interpreter, one to four; `SDIV`/`UDIV` have
+the architecture's results for a zero divisor and for the overflowing
+quotient. A conditional instruction whose shift amount is in a register is
+translated too.
+
+Still interpreted: page walks, exceptions and returns from them (the `S`
+forms that write the PC, `LDM … ^`), the ALU writing the PC in ARM state
+before ARMv7 and with a register-specified shift, `ADD pc, Rm` in Thumb
+state, `BLX pc`, `STM` of the PC, a block transfer that writes back a base
+it also transfers or has an empty list, the unprivileged and exclusive
+forms, multiplies and divides that name the PC, the halfword and dual
+multiplies, system instructions (`MRS`/`MSR`, `CPS`, `SVC`), and
+coprocessor, VFP and Advanced SIMD instructions. No block runs while an
+access watch is attached or with `CPSR.E` set. Single stepping always uses
+the interpreter. Snapshots can be restored on another engine.
 
 Measured with `benches/arm32_dispatch` on x86-64 (`jit-x86`), as host
-instructions inside `run_budget` per guest instruction under callgrind,
-which does not depend on the host's load:
+instructions inside `run_budget` per guest instruction under callgrind
+over a million guest instructions, which does not depend on the host's
+load:
 
 | workload | `interp` | `jit-host` |
 | --- | --- | --- |
-| `t2-int` (Thumb-2 integer code, `IT`, calls) | 533 | 241 |
-| `t2-sha` (SHA-256 round) | 565 | 114 |
-| `t2-mem` (loads and stores in a frame) | 693 | 368 |
-| `t2-lz` (byte-wise copy loops) | 601 | 339 |
-| `a9-alu` (ARM data processing) | 468 | 138 |
+| `t2-int` (Thumb-2 integer code, `IT`, calls) | 532 | 109 |
+| `t2-sha` (SHA-256 round) | 563 | 60 |
+| `t2-mem` (loads and stores in a frame) | 693 | 255 |
+| `t2-lz` (byte-wise copy loops) | 601 | 225 |
+| `t2-call` (calls through pointers, `PUSH`/`POP {…, pc}`) | 590 | 231 |
+| `t2-switch` (`TBB`/`TBH` dispatch) | 583 | 219 |
+| `t2-cond` (conditional loads and stores in `IT` blocks) | 555 | 115 |
+| `t2-mul` (`MUL`, `MLA`, `UMULL`, `UDIV`) | 548 | 124 |
+| `call` (ARM, `BL`/`BX lr`, `POP {…, pc}`) | 443 | 162 |
+| `mem` (ARM loads and stores) | 669 | 313 |
+| `a9-alu` (ARM data processing) | 466 | 78 |
 
-In wall time on a loaded host that was 20 to 30 MIPS for `interp` on the
-Thumb-2 rows and 35 (`t2-mem`, `t2-lz`), 56 (`t2-int`) and 122 (`t2-sha`)
-for `jit-host`. The rows with short blocks are bounded by the cost of
-leaving one block and entering the next, several hundred host
-instructions with the source guard, not by the code in them.
+In wall time on a heavily loaded host (medians of five runs of twenty
+million instructions, load average about 55) that was 23 to 47 MIPS for
+`interp` on the Thumb-2 rows, and for `jit-host` 283 (`t2-int`), 281
+(`t2-sha`), 178 (`t2-mul`), 163 (`t2-cond`), 97 (`t2-lz`), 79 (`t2-mem`),
+73 (`t2-call`) and 63 (`t2-switch`).
+
+A block is entered after its source bytes are compared with the bytes it
+was made from, once for each run rather than once for each entry: an entry
+the run has already checked is taken again without the comparison until
+the run stores into a page that holds checked code. What bounds the rows
+with short blocks now is the way from one block to the next (the
+dispatcher's lookup for a target that is a value, and the bookkeeping
+around each conditional branch inside a block) and the call each load or
+store makes into the core.
 
 Compare the engines on the same instruction stream and final state with
 
