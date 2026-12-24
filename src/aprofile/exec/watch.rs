@@ -52,6 +52,48 @@
 //! mask names — replaces it, and an instruction that aborts into the guest
 //! drops it (`Exec::take_abort`), as on A64: the instruction did not
 //! complete.
+//!
+//! # Stopping before
+//!
+//! A watch with a before-set has each access it covers offered to the
+//! observer first ([`Exec::observe_before`]): in [`Exec::load`] and
+//! [`Exec::store`], after the alignment check and the translation, before
+//! a cycle is charged for it or the bus is asked anything. An access one
+//! of those checks aborts is not offered; it takes its abort as it always
+//! did. An external abort is the bus's answer to the access itself, so an
+//! access that is going to take one is offered first.
+//!
+//! **One offer for one record.** An operand the interpreter moves in
+//! pieces is **rehearsed** ([`Exec::observe_group`]): the group's
+//! transfers are run once with nothing made, which gives the records the
+//! group will be reported as — a store's bytes included — and says whether
+//! any piece would abort. The core is put back exactly as it stood, and
+//! the records are offered, all of them before the first byte moves. So an
+//! unaligned word, an extension register, every register of a
+//! `VLDM`/`VSTM` list and every record of a `VLD`/`VST` is refused with
+//! nothing of the instruction done. A store-exclusive is offered
+//! (`Exec::offer_exclusive`) when this core's monitors say it is going to
+//! store, before either is asked anything it cannot be asked twice.
+//!
+//! **Unwinding.** A refusal comes back up the instruction as an `Err`, the
+//! way an abort does, and [`Exec::take_abort`] asks the watch before it
+//! looks at what came up. [`Exec::step_observed`], which is the step a
+//! core with anything attached makes, then puts the whole of the core's
+//! state back as it found it — the registers of every mode, the `CPSR` and
+//! its `IT` state, the extension registers, the exclusive monitor, the
+//! cycle count — and takes back the TLB entries the instruction's walks
+//! made (`Exec::walked`), so that the instruction let through later walks
+//! again and is charged as a core nobody watched would be. The step
+//! charges nothing and leaves
+//! [`ExitReason::WATCH_BEFORE`](rsemu_core::exec::ExitReason::WATCH_BEFORE).
+//! What stands is what reached the bus: the words an `STM`, a `PUSH` or an
+//! `STRD` stored before the refused one, and whatever a device made of a
+//! load. Nothing here is unrefusable: an exception entry on this profile
+//! pushes no frame.
+//!
+//! **The pass** suspends the offers for one step, and is spent by it
+//! unless nothing retired and nothing was delivered: the instruction left
+//! the core on a `FAULT` or a `BREAKPOINT` exit, or the core sat halted.
 
 use rsemu_core::exec::ExitReason;
 use rsemu_core::exec::observe::{MemAccessKind, PendingAccess};

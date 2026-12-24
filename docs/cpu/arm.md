@@ -576,3 +576,144 @@ same tick however the run is cut into budgets — is A64's, described above.
 - **Cost.** With nothing attached: one test of an `Option` in `Exec::load`
   and `Exec::store`, and one in each helper that groups several bus accesses
   into a record.
+
+## Stopping before an access
+
+All three cores implement the other half of `core::exec::observe`: a watch
+with a **before-set** (`AccessWatch::with_before_set`) has each access the set
+covers offered to `AccessObserver::before` at the moment it would be made,
+and an observer that answers `Stop` gets the instruction abandoned and an
+`ExitReason::WATCH_BEFORE` exit with the core still on it. The contract is in
+`rsemu_core::exec::observe` ("Stopping before an access"); this is how each
+core keeps it.
+
+`refusable_accesses()` — and `Device::access_refuse_kinds`, which forwards to
+it — answers `AccessKinds::ALL` on every part of every profile and under every
+engine. A translating engine interprets for as long as a watch is attached or
+a pass is armed, so what is offered, and the tick a refusal falls on, do not
+depend on the engine.
+
+**What is common.**
+
+- An access is offered after the checks the core itself makes of it and
+  before a byte moves or a tick is charged for it: the alignment check and
+  the stage-1 translation and permission check on A64 and the A profile; the
+  alignment check, the Private Peripheral Bus's privilege rule, the security
+  attribution and the MPU on the M profile. **An access one of those faults
+  is never offered**: it is made as it always was and takes its fault. That
+  is the architecture's order: a watchpoint ranks below the MMU and
+  alignment faults of the access it watches (DDI 0487, chapter D1,
+  "Synchronous exception prioritization", and chapter D2, "Watchpoint
+  exceptions"; DDI 0406C B3.12, "Prioritization of aborts", and chapter C3,
+  "Watchpoint debug events"), and on the M profile a DWT match is a
+  DebugMonitor event taken after the instruction, where a MemManage,
+  SecureFault or UsageFault of the access is taken on it (DDI 0403E C1.8 and
+  B1.5). It is checked without leaving a trace: a translation asked only to
+  find that out is charged no tick and leaves no TLB entry.
+- What only the bus can refuse — an external abort, a BusFault from an
+  unmapped address or a device — cannot be known before it is asked. Such an
+  access is offered, and aborts when it is let through. The A-profile
+  manuals leave the order of a watchpoint and a synchronous external abort
+  to the implementation.
+- A `PendingAccess` is the record the access would be reported as: the same
+  `pc`, address, physical address and width, and for a store the bytes memory
+  would hold. A load carries none.
+- A refused instruction is unwound as an undelivered data abort is: no
+  write-back, no destination register, no flags, the program counter on the
+  instruction. The ticks it had charged are taken back, so the stop falls on
+  the instruction boundary before it; on a core with a TLB the entries its
+  table walks made are taken back with them, so the instruction walks again,
+  and is charged for it, when it is let through. The exit names the
+  instruction and its length, `Exit::address` and `Exit::access` are the
+  refused access and `Exit::detail` its width.
+- **What stands** is what reached the bus before the refusal: the words an
+  earlier item of the same instruction stored, and whatever a device made of
+  an earlier load. Every form can be run again from there.
+- **The pass** (`ExitingCore::set_access_pass`, `Device::arm_access_pass`)
+  suspends the offers for one instruction. It is spent when an instruction
+  retires and when an exception or interrupt is delivered; it is kept across
+  a `FAULT` or `BREAKPOINT` exit, which leaves the core on the instruction,
+  across the end of a budget, and while the core sleeps. It needs no watch.
+  A reset and a restore disarm it, and it is never saved.
+- **Inside `Device::run`** a `WATCH_BEFORE` exit is kept for
+  `take_access_stop` like a `WATCH` one, and the turn ends before the
+  instruction (`TickCursor::end_turn_before`): the ticks reported are those
+  of the instructions before it. The stops and the tick each falls on are
+  the same however the run is cut into budgets, and a pass with a budget of
+  one tick runs exactly the one instruction, once any debt is paid.
+
+**On A64.**
+
+- Scalar loads and stores are one offer, an unaligned one included, and a `Q`
+  register is one of sixteen bytes; every page the access touches is
+  translated before the offer.
+- `LDP`/`STP`, with or without write-back, and the SIMD&FP pairs are offered a
+  register at a time, as each is about to be made: refused at the second, the
+  first stands and the base is not written.
+- `LD1`–`LD4` and `ST1`–`ST4` are offered a record at a time, as they are
+  reported.
+- `DC ZVA` is offered as its two 32-byte pieces, lower first, both before a
+  byte is zeroed.
+- `STXR` is offered only when it is going to store; a failing one is not.
+  **`STXP` and `CASP` are checked whole before they commit**: both stores
+  are offered before either is written, because the pair is one atomic
+  update. `LDXP` refused at its second register leaves no reservation.
+  `CAS`, `SWP` and the `LD<op>`/`ST<op>` atomics offer their load and then,
+  if they are going to store, their store, before anything is exchanged.
+- Nothing is unrefusable: an exception entry pushes no frame.
+
+**On the M profile.**
+
+- `LDM`/`STM`, `PUSH`/`POP`, `LDRD`/`STRD` and `VLDM`/`VSTM`/`VPUSH`/`VPOP`
+  are offered an item at a time, and what was moved before a refusal stands.
+  The base register is written back after the last access, or put back: a
+  `POP` or `LDM` that loads the `PC` is refused with `SP` as it was.
+- A double-precision register is one offer of eight bytes.
+- `STREX` and its byte and halfword forms are offered only when they are
+  going to store, with the monitor untouched until they have.
+- **An exception return is the returning instruction's access and can be
+  refused.** `BX LR`, `POP {…, PC}` and `LDR PC, …` with an `EXC_RETURN`
+  value, and a `FNC_RETURN`, pop their frame as part of the instruction. A
+  return deactivates the exception and changes stacks before it pops, so
+  with a refusal possible the core keeps the state across it and puts it
+  back: a refused return leaves the handler about to return, exception still
+  active. `BLXNS` pushes its two words before it moves the stack pointer.
+  `VLSTM` and `VLLDM` are ordinary instructions here.
+- **What cannot be refused**: the frame an exception entry pushes — for an
+  interrupt, a fault or an `SVC`, the Secure callee words and integrity
+  signature included — and the floating-point context a later instruction
+  pushes for it lazily. These are offered with `PendingAccess::can_refuse`
+  false whatever the pass says, and a `Stop` answer gives `WATCH`, not
+  `WATCH_BEFORE`, once the delivery is complete: the core stops with the
+  exception taken.
+- A read of a Private Peripheral Bus register that the instruction made
+  before it was refused stands like any other access: where it showed SysTick
+  the count, those ticks stay counted.
+
+**On the A profile.**
+
+- A refused instruction puts the *whole* of the core's state back as the
+  step found it — every mode's registers, the `CPSR` and `IT` state, the
+  extension registers, the exclusive monitor — so no form needs a rule of
+  its own: `LDM` with the base in the list or the user bank, `RFE`, `SRS`,
+  `SWP` (its load stands, its register does not change) and the write-back
+  forms all run again from the start.
+- `LDM`/`STM`, `PUSH`/`POP`, `LDRD`/`STRD`, `LDREXD`, `SRS`/`RFE` and `SWP`
+  are offered a word at a time, as each is about to be made.
+- **An operand moved in pieces is checked whole before the first byte
+  moves.** An unaligned word or halfword, an extension register, every
+  register of `VLDM`/`VSTM`/`VPUSH`/`VPOP`, and every record of
+  `VLD1`–`VLD4`/`VST1`–`VST4` are offered as the records they are reported
+  as, all of them before any of the instruction's transfers is made. A
+  refusal at any of them finds nothing of the instruction done.
+- `STREX` and its forms are offered when this core's own monitors say the
+  store will happen, before either is spent; both words of `STREXD` are
+  offered before either is written. A machine's shared monitor cannot be
+  asked without spending the reservation, so a store-exclusive another core
+  has just beaten is offered and then fails.
+- Nothing is unrefusable: an exception entry pushes no frame.
+
+**Cost.** With nothing attached, on A64 and the M profile nothing was added
+to an instruction's path: the offer sits behind the test the report already
+made. On the A profile one test of the same `Option` was added per
+instruction, where the step is chosen. `benches/` measures all three.
