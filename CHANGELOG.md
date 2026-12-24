@@ -10,6 +10,19 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.4.21](https://github.com/rsemu/rsemu-cpu-arm/compare/v0.4.20...v0.4.21) - 2026-12-24
+
+### Added
+
+- *(cpu-arm)* stop before an access on the AArch32 A profile
+- *(cpu-arm)* stop before an access on the M profile
+- *(cpu-arm)* stop before an access on A64
+
+### Other
+
+- *(cpu-arm)* keep the stop-before bookkeeping off the unwatched path
+- *(cpu-arm)* stopping before an access on the three cores
+- *(cpu-arm)* keep the M-profile stop-before tests clean under the feature subsets
 ## [0.4.20](https://github.com/rsemu/rsemu-cpu-arm/compare/v0.4.19...v0.4.20) - 2026-12-24
 
 ### Added
