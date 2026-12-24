@@ -104,17 +104,17 @@ load:
 
 | workload | `interp` | `jit-host` |
 | --- | --- | --- |
-| `t2-int` (Thumb-2 integer code, `IT`, calls) | 532 | 109 |
-| `t2-sha` (SHA-256 round) | 563 | 60 |
-| `t2-mem` (loads and stores in a frame) | 693 | 255 |
-| `t2-lz` (byte-wise copy loops) | 601 | 225 |
-| `t2-call` (calls through pointers, `PUSH`/`POP {…, pc}`) | 590 | 231 |
-| `t2-switch` (`TBB`/`TBH` dispatch) | 583 | 219 |
-| `t2-cond` (conditional loads and stores in `IT` blocks) | 555 | 115 |
-| `t2-mul` (`MUL`, `MLA`, `UMULL`, `UDIV`) | 548 | 124 |
-| `call` (ARM, `BL`/`BX lr`, `POP {…, pc}`) | 443 | 162 |
-| `mem` (ARM loads and stores) | 669 | 313 |
-| `a9-alu` (ARM data processing) | 466 | 78 |
+| `t2-int` (Thumb-2 integer code, `IT`, calls) | 534 | 109 |
+| `t2-sha` (SHA-256 round) | 565 | 60 |
+| `t2-mem` (loads and stores in a frame) | 695 | 255 |
+| `t2-lz` (byte-wise copy loops) | 603 | 225 |
+| `t2-call` (calls through pointers, `PUSH`/`POP {…, pc}`) | 592 | 231 |
+| `t2-switch` (`TBB`/`TBH` dispatch) | 585 | 219 |
+| `t2-cond` (conditional loads and stores in `IT` blocks) | 557 | 115 |
+| `t2-mul` (`MUL`, `MLA`, `UMULL`, `UDIV`) | 550 | 124 |
+| `call` (ARM, `BL`/`BX lr`, `POP {…, pc}`) | 445 | 162 |
+| `mem` (ARM loads and stores) | 671 | 313 |
+| `a9-alu` (ARM data processing) | 468 | 78 |
 
 In wall time on a heavily loaded host (medians of five runs of twenty
 million instructions, load average about 55) that was 23 to 47 MIPS for
