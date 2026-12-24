@@ -81,6 +81,13 @@
 //!   doubleword loads and stores around a `PUSH`/`POP` frame; the literal and
 //!   match loops of a byte-wise decompressor; and the SHA-256 round, rotates
 //!   through shifted operands with one load and one store a round.
+//! * **`t2-call`**, **`t2-switch`**, **`t2-cond`** and **`t2-mul`** (the same
+//!   part) -- what compiled code has between its hot loops: calls with a
+//!   frame returning through `POP {.., pc}`, leaves returning with `BX lr`
+//!   and a call through a register; dense switches through `TBB` and `TBH`;
+//!   conditional loads and stores in `IT` blocks; and a multiplicative hash
+//!   reduced modulo a constant with `MUL`, `UDIV`/`MLS`, `UMULL`, `MLA`
+//!   and `SDIV`.
 //!
 //! ```text
 //! cargo bench --bench arm32_dispatch --features cpu-arm-aprofile
@@ -850,12 +857,153 @@ fn workloads() -> Vec<Workload> {
             0xf007, 0x073f, // 60: and.w   r7, r7, #63
             0xe7d1, // 64: b.n     a
         ]);
+        // t2-call: calls the way compiled code makes them -- BL into a function
+        // with a frame (PUSH {.., lr} / POP {.., pc}), leaf functions that
+        // return with BX lr, a call through a register, and a return through
+        // a reloaded LR.
+        let t2_call = thumb(&[
+            0xf44f, 0x4000, // 00: mov.w   r0, #32768
+            0x4685, // 04: mov     sp, r0
+            0x2400, // 06: movs    r4, #0
+            0x2600, // 08: movs    r6, #0
+            0xf20f, 0x0732, // 0a: addw    r7, pc, #50
+            0xf047, 0x0701, // 0e: orr.w   r7, r7, #1
+            0x3401, // 12: adds    r4, #1
+            0x4620, // 14: mov     r0, r4
+            0xf000, 0xf808, // 16: bl      2a
+            0x1836, // 1a: adds    r6, r6, r0
+            0xf014, 0x0f03, // 1c: tst.w   r4, #3
+            0xd1f7, // 20: bne.n   12
+            0x4630, // 22: mov     r0, r6
+            0x47b8, // 24: blx     r7
+            0x4046, // 26: eors    r6, r0
+            0xe7f3, // 28: b.n     12
+            0xb530, // 2a: push    {r4, r5, lr}
+            0x4604, // 2c: mov     r4, r0
+            0xf000, 0xf806, // 2e: bl      3e
+            0x4605, // 32: mov     r5, r0
+            0x1ce0, // 34: adds    r0, r4, #3
+            0xf000, 0xf806, // 36: bl      46
+            0x4428, // 3a: add     r0, r5
+            0xbd30, // 3c: pop     {r4, r5, pc}
+            0xea80, 0x00d0, // 3e: eor.w   r0, r0, r0, lsr #3
+            0x3007, // 42: adds    r0, #7
+            0x4770, // 44: bx      lr
+            0xb580, // 46: push    {r7, lr}
+            0x0081, // 48: lsls    r1, r0, #2
+            0x4408, // 4a: add     r0, r1
+            0xf7ff, 0xfff7, // 4c: bl      3e
+            0xf8dd, 0xe004, // 50: ldr.w   lr, [sp, #4]
+            0xf85d, 0x7b08, // 54: ldr.w   r7, [sp], #8
+            0x4770, // 58: bx      lr
+        ]);
+        // t2-switch: two dense switches, one through a byte table (TBB) and one
+        // through a halfword table (TBH), each case a few instructions and a
+        // branch to the join.
+        let t2_switch = thumb(&[
+            0x2400, // 00: movs    r4, #0
+            0x2600, // 02: movs    r6, #0
+            0x3401, // 04: adds    r4, #1
+            0xea84, 0x00d4, // 06: eor.w   r0, r4, r4, lsr #3
+            0xf000, 0x0007, // 0a: and.w   r0, r0, #7
+            0xe8df, 0xf000, // 0e: tbb     [pc, r0]
+            0x0604, // 12: (table)
+            0x0b09, // 14: (table)
+            0x060e, // 16: (table)
+            0x0410, // 18: (table)
+            0x3601, // 1a: adds    r6, #1
+            0xe00a, // 1c: b.n     34
+            0xea86, 0x0684, // 1e: eor.w   r6, r6, r4, lsl #2
+            0xe007, // 22: b.n     34
+            0x1b36, // 24: subs    r6, r6, r4
+            0xe005, // 26: b.n     34
+            0xeb06, 0x0646, // 28: add.w   r6, r6, r6, lsl #1
+            0xe002, // 2c: b.n     34
+            0x43f6, // 2e: mvns    r6, r6
+            0xe000, // 30: b.n     34
+            0xba36, // 32: rev     r6, r6
+            0xf3c6, 0x1101, // 34: ubfx    r1, r6, #4, #2
+            0xe8df, 0xf011, // 38: tbh     [pc, r1, lsl #1]
+            0x0004, // 3c: (table)
+            0x0006, // 3e: (table)
+            0x0009, // 40: (table)
+            0x000c, // 42: (table)
+            0x3603, // 44: adds    r6, #3
+            0xe7dd, // 46: b.n     4
+            0xeb06, 0x1674, // 48: add.w   r6, r6, r4, ror #5
+            0xe7da, // 4c: b.n     4
+            0xf486, 0x46aa, // 4e: eor.w   r6, r6, #21760
+            0xe7d7, // 52: b.n     4
+            0x3e01, // 54: subs    r6, #1
+            0xe7d5, // 56: b.n     4
+        ]);
+        // t2-cond: conditional loads and stores in IT blocks -- then/else
+        // pairs, a guarded update, a load that is usually skipped.
+        let t2_cond = thumb(&[
+            0xf44f, 0x3780, // 00: mov.w   r7, #65536
+            0x2500, // 04: movs    r5, #0
+            0x2600, // 06: movs    r6, #0
+            0x3501, // 08: adds    r5, #1
+            0xf005, 0x00ff, // 0a: and.w   r0, r5, #255
+            0xf857, 0x1020, // 0e: ldr.w   r1, [r7, r0, lsl #2]
+            0xf015, 0x0f04, // 12: tst.w   r5, #4
+            0xbf14, // 16: ite     ne
+            0xf847, 0x5020, // 18: strne.w r5, [r7, r0, lsl #2]
+            0x687a, // 1c: ldreq   r2, [r7, #4]
+            0x4291, // 1e: cmp     r1, r2
+            0xbf84, // 20: itt     hi
+            0x60b9, // 22: strhi   r1, [r7, #8]
+            0x7a7b, // 24: ldrbhi  r3, [r7, #9]
+            0x08a8, // 26: lsrs    r0, r5, #2
+            0xbf2a, // 28: itet    cs
+            0x89b9, // 2a: ldrhcs  r1, [r7, #12]
+            0x743d, // 2c: strbcc  r5, [r7, #16]
+            0x1876, // 2e: addcs   r6, r6, r1
+            0x2b00, // 30: cmp     r3, #0
+            0xbf08, // 32: it      eq
+            0xf8d7, 0x3400, // 34: ldreq.w r3, [r7, #1024]
+            0x441e, // 38: add     r6, r3
+            0xea96, 0x0f45, // 3a: teq     r6, r5, lsl #1
+            0xbf44, // 3e: itt     mi
+            0xf8c7, 0x6400, // 40: strmi.w r6, [r7, #1024]
+            0x81be, // 44: strhmi  r6, [r7, #12]
+            0xe7df, // 46: b.n     8
+        ]);
+        // t2-mul: a multiplicative hash reduced modulo a constant -- MUL, UDIV
+        // with MLS for the remainder, UMULL, MLA, SDIV, a flag-setting MULS
+        // and SMULL.
+        let t2_mul = thumb(&[
+            0xf647, 0x18b1, // 00: movw    r8, #31153
+            0xf6c9, 0x6837, // 04: movt    r8, #40503
+            0x270a, // 08: movs    r7, #10
+            0x2500, // 0a: movs    r5, #0
+            0x2601, // 0c: movs    r6, #1
+            0x3501, // 0e: adds    r5, #1
+            0xfb05, 0xf008, // 10: mul.w   r0, r5, r8
+            0xea80, 0x30d0, // 14: eor.w   r0, r0, r0, lsr #15
+            0xf240, 0x31e8, // 18: movw    r1, #1000
+            0xfbb0, 0xf2f1, // 1c: udiv    r2, r0, r1
+            0xfb02, 0x0311, // 20: mls     r3, r2, r1, r0
+            0xfba0, 0x1208, // 24: umull   r1, r2, r0, r8
+            0x441e, // 28: add     r6, r3
+            0x4416, // 2a: add     r6, r2
+            0xfb06, 0x1607, // 2c: mla     r6, r6, r7, r1
+            0xfb96, 0xf0f7, // 30: sdiv    r0, r6, r7
+            0x4368, // 34: muls    r0, r5
+            0xfb80, 0x2306, // 36: smull   r2, r3, r0, r6
+            0x405e, // 3a: eors    r6, r3
+            0xe7e7, // 3c: b.n     e
+        ]);
         all.extend(
             [
                 ("t2-int", t2_int),
                 ("t2-mem", t2_mem),
                 ("t2-lz", t2_lz),
                 ("t2-sha", t2_sha),
+                ("t2-call", t2_call),
+                ("t2-switch", t2_switch),
+                ("t2-cond", t2_cond),
+                ("t2-mul", t2_mul),
             ]
             .map(|(name, program)| Workload {
                 thumb: true,
