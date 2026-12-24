@@ -10,6 +10,25 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.4.20](https://github.com/rsemu/rsemu-cpu-arm/compare/v0.4.19...v0.4.20) - 2026-12-24
+
+### Added
+
+- *(cpu-arm)* let an M-profile core say whether it decodes the bit-band alias
+- *(cpu-arm)* a generic-timer counter the embedder supplies and cores share
+
+### Fixed
+
+- *(cpu-arm)* answer Identity from debug_translate while the AArch32 MMU is off
+
+### Other
+
+- *(cpu-arm)* the interpreter column as measured on the finished branch
+- *(cpu-arm)* keep the counter source off the per-instruction path
+- *(cpu-arm)* resolve the counter module's links in its own scope
+- *(cpu-arm)* what an A-profile block holds now, and the measurements
+- *(cpu-arm)* translate PC writes, table branches, multiplies and conditional accesses on the A profile
+- *(cpu-arm)* Thumb-2 rows for calls, switches, conditional accesses and multiplies
 ## [0.4.19](https://github.com/rsemu/rsemu-cpu-arm/compare/v0.4.18...v0.4.19) - 2026-12-24
 
 ### Added
