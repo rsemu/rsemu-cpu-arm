@@ -319,7 +319,34 @@ secondary reference for the exception model.
   follows leaves generated code, which is the end of the table. The **tick
   plan**: the count of cycles used and the count it may not reach are two
   cells of the host that a block's own code compares and adds to, the
-  second zeroed by a store into the running block. Held to the interpreter's saved state by `aprofile/tests_engine.rs`
+  second zeroed by a store into the running block. And **inline loads and
+  stores** (`mem_plans`): the core's TLB carries a shadow, two
+  `rsemu_jit::Tlb`s (`cp::Shadow`), that generated code probes in place of
+  a call. With translation off a page is entered the first time a block's
+  access to it comes to the core, if `rsemu-jit` finds the whole four
+  kibibytes plain little-endian RAM, and the table is emptied when the
+  address map's generation moves. With translation on a hit must also be a
+  hit in the core's TLB, since a miss there is a walk that is charged and
+  may abort; that TLB keeps kibibytes and `rsemu-jit`'s keeps four, so a
+  page is entered only when a walk leaves all four of its kibibytes
+  resident for that kind of access at that privilege as one frame in
+  order, and whatever replaces any one of them takes the page out again
+  (both tables are direct-mapped on the page number, so the page's slot is
+  found without a search). Every other invalidation is the core TLB's
+  epoch -- a TTBR, domain, ASID or control write, TLB maintenance, another
+  core's broadcast, the address map -- which rides in the shadow's tags.
+  The tables are published once a run (privilege, the MMU's state and the
+  epoch cannot change inside one), not at all while the space's exclusive
+  monitor is shared, and only to a block that has an access to make, so a
+  block of arithmetic pays nothing at its entry. An inline load leaves the
+  core the TLB hit to count; an inline store leaves it everything its own
+  store does after the bytes: the RAM's dirty log, the space's and the
+  machine's exclusive monitors, and the check against the running block
+  and the pages of checked code. A store page is entered only where the
+  core's own block store would be made (RAM mapped in this space, with no
+  other write target). `defers_loads` is not answered: it would charge a
+  tick a load here does not cost. Not opted in: the v7-M and A64 hosts,
+  whose `stretch` is more than an addition. Held to the interpreter's saved state by `aprofile/tests_engine.rs`
   and `tests_engine_t2.rs`: every small budget, interrupts at every phase of
   an `IT` block, random streams of lifted, unlifted and UNPREDICTABLE
   Thumb-2 with loads and stores, indirect branches, table branches,
@@ -329,7 +356,15 @@ secondary reference for the exception model.
   interworking to every kind of target, one address entered in both
   instruction sets, entries that share a source slot, a call target
   remapped between runs, the MMU on, and each refusal of a jump key asked
-  of the host directly. The README has what is and is not translated and the
+  of the host directly; and for the inline accesses, with a count of them
+  to say which path was taken: the dirty log and a global monitor's record
+  store for store, a reservation broken by an inline store, a page that is
+  part device, a shared monitor, a data page remapped between runs to
+  other RAM and to a device, `SETEND`, pages whole in the TLB, the tables,
+  the domains and the ASID changed under the program, privileged pages
+  met again from User mode, a small page with one forbidden subpage, tiny
+  pages in and out of order, and random streams of every access form over
+  RAM, a device beside RAM, a hole and paged memory. The README has what is and is not translated and the
   measurements (`benches/arm32_dispatch`, rows `t2-*`).
 - **The system count can come from outside the core** (`counter.rs`:
   `CounterSource`, `ClockCounter`; `a64::Cpu::attach_counter`,

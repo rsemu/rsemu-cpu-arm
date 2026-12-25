@@ -1357,6 +1357,18 @@ pub struct Arm {
 /// and then there is nothing for an interpreter to borrow: the inputs are
 /// still sampled and a held core still counts its cycle, but nothing
 /// executes.
+#[cfg(feature = "cpu-arm-aprofile-lift")]
+impl Session {
+    /// Give the TLB the tables generated code reads its loads and stores
+    /// through (`cp::Shadow`) where there is generated code and a space for
+    /// them to be over, and take them away otherwise. New ones are empty,
+    /// which is what a change of either asks for.
+    fn refresh_shadow(&mut self) {
+        let native = self.derived.jit.as_ref().is_some_and(|jit| jit.native());
+        self.tlb.set_shadow(self.space.clone().filter(|_| native));
+    }
+}
+
 enum Runner<'a> {
     /// The ordinary case: an interpreter over the session.
     Attached(Exec<'a>),
@@ -1816,7 +1828,9 @@ impl Arm {
     pub fn with_engine(self, engine: Engine) -> Arm {
         #[cfg(feature = "cpu-arm-aprofile-lift")]
         {
-            self.session.lock().derived.jit = exec::engine::Runtime::new(engine);
+            let mut session = self.session.lock();
+            session.derived.jit = exec::engine::Runtime::new(engine);
+            session.refresh_shadow();
         }
         #[cfg(not(feature = "cpu-arm-aprofile-lift"))]
         let _ = engine;
@@ -1836,6 +1850,13 @@ impl Arm {
     fn jit_jumped(&self) -> u64 {
         let session = self.session.lock();
         session.derived.jit.as_ref().map_or(0, |j| j.jumped())
+    }
+
+    /// How many loads and how many stores generated code made itself,
+    /// through the TLB's shadow.
+    #[cfg(all(test, feature = "cpu-arm-aprofile-lift"))]
+    fn jit_inlined(&self) -> (u64, u64) {
+        self.session.lock().tlb.inlined
     }
 
     /// The jump key the translating engine's host gives under `probe`.
@@ -1894,6 +1915,8 @@ impl Arm {
         // Whatever was resolved against the old space says nothing about
         // this one.
         session.derived.clear();
+        #[cfg(feature = "cpu-arm-aprofile-lift")]
+        session.refresh_shadow();
     }
 
     /// The address space this core executes from, if one is attached.

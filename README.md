@@ -104,23 +104,24 @@ load:
 
 | workload | `interp` | `jit-host` |
 | --- | --- | --- |
-| `t2-int` (Thumb-2 integer code, `IT`, calls) | 531 | 64 |
-| `t2-sha` (SHA-256 round) | 563 | 43 |
-| `t2-mem` (loads and stores in a frame) | 692 | 211 |
-| `t2-lz` (byte-wise copy loops) | 601 | 149 |
-| `t2-call` (calls through pointers, `PUSH`/`POP {…, pc}`) | 590 | 154 |
-| `t2-switch` (`TBB`/`TBH` dispatch) | 582 | 125 |
-| `t2-cond` (conditional loads and stores in `IT` blocks) | 554 | 89 |
+| `t2-int` (Thumb-2 integer code, `IT`, calls) | 531 | 63 |
+| `t2-sha` (SHA-256 round) | 563 | 38 |
+| `t2-mem` (loads and stores in a frame) | 692 | 134 |
+| `t2-lz` (byte-wise copy loops) | 601 | 116 |
+| `t2-call` (calls through pointers, `PUSH`/`POP {…, pc}`) | 590 | 124 |
+| `t2-switch` (`TBB`/`TBH` dispatch) | 582 | 107 |
+| `t2-cond` (conditional loads and stores in `IT` blocks) | 554 | 71 |
 | `t2-mul` (`MUL`, `MLA`, `UMULL`, `UDIV`) | 546 | 92 |
-| `call` (ARM, `BL`/`BX lr`, `POP {…, pc}`) | 446 | 98 |
-| `mem` (ARM loads and stores) | 673 | 270 |
+| `call` (ARM, `BL`/`BX lr`, `POP {…, pc}`) | 446 | 88 |
+| `mem` (ARM loads and stores) | 673 | 163 |
 | `a9-alu` (ARM data processing) | 469 | 52 |
 
-In wall time on a loaded host (medians of five runs of twenty million
-instructions, load average 8 to 20) that was 44 to 56 MIPS for `interp` on
-the Thumb-2 rows, and for `jit-host` 837 (`t2-sha`), 486 (`t2-int`), 377
-(`t2-cond`), 322 (`t2-mul`), 204 (`t2-lz`), 202 (`t2-call`), 184
-(`t2-switch`) and 155 (`t2-mem`).
+In wall time on a heavily loaded host (medians of five runs of twenty
+million instructions, load average about 41, where rows of unchanged code
+moved by a fifth between two runs) that was 31 to 41 MIPS for `interp` on
+the Thumb-2 rows, and for `jit-host` 756 (`t2-sha`), 459 (`t2-int`), 348
+(`t2-mul`), 327 (`t2-cond`), 244 (`t2-mem`), 229 (`t2-lz`), 206
+(`t2-switch`) and 204 (`t2-call`).
 
 A block is entered after its source bytes are compared with the bytes it
 was made from, once for each run rather than once for each entry: an entry
@@ -131,9 +132,28 @@ into the dispatcher, for as long as nothing stands in the way that the
 dispatcher would have looked at (the tick allowance, an interrupt line, a
 store into checked code, an open `IT` block, a regime another core moved);
 and the ticks a stretch of a block charges are added to the count by the
-block's own code. What bounds the rows with loads and stores now is the
-call each of them makes into the core, and the rows with short blocks the
-bookkeeping around each conditional branch inside a block.
+block's own code.
+
+A load or a store of plain RAM is made by generated code itself, through a
+table of pages that shadows the core's TLB, when the whole four-kibibyte
+page is plain RAM. With the MMU on that also needs all four kibibytes of
+the page to be in the core's TLB, for that kind of access at that
+privilege, as one frame in order: the core's TLB keeps kibibytes (ARMv5's
+tiny pages, and the four subpage permissions of a small page), and a walk
+it has not made is charged when it is made. A page the guest has touched
+only a corner of therefore stays with the core, which is why the `mmu`
+rows of the benchmark (one access near the start of each page) did not
+move. Nothing is made this way while a second core shares the space's
+exclusive monitor. A store made this way marks the RAM's dirty log, tells
+the exclusive monitors and is checked against translated code exactly as
+the core's own is.
+
+What bounds the rows with loads and stores now is the note each inline
+store still leaves with the core (the dirty log, the monitors, the check
+against translated code), the accesses that are not plain (block
+transfers through a call, exclusives), and the first touch of each page;
+and the rows with short blocks the bookkeeping around each conditional
+branch inside a block.
 
 Compare the engines on the same instruction stream and final state with
 

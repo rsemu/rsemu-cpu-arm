@@ -55,10 +55,11 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use rsemu_core::error::{BusError, Result};
 use rsemu_core::space::{AccessSpan, AddressSpace, EntryKind, FlatTarget, MemResult, Perms};
+use rsemu_core::sync::{AtomicBool, AtomicU64};
 use rsemu_ir::{InsnStart, IrHost, MemOp, RegSlot, Stretch};
 use rsemu_jit::{
-    BlockCache, Dispatcher, Entry, Epoch, FastMem, Frontend, SlotPlan, SlotStorePlan, Stop,
-    StoreLog, TickPlan, Translation,
+    BlockCache, Dispatcher, Entry, Epoch, FastMem, Frontend, MemPlan, SlotPlan, SlotStorePlan,
+    Stop, StoreLog, TickPlan, Translation,
 };
 
 const SLOTS: usize = 8192;
@@ -97,6 +98,9 @@ pub(in crate::aprofile) struct Runtime {
     /// What a source is stamped with when the guard passes it: a new value
     /// each run, and each time a run stores into guarded code.
     stamp: u64,
+    /// Whether blocks are run as native code, which is what reads a
+    /// block's loads and stores through the TLB's shadow.
+    native: bool,
 }
 
 #[derive(Debug, Default)]
@@ -109,6 +113,60 @@ struct Source {
     ready: bool,
     /// The run whose guard this source last passed ([`Runtime::stamp`]).
     seen: u64,
+    /// Whether the block makes a load or a store.
+    accesses: bool,
+}
+
+/// What a host is told of the block it is about to run, in one word: the
+/// physical bytes it was lifted from, `[from, to)` — `from` in the low
+/// half, `to` in the high — and whether it makes a load or a store, in the
+/// low bit of `to`, which an instruction boundary leaves clear.
+///
+/// One word because it is what the dispatcher keeps beside a jump and
+/// hands back when one is taken, on the path where every instruction is
+/// counted: taking it is one store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Code(u64);
+
+impl Code {
+    /// The bit for "makes a load or a store".
+    const ACCESSES: u64 = 1 << 32;
+
+    fn new(from: u32, bytes: u32, accesses: bool) -> Code {
+        let to = from.wrapping_add(bytes);
+        debug_assert!(from & 1 == 0 && to & 1 == 0 && bytes <= MASK + 1);
+        Code(u64::from(from) | (u64::from(to | u32::from(accesses)) << 32))
+    }
+
+    /// The first byte.
+    #[inline]
+    fn from(self) -> u32 {
+        self.0 as u32
+    }
+
+    /// Whether a store of `bytes` bytes at `pa`, aligned to its width, went
+    /// into the block.
+    #[inline]
+    fn holds(self, pa: u32, bytes: u32) -> bool {
+        // `pa < to`, with the flag left where it is: `to` is even, so for
+        // an even `pa` the one added to each side or to neither changes
+        // nothing, and an odd `pa` is below an even `to` exactly when it is
+        // not above it.
+        (pa | 1) < (self.0 >> 32) as u32 && pa.wrapping_add(bytes) > self.from()
+    }
+
+    /// Whether the block makes a load or a store.
+    #[inline]
+    fn accesses(self) -> bool {
+        self.0 & Code::ACCESSES != 0
+    }
+
+    /// This block for a run that has no tables for generated code to read:
+    /// its accesses are calls, as if it had none to make inline.
+    #[inline]
+    fn without_accesses(self) -> Code {
+        Code(self.0 & !Code::ACCESSES)
+    }
 }
 
 /// How many bits the set of pages holding guarded code has.
@@ -154,7 +212,25 @@ impl Runtime {
             interpreted: 0,
             refused: None,
             stamp: 0,
+            native: engine == Engine::JitHost
+                && cfg!(any(
+                    all(
+                        feature = "jit-x86",
+                        target_os = "linux",
+                        target_arch = "x86_64"
+                    ),
+                    all(
+                        feature = "jit-arm64",
+                        any(target_os = "linux", target_os = "macos"),
+                        target_arch = "aarch64"
+                    )
+                )),
         }))
+    }
+
+    /// Whether blocks are run as native code.
+    pub(in crate::aprofile) fn native(&self) -> bool {
+        self.native
     }
 
     pub(in crate::aprofile) fn stats(&self) -> JitStats {
@@ -323,6 +399,25 @@ fn writable_ram(space: &AddressSpace, pa: u32) -> Option<(u64, u32, u32)> {
     Some((generation, from, to))
 }
 
+/// Whether a block's own access of `kind` at `pa` is one the core makes
+/// for it (`Exec::lifted_load`, `Exec::lifted_store`) over the whole of the
+/// four-kibibyte page: the condition on top of `rsemu-jit`'s own under
+/// which generated code is given the page (`cp::Shadow`).
+///
+/// A store is: into RAM mapped here, writable, with no other write target.
+/// A load needs nothing more than the table asks.
+pub(in crate::aprofile) fn serves(space: &AddressSpace, kind: AccessKind, pa: u32) -> bool {
+    match kind {
+        AccessKind::Write => {
+            let page = pa & !(rsemu_jit::PAGE_MASK as u32);
+            writable_ram(space, page).is_some_and(|(_, from, to)| {
+                from <= page && page.wrapping_add(rsemu_jit::PAGE_MASK as u32) < to
+            })
+        }
+        _ => true,
+    }
+}
+
 /// The source guard: whether `span` still starts with `words`.
 ///
 /// Asked on every dispatch, so the words are compared eight bytes at a read
@@ -362,11 +457,12 @@ fn source_slot(pc: u32, thumb: bool) -> usize {
 }
 
 impl Front<'_> {
-    /// The physical bytes the admitted block was lifted from.
-    fn code(&self) -> (u32, u32) {
+    /// The physical bytes the admitted block was lifted from, and whether
+    /// it makes a load or a store.
+    fn code(&self) -> Code {
         let s = &self.sources[self.slot];
         let width = if s.thumb { 2 } else { 4 };
-        (s.pa, s.pa.wrapping_add(s.words.len() as u32 * width))
+        Code::new(s.pa, s.words.len() as u32 * width, s.accesses)
     }
 
     fn admit(&mut self, e: &mut Exec<'_>, pc: u32) -> bool {
@@ -417,6 +513,7 @@ impl Front<'_> {
             return false;
         };
         s.words.truncate(used);
+        s.accesses = block.insts().iter().any(|inst| inst.mem.is_some());
         s.ready = true;
         s.seen = *self.stamp;
         self.pending = Some(Translation {
@@ -437,7 +534,7 @@ impl<'h, 'e> Frontend<Host<'h, 'e>> for Front<'_> {
     }
     fn enter(&mut self, pc: u64, host: &mut Host<'h, 'e>) -> Result<Entry> {
         if ::core::mem::take(&mut self.first) {
-            host.code = self.code();
+            host.enter(self.code());
             return Ok(Entry::Ready);
         }
         // An interworking exit chose the state; an address that state cannot
@@ -450,6 +547,12 @@ impl<'h, 'e> Frontend<Host<'h, 'e>> for Front<'_> {
         }
         // A source this run's guard has passed, with no store into guarded
         // code since: the module's notes say why that is enough.
+        // An address map that is not the one the run began under: what the
+        // host has published of memory (`Host::plans`) was true of the old
+        // one, so the run ends and the next begins from the new.
+        if host.exec.space.generation() != host.topology {
+            return Ok(Entry::Leave);
+        }
         let at = pc as u32;
         let slot = source_slot(at, thumb);
         let s = &self.sources[slot];
@@ -459,11 +562,11 @@ impl<'h, 'e> Frontend<Host<'h, 'e>> for Front<'_> {
             && s.ready
             && host.slots[lift::IT.0 as usize] == 0
             && !host.stop
-            && !host.exec.regime_may_have_moved()
+            && !host.regime_moved()
         {
             self.slot = slot;
             self.thumb = thumb;
-            host.code = self.code();
+            host.enter(self.code());
             return Ok(Entry::Ready);
         }
         // A block that ended inside an `IT` block leaves the rest of it
@@ -472,14 +575,14 @@ impl<'h, 'e> Frontend<Host<'h, 'e>> for Front<'_> {
         if host.slots[lift::IT.0 as usize] == 0
             && !host.stop
             && pc as u32 & if thumb { 1 } else { 3 } == 0
-            && !host.exec.regime_may_have_moved()
+            && !host.regime_moved()
             && {
                 self.thumb = thumb;
                 self.admit(host.exec, pc as u32)
             }
         {
-            host.code = self.code();
-            host.guard(host.code.0);
+            host.enter(self.code());
+            host.guard(host.code.from());
             Ok(Entry::Ready)
         } else {
             Ok(Entry::Leave)
@@ -507,19 +610,36 @@ impl<'h, 'e> Frontend<Host<'h, 'e>> for Front<'_> {
     }
 }
 
+/// A plan that names no table, for a host's field to hold while it has
+/// none to publish; never handed out.
+const NO_PLAN: MemPlan = MemPlan {
+    set: rsemu_jit::FastSet {
+        base: ::core::ptr::null(),
+        mask: 0,
+    },
+    tag: 0,
+};
+
 struct Host<'a, 'e> {
     exec: &'a mut Exec<'e>,
     slots: [u64; lift::SLOT_COUNT],
     used: u64,
-    remaining: u64,
-    /// What `used` may not reach for a block to go on: `remaining`, and
-    /// zero once `stop` is set. A cell of its own, beside `used`, because
+    /// What `used` may not reach for a block to go on: the run's
+    /// allowance, and zero once `stop` is set. A cell of its own, beside `used`, because
     /// generated code reads the two in place ([`FastMem::tick_plan`]).
     limit: u64,
     lines: &'a Lines,
-    cpsr: u32,
-    /// The physical bytes of the block that is running, `[from, to)`.
-    code: (u32, u32),
+    /// The IRQ and FIQ lines as this run sees them: the line itself where
+    /// `CPSR` leaves it unmasked — no block changes a mask — and a line
+    /// that is never raised where it does not. So that a block boundary
+    /// asks five lines one way, with no test of the masks between them.
+    irq: &'a AtomicBool,
+    fiq: &'a AtomicBool,
+    /// The block that is running: its bytes, which a store is checked
+    /// against, and — in a run with tables for generated code to read
+    /// (`plans`) — whether it has an access to make through them. A block
+    /// without one is spared the tables.
+    code: Code,
     /// A store changed them: the run ends at the next boundary.
     stop: bool,
     /// The pages holding code this run's guard has passed ([`page_bit`]).
@@ -533,13 +653,23 @@ struct Host<'a, 'e> {
     /// The topology the run began under, which is the dispatcher's
     /// [`Epoch`] for it.
     topology: u64,
+    /// Where generated code may make a block's loads and stores itself
+    /// ([`Host::plan`]), decided once for the run.
+    plans: (MemPlan, MemPlan),
+    /// Whether `plans` is that, rather than two plans that name nothing.
+    planned: bool,
+    /// The stamp that moves when another core changes the translation
+    /// regime, and what it stood at when the run sampled the regime:
+    /// `Exec::regime_may_have_moved`, kept where a block boundary asks it
+    /// with one load.
+    regime: (&'a AtomicU64, u64),
     /// Physical addresses `[from, to)` known to be writable RAM and nothing
     /// else, and the topology generation that was true of.
     ram: (u64, u32, u32),
 }
 
 impl<'a, 'e> Host<'a, 'e> {
-    fn new(exec: &'a mut Exec<'e>, remaining: u64, lines: &'a Lines, code: (u32, u32)) -> Self {
+    fn new(exec: &'a mut Exec<'e>, remaining: u64, lines: &'a Lines, code: Code) -> Self {
         let regs = &exec.state.regs;
         // `ITSTATE` starts clear: `Runtime::run` declines inside a block.
         let mut slots = [0; lift::SLOT_COUNT];
@@ -552,27 +682,120 @@ impl<'a, 'e> Host<'a, 'e> {
         slots[20] = u64::from(regs.cpsr & psr::Q != 0);
         slots[21] = u64::from((regs.cpsr & psr::GE) >> 16);
         slots[lift::T.0 as usize] = u64::from(regs.cpsr & psr::T != 0);
-        let cpsr = regs.cpsr;
+        // Never raised: what a masked line is to this run.
+        static QUIET: AtomicBool = AtomicBool::new(false);
+        let irq = if regs.cpsr & psr::I == 0 {
+            &lines.irq
+        } else {
+            &QUIET
+        };
+        let fiq = if regs.cpsr & psr::F == 0 {
+            &lines.fiq
+        } else {
+            &QUIET
+        };
         let topology = exec.space.generation();
+        // An MMU that makes no promise about its regime, or a regime not
+        // sampled: a stamp that never stands where it was seen.
+        static UNSTAMPED: AtomicU64 = AtomicU64::new(0);
+        let regime = match (exec.stamp, exec.sampled) {
+            (Some(stamp), Some(seen)) => (stamp, seen),
+            _ => (&UNSTAMPED, 1),
+        };
         let mut host = Host {
             exec,
             slots,
             used: 0,
-            remaining,
             limit: remaining,
             lines,
-            cpsr,
+            irq,
+            fiq,
             code,
             stop: false,
             guarded: [0; PAGE_BITS / 64],
             wrote_code: false,
             epoch: 0,
             topology,
+            plans: (NO_PLAN, NO_PLAN),
+            planned: false,
+            regime,
             ram: (0, 0, 0),
         };
+        if let Some(plans) = host.plan() {
+            host.plans = plans;
+            host.planned = true;
+        }
+        host.enter(code);
         // A block lies within one small page of the TLB, so within one page.
-        host.guard(code.0);
+        host.guard(code.from());
         host
+    }
+
+    /// [`Exec::regime_may_have_moved`], of the regime the run began under.
+    #[inline]
+    fn regime_moved(&self) -> bool {
+        self.regime.0.load(Ordering::Acquire) != self.regime.1
+    }
+
+    /// `code` is the block about to run.
+    #[inline]
+    fn enter(&mut self, code: Code) {
+        self.code = if self.planned {
+            code
+        } else {
+            code.without_accesses()
+        };
+    }
+
+    /// The tables generated code may serve this run's loads and stores
+    /// from, with no call here: the TLB's shadow for the MMU's state
+    /// (`cp::Shadow`), tagged with the privilege the run is at.
+    ///
+    /// Asked once a run, because nothing it depends on can change inside
+    /// one that goes on. A block changes no mode and no system register and
+    /// makes no walk, so the privilege, whether addresses are translated
+    /// and the TLB's epoch are the run's. The address map is the one the
+    /// run began under at every block entry (`Front::enter`,
+    /// [`Host::jump_key`]). And a run under `CPSR.E`, or with an access
+    /// watch attached, is never begun.
+    ///
+    /// None while the space's exclusive monitor is shared: a second core
+    /// on the space makes every RAM store one that takes the monitor's
+    /// guard, which a write through a host address does not, and makes the
+    /// regime one that another core can move under a block. The flag is
+    /// asked when a run begins, as `ExclusiveMonitor::is_shared` says to.
+    fn plan(&mut self) -> Option<(MemPlan, MemPlan)> {
+        let exec = &mut *self.exec;
+        let ctx = exec.shadow_context();
+        if exec.space.monitor().is_shared() || !exec.tlb.shadow_holds(ctx.translating) {
+            return None;
+        }
+        let shadow = exec.tlb.shadow(ctx.translating, self.topology)?;
+        Some(shadow.plans(ctx))
+    }
+
+    /// What a store of `bytes` bytes at physical `pa` owes this run once
+    /// the bytes are in RAM, whichever way they got there.
+    #[inline]
+    fn stored(&mut self, pa: u32, bytes: u32) {
+        // An aligned store lies within one page. The page of the block
+        // that is running is always in the set — it was put there when the
+        // block was admitted, and is put back below — so one test of the
+        // set answers for the block as well, and nearly every store stops
+        // here.
+        let (word, bit) = page_bit(pa);
+        if self.guarded[word] & bit == 0 {
+            return;
+        }
+        self.wrote_code = true;
+        self.guarded = [0; PAGE_BITS / 64];
+        self.guard(self.code.from());
+        if self.code.holds(pa, bytes) {
+            self.stop = true;
+            // What `headroom` answers from, which generated code reads in
+            // place: nothing more of this block.
+            self.limit = 0;
+        }
     }
 
     /// Note that the page at `pa` holds code the guard has passed.
@@ -622,6 +845,13 @@ impl Exec<'_> {
             let privileged = self.privileged();
             Some(self.tlb.resident(kind, Va(va), privileged)?.0)
         } else {
+            // Translation off: an access that comes here is one generated
+            // code did not make, so its page is offered to the tables that
+            // code reads, once (`cp::Shadow`). On this arm only, which a
+            // translated access never takes.
+            if self.tlb.has_shadow() {
+                self.shadow_flat(kind, va);
+            }
             Some(va)
         }
     }
@@ -674,6 +904,55 @@ impl Exec<'_> {
         }
         Some(pa)
     }
+
+    /// The world a block's accesses are made in, as the shadow tags them.
+    #[inline]
+    fn shadow_context(&self) -> rsemu_jit::Context {
+        rsemu_jit::Context {
+            level: u8::from(self.privileged()),
+            translating: self.regime.translating,
+        }
+    }
+
+    /// With translation off, offer the page at `pa`, where a block is
+    /// about to make an access here, to the tables generated code reads:
+    /// entered if the whole page is plain RAM, and remembered as not
+    /// otherwise, so that the address map is asked once a page. (With
+    /// translation on the question is asked where a walk is made.)
+    ///
+    /// Out of line, so that the path of a translated access, which never
+    /// comes here, is as short as it was.
+    #[inline(never)]
+    fn shadow_flat(&mut self, kind: AccessKind, pa: u32) {
+        let ctx = self.shadow_context();
+        let space = self.space;
+        self.tlb
+            .shadow_fill(kind, Va(pa), super::Pa(pa), ctx, space.generation(), || {
+                serves(space, kind, pa)
+            });
+    }
+
+    /// What a store generated code made itself still owes, apart from what
+    /// the run keeps (`Host::stored`): everything `lifted_store` and the
+    /// space's own write do around the bytes. The RAM's dirty bitmap, the
+    /// space's exclusive monitor, the machine's global monitor, and the
+    /// TLB hit the interpreter would have counted. The physical address
+    /// the store landed on.
+    fn fast_stored(&mut self, va: u32, bytes: u32) -> Option<u32> {
+        let translating = self.regime.translating;
+        if translating {
+            self.tlb.count_hit();
+        }
+        let pa = self
+            .tlb
+            .shadow_in_use(translating)?
+            .note_fast_store(u64::from(va), u64::from(bytes))?;
+        self.space.monitor().note_store(pa, u64::from(bytes));
+        if let Some(global) = self.global {
+            global.observe_store(self.cfg.requester, pa, bytes);
+        }
+        Some(pa as u32)
+    }
 }
 
 impl IrHost for Host<'_, '_> {
@@ -694,35 +973,39 @@ impl IrHost for Host<'_, '_> {
             .exec
             .lifted_store(addr as u32, mem.size, value as u32, &mut self.ram)
             .ok_or(BusError::BadAccess)?;
-        let end = pa.wrapping_add(mem.size.bytes() as u32);
-        if pa < self.code.1 && end > self.code.0 {
-            self.stop = true;
-            // What `headroom` answers from, which generated code reads in
-            // place: nothing more of this block.
-            self.limit = 0;
-        }
-        // An aligned store lies within one page.
-        let (word, bit) = page_bit(pa);
-        if self.guarded[word] & bit != 0 {
-            self.wrote_code = true;
-            self.guarded = [0; PAGE_BITS / 64];
-        }
+        self.stored(pa, mem.size.bytes() as u32);
         Ok(())
     }
     fn charge(&mut self, ticks: u64) {
         self.used += ticks;
     }
     fn call_helper(&mut self, id: u32, args: &[u128]) -> Result<(u128, u128)> {
-        lift::helper(id, args).ok_or(rsemu_core::error::Error::Unimplemented(
-            "A-profile media helper",
-        ))
+        // The error is built only where there is one: built ahead and
+        // dropped, it was on the path of every helper that answers.
+        let Some(value) = lift::helper(id, args) else {
+            return Err(rsemu_core::error::Error::Unimplemented(
+                "A-profile media helper",
+            ));
+        };
+        Ok(value)
     }
     fn insn_start(&mut self, _mark: &InsnStart) {}
     fn spent(&self) -> bool {
-        self.stop || self.used >= self.remaining || pending(self.lines, self.cpsr)
+        // `limit` is the allowance, and zero once `stop` is set: one
+        // comparison for the two.
+        //
+        // And `pending`, with the masks applied when the run began and no
+        // branch between the lines: each is one load, and nearly always
+        // all five are clear.
+        let lines = self.lines.hold.load(Ordering::Acquire)
+            | self.lines.reset.load(Ordering::Acquire)
+            | self.lines.event.load(Ordering::Acquire)
+            | self.irq.load(Ordering::Acquire)
+            | self.fiq.load(Ordering::Acquire);
+        self.used >= self.limit || lines
     }
     fn headroom(&self) -> Option<u64> {
-        // `limit` is `remaining`, or zero once a store has stopped the run.
+        // `limit` is the allowance, or zero once a store has stopped the run.
         // Exactly the two cells `tick_plan` publishes, and nothing else.
         Some(self.limit.saturating_sub(self.used))
     }
@@ -735,6 +1018,49 @@ impl StoreLog for Host<'_, '_> {
     fn drain_dirty(&mut self, _sink: &mut dyn FnMut(u64)) {}
 }
 impl FastMem for Host<'_, '_> {
+    fn load_plan(&mut self) -> Option<MemPlan> {
+        self.mem_plans().0
+    }
+    fn store_plan(&mut self) -> Option<MemPlan> {
+        self.mem_plans().1
+    }
+    /// The run's tables for a block that has an access to make, and none
+    /// for one that has not: asked at every block entry, where a block with
+    /// nothing to read through them should pay nothing for them.
+    #[inline]
+    fn mem_plans(&mut self) -> (Option<MemPlan>, Option<MemPlan>) {
+        if self.code.accesses() {
+            (Some(self.plans.0), Some(self.plans.1))
+        } else {
+            (None, None)
+        }
+    }
+    /// A load generated code made: the block charges its cycle, as it does
+    /// for one made here, so what is left is the TLB hit the interpreter
+    /// counts. (`defers_loads` is not answered: it would have the back end
+    /// charge a tick a load of this core's does not cost.)
+    #[inline]
+    fn note_fast_load(&mut self) {
+        #[cfg(test)]
+        {
+            self.exec.tlb.inlined.0 += 1;
+        }
+        if self.exec.regime.translating {
+            self.exec.tlb.count_hit();
+        }
+    }
+    /// A store generated code made: all of `IrHost::store` but the bytes.
+    fn note_fast_store(&mut self, addr: u64, bytes: u64) {
+        #[cfg(test)]
+        {
+            self.exec.tlb.inlined.1 += 1;
+        }
+        let Some(pa) = self.exec.fast_stored(addr as u32, bytes as u32) else {
+            debug_assert!(false, "an inlined store used an entry that holds no RAM");
+            return;
+        };
+        self.stored(pa, bytes as u32);
+    }
     fn slot_plan(&mut self) -> Option<SlotPlan> {
         Some(SlotPlan {
             base: self.slots.as_ptr(),
@@ -753,7 +1079,7 @@ impl FastMem for Host<'_, '_> {
         if self.spent() {
             0
         } else {
-            self.remaining.saturating_sub(self.used).min(256)
+            self.limit.saturating_sub(self.used).min(256)
         }
     }
 
@@ -791,7 +1117,7 @@ impl FastMem for Host<'_, '_> {
         if self.wrote_code
             || self.slots[lift::IT.0 as usize] != 0
             || self.spent()
-            || self.exec.regime_may_have_moved()
+            || self.regime_moved()
             || self.exec.space.generation() != self.topology
         {
             return None;
@@ -800,16 +1126,20 @@ impl FastMem for Host<'_, '_> {
     }
 
     /// What `Front::enter` leaves in this host for a block: the physical
-    /// bytes it was lifted from, which a store is checked against. (The
+    /// bytes it was lifted from, which a store is checked against, and
+    /// whether it has an access to make. (The
     /// page they are in is guarded already: it was when the step that
     /// filled the entry was made, and the set is emptied only by a store
     /// that also retires every key.)
     fn jump_note(&mut self) -> u64 {
-        u64::from(self.code.0) | (u64::from(self.code.1) << 32)
+        self.code.0
     }
 
+    /// One store: the word is what `Host::enter` left at the step the note
+    /// was taken at, in this run, so it says what that entry would say.
+    #[inline]
     fn jump_taken(&mut self, note: u64) {
-        self.code = (note as u32, (note >> 32) as u32);
+        self.code = Code(note);
     }
 
     /// The two cells `headroom` and `stretch` are made of.
@@ -855,7 +1185,21 @@ impl Exec<'_> {
         between: &mut dyn FnMut(),
     ) -> Option<u64> {
         self.sample_regime();
-        let mut host = Host::new(self, 100, lines, (0x1000, 0x1010));
+        let code = Code::new(0x1000, 0x10, false);
+        for code in [code, Code::new(0x1000, 0x10, true)] {
+            assert_eq!(code.from(), 0x1000);
+            // Every store around the block's two ends, at every width.
+            for bytes in [1u32, 2, 4] {
+                for pa in (0xff0u32..0x1020).filter(|pa| pa % bytes == 0) {
+                    let inside = pa < 0x1010 && pa + bytes > 0x1000;
+                    assert_eq!(code.holds(pa, bytes), inside, "{pa:#x}+{bytes}");
+                }
+            }
+            assert!(!code.without_accesses().accesses());
+            assert_eq!(code.without_accesses().from(), 0x1000);
+        }
+        assert!(Code::new(0x1000, 0x10, true).accesses() && !code.accesses());
+        let mut host = Host::new(self, 100, lines, code);
         between();
         match probe {
             JumpProbe::Clear => {}
@@ -867,7 +1211,7 @@ impl Exec<'_> {
                 host.limit = 0;
             }
             JumpProbe::Spent => host.charge(100),
-            JumpProbe::RegimeMoved => host.exec.sampled = None,
+            JumpProbe::RegimeMoved => host.regime.1 = host.regime.1.wrapping_add(1),
             JumpProbe::Thumb => host.slots[lift::T.0 as usize] = 1,
             JumpProbe::NextEpoch => host.epoch += 1,
         }

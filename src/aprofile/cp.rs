@@ -937,7 +937,69 @@ pub struct Tlb {
     salt: u64,
     hits: u64,
     misses: u64,
+    /// What generated code reads in this table's place ([`Shadow`]).
+    #[cfg(feature = "cpu-arm-aprofile-lift")]
+    shadow: Option<alloc::boxed::Box<Shadow>>,
+    /// How many loads and stores generated code made through the shadow,
+    /// for the tests that say which path an access took.
+    #[cfg(all(test, feature = "cpu-arm-aprofile-lift"))]
+    pub(super) inlined: (u64, u64),
 }
+
+/// The pages a block's loads and stores may be served from by generated
+/// code, with no call into the core: two [`rsemu_jit::Tlb`]s, which is the
+/// table shape `rsemu-jit`'s back ends inline a probe of.
+///
+/// An entry of either is a promise that the core's own access to that page
+/// — aligned, by a block — is one read or write of plain RAM and nothing
+/// else. What has to hold for that differs with the MMU, so there is a
+/// table for each state of it.
+///
+/// **Translation off** (`flat`): the address is the physical address, and
+/// the page is plain RAM for as long as the address map stands. The table
+/// is emptied when the topology generation moves and needs nothing more.
+///
+/// **Translation on** (`paged`): the access must also *hit this TLB*,
+/// because a miss is a walk, and a walk is charged its descriptor reads and
+/// may abort — the interpreter's to make. This TLB's pages are one kibibyte
+/// ([`TLB_PAGE_BITS`]) and `rsemu-jit`'s are four, and a walk fills the one
+/// kibibyte it was made for whatever the size of the guest's page. So a
+/// four-kibibyte page is entered only while **all four** of its kibibytes
+/// are resident here, for the same kind of access at the same privilege,
+/// and map to one four-kibibyte frame in order ([`Tlb::uniform`]); a page
+/// the guest has touched one corner of is not, and its accesses stay the
+/// core's.
+///
+/// It is kept true by construction rather than by search. The table has a
+/// quarter as many entries as this one ([`TLB_ENTRIES`]` / 4`) and both are
+/// direct-mapped on the page number, so the four kibibytes of a page are
+/// four neighbouring slots here and the one slot `index / 4` there: whatever
+/// replaces any of the four ([`Tlb::insert`], [`Tlb::put_back`]) takes the
+/// page out of that one slot, for that kind of access. And every other invalidation moves this table's epoch,
+/// which rides in the other's tags (`rsemu_jit::Epoch::translation`): the
+/// MMU's generation — a TTBR, domain, ASID or control write, a TLB
+/// maintenance operation, another core's broadcast — and the topology.
+///
+/// Derived state, as the table it shadows is.
+#[cfg(feature = "cpu-arm-aprofile-lift")]
+#[derive(Debug)]
+struct Shadow {
+    paged: rsemu_jit::Tlb,
+    flat: rsemu_jit::Tlb,
+    /// The epoch of the TLB in which `paged` was last given a page, or zero
+    /// for never: while it is not the current one the table holds nothing,
+    /// and a probe of it could only miss ([`Tlb::shadow_holds`]).
+    paged_at: u64,
+}
+
+/// How many pages the translation-off shadow holds: four megabytes of RAM
+/// in reach, direct-mapped.
+#[cfg(feature = "cpu-arm-aprofile-lift")]
+const FLAT_SHADOW_ENTRIES: u64 = 1024;
+
+// Four kibibytes of this table to one page of `rsemu-jit`'s.
+#[cfg(feature = "cpu-arm-aprofile-lift")]
+const _: () = assert!(rsemu_jit::PAGE_SIZE == 4 << TLB_PAGE_BITS && TLB_ENTRIES.is_multiple_of(4));
 
 impl Default for Tlb {
     fn default() -> Tlb {
@@ -956,6 +1018,10 @@ impl Tlb {
             salt: Tlb::salt_of(1),
             hits: 0,
             misses: 0,
+            #[cfg(feature = "cpu-arm-aprofile-lift")]
+            shadow: None,
+            #[cfg(all(test, feature = "cpu-arm-aprofile-lift"))]
+            inlined: (0, 0),
         }
     }
 
@@ -1041,6 +1107,196 @@ impl Tlb {
         found
     }
 
+    /// Give this TLB the tables generated code reads ([`Shadow`]), over
+    /// `space`, or take them away. A new pair is empty.
+    #[cfg(feature = "cpu-arm-aprofile-lift")]
+    pub(super) fn set_shadow(
+        &mut self,
+        space: Option<alloc::sync::Arc<rsemu_core::space::AddressSpace>>,
+    ) {
+        self.shadow = space.map(|space| {
+            let paged = rsemu_jit::Tlb::with_entries(space.clone(), TLB_ENTRIES as u64 / 4);
+            assert_eq!(paged.entries(), TLB_ENTRIES as u64 / 4);
+            alloc::boxed::Box::new(Shadow {
+                paged,
+                flat: rsemu_jit::Tlb::with_entries(space, FLAT_SHADOW_ENTRIES),
+                paged_at: 0,
+            })
+        });
+    }
+
+    /// Whether generated code has tables to read.
+    #[cfg(feature = "cpu-arm-aprofile-lift")]
+    #[inline]
+    pub(super) fn has_shadow(&self) -> bool {
+        self.shadow.is_some()
+    }
+
+    /// The shadow for the MMU's state, brought to this table's epoch and to
+    /// `topology` first: what a fill is made into and a plan is taken from.
+    ///
+    /// A flush empties the table where it stands, so generated code that
+    /// holds its address reads nothing stale: with translation on this is
+    /// reached only from a walk, which no block makes, and with it off from
+    /// an access a block brings to the core, where a moved address map
+    /// costs the rest of that block its hits.
+    #[cfg(feature = "cpu-arm-aprofile-lift")]
+    #[inline]
+    pub(super) fn shadow(
+        &mut self,
+        translating: bool,
+        topology: u64,
+    ) -> Option<&mut rsemu_jit::Tlb> {
+        let shadow = self.shadow.as_deref_mut()?;
+        Some(if translating {
+            shadow.paged.sync(rsemu_jit::Epoch {
+                topology,
+                translation: self.epoch,
+            });
+            &mut shadow.paged
+        } else {
+            shadow.flat.sync(rsemu_jit::Epoch {
+                topology,
+                translation: 0,
+            });
+            &mut shadow.flat
+        })
+    }
+
+    /// Whether the shadow for the MMU's state can hold a page at all. With
+    /// translation on it holds one only once every kibibyte of some
+    /// four-kibibyte page has been walked since the last invalidation; a
+    /// guest that has not done that yet is spared the probe that would
+    /// miss ahead of every access.
+    #[cfg(feature = "cpu-arm-aprofile-lift")]
+    #[inline]
+    pub(super) fn shadow_holds(&self, translating: bool) -> bool {
+        self.shadow
+            .as_deref()
+            .is_some_and(|shadow| !translating || shadow.paged_at == self.epoch)
+    }
+
+    /// The shadow for the MMU's state as it stands, untouched: for the
+    /// bookkeeping of a store generated code has just made through it.
+    #[cfg(feature = "cpu-arm-aprofile-lift")]
+    #[inline]
+    pub(super) fn shadow_in_use(&mut self, translating: bool) -> Option<&mut rsemu_jit::Tlb> {
+        let shadow = self.shadow.as_deref_mut()?;
+        Some(if translating {
+            &mut shadow.paged
+        } else {
+            &mut shadow.flat
+        })
+    }
+
+    /// Count a hit generated code took in this table's place.
+    #[cfg(feature = "cpu-arm-aprofile-lift")]
+    #[inline]
+    pub(super) fn count_hit(&mut self) {
+        self.hits += 1;
+    }
+
+    /// Whether the four kibibytes of the four-kibibyte page holding `va`
+    /// are all resident for `kind` at this privilege, and map in order to
+    /// the four-kibibyte frame holding `pa`: what an entry of the paged
+    /// shadow says of its page ([`Shadow`]).
+    #[cfg(feature = "cpu-arm-aprofile-lift")]
+    pub(super) fn uniform(&self, kind: AccessKind, va: Va, privileged: bool, pa: Pa) -> bool {
+        let first = (va.0 >> TLB_PAGE_BITS) & !3;
+        let frame = pa.0 & !0xfff;
+        (0..4).all(|k| {
+            let page = first + k;
+            let slot = &self.slots[kind.slot()][(page as usize) & (TLB_ENTRIES - 1)];
+            slot.valid
+                && slot.tag == self.tag(page, privileged)
+                && slot.base == frame + (k << TLB_PAGE_BITS)
+        })
+    }
+
+    /// Note, in the shadow, that the page holding `va` is one generated
+    /// code may serve `kind` accesses to — or that it is not, so that the
+    /// question is not asked again until something changes. `pa` is where
+    /// `va` maps.
+    ///
+    /// `served` is asked, only where a page is about to be entered, whether
+    /// the core's own blocks make this kind of access at `pa` themselves:
+    /// `rsemu-jit`'s table admits a little more than they do (memory behind
+    /// a filter that publishes itself clear), and generated code is given
+    /// nothing a block's own access is not.
+    #[cfg(feature = "cpu-arm-aprofile-lift")]
+    pub(super) fn shadow_fill(
+        &mut self,
+        kind: AccessKind,
+        va: Va,
+        pa: Pa,
+        ctx: rsemu_jit::Context,
+        topology: u64,
+        served: impl FnOnce() -> bool,
+    ) {
+        let set = match kind {
+            AccessKind::Fetch => return,
+            AccessKind::Read => rsemu_ir::AccessKind::Load,
+            AccessKind::Write => rsemu_ir::AccessKind::Store,
+        };
+        let va64 = u64::from(va.0);
+        let pa64 = u64::from(pa.0);
+        if ctx.translating {
+            // Asked where a kibibyte has just become resident, its slot in
+            // the shadow emptied by the insert: the page is entered if that
+            // made it whole, and left empty otherwise.
+            if !self.uniform(kind, va, ctx.level != 0, pa) || !served() {
+                return;
+            }
+            let epoch = self.epoch;
+            if self
+                .shadow(true, topology)
+                .is_some_and(|shadow| shadow.fill_cacheable(set, va64, pa64, ctx))
+                && let Some(shadow) = self.shadow.as_deref_mut()
+            {
+                shadow.paged_at = epoch;
+            }
+        } else if let Some(shadow) = self.shadow(false, topology)
+            && !shadow.caches(set, va64, ctx)
+        {
+            // Plain RAM over the whole page, or remembered as not, so that
+            // the address map is asked once a page.
+            if served() {
+                shadow.fill(set, va64, pa64, ctx);
+            } else {
+                shadow.refuse(set, va64, ctx);
+            }
+        }
+    }
+
+    /// Take from the paged shadow the page a kibibyte belongs to — the one
+    /// in slot `index` of the set numbered `kind` ([`AccessKind::slot`]) —
+    /// because that kibibyte is being replaced. For accesses of that kind
+    /// only: what the page is to the other kind stands on that kind's own
+    /// four kibibytes, which this leaves alone.
+    #[cfg(feature = "cpu-arm-aprofile-lift")]
+    #[inline]
+    fn unshadow(&mut self, kind: usize, index: usize) {
+        let set = match kind {
+            1 => rsemu_ir::AccessKind::Load,
+            2 => rsemu_ir::AccessKind::Store,
+            // Generated code fetches nothing through the shadow.
+            _ => return,
+        };
+        if let Some(shadow) = self.shadow.as_deref_mut() {
+            // The slot is given to a page that is not generated code's:
+            // the one whose number is the slot's, as nobody's in particular.
+            // Whatever page was there is gone, and that is all that is
+            // asked.
+            let nobody = rsemu_jit::Context {
+                level: 0,
+                translating: true,
+            };
+            shadow
+                .paged
+                .refuse(set, ((index >> 2) as u64) << 12, nobody);
+        }
+    }
+
     /// What [`insert`](Tlb::insert) for this page is about to overwrite.
     pub(super) fn replaced_by(&self, kind: AccessKind, va: Va) -> Replaced {
         let page = va.0 >> TLB_PAGE_BITS;
@@ -1057,6 +1313,8 @@ impl Tlb {
     /// access to the page. An entry from before an invalidation comes back
     /// as stale as it was.
     pub(super) fn put_back(&mut self, replaced: Replaced) {
+        #[cfg(feature = "cpu-arm-aprofile-lift")]
+        self.unshadow(replaced.kind, replaced.index);
         self.slots[replaced.kind][replaced.index] = replaced.entry;
     }
 
@@ -1065,6 +1323,10 @@ impl Tlb {
     pub fn insert(&mut self, kind: AccessKind, va: Va, privileged: bool, pa: Pa) {
         let page = va.0 >> TLB_PAGE_BITS;
         let tag = self.tag(page, privileged);
+        // Whatever the shadow said of the page this slot was part of, or of
+        // the page it becomes part of, was said of other contents.
+        #[cfg(feature = "cpu-arm-aprofile-lift")]
+        self.unshadow(kind.slot(), (page as usize) & (TLB_ENTRIES - 1));
         self.slots[kind.slot()][(page as usize) & (TLB_ENTRIES - 1)] = Entry {
             tag,
             base: pa.0 & !((1 << TLB_PAGE_BITS) - 1),

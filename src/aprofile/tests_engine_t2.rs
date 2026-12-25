@@ -749,6 +749,8 @@ fn a_block_that_rewrites_itself_runs_the_new_code() {
             let (r5, r6) = (target.cpu.reg(5), target.cpu.reg(6));
             assert!(r5 > 100 && r6 > r5 && r6 < 3 * r5, "r5 {r5} r6 {r6}");
             assert_translated(&target.cpu, engine);
+            // The store is generated code's own, where there is any.
+            assert_inlined(&target.cpu, engine);
         }
     }
 }
@@ -861,6 +863,12 @@ fn device_accesses_and_exclusives_keep_their_place() {
             let (r4, r5) = (target.cpu.reg(4), target.cpu.reg(5));
             assert!(r5 > 100 && r4 + 1 >= r5, "r4 {r4} r5 {r5}");
             assert_translated(&target.cpu, engine);
+            // And where there is generated code, it is generated code that
+            // made the store that broke it. (The program's only loads are
+            // of the device and exclusive.)
+            let (loads, stores) = target.cpu.jit_inlined();
+            assert_eq!(loads, 0);
+            assert_eq!(stores > 0, NATIVE && engine == Engine::JitHost);
         }
     }
 }
@@ -1900,6 +1908,9 @@ fn a_block_entered_by_a_jump_that_rewrites_itself_runs_the_new_code() {
             compare(&reference, &target, 5000);
             assert_translated(&target.cpu, engine);
             assert_jumped(&target.cpu, engine);
+            if NATIVE && engine == Engine::JitHost {
+                assert!(target.cpu.jit_inlined().1 > 0, "the store was a call");
+            }
             assert!(target.cpu.reg(5) > 1000, "the loop did not run");
         }
     }
@@ -2043,5 +2054,862 @@ fn a_jump_key_is_refused_wherever_a_step_would_not_go_straight_on() {
         assert_eq!(with(&mut map), None, "a remap");
         // And with all of it over, a boundary is a boundary again.
         assert_eq!(ask(JumpProbe::Clear), Some(clear));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Loads and stores generated code makes itself (rsemu-jit's `Tlb`, shadowing
+// the core's)
+// ---------------------------------------------------------------------------
+
+/// That `engine` made loads and stores in generated code, where it has
+/// any, and that an engine without did not.
+fn assert_inlined(cpu: &Arm, engine: Engine) {
+    let (loads, stores) = cpu.jit_inlined();
+    if NATIVE && engine == Engine::JitHost {
+        assert!(
+            loads > 0 && stores > 0,
+            "{loads} loads and {stores} stores were made in generated code"
+        );
+    } else {
+        assert_eq!((loads, stores), (0, 0), "{engine:?} has no generated code");
+    }
+}
+
+/// [`machine`], and the RAM it runs over.
+fn machine_over(cfg: Config, image: &[u8], engine: Engine) -> (Machine, Arc<RamStore>) {
+    let ram = Arc::new(RamStore::new(RAM_SIZE));
+    ram.write_at(0, image).expect("fits");
+    let space = Arc::new(AddressSpace::new("cpu", 32).with_unassigned(UnassignedPolicy::FAULT));
+    space
+        .topology()
+        .map(Region::ram("ram", Arc::clone(&ram)), 0)
+        .expect("maps");
+    let cpu = Arm::new(cfg).with_engine(engine);
+    cpu.attach_space(Arc::clone(&space));
+    (Machine { cpu, space }, ram)
+}
+
+/// The pages of `ram` written since its log was cleared.
+fn dirty(ram: &RamStore) -> Vec<u64> {
+    let mut pages = Vec::new();
+    ram.for_each_dirty_page(|page| pages.push(page));
+    pages
+}
+
+/// A data abort handler that counts in r9 and goes on at the next
+/// instruction, out of every program's way.
+fn with_abort_handler(bytes: &mut [u8]) {
+    put_word(bytes, 0x10, 0xea00_00fa); // b 0x400
+    put_word(bytes, 0x400, 0xe289_9001); // add  r9, r9, #1
+    put_word(bytes, 0x404, 0xe25e_f004); // subs pc, lr, #4
+}
+
+/// A store generated code makes is the core's own in everything but the
+/// call: the RAM's dirty log has it, and a machine's global monitor is told
+/// of it, as of the interpreter's, store for store.
+#[test]
+fn a_store_made_in_generated_code_owes_what_the_cores_own_does() {
+    use crate::aprofile::monitor::GlobalMonitor;
+    use rsemu_core::space::RequesterId;
+    use rsemu_core::sync::{AtomicU64, Ordering};
+
+    /// Every store it is told of, folded in order, and how many.
+    #[derive(Debug, Default)]
+    struct Told(AtomicU64, AtomicU64);
+    impl GlobalMonitor for Told {
+        fn mark(&self, _: RequesterId, _: u64, _: u32) {}
+        fn store_exclusive(&self, _: RequesterId, _: u64, _: u32) -> bool {
+            true
+        }
+        fn observe_store(&self, _: RequesterId, pa: u64, size: u32) {
+            let folded = self.0.load(Ordering::Relaxed);
+            self.0.store(
+                folded
+                    .rotate_left(7)
+                    .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                    .wrapping_add(pa * 8 + u64::from(size)),
+                Ordering::Relaxed,
+            );
+            self.1.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    let told = |t: &Told| (t.0.load(Ordering::Relaxed), t.1.load(Ordering::Relaxed));
+    for cfg in parts() {
+        for program in [memory_program(), copy_program()] {
+            let bytes = image(&program);
+            for engine in [Engine::Jit, Engine::JitHost] {
+                let build = |engine| {
+                    let (m, ram) = machine_over(cfg, &bytes, engine);
+                    let monitor = Arc::new(Told::default());
+                    m.cpu
+                        .attach_global_monitor(Arc::clone(&monitor) as Arc<dyn GlobalMonitor>);
+                    ram.clear_dirty();
+                    (m, ram, monitor)
+                };
+                let (reference, ram, seen) = build(Engine::Interp);
+                let (target, target_ram, got) = build(engine);
+                compare_with_memory(&reference, &target, 4096);
+                for n in 0..300 {
+                    compare_with_memory(&reference, &target, n % 11 + 1);
+                    assert_eq!(told(&seen), told(&got), "the global monitor");
+                }
+                // A page the run has not written yet, written first by
+                // generated code or by nobody.
+                for ram in [&ram, &target_ram] {
+                    ram.clear_dirty();
+                }
+                compare_with_memory(&reference, &target, 20_000);
+                assert_eq!(told(&seen), told(&got), "the global monitor");
+                assert!(told(&got).1 > 1000);
+                assert_eq!(dirty(&ram), dirty(&target_ram), "the dirty log");
+                assert!(!dirty(&target_ram).is_empty());
+                assert_inlined(&target.cpu, engine);
+            }
+        }
+    }
+}
+
+/// A page that is a device for part of its four kibibytes and RAM for the
+/// rest is the core's throughout: generated code is given whole pages of
+/// plain RAM and nothing else.
+#[test]
+fn a_page_that_is_not_ram_throughout_is_not_generated_codes() {
+    #[derive(Debug)]
+    struct Recorder(sync::Mutex<Vec<(u64, bool, u32)>>);
+    impl MemOps for Recorder {
+        fn read(&self, offset: u64, dst: &mut [u8], _attrs: MemAttrs) -> MemResult {
+            let mut log = self.0.lock();
+            let n = log.len() as u32;
+            log.push((offset, false, n));
+            dst.copy_from_slice(&n.wrapping_mul(0x0101_0101).to_le_bytes()[..dst.len()]);
+            Ok(())
+        }
+        fn write(&self, offset: u64, src: &[u8], _attrs: MemAttrs) -> MemResult {
+            let mut value = [0u8; 4];
+            value[..src.len()].copy_from_slice(src);
+            self.0
+                .lock()
+                .push((offset, true, u32::from_le_bytes(value)));
+            Ok(())
+        }
+    }
+    let bytes = image(&thumb(&[
+        0xf04f, 0x7600, // 00: mov.w   r6, #0x2000000   @ the device
+        0x3501, // 04: adds    r5, #1
+        0x6035, // 06: str     r5, [r6, #0]          @ device
+        0x6870, // 08: ldr     r0, [r6, #4]          @ device
+        0xf506, 0x6780, // 0a: add.w   r7, r6, #1024    @ RAM, in the same page
+        0x603d, // 0e: str     r5, [r7, #0]
+        0x6879, // 10: ldr     r1, [r7, #4]
+        0x1840, // 12: adds    r0, r0, r1
+        0x60b8, // 14: str     r0, [r7, #8]
+        0xe7f5, // 16: b.n     4
+    ]));
+    for cfg in parts() {
+        for engine in [Engine::Jit, Engine::JitHost] {
+            let build = |engine| {
+                let m = machine(cfg, &bytes, engine);
+                let device = Arc::new(Recorder(sync::Mutex::with_rank(
+                    LockRank::DEVICE,
+                    Vec::new(),
+                )));
+                let mut topology = m.space.topology();
+                topology
+                    .map(
+                        Region::io("recorder", 0x400, Arc::clone(&device) as Arc<dyn MemOps>),
+                        0x0200_0000,
+                    )
+                    .expect("maps");
+                topology
+                    .map(
+                        Region::ram("beside", Arc::new(RamStore::new(0xc00))),
+                        0x0200_0400,
+                    )
+                    .expect("maps");
+                drop(topology);
+                (m, device)
+            };
+            let log = |device: &Recorder| device.0.lock().clone();
+            let (reference, seen) = build(Engine::Interp);
+            let (target, got) = build(engine);
+            for n in 0..300 {
+                compare(&reference, &target, n % 13 + 1);
+                assert!(log(&seen) == log(&got), "the device's log");
+            }
+            compare(&reference, &target, 20_000);
+            assert!(log(&seen) == log(&got), "the device's log");
+            assert!(got.0.lock().len() > 1000);
+            for at in [0x0200_0400, 0x0200_0404, 0x0200_0408] {
+                assert_eq!(reference.word(at), target.word(at));
+            }
+            assert_ne!(target.word(0x0200_0408), 0);
+            assert_translated(&target.cpu, engine);
+            assert_eq!(target.cpu.jit_inlined(), (0, 0));
+        }
+    }
+}
+
+/// While a second core shares the space's exclusive monitor, a store to
+/// RAM is one that takes the monitor's guard, so none is generated code's.
+#[test]
+fn nothing_is_made_in_generated_code_while_the_monitor_is_shared() {
+    use rsemu_core::space::MonitorSlot;
+    let bytes = image(&memory_program());
+    for cfg in parts() {
+        for engine in [Engine::Jit, Engine::JitHost] {
+            let reference = machine(cfg, &bytes, Engine::Interp);
+            let target = machine(cfg, &bytes, engine);
+            // Alone first: the tables fill, and outlive what follows.
+            compare_with_memory(&reference, &target, 4096);
+            assert_inlined(&target.cpu, engine);
+            let before = target.cpu.jit_inlined();
+            let siblings: Vec<_> = [&reference, &target]
+                .into_iter()
+                .map(|m| MonitorSlot::new(Arc::clone(&m.space), 4).expect("a free slot"))
+                .collect();
+            assert!(target.space.monitor().is_shared());
+            for n in 0..100 {
+                compare_with_memory(&reference, &target, n % 11 + 1);
+            }
+            compare_with_memory(&reference, &target, 20_000);
+            assert_eq!(target.cpu.jit_inlined(), before);
+            assert_translated(&target.cpu, engine);
+            drop(siblings);
+        }
+    }
+}
+
+/// What a page of addresses is mapped to changes between two runs: RAM,
+/// other RAM, a device. Generated code reads and writes what is there now.
+#[test]
+fn a_data_page_remapped_between_runs_is_read_where_it_is_now() {
+    #[derive(Debug)]
+    struct Counter(sync::Mutex<u32>);
+    impl MemOps for Counter {
+        fn read(&self, offset: u64, dst: &mut [u8], _attrs: MemAttrs) -> MemResult {
+            let mut n = self.0.lock();
+            *n = n.wrapping_mul(5).wrapping_add(offset as u32 + 1);
+            dst.copy_from_slice(&n.to_le_bytes()[..dst.len()]);
+            Ok(())
+        }
+        fn write(&self, offset: u64, src: &[u8], _attrs: MemAttrs) -> MemResult {
+            let mut n = self.0.lock();
+            *n = n
+                .wrapping_mul(7)
+                .wrapping_add(offset as u32 + u32::from(src[0]));
+            Ok(())
+        }
+    }
+    let bytes = image(&thumb(&[
+        0xf04f, 0x7600, // 00: mov.w   r6, #0x2000000
+        0x3501, // 04: adds    r5, #1
+        0x6830, // 06: ldr     r0, [r6, #0]
+        0x1940, // 08: adds    r0, r0, r5
+        0x6070, // 0a: str     r0, [r6, #4]
+        0x68b1, // 0c: ldr     r1, [r6, #8]
+        0x1864, // 0e: adds    r4, r4, r1
+        0xe7f8, // 10: b.n     4
+    ]));
+    for cfg in parts() {
+        for engine in [Engine::Jit, Engine::JitHost] {
+            // Three things to map there, for each machine: two stores of
+            // different contents and a device.
+            let build = |engine| {
+                let m = machine(cfg, &bytes, engine);
+                let stores = [0x11u8, 0x77].map(|fill| {
+                    let ram = Arc::new(RamStore::new(0x1000));
+                    ram.write_at(0, &[fill; 0x1000]).expect("fits");
+                    ram
+                });
+                let device = Arc::new(Counter(sync::Mutex::with_rank(LockRank::DEVICE, 0)));
+                (m, stores, device)
+            };
+            let (reference, stores, device) = build(Engine::Interp);
+            let (target, target_stores, target_device) = build(engine);
+            let mut mapped = None;
+            for round in 0..60u32 {
+                let mut ids = Vec::new();
+                for (m, stores, device) in [
+                    (&reference, &stores, &device),
+                    (&target, &target_stores, &target_device),
+                ] {
+                    let region = match round % 3 {
+                        2 => Region::io("there", 0x1000, Arc::clone(device) as Arc<dyn MemOps>),
+                        n => Region::ram("there", Arc::clone(&stores[n as usize])),
+                    };
+                    let mut topology = m.space.topology();
+                    if let Some((a, b)) = mapped {
+                        topology
+                            .unmap(if ids.is_empty() { a } else { b })
+                            .expect("was mapped");
+                    }
+                    ids.push(topology.map(region, 0x0200_0000).expect("maps"));
+                }
+                mapped = Some((ids[0], ids[1]));
+                compare(&reference, &target, 3000);
+                for k in 0..20 {
+                    compare(&reference, &target, (k + u64::from(round)) % 9 + 1);
+                }
+                for (ours, theirs) in stores.iter().zip(&target_stores) {
+                    let (mut a, mut b) = ([0u8; 16], [0u8; 16]);
+                    ours.read_at(0, &mut a).expect("in range");
+                    theirs.read_at(0, &mut b).expect("in range");
+                    assert_eq!(a, b, "round {round}");
+                }
+                // One lock at a time: both are of the device rank.
+                let count = |device: &Counter| *device.0.lock();
+                assert_eq!(count(&device), count(&target_device));
+            }
+            let count = *target_device.0.lock();
+            assert_ne!(count, 0);
+            assert_translated(&target.cpu, engine);
+            assert_inlined(&target.cpu, engine);
+        }
+    }
+}
+
+/// With `CPSR.E` set a load is of the other byte order, which is the
+/// interpreter's to make: generated code is given a page for the order the
+/// memory is in.
+#[test]
+fn an_access_under_the_other_byte_order_is_the_interpreters() {
+    let bytes = image(&arm(&[
+        0xe3a0_7801, // 00: mov    r7, #0x10000
+        0xe285_5001, // 04: add    r5, r5, #1
+        0xe597_0000, // 08: ldr    r0, [r7]
+        0xe587_0010, // 0c: str    r0, [r7, #16]
+        0xf101_0200, // 10: setend be
+        0xe597_1000, // 14: ldr    r1, [r7]
+        0xe587_1014, // 18: str    r1, [r7, #20]
+        0xe1d7_20b2, // 1c: ldrh   r2, [r7, #2]
+        0xf101_0000, // 20: setend le
+        0xe080_4001, // 24: add    r4, r0, r1
+        0xeaff_fff5, // 28: b      4
+    ]));
+    for cfg in parts() {
+        for engine in [Engine::Jit, Engine::JitHost] {
+            let reference = machine(cfg, &bytes, Engine::Interp);
+            let target = machine(cfg, &bytes, engine);
+            for n in 0..200 {
+                compare_with_memory(&reference, &target, n % 7 + 1);
+            }
+            compare_with_memory(&reference, &target, 20_000);
+            assert!(target.cpu.reg(5) > 1000, "the loop did not run");
+            assert_eq!(target.cpu.reg(0), target.cpu.reg(1).swap_bytes());
+            assert_ne!(target.cpu.reg(0), target.cpu.reg(1));
+            assert_eq!(target.word(0x1_0010), target.word(0x1_0000));
+            assert_eq!(target.word(0x1_0014), target.word(0x1_0000));
+            assert_translated(&target.cpu, engine);
+            assert_inlined(&target.cpu, engine);
+        }
+    }
+}
+
+/// The MMU on over [`paged_image`]'s tables, then loads and stores at every
+/// kibibyte of sixteen pages of megabyte 1, round and round, with `tail`
+/// each time round them all. r8 is `TTBR0` and r7 the domain register's
+/// value, for a tail to change.
+fn paged_program(tail: &[u32]) -> Vec<u8> {
+    let mut words = alloc::vec![
+        0xe3a0_0901, //    mov   r0, #0x4000
+        0xee02_0f10, //    mcr   p15, 0, r0, c2, c0, 0   @ TTBR0
+        0xe3a0_0005, //    mov   r0, #5
+        0xee03_0f10, //    mcr   p15, 0, r0, c3, c0, 0   @ domains 0 and 1: client
+        0xee11_0f10, //    mrc   p15, 0, r0, c1, c0, 0
+        0xe380_0001, //    orr   r0, r0, #1
+        0xee01_0f10, //    mcr   p15, 0, r0, c1, c0, 0   @ M
+        0xe3a0_a601, //    mov   r10, #0x100000
+        0xe3a0_1000, //    mov   r1, #0
+        0xe3a0_8901, //    mov   r8, #0x4000
+        0xe3a0_7005, //    mov   r7, #5
+        0xe08a_3501, // 1: add   r3, r10, r1, lsl #10
+        0xe593_4010, //    ldr   r4, [r3, #0x10]
+        0xe084_4001, //    add   r4, r4, r1
+        0xe583_4020, //    str   r4, [r3, #0x20]
+        0xe5d3_5031, //    ldrb  r5, [r3, #0x31]
+        0xe086_6005, //    add   r6, r6, r5
+        0xe1c3_64b2, //    strh  r6, [r3, #0x42]
+        0xe281_1001, //    add   r1, r1, #1
+        0xe211_103f, //    ands  r1, r1, #63
+        0x1aff_fff5, //    bne   1b
+    ];
+    words.extend(tail);
+    let back = (tail.len() as u32 + 12).wrapping_neg() & 0x00ff_ffff;
+    words.push(0xea00_0000 | back); //    b     1b
+    arm(&words)
+}
+
+/// [`tables`] with megabyte 1 in domain 1, a second pair of tables at
+/// `0xc000` that maps page `n` of it to frame `41 n + 7 mod 256` instead,
+/// and a data abort handler.
+fn paged_image(program: &[u8], small_page: u32) -> Vec<u8> {
+    let mut m = image(program);
+    tables(&mut m, small_page);
+    put_word(&mut m, 0x4004, 0x8000 | (1 << 5) | 0b01);
+    put_word(&mut m, 0xc000, (0b11 << 10) | 0b10);
+    put_word(&mut m, 0xc004, 0x8400 | (1 << 5) | 0b01);
+    for n in 0..256u32 {
+        let frame = 0x10_0000 + ((n * 41 + 7) & 0xff) * 0x1000;
+        put_word(&mut m, 0x8400 + n * 4, frame | small_page);
+    }
+    with_abort_handler(&mut m);
+    m
+}
+
+/// Everything [`paged_program`] could have written, in every frame.
+fn frames(m: &Machine) -> Vec<u32> {
+    (0x10_0000..0x20_0000)
+        .step_by(0x400)
+        .flat_map(|at| [at + 0x20, at + 0x40])
+        .map(|at| m.word(at))
+        .collect()
+}
+
+/// Run a [`paged_image`] under each translating engine against the
+/// interpreter, at long budgets and at every cut, and hand back each
+/// target for what the caller has to say of it.
+fn paged(cfg: Config, bytes: &[u8], mut then: impl FnMut(&Machine, Engine)) {
+    for engine in [Engine::Jit, Engine::JitHost] {
+        let reference = Machine::new(cfg, bytes, true);
+        let mut target = Machine::new(cfg, bytes, true);
+        target.cpu = target.cpu.with_engine(engine);
+        for ticks in [1, 9, 15, 27, 4096, 11, 8192, 3, 20_000] {
+            compare(&reference, &target, ticks);
+            assert!(frames(&reference) == frames(&target), "budget {ticks}");
+        }
+        for n in 0..300 {
+            compare(&reference, &target, n % 17 + 1);
+        }
+        compare(&reference, &target, 30_000);
+        assert!(frames(&reference) == frames(&target));
+        assert_eq!(
+            reference.cpu.tlb_stats().1,
+            target.cpu.tlb_stats().1,
+            "walks"
+        );
+        assert_translated(&target.cpu, engine);
+        then(&target, engine);
+    }
+}
+
+/// The parts with an MMU these tests page, each with a small-page
+/// descriptor's low bits for "read and write at any privilege" and for
+/// "privileged only": VMSAv5's four subpage fields, VMSAv7's one.
+fn paging_parts() -> [(Config, u32, u32); 2] {
+    [
+        (Config::ARM926EJS_MMU, 0xff2, 0x552),
+        (Config::CORTEX_A9, 0x032, 0x012),
+    ]
+}
+
+/// With the MMU on, a page all four kibibytes of which are in the core's
+/// TLB is generated code's, at the frame the tables give.
+#[test]
+fn a_page_resident_throughout_is_generated_codes() {
+    for (cfg, open, _) in paging_parts() {
+        paged(
+            cfg,
+            &paged_image(&paged_program(&[]), open),
+            |target, engine| {
+                assert_eq!(target.cpu.reg(9), 0, "nothing aborts");
+                assert_inlined(&target.cpu, engine);
+            },
+        );
+    }
+}
+
+/// The translation tables, the domains' access and the address space
+/// identifier change under the program's feet every time round, each the
+/// way a guest changes it. A page generated code was given under the old
+/// state is not one it reads under the new.
+#[test]
+fn a_change_of_translation_takes_generated_codes_pages_away() {
+    // The other tables.
+    let ttbr = [
+        0xe228_8902, // eor r8, r8, #0x8000
+        0xee02_8f10, // mcr p15, 0, r8, c2, c0, 0
+    ];
+    // Domain 1 from client to no access and back: every access aborts.
+    let domain = [
+        0xe227_7004, // eor r7, r7, #4
+        0xee03_7f10, // mcr p15, 0, r7, c3, c0, 0
+    ];
+    // The tables and the identifier together, with nothing invalidated:
+    // what a context switch over non-global pages is.
+    let asid = [
+        0xe228_8902, // eor r8, r8, #0x8000
+        0xe227_7001, // eor r7, r7, #1
+        0xee0d_7f30, // mcr p15, 0, r7, c13, c0, 1   @ CONTEXTIDR
+        0xee02_8f10, // mcr p15, 0, r8, c2, c0, 0
+    ];
+    // The tables, and the TLBs invalidated.
+    let flushed = [
+        0xe228_8902, // eor r8, r8, #0x8000
+        0xee02_8f10, // mcr p15, 0, r8, c2, c0, 0
+        0xee08_0f17, // mcr p15, 0, r0, c8, c7, 0
+    ];
+    for (cfg, open, _) in paging_parts() {
+        let v7 = open == 0x032;
+        let tails: [(&[u32], u32, bool); 4] = [
+            (&ttbr, open, true),
+            (&domain, open, true),
+            (&flushed, open, true),
+            // Not global.
+            (&asid, open | 1 << 11, v7),
+        ];
+        for (n, (tail, small_page, applies)) in tails.into_iter().enumerate() {
+            if !applies {
+                continue;
+            }
+            paged(
+                cfg,
+                &paged_image(&paged_program(tail), small_page),
+                |target, engine| {
+                    assert_eq!(target.cpu.reg(9) > 0, n == 1, "tail {n}: aborts");
+                    assert_inlined(&target.cpu, engine);
+                },
+            );
+        }
+    }
+}
+
+/// Pages only privileged code may touch, and a program that goes round them
+/// privileged and then in User mode, where every access aborts. A page
+/// generated code was given at one privilege is not one it has at the
+/// other.
+#[test]
+fn a_page_given_to_privileged_code_is_not_user_codes() {
+    for (cfg, _, privileged) in paging_parts() {
+        // Each time round, a supervisor call whose handler returns to the
+        // other of the two modes.
+        let mut bytes = paged_image(&paged_program(&[0xef00_0000]), privileged);
+        put_word(&mut bytes, 0x8, 0xea00_0100); // b 0x410
+        put_word(&mut bytes, 0x410, 0xe14f_0000); // mrs  r0, spsr
+        put_word(&mut bytes, 0x414, 0xe220_0003); // eor  r0, r0, #3
+        put_word(&mut bytes, 0x418, 0xe161_f000); // msr  spsr_c, r0
+        put_word(&mut bytes, 0x41c, 0xe1b0_f00e); // movs pc, lr
+        paged(cfg, &bytes, |target, engine| {
+            assert!(target.cpu.reg(9) > 100, "User mode's accesses abort");
+            assert_inlined(&target.cpu, engine);
+        });
+    }
+}
+
+/// VMSAv5 gives each kibibyte of a small page its own permission. A page
+/// one kibibyte of which may not be touched is never whole in the TLB, so
+/// it is never generated code's, and the access that aborts does.
+#[test]
+fn a_page_one_kibibyte_of_which_is_forbidden_is_the_cores() {
+    // The fourth subpage: no access.
+    let bytes = paged_image(&paged_program(&[]), 0x3f2);
+    paged(Config::ARM926EJS_MMU, &bytes, |target, _| {
+        assert!(target.cpu.reg(9) > 100, "the fourth kibibyte aborts");
+        assert_eq!(target.cpu.jit_inlined(), (0, 0));
+    });
+}
+
+/// VMSAv5's tiny pages map each kibibyte where they like. Four of them
+/// that make up a frame in order are a page generated code can have; four
+/// that land in one frame in another order are not, though every one of
+/// them is in the TLB.
+#[test]
+fn four_tiny_pages_are_generated_codes_only_where_they_make_a_frame_in_order() {
+    let mut bytes = paged_image(&paged_program(&[]), 0xff2);
+    // Megabyte 1 through a fine table: page `p` of four kibibytes at frame
+    // `37 p mod 256`, its two middle kibibytes exchanged where `p` is odd.
+    put_word(&mut bytes, 0x4004, 0xa000 | (1 << 5) | 0b11);
+    for n in 0..1024u32 {
+        let (page, k) = (n >> 2, n & 3);
+        let frame = 0x10_0000 + ((page * 37) & 0xff) * 0x1000;
+        let k = if page & 1 == 1 {
+            [0, 2, 1, 3][k as usize]
+        } else {
+            k
+        };
+        put_word(
+            &mut bytes,
+            0xa000 + n * 4,
+            (frame + k * 0x400) | (0b11 << 4) | 0b11,
+        );
+    }
+    paged(Config::ARM926EJS_MMU, &bytes, |target, engine| {
+        assert_eq!(target.cpu.reg(9), 0, "nothing aborts");
+        assert_inlined(&target.cpu, engine);
+    });
+}
+
+/// Random loads and stores of every width, aligned and not, from three
+/// bases: plain RAM, a pointer that moves from page to page, and one that
+/// is — by the round — a device beside RAM in one page, a hole, or more
+/// RAM. With exclusive pairs and block transfers among them, interrupts
+/// between them, and — two rounds in three — the MMU on, over small pages.
+#[test]
+fn random_loads_and_stores_match_wherever_they_land() {
+    #[derive(Debug)]
+    struct Recorder(sync::Mutex<Vec<(u64, bool, u32)>>);
+    impl MemOps for Recorder {
+        fn read(&self, offset: u64, dst: &mut [u8], _attrs: MemAttrs) -> MemResult {
+            let mut log = self.0.lock();
+            let n = log.len() as u32;
+            log.push((offset, false, n));
+            dst.copy_from_slice(&n.wrapping_mul(0x0101_0101).to_le_bytes()[..dst.len()]);
+            Ok(())
+        }
+        fn write(&self, offset: u64, src: &[u8], _attrs: MemAttrs) -> MemResult {
+            let mut value = [0u8; 4];
+            value[..src.len()].copy_from_slice(src);
+            self.0
+                .lock()
+                .push((offset, true, u32::from_le_bytes(value)));
+            Ok(())
+        }
+    }
+    let mut seed = 0x0dd5_eed5u32;
+    let mut random = move || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        seed >> 4 ^ seed << 9
+    };
+    let mut flat = parts();
+    flat.push(Config::ARM1176JZFS);
+    let (mut lifted, mut inlined) = (0u64, (0u64, 0u64));
+    for round in 0..90usize {
+        let world = round % 3;
+        let (cfg, exclusives) = match world {
+            0 => (flat[round / 3 % flat.len()], true),
+            1 => (Config::ARM926EJS_MMU, false),
+            _ => (Config::CORTEX_A9, true),
+        };
+        let mut words: Vec<u32> = Vec::new();
+        if world != 0 {
+            words.extend([
+                0xe3a0_0901, // mov r0, #0x4000
+                0xee02_0f10, // mcr p15, 0, r0, c2, c0, 0
+                0xe3a0_0005, // mov r0, #5
+                0xee03_0f10, // mcr p15, 0, r0, c3, c0, 0
+                0xee11_0f10, // mrc p15, 0, r0, c1, c0, 0
+                0xe380_0001, // orr r0, r0, #1
+                0xee01_0f10, // mcr p15, 0, r0, c1, c0, 0
+            ]);
+        }
+        let top = words.len();
+        while words.len() < top + 36 {
+            let w = random();
+            let x = random();
+            let low = |v: u32| v & 7;
+            let base = [10, 10, 11, 11, 11, 12][(w >> 16) as usize % 6];
+            match (w >> 8) % 16 {
+                // ldr/str/ldrb/strb, immediate offset.
+                0..=4 => {
+                    let byte = x >> 8 & 1;
+                    let load = x >> 9 & 1;
+                    let offset =
+                        (x >> 16 & 0x7ff) & if byte == 1 || x & 0xc0 == 0 { !0 } else { !3 };
+                    words.push(
+                        0xe580_0000
+                            | (byte << 22)
+                            | (load << 20)
+                            | (base << 16)
+                            | (low(x) << 12)
+                            | offset,
+                    );
+                }
+                // strh/ldrh/ldrsb/ldrsh, immediate offset.
+                5 | 6 => {
+                    let offset = (x >> 16 & 0xff) & if x & 0x40 != 0 { !0 } else { !1 };
+                    let op = [0x00b0, 0x10_00b0, 0x10_00d0, 0x10_00f0][(x >> 8 & 3) as usize];
+                    words.push(
+                        0xe1c0_0000
+                            | op
+                            | (base << 16)
+                            | (low(x) << 12)
+                            | ((offset & 0xf0) << 4)
+                            | (offset & 0xf),
+                    );
+                }
+                // ldr/str at a register offset: a word of the page.
+                7 | 8 => {
+                    words.push(0xe200_8fff | (low(x) << 16)); // and r8, rs, #0x3fc
+                    words.push(
+                        0xe780_0008 | ((x >> 9 & 1) << 20) | (base << 16) | (low(x >> 4) << 12),
+                    );
+                }
+                // On to the next kibibyte, within two pages.
+                9 | 10 => {
+                    words.push(0xe28b_bb01); // add r11, r11, #0x400
+                    words.push(0xe3cb_ba02); // bic r11, r11, #0x2000
+                }
+                // push and pop.
+                11 => {
+                    words.push(0xe92d_0000 | (x & 0xff) | 1);
+                    words.push(0xe8bd_0000 | (x >> 8 & 0xff) | 2);
+                }
+                // An exclusive pair, with whatever comes between.
+                12 if exclusives => words.push(0xe19a_0f9f | (low(x) << 12)), // ldrex
+                13 if exclusives => {
+                    let rd = low(x);
+                    words.push(0xe18a_0f90 | (rd << 12) | ((rd + 1) & 7)); // strex
+                }
+                14 => words.push(0xe080_0000 | (low(x) << 16) | (low(x >> 4) << 12) | low(x >> 8)),
+                _ => words.push(0xe020_0000 | (low(x) << 16) | (low(x >> 4) << 12) | low(x >> 8)),
+            }
+        }
+        let back = (words.len() as u32 - top as u32 + 2).wrapping_neg() & 0x00ff_ffff;
+        words.push(0xea00_0000 | back);
+        let mut bytes = if world == 0 {
+            let mut bytes = image(&arm(&words));
+            with_abort_handler(&mut bytes);
+            bytes
+        } else {
+            let mut bytes = paged_image(&arm(&words), if world == 1 { 0xff2 } else { 0x032 });
+            // The megabytes of the third base, as sections.
+            for megabyte in [0x020u32, 0x030] {
+                put_word(
+                    &mut bytes,
+                    0x4000 + megabyte * 4,
+                    (megabyte << 20) | (0b11 << 10) | 0b10,
+                );
+            }
+            bytes
+        };
+        with_irq_handler(&mut bytes);
+        let third = [0x0200_0000, 0x0300_0000, 0x1_b000][round / 3 % 3];
+        let mut values = [0u32; 8];
+        for v in &mut values {
+            *v = random();
+        }
+        for engine in [Engine::Jit, Engine::JitHost] {
+            let build = |engine| {
+                let m = machine(cfg, &bytes, engine);
+                let device = Arc::new(Recorder(sync::Mutex::with_rank(
+                    LockRank::DEVICE,
+                    Vec::new(),
+                )));
+                let mut topology = m.space.topology();
+                topology
+                    .map(
+                        Region::io("recorder", 0x400, Arc::clone(&device) as Arc<dyn MemOps>),
+                        0x0200_0000,
+                    )
+                    .expect("maps");
+                topology
+                    .map(
+                        Region::ram("beside", Arc::new(RamStore::new(0xc00))),
+                        0x0200_0400,
+                    )
+                    .expect("maps");
+                drop(topology);
+                m.cpu.set_cpsr(m.cpu.cpsr() & !psr::I);
+                for (reg, v) in values.into_iter().enumerate() {
+                    m.cpu.set_reg(reg as u8, v);
+                }
+                m.cpu.set_reg(9, 0);
+                m.cpu.set_reg(10, 0x1_a800);
+                m.cpu
+                    .set_reg(11, if world == 0 { 0x1_8000 } else { 0x10_0000 });
+                m.cpu.set_reg(12, third);
+                m.cpu.set_reg(13, 0x1_9000);
+                (m, device)
+            };
+            let log = |device: &Recorder| device.0.lock().clone();
+            // Everything the program reaches that `memory` does not.
+            let rest = |m: &Machine| -> Vec<u32> {
+                (0x0200_0400..0x0200_0800)
+                    .chain(0x10_0000..0x10_1000)
+                    .chain(0x12_5000..0x12_6000)
+                    .chain(0x14_a000..0x14_b000)
+                    .step_by(4)
+                    .map(|at| m.word(at))
+                    .collect()
+            };
+            let (reference, seen) = build(Engine::Interp);
+            let (target, got) = build(engine);
+            compare_with_memory(&reference, &target, 4096);
+            assert!(log(&seen) == log(&got), "round {round}: the device's log");
+            for n in 0..40 {
+                if n % 8 == 5 {
+                    for m in [&reference, &target] {
+                        m.cpu.set_irq(true);
+                    }
+                    compare(&reference, &target, 1);
+                    for m in [&reference, &target] {
+                        m.cpu.set_irq(false);
+                    }
+                }
+                compare(&reference, &target, u64::from(random() % 39 + 1));
+            }
+            compare(&reference, &target, 4096);
+            assert!(
+                memory(&reference) == memory(&target),
+                "round {round}: memory"
+            );
+            assert!(rest(&reference) == rest(&target), "round {round}: memory");
+            assert!(log(&seen) == log(&got), "round {round}: the device's log");
+            assert_eq!(
+                reference.cpu.tlb_stats().1,
+                target.cpu.tlb_stats().1,
+                "round {round}: walks"
+            );
+            lifted += target.cpu.jit_stats().unwrap().retired;
+            if engine == Engine::JitHost {
+                let (loads, stores) = target.cpu.jit_inlined();
+                inlined = (inlined.0 + loads, inlined.1 + stores);
+            } else {
+                assert_eq!(target.cpu.jit_inlined(), (0, 0));
+            }
+        }
+    }
+    assert!(
+        lifted > 100_000,
+        "only {lifted} instructions ran translated"
+    );
+    if NATIVE {
+        assert!(
+            inlined.0 > 20_000 && inlined.1 > 20_000,
+            "generated code made {inlined:?} loads and stores"
+        );
+    } else {
+        assert_eq!(inlined, (0, 0));
+    }
+}
+
+/// A block that stores into another block's page and then into itself,
+/// ahead: the first store sends every source back to be compared, and the
+/// second still ends the run at the next boundary, because the block that
+/// is running is always among the code a store is checked against.
+#[test]
+fn a_store_into_the_running_block_after_one_into_another_page_ends_the_run() {
+    let mut bytes = image(&arm(&[
+        0xe3a0_7a01, // 00: mov   r7, #0x1000
+        0xe59f_1020, // 04: ldr   r1, [pc, #32]     @ 2c
+        0xe285_5001, // 08: add   r5, r5, #1
+        0xe1a0_e00f, // 0c: mov   lr, pc
+        0xe12f_ff17, // 10: bx    r7                @ code in another page
+        0xe587_3008, // 14: str   r3, [r7, #8]      @ into that page
+        0xe58f_1000, // 18: str   r1, [pc, #0]      @ into 20, ahead
+        0xe1a0_0000, // 1c: nop
+        0xe286_6001, // 20: add   r6, r6, #1        @ or `add r6, r6, #3`
+        0xe221_1002, // 24: eor   r1, r1, #2        @ the other of the two
+        0xeaff_fff6, // 28: b     8
+        0xe286_6001, // 2c: .word add r6, r6, #1
+    ]));
+    put_word(&mut bytes, 0x1000, 0xe288_8001); // add r8, r8, #1
+    put_word(&mut bytes, 0x1004, 0xe12f_ff1e); // bx  lr
+    for cfg in parts() {
+        for engine in [Engine::Jit, Engine::JitHost] {
+            let reference = machine(cfg, &bytes, Engine::Interp);
+            let target = machine(cfg, &bytes, engine);
+            for _ in 0..4 {
+                compare(&reference, &target, 5000);
+            }
+            for n in 0..100 {
+                compare(&reference, &target, n % 9 + 1);
+            }
+            compare(&reference, &target, 5000);
+            let (r5, r6) = (target.cpu.reg(5), target.cpu.reg(6));
+            assert!(r5 > 1000 && r6 > r5 && r6 < 3 * r5, "r5 {r5} r6 {r6}");
+            assert_eq!(target.cpu.reg(8), r5);
+            assert_translated(&target.cpu, engine);
+        }
     }
 }
