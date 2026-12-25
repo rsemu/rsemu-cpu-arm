@@ -10,6 +10,17 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.4.22](https://github.com/rsemu/rsemu-cpu-arm/compare/v0.4.21...v0.4.22) - 2026-12-25
+
+### Added
+
+- *(cpu-arm)* publish the bit-band windows under rsemu-core's own id
+
+### Other
+
+- *(cpu-arm)* make plain-RAM loads and stores in generated A-profile code
+- *(cpu-arm)* jump between blocks and count ticks in generated A-profile code
+- *(cpu-arm)* build and lint the M-profile tests under two more feature subsets
 ## [0.4.21](https://github.com/rsemu/rsemu-cpu-arm/compare/v0.4.20...v0.4.21) - 2026-12-24
 
 ### Added
