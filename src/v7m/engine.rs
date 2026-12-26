@@ -2404,6 +2404,13 @@ impl StoreLog for Host<'_, '_> {
 ///
 /// A fault cannot happen on the fast path, and an `LDM` that faults after
 /// fast loads reads what they loaded back from memory ([`correct_block_load`]).
+///
+/// `jumps`/`jump_key` and `tick_plan` are left at their defaults, measured:
+/// an interworking return is a deferred exit that leaves generated code, so
+/// no entry into it meets a block twice and a jump table would never be
+/// read; and [`Host::stretch`] closes and opens steps, which is more than
+/// the one addition a tick plan may stand for. `docs/cpu/arm.md` has the
+/// numbers.
 impl FastMem for Host<'_, '_> {
     /// Asked at every block's entry. The position has moved since the last
     /// access by the blocks between, so the deadline is asked again; the

@@ -357,8 +357,8 @@ secondary reference for the exception model.
   slower than the one inlined body. A store page is entered only where the
   core's own block store would be made (RAM mapped in this space, with no
   other write target). `defers_loads` is not answered: it would charge a
-  tick a load here does not cost. Not opted in: the v7-M and A64 hosts,
-  whose `stretch` is more than an addition. **VFP in blocks**
+  tick a load here does not cost. Not opted in: the v7-M and A64 hosts
+  (measured, below). **VFP in blocks**
   (`lift_vfp.rs`, with `cpu-arm-aprofile-vfp`): `D0`-`D31` and `FPSCR`
   are slots 24-56, copied in at the start of a run and back at its end,
   and only in a run `Exec::lifts_float` allows — the unit present, both
@@ -432,6 +432,44 @@ secondary reference for the exception model.
   the two coprocessors is denied — after which every instruction of it
   must be the interpreter's. The README has what is and is not translated and the
   measurements (`benches/arm32_dispatch`, rows `t2-*`).
+- **The v7-M and A64 lift hosts take neither the jump table nor the tick
+  plan**, and each for a measured reason (callgrind, host instructions
+  inside the run, a million guest instructions or ticks of the row that
+  calls and returns, `jit-x86`).
+  *v7-M, `v7m_dispatch --guest call --no-step`*: 649 host instructions a
+  guest instruction, of which 636 944 stepped block boundaries are about
+  290 each (`chain_thunk` 204, `Lifter::enter` 54, `mem_plans` 29) and
+  1 054 667 flushes of deferred bookkeeping are 138 each, 22% of the row.
+  A jump table lives for one entry into generated code and serves a
+  boundary to a block that entry has already stepped to. Here there were
+  100 532 entries for 100 000 turns of the loop, because an interworking
+  return (`BX lr`, `POP {.., pc}`) is a deferred exit the engine finishes
+  itself — it may be an exception return — so no entry meets a block
+  twice and no boundary of the row could have been a jump; asking for a
+  key at each would only have cost. The tick plan is what would pay, and
+  it is refused by what it promises: `stretch` must add to one count and
+  do nothing else, and this host's closes and opens the steps a run
+  covers (`Host::owe`, `close_run`) — the instruction count the idle
+  tracker is owed, SysTick's runway, the step left open for a fault. A
+  host that is not told of boundaries cannot keep those.
+  *A64, `a64_dispatch --only call-ret --tables core`*: 353 104 stepped
+  boundaries in 22 200 entries, sixteen blocks an entry (`CHAIN`, which
+  is that engine's bound on how long an exit flag waits). A prototype
+  answered a jump key wherever `again` would have answered `Same` with
+  nothing in the store log — the same page under the same translation,
+  no interrupt pending — and 161 422 boundaries were crossed by a jump:
+  the row went from 793.9 to 788.9 million host instructions, 0.6%,
+  because a table is learned again every sixteen blocks, a boundary that
+  is refused pays for the question as well as the step, and a jump still
+  asks what the step asked (`Exec::pending_interrupt`). `svc` was 3.2%
+  slower, `timer-irq` 0.6%, `memcpy` 0.3%; `chain` and `alu-loop` moved
+  by 0.1%. With a chain of 256 blocks the same prototype was worth 3.0%
+  on `call-ret` and under 1% elsewhere, which is not a reason to move
+  the safe point. The tick plan's ceiling there is the flush, 823 692
+  calls of 68, 7% of the row; that host's `stretch` adds to two counts
+  (`Exec::used` and the cycle count the timer is compared with) and
+  keeps the last boundary's addresses for a trap, so it too is more than
+  the addition the plan may replace. Neither prototype was kept.
 - **The system count can come from outside the core** (`counter.rs`:
   `CounterSource`, `ClockCounter`; `a64::Cpu::attach_counter`,
   `aprofile::Arm::attach_counter`). A count derived from one core's cycles

@@ -1866,6 +1866,10 @@ impl StoreLog for Host<'_, '_> {
 /// core's answer — a fetch, a misaligned access, an access to a device, an
 /// unprivileged `LDTR`, a page whose translation has been evicted, and every
 /// access at all on a build without a shadow.
+// `jumps`/`jump_key` and `tick_plan` are left at their defaults, measured:
+// a jump table is learned again every `CHAIN` blocks and was worth 0.6% of
+// the row that calls and returns, and `stretch` here is more than the one
+// addition a tick plan may stand for. `docs/cpu/arm.md` has the numbers.
 impl FastMem for Host<'_, '_> {
     fn load_plan(&mut self) -> Option<MemPlan> {
         self.exec.mem_plan(Access::Load)
