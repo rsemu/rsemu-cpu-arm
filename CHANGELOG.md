@@ -10,6 +10,11 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.4.23](https://github.com/rsemu/rsemu-cpu-arm/compare/v0.4.22...v0.4.23) - 2026-12-26
+
+### Fixed
+
+- build the A64 core alone
 ## [0.4.22](https://github.com/rsemu/rsemu-cpu-arm/compare/v0.4.21...v0.4.22) - 2026-12-25
 
 ### Added
