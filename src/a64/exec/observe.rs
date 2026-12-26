@@ -78,6 +78,7 @@
 use alloc::boxed::Box;
 
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 
 use rsemu_core::exec::observe::{
     AccessObserver, AccessWatch, MemAccess, MemAccessKind, PendingAccess, Verdict, WatchSet,
