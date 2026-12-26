@@ -89,12 +89,22 @@
 //!   reduced modulo a constant with `MUL`, `UDIV`/`MLS`, `UMULL`, `MLA`
 //!   and `SDIV`.
 //!
+//! * **`t2-copy`**, **`t2-neon`**, **`t2-vfp`** and **`t2-fcall`** (the same
+//!   part) -- what a hard-float userland spends its time in beside integer
+//!   code: a word copy and fill through `LDM`/`STM` with writeback; the same
+//!   through `VLD1`/`VST1` of four doubleword registers, as an armhf C
+//!   library copies; double-precision arithmetic over two arrays with
+//!   `VLDR`/`VSTR`, `VMUL`, `VADD`, `VCMP` with `VMRS` and a conditional
+//!   `VMOV`; and calls between functions that save `D8`/`D9` with
+//!   `VPUSH`/`VPOP` beside `PUSH`/`POP {.., pc}`. The last three end on a
+//!   fingerprint that takes in the floating-point registers and `FPSCR`.
+//!
 //! ```text
 //! cargo bench --bench arm32_dispatch --features cpu-arm-aprofile
 //! cargo bench --bench arm32_dispatch --features cpu-arm-aprofile -- --insns 50000000 --reps 9
 //! cargo bench --bench arm32_dispatch --features cpu-arm-aprofile -- --only mmu-v5
 //! cargo bench --bench arm32_dispatch --features cpu-arm-aprofile -- --smoke
-//! cargo bench --bench arm32_dispatch --features cpu-arm-aprofile-lift,jit-x86 -- --engine jit-host
+//! cargo bench --bench arm32_dispatch --features cpu-arm-aprofile-lift,cpu-arm-aprofile-neon,jit-x86 -- --engine jit-host
 //! ```
 
 use std::sync::{Arc, OnceLock, Weak};
@@ -209,7 +219,7 @@ fn calibrate(w: &Workload, insns: u64) -> Plan {
         quanta,
         insns: steps,
         cycles: m.cpu.cycles(),
-        fingerprint: m.fingerprint(),
+        fingerprint: m.fingerprint(w.float),
     }
 }
 
@@ -227,7 +237,7 @@ fn timed(w: &Workload, plan: &Plan, engine: Engine) -> f64 {
     }
     let elapsed = start.elapsed();
     assert_eq!(
-        m.fingerprint(),
+        m.fingerprint(w.float),
         plan.fingerprint,
         "{}: run_budget and step disagree about where the machine ends up",
         w.name
@@ -371,8 +381,11 @@ impl Machine {
         }
     }
 
-    /// FNV-1a over every register, the cycle counter and all of RAM.
-    fn fingerprint(&self) -> u64 {
+    /// FNV-1a over every register, the cycle counter and all of RAM; and
+    /// with `float`, over the floating-point registers and `FPSCR` after
+    /// them. (Only then, so that the rows that were here before those
+    /// registers were looked at keep the fingerprints they had.)
+    fn fingerprint(&self, float: bool) -> u64 {
         let mut h = 0xcbf2_9ce4_8422_2325u64;
         let mut eat = |bytes: &[u8]| {
             for b in bytes {
@@ -401,6 +414,15 @@ impl Machine {
             self.ram.read_at(at, &mut page).expect("in range");
             eat(&page);
         }
+        #[cfg(feature = "cpu-arm-aprofile-vfp")]
+        if float && let Some(vfp) = self.cpu.vfp() {
+            for d in vfp.d {
+                eat(&d.to_le_bytes());
+            }
+            eat(&vfp.fpscr.to_le_bytes());
+        }
+        #[cfg(not(feature = "cpu-arm-aprofile-vfp"))]
+        let _ = float;
         h
     }
 }
@@ -449,6 +471,9 @@ struct Workload {
     counter: Option<(u32, u32)>,
     /// The program counts the interrupts it takes in `r9`.
     counts_irqs: bool,
+    /// The program uses the floating-point registers, so they are part of
+    /// where it ends up.
+    float: bool,
     quantum: u64,
 }
 
@@ -463,6 +488,7 @@ impl Workload {
             interrupts: false,
             counter: None,
             counts_irqs: false,
+            float: false,
             quantum: QUANTUM,
         }
     }
@@ -994,6 +1020,167 @@ fn workloads() -> Vec<Workload> {
             0x405e, // 3a: eors    r6, r3
             0xe7e7, // 3c: b.n     e
         ]);
+        // t2-copy: a word copy and a word fill the way a small `memcpy` and
+        // `memset` are written -- `LDM`/`STM` with writeback, four registers
+        // a time.
+        let t2_copy = thumb(&[
+            0xf44f, 0x3880, // 00: mov.w   r8, #0x10000
+            0xf44f, 0x39c0, // 04: mov.w   r9, #0x18000
+            0x2700, // 08: movs    r7, #0x0
+            0x4640, // 0a: mov     r0, r8
+            0x4649, // 0c: mov     r1, r9
+            0xf44f, 0x6280, // 0e: mov.w   r2, #0x400
+            0xc878, // 12: ldm     r0!, {r3, r4, r5, r6}
+            0xc178, // 14: stm     r1!, {r3, r4, r5, r6}
+            0x3a10, // 16: subs    r2, #0x10
+            0xd1fb, // 18: bne     0x12
+            0x3701, // 1a: adds    r7, #0x1
+            0x463b, // 1c: mov     r3, r7
+            0x463c, // 1e: mov     r4, r7
+            0x463d, // 20: mov     r5, r7
+            0x463e, // 22: mov     r6, r7
+            0x4640, // 24: mov     r0, r8
+            0xf44f, 0x7200, // 26: mov.w   r2, #0x200
+            0xc078, // 2a: stm     r0!, {r3, r4, r5, r6}
+            0x3a10, // 2c: subs    r2, #0x10
+            0xd1fc, // 2e: bne     0x2a
+            0xe7eb, // 30: b       0xa
+        ]);
+        // t2-neon: the same copy and fill as an armhf C library makes them
+        // -- `VLD1`/`VST1` of four doubleword registers with writeback,
+        // thirty-two bytes a time, the fill through the aligned form.
+        let t2_neon = thumb(&[
+            0xee11, 0x0f50, // 00: mrc     p15, #0x0, r0, c1, c0, #0x2
+            0xf440, 0x0070, // 04: orr     r0, r0, #0xf00000
+            0xee01, 0x0f50, // 08: mcr     p15, #0x0, r0, c1, c0, #0x2
+            0xf04f, 0x4080, // 0c: mov.w   r0, #0x40000000
+            0xeee8, 0x0a10, // 10: vmsr    fpexc, r0
+            0xf44f, 0x3880, // 14: mov.w   r8, #0x10000
+            0xf44f, 0x39c0, // 18: mov.w   r9, #0x18000
+            0x2700, // 1c: movs    r7, #0x0
+            0x4640, // 1e: mov     r0, r8
+            0x4649, // 20: mov     r1, r9
+            0xf44f, 0x6280, // 22: mov.w   r2, #0x400
+            0xf920, 0x020d, // 26: vld1.8  {d0, d1, d2, d3}, [r0]!
+            0xf901, 0x020d, // 2a: vst1.8  {d0, d1, d2, d3}, [r1]!
+            0x3a20, // 2e: subs    r2, #0x20
+            0xd1f9, // 30: bne     0x26
+            0x3701, // 32: adds    r7, #0x1
+            0xeee0, 0x7b10, // 34: vdup.8  q0, r7
+            0xef20, 0x2150, // 38: vorr    q1, q0, q0
+            0x4640, // 3c: mov     r0, r8
+            0xf44f, 0x7200, // 3e: mov.w   r2, #0x200
+            0xf900, 0x021d, // 42: vst1.8  {d0, d1, d2, d3}, [r0:64]!
+            0x3a20, // 46: subs    r2, #0x20
+            0xd1fb, // 48: bne     0x42
+            0xe7e8, // 4a: b       0x1e
+        ]);
+        // t2-vfp: double-precision code under the hard-float ABI -- a scaled
+        // sum over two arrays with `VLDR`/`VSTR`, `VMUL`/`VADD`, a running
+        // maximum through `VCMP`, `VMRS` and a conditional `VMOV`, and a
+        // `VDIV` and a `VSUB` a pass. The arrays are filled first with
+        // integers converted, so every value is an ordinary number.
+        let t2_vfp = thumb(&[
+            0xee11, 0x0f50, // 00: mrc     p15, #0x0, r0, c1, c0, #0x2
+            0xf440, 0x0070, // 04: orr     r0, r0, #0xf00000
+            0xee01, 0x0f50, // 08: mcr     p15, #0x0, r0, c1, c0, #0x2
+            0xf04f, 0x4080, // 0c: mov.w   r0, #0x40000000
+            0xeee8, 0x0a10, // 10: vmsr    fpexc, r0
+            0xf44f, 0x3880, // 14: mov.w   r8, #0x10000
+            0xf44f, 0x39c0, // 18: mov.w   r9, #0x18000
+            0x2200, // 1c: movs    r2, #0x0
+            0xeb02, 0x0342, // 1e: add.w   r3, r2, r2, lsl #1
+            0x3301, // 22: adds    r3, #0x1
+            0xee00, 0x3a10, // 24: vmov    s0, r3
+            0xeeb8, 0x0bc0, // 28: vcvt.f64.s32 d0, s0
+            0xeb08, 0x00c2, // 2c: add.w   r0, r8, r2, lsl #3
+            0xed80, 0x0b00, // 30: vstr    d0, [r0]
+            0xf5c2, 0x737a, // 34: rsb.w   r3, r2, #0x3e8
+            0xee00, 0x3a10, // 38: vmov    s0, r3
+            0xeeb8, 0x1bc0, // 3c: vcvt.f64.s32 d1, s0
+            0xeb09, 0x01c2, // 40: add.w   r1, r9, r2, lsl #3
+            0xed81, 0x1b00, // 44: vstr    d1, [r1]
+            0x3201, // 48: adds    r2, #0x1
+            0x2a80, // 4a: cmp     r2, #0x80
+            0xd1e7, // 4c: bne     0x1e
+            0xeeb7, 0x8b08, // 4e: vmov.f64 d8, #1.500000e+00
+            0xeeb6, 0xbb00, // 52: vmov.f64 d11, #5.000000e-01
+            0xee38, 0x9b48, // 56: vsub.f64 d9, d8, d8
+            0x4640, // 5a: mov     r0, r8
+            0x4649, // 5c: mov     r1, r9
+            0x2280, // 5e: movs    r2, #0x80
+            0xeeb0, 0xab49, // 60: vmov.f64 d10, d9
+            0xed90, 0x0b00, // 64: vldr    d0, [r0]
+            0xed91, 0x1b00, // 68: vldr    d1, [r1]
+            0xee20, 0x0b08, // 6c: vmul.f64 d0, d0, d8
+            0xee31, 0x1b00, // 70: vadd.f64 d1, d1, d0
+            0xee21, 0x1b0b, // 74: vmul.f64 d1, d1, d11
+            0xed81, 0x1b00, // 78: vstr    d1, [r1]
+            0xee39, 0x9b01, // 7c: vadd.f64 d9, d9, d1
+            0xeeb4, 0x1b4a, // 80: vcmp.f64 d1, d10
+            0xeef1, 0xfa10, // 84: vmrs    APSR_nzcv, fpscr
+            0xbfc8, // 88: it      gt
+            0xeeb0, 0xab41, // 8a: vmovgt.f64 d10, d1
+            0x3008, // 8e: adds    r0, #0x8
+            0x3108, // 90: adds    r1, #0x8
+            0x3a01, // 92: subs    r2, #0x1
+            0xd1e6, // 94: bne     0x64
+            0xee89, 0x9b0a, // 96: vdiv.f64 d9, d9, d10
+            0xee39, 0x9b48, // 9a: vsub.f64 d9, d9, d8
+            0xe7dc, // 9e: b       0x5a
+        ]);
+        // t2-fcall: calls between functions that keep doubles in callee-saved
+        // registers -- `PUSH`/`VPUSH` on the way in, `VPOP`/`POP {.., pc}` on
+        // the way out, a `VLDR` and a `VMOV` in the leaf.
+        let t2_fcall = thumb(&[
+            0xee11, 0x0f50, // 00: mrc     p15, #0x0, r0, c1, c0, #0x2
+            0xf440, 0x0070, // 04: orr     r0, r0, #0xf00000
+            0xee01, 0x0f50, // 08: mcr     p15, #0x0, r0, c1, c0, #0x2
+            0xf04f, 0x4080, // 0c: mov.w   r0, #0x40000000
+            0xeee8, 0x0a10, // 10: vmsr    fpexc, r0
+            0xf44f, 0x4000, // 14: mov.w   r0, #0x8000
+            0x4685, // 18: mov     sp, r0
+            0xf44f, 0x3780, // 1a: mov.w   r7, #0x10000
+            0x2200, // 1e: movs    r2, #0x0
+            0xeb02, 0x0342, // 20: add.w   r3, r2, r2, lsl #1
+            0x3301, // 24: adds    r3, #0x1
+            0xee00, 0x3a10, // 26: vmov    s0, r3
+            0xeeb8, 0x0bc0, // 2a: vcvt.f64.s32 d0, s0
+            0xeb07, 0x00c2, // 2e: add.w   r0, r7, r2, lsl #3
+            0xed80, 0x0b00, // 32: vstr    d0, [r0]
+            0x3201, // 36: adds    r2, #0x1
+            0x2a82, // 38: cmp     r2, #0x82
+            0xd1f1, // 3a: bne     0x20
+            0x2400, // 3c: movs    r4, #0x0
+            0xeeb7, 0x8b00, // 3e: vmov.f64 d8, #1.000000e+00
+            0xeeb0, 0x9b00, // 42: vmov.f64 d9, #2.000000e+00
+            0x3401, // 46: adds    r4, #0x1
+            0xf004, 0x007f, // 48: and     r0, r4, #0x7f
+            0xf000, 0xf801, // 4c: bl      0x52
+            0xe7f9, // 50: b       0x46
+            0xb570, // 52: push    {r4, r5, r6, lr}
+            0xed2d, 0x8b04, // 54: vpush   {d8, d9}
+            0x4604, // 58: mov     r4, r0
+            0xeb07, 0x05c0, // 5a: add.w   r5, r7, r0, lsl #3
+            0xf505, 0x5680, // 5e: add.w   r6, r5, #0x1000
+            0xed95, 0x8b00, // 62: vldr    d8, [r5]
+            0xf000, 0xf80e, // 66: bl      0x86
+            0xeeb0, 0x9b40, // 6a: vmov.f64 d9, d0
+            0x1c60, // 6e: adds    r0, r4, #0x1
+            0xf000, 0xf809, // 70: bl      0x86
+            0xee30, 0x0b09, // 74: vadd.f64 d0, d0, d9
+            0xee30, 0x0b48, // 78: vsub.f64 d0, d0, d8
+            0xed86, 0x0b00, // 7c: vstr    d0, [r6]
+            0xecbd, 0x8b04, // 80: vpop    {d8, d9}
+            0xbd70, // 84: pop     {r4, r5, r6, pc}
+            0xb510, // 86: push    {r4, lr}
+            0xed2d, 0x8b02, // 88: vpush   {d8}
+            0xeb07, 0x04c0, // 8c: add.w   r4, r7, r0, lsl #3
+            0xed94, 0x8b02, // 90: vldr    d8, [r4, #8]
+            0xeeb0, 0x0b48, // 94: vmov.f64 d0, d8
+            0xecbd, 0x8b02, // 98: vpop    {d8}
+            0xbd10, // 9c: pop     {r4, pc}
+        ]);
         all.extend(
             [
                 ("t2-int", t2_int),
@@ -1004,9 +1191,22 @@ fn workloads() -> Vec<Workload> {
                 ("t2-switch", t2_switch),
                 ("t2-cond", t2_cond),
                 ("t2-mul", t2_mul),
+                ("t2-copy", t2_copy),
             ]
             .map(|(name, program)| Workload {
                 thumb: true,
+                ..Workload::new(name, Config::CORTEX_A53_A32_SIMD, program)
+            }),
+        );
+        all.extend(
+            [
+                ("t2-neon", t2_neon),
+                ("t2-vfp", t2_vfp),
+                ("t2-fcall", t2_fcall),
+            ]
+            .map(|(name, program)| Workload {
+                thumb: true,
+                float: true,
                 ..Workload::new(name, Config::CORTEX_A53_A32_SIMD, program)
             }),
         );

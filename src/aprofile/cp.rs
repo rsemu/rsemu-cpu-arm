@@ -990,6 +990,82 @@ struct Shadow {
     /// for never: while it is not the current one the table holds nothing,
     /// and a probe of it could only miss ([`Tlb::shadow_holds`]).
     paged_at: u64,
+    /// Where generated code's stores have been accounted for in this run
+    /// ([`Marked`]).
+    marked: [Marked; MARKED],
+    /// The RAM the last of those was found in ([`Granules`]).
+    granules: Granules,
+}
+
+/// A stretch of virtual addresses a store generated code makes into owes
+/// the RAM's dirty log nothing more, and where it lies: `room` bytes from
+/// `lo`, at physical `pa`. No room is no stretch.
+///
+/// A store through the shadow moves the bytes and nothing else, and what it
+/// then owes costs several times what the store did: the page found again
+/// in the shadow, its RAM found from that, and the bit for it in the RAM's
+/// dirty log tested — nearly always to find it set, by the store before.
+/// That log only gains bits while a core runs (it is read and cleared at a
+/// safe point, `RamStore::mark_dirty`), so within one run of generated code
+/// a stretch that lies in **one unit of the log** and has been marked once
+/// needs no second look. This is the note of that, kept from the store that
+/// marked it, with the physical address the run's own bookkeeping wants.
+///
+/// It stands for as long as the shadow entry it was taken from does and no
+/// longer than the run: every note is dropped whenever a shadow is brought
+/// up to date ([`Tlb::shadow`]), since what an address meant may have been
+/// emptied out of it — and that is also once at least in every run before
+/// generated code makes a store, when the run takes its plan of the shadow
+/// (`engine::Host::plan`), so no note is carried past a point where the log
+/// may have been read and cleared.
+#[cfg(feature = "cpu-arm-aprofile-lift")]
+#[derive(Debug, Clone, Copy)]
+struct Marked {
+    lo: u32,
+    room: u32,
+    pa: u32,
+}
+
+#[cfg(feature = "cpu-arm-aprofile-lift")]
+impl Marked {
+    const NONE: Marked = Marked {
+        lo: 0,
+        room: 0,
+        pa: 0,
+    };
+}
+
+/// How many stretches are kept, direct-mapped on the page number: a stack,
+/// and a few things being written beside it.
+#[cfg(feature = "cpu-arm-aprofile-lift")]
+const MARKED: usize = 8;
+
+/// What is known of the RAM around a physical address, for cutting a
+/// [`Marked`] stretch to one unit of its dirty log: under address-map
+/// generation `generation`, physical `[from, to)` is one mapping of one
+/// [`RamStore`](rsemu_core::space::RamStore), `from` is byte `base` of it,
+/// and its log has a bit for every `1 << bits` bytes — or, with `bits`
+/// zero, the mapping is one no stretch is kept for.
+#[cfg(feature = "cpu-arm-aprofile-lift")]
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Granules {
+    pub(super) generation: u64,
+    pub(super) from: u32,
+    pub(super) to: u32,
+    pub(super) base: u64,
+    pub(super) bits: u32,
+}
+
+#[cfg(feature = "cpu-arm-aprofile-lift")]
+impl Granules {
+    /// Nothing known: no address lies in it.
+    const NONE: Granules = Granules {
+        generation: 0,
+        from: 0,
+        to: 0,
+        base: 0,
+        bits: 0,
+    };
 }
 
 /// How many pages the translation-off shadow holds: four megabytes of RAM
@@ -1121,6 +1197,8 @@ impl Tlb {
                 paged,
                 flat: rsemu_jit::Tlb::with_entries(space, FLAT_SHADOW_ENTRIES),
                 paged_at: 0,
+                marked: [Marked::NONE; MARKED],
+                granules: Granules::NONE,
             })
         });
     }
@@ -1148,6 +1226,10 @@ impl Tlb {
         topology: u64,
     ) -> Option<&mut rsemu_jit::Tlb> {
         let shadow = self.shadow.as_deref_mut()?;
+        // Whatever this empties or fills, a stretch noted from what was
+        // there is not said of it; and a run's first call here is where the
+        // notes of the run before it end (`Marked`).
+        shadow.marked = [Marked::NONE; MARKED];
         Some(if translating {
             shadow.paged.sync(rsemu_jit::Epoch {
                 topology,
@@ -1187,6 +1269,70 @@ impl Tlb {
         } else {
             &mut shadow.flat
         })
+    }
+
+    /// Where a store of `bytes` bytes at `va` that generated code has just
+    /// made landed, if it lies in a stretch already accounted for
+    /// ([`Marked`]).
+    #[cfg(feature = "cpu-arm-aprofile-lift")]
+    #[inline]
+    pub(super) fn marked(&self, va: u32, bytes: u32) -> Option<u32> {
+        let shadow = self.shadow.as_deref()?;
+        let slot = &shadow.marked[(va >> 12) as usize % MARKED];
+        // One comparison for both ends: an address below the stretch wraps
+        // to more than any room there is.
+        let at = va.wrapping_sub(slot.lo);
+        (bytes <= slot.room && at <= slot.room - bytes).then(|| slot.pa.wrapping_add(at))
+    }
+
+    /// Note that the store generated code made at `va`, which landed at
+    /// `pa`, has been marked in its RAM's dirty log: the unit of that log
+    /// it begins in is, as `lookup` says the RAM around a physical address
+    /// is laid out ([`Granules`]). `topology` is the address map's
+    /// generation, which the caller has seen to be the one the shadow entry
+    /// was filled under.
+    ///
+    /// The stretch kept is that unit, cut to the four-kibibyte page the
+    /// shadow entry answers for.
+    #[cfg(feature = "cpu-arm-aprofile-lift")]
+    pub(super) fn mark(
+        &mut self,
+        va: u32,
+        pa: u32,
+        topology: u64,
+        lookup: impl FnOnce(u32) -> Option<Granules>,
+    ) {
+        let Some(shadow) = self.shadow.as_deref_mut() else {
+            return;
+        };
+        let mut ram = shadow.granules;
+        if ram.generation != topology || pa < ram.from || pa >= ram.to {
+            let Some(found) = lookup(pa) else {
+                return;
+            };
+            shadow.granules = found;
+            ram = found;
+        }
+        if ram.bits == 0 {
+            return;
+        }
+        let (pa, from) = (i64::from(pa), i64::from(ram.from));
+        // A unit larger than the address space is cut to it: a part of a
+        // unit is within one.
+        let unit = 1i64 << ram.bits.min(32);
+        // The unit of the log the store begins in, as physical addresses
+        // (it may begin below the first of them).
+        let start = pa - ((ram.base.wrapping_add((pa - from) as u64)) & (unit as u64 - 1)) as i64;
+        let page = pa & !0xfff;
+        // Cut to the page the shadow entry answers for, which lies within
+        // the mapping (`engine::serves`).
+        let lo = start.max(page);
+        let hi = (start + unit).min(page + 0x1000);
+        shadow.marked[(va >> 12) as usize % MARKED] = Marked {
+            lo: va.wrapping_sub((pa - lo) as u32),
+            room: (hi - lo) as u32,
+            pa: lo as u32,
+        };
     }
 
     /// Count a hit generated code took in this table's place.

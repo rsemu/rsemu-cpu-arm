@@ -115,6 +115,12 @@ struct Source {
     seen: u64,
     /// Whether the block makes a load or a store.
     accesses: bool,
+    /// Whether the words were lifted for a run with the floating-point
+    /// unit on (`Exec::lifts_float`), and whether that decided anything:
+    /// whether a word of the VFP space was met. A source that met none is
+    /// good for either kind of run.
+    float: bool,
+    vfp: bool,
 }
 
 /// What a host is told of the block it is about to run, in one word: the
@@ -270,6 +276,7 @@ impl Runtime {
         exec.sample_regime();
         exec.tlb
             .sync(exec.regime.generation, exec.space.generation());
+        let float = exec.lifts_float();
         self.stamp = self.stamp.wrapping_add(1);
         let mut front = Front {
             arch: exec.cfg.arch,
@@ -279,6 +286,7 @@ impl Runtime {
             stamp: &mut self.stamp,
             slot: 0,
             thumb,
+            float,
             pending: None,
             first: true,
         };
@@ -286,7 +294,7 @@ impl Runtime {
             return None;
         }
         let code = front.code();
-        let mut host = Host::new(exec, remaining, lines, code);
+        let mut host = Host::new(exec, remaining, lines, code, float);
         let run = self
             .disp
             .run(&mut front, &mut host, u64::from(pc), CHAIN)
@@ -371,6 +379,9 @@ struct Front<'a> {
     stamp: &'a mut u64,
     slot: usize,
     thumb: bool,
+    /// Whether the run is one a block may hold VFP instructions in
+    /// (`Exec::lifts_float`).
+    float: bool,
     pending: Option<Translation>,
     first: bool,
 }
@@ -397,6 +408,38 @@ fn writable_ram(space: &AddressSpace, pa: u32) -> Option<(u64, u32, u32)> {
     // given a bound that does not fit.
     let to = u32::try_from(entry.end()).unwrap_or(u32::MAX);
     Some((generation, from, to))
+}
+
+/// How the RAM mapped around `pa` keeps its dirty log, for
+/// [`Tlb::mark`](crate::aprofile::cp::Tlb::mark): the mapping's bounds, the
+/// byte of the store its first address is, and the size of the log's unit.
+///
+/// Asked of a page generated code has stored through, which `rsemu-jit`'s
+/// table holds only for RAM at a fixed place in its store — no window that
+/// repeats or can be moved — so where an address lies in the log is the one
+/// sum. A unit of zero bits, for which nothing is kept, if this is somehow
+/// not RAM.
+#[cold]
+fn granules(space: &AddressSpace, pa: u32) -> Option<crate::aprofile::cp::Granules> {
+    let generation = space.generation();
+    let view = space.try_view()?;
+    let entry = view.flat_view().entry(view.locate(u64::from(pa))?)?;
+    let from = u32::try_from(entry.start()).ok()?;
+    let to = u32::try_from(entry.end()).unwrap_or(u32::MAX);
+    let (base, bits) = match entry.kind() {
+        EntryKind::Single(leaf) => match leaf.target() {
+            FlatTarget::Ram(store) => (leaf.offset_of(0), store.page_size().trailing_zeros()),
+            _ => (0, 0),
+        },
+        _ => (0, 0),
+    };
+    Some(crate::aprofile::cp::Granules {
+        generation,
+        from,
+        to,
+        base,
+        bits,
+    })
 }
 
 /// Whether a block's own access of `kind` at `pa` is one the core makes
@@ -492,6 +535,7 @@ impl Front<'_> {
         if s.pc == pc
             && s.pa == pa
             && s.thumb == self.thumb
+            && (!s.vfp || s.float == self.float)
             && !s.words.is_empty()
             && s.words.len() <= limit
             && unchanged(&span, &s.words, width)
@@ -507,8 +551,10 @@ impl Front<'_> {
         *self.serial = self.serial.wrapping_add(1);
         s.key = *self.serial;
         s.words.extend((0..limit).map_while(read));
-        let Some((block, insns, used)) = lift::lift(&e.cfg.arch, pc, self.thumb, s.key, &s.words)
-        else {
+        s.float = self.float;
+        let (lifted, vfp) = lift::lift(&e.cfg.arch, pc, self.thumb, s.float, s.key, &s.words);
+        s.vfp = vfp;
+        let Some((block, insns, used)) = lifted else {
             s.words.truncate(1);
             return false;
         };
@@ -600,8 +646,10 @@ impl<'h, 'e> Frontend<Host<'h, 'e>> for Front<'_> {
         }
         // Dispatcher eviction can precede eviction of a source guard.
         let s = &self.sources[self.slot];
-        let (block, insns, _) = lift::lift(&self.arch, pc as u32, s.thumb, s.key, &s.words)
-            .expect("previously admitted instruction");
+        let (block, insns, _) =
+            lift::lift(&self.arch, pc as u32, s.thumb, s.float, s.key, &s.words)
+                .0
+                .expect("previously admitted instruction");
         Ok(Translation {
             block,
             insns,
@@ -666,22 +714,23 @@ struct Host<'a, 'e> {
     /// Physical addresses `[from, to)` known to be writable RAM and nothing
     /// else, and the topology generation that was true of.
     ram: (u64, u32, u32),
+    /// Whether the floating-point registers are in `slots`, to be written
+    /// back with the rest (`Exec::lifts_float`).
+    float: bool,
 }
 
 impl<'a, 'e> Host<'a, 'e> {
-    fn new(exec: &'a mut Exec<'e>, remaining: u64, lines: &'a Lines, code: Code) -> Self {
+    // Built where the run keeps it: out of line it was built and then
+    // moved, and the slots are most of it.
+    #[inline]
+    fn new(
+        exec: &'a mut Exec<'e>,
+        remaining: u64,
+        lines: &'a Lines,
+        code: Code,
+        float: bool,
+    ) -> Self {
         let regs = &exec.state.regs;
-        // `ITSTATE` starts clear: `Runtime::run` declines inside a block.
-        let mut slots = [0; lift::SLOT_COUNT];
-        for (slot, &r) in slots.iter_mut().zip(&regs.r) {
-            *slot = u64::from(r);
-        }
-        for (i, slot) in slots[16..20].iter_mut().enumerate() {
-            *slot = u64::from(regs.cpsr >> (31 - i) & 1);
-        }
-        slots[20] = u64::from(regs.cpsr & psr::Q != 0);
-        slots[21] = u64::from((regs.cpsr & psr::GE) >> 16);
-        slots[lift::T.0 as usize] = u64::from(regs.cpsr & psr::T != 0);
         // Never raised: what a masked line is to this run.
         static QUIET: AtomicBool = AtomicBool::new(false);
         let irq = if regs.cpsr & psr::I == 0 {
@@ -704,7 +753,7 @@ impl<'a, 'e> Host<'a, 'e> {
         };
         let mut host = Host {
             exec,
-            slots,
+            slots: [0; lift::SLOT_COUNT],
             used: 0,
             limit: remaining,
             lines,
@@ -720,7 +769,29 @@ impl<'a, 'e> Host<'a, 'e> {
             planned: false,
             regime,
             ram: (0, 0, 0),
+            float,
         };
+        // Filled where they are, not built and moved: the array is most of
+        // the host. `ITSTATE` starts clear: `Runtime::run` declines inside
+        // a block.
+        let regs = &host.exec.state.regs;
+        for (slot, &r) in host.slots.iter_mut().zip(&regs.r) {
+            *slot = u64::from(r);
+        }
+        // The floating-point registers, for a run whose blocks may read
+        // them; no block of any other run does.
+        #[cfg(feature = "cpu-arm-aprofile-vfp")]
+        if float {
+            let vfp = &host.exec.state.vfp;
+            host.slots[lift::D0 as usize..][..vfp.d.len()].copy_from_slice(&vfp.d);
+            host.slots[lift::FPSCR.0 as usize] = u64::from(vfp.fpscr);
+        }
+        for (i, slot) in host.slots[16..20].iter_mut().enumerate() {
+            *slot = u64::from(regs.cpsr >> (31 - i) & 1);
+        }
+        host.slots[20] = u64::from(regs.cpsr & psr::Q != 0);
+        host.slots[21] = u64::from((regs.cpsr & psr::GE) >> 16);
+        host.slots[lift::T.0 as usize] = u64::from(regs.cpsr & psr::T != 0);
         if let Some(plans) = host.plan() {
             host.plans = plans;
             host.planned = true;
@@ -799,6 +870,14 @@ impl<'a, 'e> Host<'a, 'e> {
         if self.guarded[word] & bit == 0 {
             return;
         }
+        self.stored_to_code(pa, bytes);
+    }
+
+    /// The rest of [`Host::stored`], for a store into a page code has been
+    /// run from: rare, and kept out of the path of the others.
+    #[cold]
+    #[inline(never)]
+    fn stored_to_code(&mut self, pa: u32, bytes: u32) {
         self.wrote_code = true;
         self.guarded = [0; PAGE_BITS / 64];
         self.guard(self.code.from());
@@ -816,7 +895,18 @@ impl<'a, 'e> Host<'a, 'e> {
         let (word, bit) = page_bit(pa);
         self.guarded[word] |= bit;
     }
-    fn publish(self, pc: u32) {
+    // By reference: by value the host, slots and all, is moved here.
+    fn publish(&mut self, pc: u32) {
+        #[cfg(feature = "cpu-arm-aprofile-vfp")]
+        if self.float {
+            let vfp = &mut self.exec.state.vfp;
+            let count = vfp.d.len();
+            vfp.d
+                .copy_from_slice(&self.slots[lift::D0 as usize..][..count]);
+            vfp.fpscr = self.slots[lift::FPSCR.0 as usize] as u32;
+        }
+        #[cfg(not(feature = "cpu-arm-aprofile-vfp"))]
+        let _ = self.float;
         let regs = &mut self.exec.state.regs;
         for (reg, &value) in regs.r[..15].iter_mut().zip(&self.slots) {
             *reg = value as u32;
@@ -843,6 +933,37 @@ impl<'a, 'e> Host<'a, 'e> {
 }
 
 impl Exec<'_> {
+    /// Whether a run that begins here may hold VFP instructions in its
+    /// blocks: whether the checks every one of them makes of the unit
+    /// before anything else (`Exec::vfp_permitted`) pass, and go on passing
+    /// until something a block does not do — a write of `CPACR`, `FPEXC`
+    /// or `FPSCR`, a change of privilege — is done by the interpreter.
+    ///
+    /// Both coprocessors granted at this privilege, the unit enabled, and
+    /// `FPSCR.Len` and `Stride` zero. Asked after the regime is sampled,
+    /// which is where `CPACR` is read from.
+    #[inline]
+    fn lifts_float(&self) -> bool {
+        #[cfg(feature = "cpu-arm-aprofile-vfp")]
+        {
+            use crate::aprofile::vfp::fpscr;
+            let privileged = self.privileged();
+            let granted = |cp: u32| match (self.regime.cp_access >> (cp * 2)) & 3 {
+                0b11 => true,
+                0b01 => privileged,
+                _ => false,
+            };
+            let vfp = &self.state.vfp;
+            self.cfg.arch.ext.vfp.is_some()
+                && granted(10)
+                && granted(11)
+                && vfp.enabled()
+                && vfp.fpscr & (fpscr::LEN | fpscr::STRIDE) == 0
+        }
+        #[cfg(not(feature = "cpu-arm-aprofile-vfp"))]
+        false
+    }
+
     /// Where an access a block makes lands, if it is one a block may make:
     /// naturally aligned and translated without a walk.
     #[inline]
@@ -950,20 +1071,51 @@ impl Exec<'_> {
     /// space's exclusive monitor, the machine's global monitor, and the
     /// TLB hit the interpreter would have counted. The physical address
     /// the store landed on.
-    fn fast_stored(&mut self, va: u32, bytes: u32) -> Option<u32> {
-        let translating = self.regime.translating;
-        if translating {
+    ///
+    /// Nearly every store lands beside the one before it, in a stretch
+    /// whose bit in the dirty bitmap that one set (`cp::Marked`): for those
+    /// the bitmap is not looked at again, and the address comes from the
+    /// note. `topology` is the address map the run began under.
+    ///
+    /// (The monitors are told here, inline. Telling them from a function of
+    /// their own, last, so that a store with nothing else to do kept no
+    /// register, measured seven host instructions a store *more*: the
+    /// monitor's own slow path wants a frame wherever it is put.)
+    #[inline]
+    fn fast_stored(&mut self, va: u32, bytes: u32, topology: u64) -> Option<u32> {
+        if self.regime.translating {
             self.tlb.count_hit();
         }
+        let pa = match self.tlb.marked(va, bytes) {
+            Some(pa) => pa,
+            None => self.fast_marked(va, bytes, topology)?,
+        };
+        self.space
+            .monitor()
+            .note_store(u64::from(pa), u64::from(bytes));
+        if let Some(global) = self.global {
+            global.observe_store(self.cfg.requester, u64::from(pa), bytes);
+        }
+        Some(pa)
+    }
+
+    /// The first store of generated code's into a stretch: its bit in the
+    /// RAM's dirty bitmap, through the shadow entry it used, and the note
+    /// that spares the ones after it the same.
+    #[inline(never)]
+    fn fast_marked(&mut self, va: u32, bytes: u32, topology: u64) -> Option<u32> {
         let pa = self
             .tlb
-            .shadow_in_use(translating)?
-            .note_fast_store(u64::from(va), u64::from(bytes))?;
-        self.space.monitor().note_store(pa, u64::from(bytes));
-        if let Some(global) = self.global {
-            global.observe_store(self.cfg.requester, pa, bytes);
+            .shadow_in_use(self.regime.translating)?
+            .note_fast_store(u64::from(va), u64::from(bytes))? as u32;
+        let space = self.space;
+        // Under the address map the entry was filled from, and so the one
+        // the layout of its RAM is known for: once another thread has
+        // moved the map, a store marks its own bit and nothing is kept.
+        if space.generation() == topology {
+            self.tlb.mark(va, pa, topology, |pa| granules(space, pa));
         }
-        Some(pa as u32)
+        Some(pa)
     }
 }
 
@@ -1067,7 +1219,10 @@ impl FastMem for Host<'_, '_> {
         {
             self.exec.tlb.inlined.1 += 1;
         }
-        let Some(pa) = self.exec.fast_stored(addr as u32, bytes as u32) else {
+        let Some(pa) = self
+            .exec
+            .fast_stored(addr as u32, bytes as u32, self.topology)
+        else {
             debug_assert!(false, "an inlined store used an entry that holds no RAM");
             return;
         };
@@ -1211,7 +1366,7 @@ impl Exec<'_> {
             assert_eq!(code.without_accesses().from(), 0x1000);
         }
         assert!(Code::new(0x1000, 0x10, true).accesses() && !code.accesses());
-        let mut host = Host::new(self, 100, lines, code);
+        let mut host = Host::new(self, 100, lines, code, false);
         between();
         match probe {
             JumpProbe::Clear => {}

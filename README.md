@@ -51,7 +51,8 @@ The rsemu dependencies declared by this crate are `rsemu-float`, `rsemu-core`,
 
 The default `cpu.arm` engine is `interp`. Enable `cpu-arm-aprofile-lift`
 and set `engine = "jit-host"` to translate hot ARM, Thumb-1 and Thumb-2
-integer code, including ARMv6 media operations. Add
+integer code, including ARMv6 media operations, and with
+`cpu-arm-aprofile-vfp` the VFP instructions compiled code is made of. Add
 `jit-x86` on x86-64 Linux or `jit-arm64` on AArch64 Linux or macOS for
 native code. Without a native backend the same IR runs portably, which is
 slower than the interpreter and is there to be compared with, not to be
@@ -86,14 +87,31 @@ the architecture's results for a zero divisor and for the overflowing
 quotient. A conditional instruction whose shift amount is in a register is
 translated too.
 
+With `cpu-arm-aprofile-vfp`, VFP is translated in both instruction sets and
+both precisions: `VLDR`/`VSTR`, `VLDM`/`VSTM`/`VPUSH`/`VPOP`, `VMOV`
+between registers, of an immediate and to and from core registers,
+`VABS`/`VNEG`, `VADD`/`VSUB`/`VMUL`/`VNMUL`/`VDIV`, the multiply
+accumulates, `VSQRT`, `VCMP`/`VCMPE`, the conversions between the
+precisions and to and from integers, and `VMRS` of `FPSCR` (to the flags
+too). The arithmetic is the interpreter's own functions, called with
+`FPSCR`, so results, the rounding mode, default-NaN, flush-to-zero and the
+cumulative exception bits are the interpreter's bit for bit. A block
+holds them only in a run that began with the unit enabled, both
+coprocessors granted at the run's privilege and `FPSCR.Len`/`Stride`
+zero; in any other run the same instructions are the interpreter's, which
+is where they trap.
+
 Still interpreted: page walks, exceptions and returns from them (the `S`
 forms that write the PC, `LDM … ^`), the ALU writing the PC in ARM state
 before ARMv7 and with a register-specified shift, `ADD pc, Rm` in Thumb
 state, `BLX pc`, `STM` of the PC, a block transfer that writes back a base
 it also transfers or has an empty list, the unprivileged and exclusive
 forms, multiplies and divides that name the PC, the halfword and dual
-multiplies, system instructions (`MRS`/`MSR`, `CPS`, `SVC`), and
-coprocessor, VFP and Advanced SIMD instructions. No block runs while an
+multiplies, system instructions (`MRS`/`MSR`, `CPS`, `SVC`), coprocessor
+and Advanced SIMD instructions (`VLD1`/`VST1` among them), and of VFP
+`VMSR`, the other system registers, the fixed-point and half-precision
+conversions, the moves of one word of a double and the Armv8 additions.
+No block runs while an
 access watch is attached or with `CPSR.E` set. Single stepping always uses
 the interpreter. Snapshots can be restored on another engine.
 
@@ -104,21 +122,26 @@ load:
 
 | workload | `interp` | `jit-host` |
 | --- | --- | --- |
-| `t2-int` (Thumb-2 integer code, `IT`, calls) | 531 | 63 |
-| `t2-sha` (SHA-256 round) | 563 | 38 |
-| `t2-mem` (loads and stores in a frame) | 692 | 134 |
-| `t2-lz` (byte-wise copy loops) | 601 | 116 |
-| `t2-call` (calls through pointers, `PUSH`/`POP {…, pc}`) | 590 | 124 |
+| `t2-int` (Thumb-2 integer code, `IT`, calls) | 531 | 64 |
+| `t2-sha` (SHA-256 round) | 563 | 36 |
+| `t2-mem` (loads and stores in a frame) | 692 | 109 |
+| `t2-lz` (byte-wise copy loops) | 601 | 104 |
+| `t2-call` (calls through pointers, `PUSH`/`POP {…, pc}`) | 590 | 115 |
 | `t2-switch` (`TBB`/`TBH` dispatch) | 582 | 107 |
-| `t2-cond` (conditional loads and stores in `IT` blocks) | 554 | 71 |
+| `t2-cond` (conditional loads and stores in `IT` blocks) | 554 | 63 |
 | `t2-mul` (`MUL`, `MLA`, `UMULL`, `UDIV`) | 546 | 92 |
-| `call` (ARM, `BL`/`BX lr`, `POP {…, pc}`) | 446 | 88 |
-| `mem` (ARM loads and stores) | 673 | 163 |
+| `t2-copy` (word copy and fill, `LDM`/`STM`) | 851 | 220 |
+| `t2-vfp` (`VLDR`/`VSTR`, double arithmetic, `VCMP`) | 866 | 231 |
+| `t2-fcall` (calls saving `D8`/`D9`, `VPUSH`/`VPOP`) | 918 | 187 |
+| `t2-neon` (copy through `VLD1`/`VST1`, not translated) | 3462 | 3492 |
+| `call` (ARM, `BL`/`BX lr`, `POP {…, pc}`) | 446 | 86 |
+| `mem` (ARM loads and stores) | 673 | 128 |
 | `a9-alu` (ARM data processing) | 469 | 52 |
 
 In wall time on a heavily loaded host (medians of five runs of twenty
 million instructions, load average about 41, where rows of unchanged code
-moved by a fifth between two runs) that was 31 to 41 MIPS for `interp` on
+moved by a fifth between two runs), and before the stores' dirty-log note
+and VFP were what they are in the table above, that was 31 to 41 MIPS for `interp` on
 the Thumb-2 rows, and for `jit-host` 756 (`t2-sha`), 459 (`t2-int`), 348
 (`t2-mul`), 327 (`t2-cond`), 244 (`t2-mem`), 229 (`t2-lz`), 206
 (`t2-switch`) and 204 (`t2-call`).
@@ -146,20 +169,44 @@ rows of the benchmark (one access near the start of each page) did not
 move. Nothing is made this way while a second core shares the space's
 exclusive monitor. A store made this way marks the RAM's dirty log, tells
 the exclusive monitors and is checked against translated code exactly as
-the core's own is.
+the core's own is. The dirty log is marked once for each of its units a
+run stores into, not once a store: the core remembers the last few units
+generated code marked, for as long as nothing has run that could have
+cleared the log, and a later store inside one of them leaves it alone.
 
-What bounds the rows with loads and stores now is the note each inline
-store still leaves with the core (the dirty log, the monitors, the check
-against translated code), the accesses that are not plain (block
-transfers through a call, exclusives), and the first touch of each page;
-and the rows with short blocks the bookkeeping around each conditional
-branch inside a block.
+What bounds each row now:
+
+- `t2-copy`, `t2-mem`, `t2-lz`, `mem`, `t2-fcall`: the call every inline
+  store still makes to the core, which `rsemu-jit` makes for each one —
+  about 65 host instructions a store for the exclusive monitors and the
+  check against translated code — and, for the rows that call and return,
+  the next item.
+- `t2-call`, `t2-switch`, `call`, `t2-int`: the step between two blocks
+  when the target is a value (a return, a call through a register, a
+  table branch), about 115 host instructions inside `rsemu-jit`'s jump
+  cache.
+- `t2-vfp`, `t2-fcall`: the arithmetic itself, which is software floating
+  point (`rsemu-float`) at several hundred host instructions an
+  operation, and the call that reaches it.
+- `t2-neon`: the interpreter. `VLD1`/`VST1` are not translated, and the
+  interpreter makes each as one access an element, which for the byte
+  elements a C library copies with is thirty-two accesses a register
+  list.
+- `t2-sha`, `t2-alu`, `t2-cond`, `t2-mul`, `a9-alu`: the generated code,
+  and for short blocks the bookkeeping around each conditional branch
+  inside a block.
+- The `mmu` rows (one access near the start of each page): the core's TLB
+  keeps kibibytes, so a four-kibibyte page is given to generated code only
+  once all four of its kibibytes have been walked. Keeping one entry for a
+  whole small page would change that, and would also change which accesses
+  are charged a walk — the cycle counts of every engine — so it is not
+  done here.
 
 Compare the engines on the same instruction stream and final state with
 
 ```sh
-cargo bench --bench arm32_dispatch --features cpu-arm-aprofile-lift,jit-x86 -- --engine interp
-cargo bench --bench arm32_dispatch --features cpu-arm-aprofile-lift,jit-x86 -- --engine jit-host
+cargo bench --bench arm32_dispatch --features cpu-arm-aprofile-lift,cpu-arm-aprofile-neon,jit-x86 -- --engine interp
+cargo bench --bench arm32_dispatch --features cpu-arm-aprofile-lift,cpu-arm-aprofile-neon,jit-x86 -- --engine jit-host
 ```
 
 ### Cortex-A53 in AArch32

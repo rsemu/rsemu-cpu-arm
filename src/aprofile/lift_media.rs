@@ -221,7 +221,7 @@ pub(in crate::aprofile) fn helper(id: u32, args: &[u128]) -> Option<(u128, u128)
             (result as u32, (result >> 32) as u32)
         }
         HIGH => (media::high_product(a, b, c, id & 1 != 0, id & 2 != 0), 0),
-        _ => return None,
+        _ => return super::helper_beyond(id, args),
     };
     Some((lo.into(), hi.into()))
 }

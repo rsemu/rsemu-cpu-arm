@@ -67,7 +67,9 @@
 //! `S` forms, `LDM` with `^`), one before ARMv7 through the ALU in ARM state
 //! (the low bits stay in `R15`), `ADD pc, Rm` in Thumb state, a store of the
 //! PC, the user-bank and base-in-list block transfers, the unprivileged and
-//! exclusive accesses, and everything that is not integer code.
+//! exclusive accesses, and everything that is not integer code — but for
+//! VFP, which `lift_vfp.rs` lifts in a run that began with the unit usable
+//! (slots 24–56, `D0`–`D31` and `FPSCR`).
 
 use super::Arch;
 use super::isa::{
@@ -86,7 +88,28 @@ use rsemu_ir::{
 
 #[path = "lift_media.rs"]
 mod packed;
+
+#[cfg(feature = "cpu-arm-aprofile-vfp")]
+#[path = "lift_vfp.rs"]
+mod float;
+
 pub(super) use packed::helper;
+
+/// A helper id the packed arithmetic (`lift_media.rs`) does not know: the
+/// floating point's (`lift_vfp.rs`), whose ids are above it.
+///
+/// Asked from the packed helper's last arm rather than ahead of it: a test
+/// of the id in front of both measured two host instructions on every
+/// packed helper, and what a floating-point helper does is hundreds.
+fn helper_beyond(id: u32, args: &[u128]) -> Option<(u128, u128)> {
+    #[cfg(feature = "cpu-arm-aprofile-vfp")]
+    return float::helper(id, args);
+    #[cfg(not(feature = "cpu-arm-aprofile-vfp"))]
+    {
+        let _ = (id, args);
+        None
+    }
+}
 
 pub(super) const MAX: usize = 32;
 pub(super) const PC: RegSlot = RegSlot(15);
@@ -95,8 +118,14 @@ pub(super) const IT: RegSlot = RegSlot(22);
 /// `CPSR.T`, as zero or one. Named only by an exit that interworks; every
 /// other exit leaves the state the block was lifted for.
 pub(super) const T: RegSlot = RegSlot(23);
+/// `D0`'s slot, the first of thirty-two of sixty-four bits each, and
+/// `FPSCR`'s: read and written only by a block lifted with the
+/// floating-point unit on (`lift_vfp.rs`), and a host's to fill only for a
+/// run that may hold one.
+pub(super) const D0: u16 = 24;
+pub(super) const FPSCR: RegSlot = RegSlot(56);
 /// How many slots a host of these blocks keeps.
-pub(super) const SLOT_COUNT: usize = 24;
+pub(super) const SLOT_COUNT: usize = 57;
 const FLAG_SLOTS: [RegSlot; 6] = [
     RegSlot(16),
     RegSlot(17),
@@ -537,17 +566,42 @@ fn classify(arch: &Arch, thumb: bool, op: Insn) -> Option<Kind> {
 /// Returns the block, the instructions in it and the words they are, which
 /// on a part with Thumb-2 is not the same number. `None` when the first
 /// instruction is not one this lifts: the interpreter has it.
+///
+/// `float` says the block is for a run in which every VFP instruction
+/// passes its checks of the unit (`lift_vfp.rs`, "When"); without it one
+/// ends the block. And whether a word of the VFP space was met — whether
+/// `float` had anything to decide — is the second thing returned: a block
+/// that met none is the same block either way.
 pub(super) fn lift(
     arch: &Arch,
     start: u32,
     thumb: bool,
+    float: bool,
+    key: u64,
+    words: &[u32],
+) -> (Option<(Block, usize, usize)>, bool) {
+    let mut met = false;
+    let lifted = lift_block(arch, start, thumb, float, &mut met, key, words);
+    (lifted, met)
+}
+
+fn lift_block(
+    arch: &Arch,
+    start: u32,
+    thumb: bool,
+    float: bool,
+    met: &mut bool,
     key: u64,
     words: &[u32],
 ) -> Option<(Block, usize, usize)> {
+    #[cfg(not(feature = "cpu-arm-aprofile-vfp"))]
+    let _ = (float, &met);
     let mut l = Lifter {
         b: BlockBuilder::new(u64::from(start), key),
         r: [None; 15],
         flags: [None; 6],
+        d: [None; 32],
+        fpscr: None,
         it: None,
         thumb,
         ticks: 0,
@@ -564,14 +618,17 @@ pub(super) fn lift(
         // What the instruction is, how many bytes of it there are, and the
         // taken target of a `CBZ`/`CBNZ`, which has no A32 counterpart.
         let mut compare_branch = None;
+        let mut raw = 0;
         let (cond, op, len) = if !thumb {
             let decoded = isa::decode_for(arch, word);
+            raw = decoded.raw;
             (decoded.cond, decoded.insn, 4)
         } else if arch.ext.thumb2 && thumb2::is_32bit(word as u16) {
             let Some(&second) = words.get(used + 1) else {
                 break;
             };
             let decoded = thumb2::decode_for(arch, word as u16, second as u16);
+            raw = decoded.raw;
             (decoded.cond, decoded.insn, 4)
         } else {
             match thumb::decode_for(arch, word as u16) {
@@ -626,7 +683,35 @@ pub(super) fn lift(
         } else {
             cond
         };
-        let Some(kind) = classify(arch, thumb, op) else {
+        // A word of the VFP space is the unit's before it is anything else
+        // (`Exec::execute_arm`): one a block holds, in a run lifted for the
+        // unit, and the end of the block otherwise — as is the
+        // unconditional space, which is Armv8's and Advanced SIMD's.
+        #[cfg(feature = "cpu-arm-aprofile-vfp")]
+        let vfp = if arch.ext.vfp.is_some() && super::vfpisa::is_vfp_space(raw) {
+            *met = true;
+            if !float || raw >> 28 == 0xf {
+                break;
+            }
+            let Some(insn) = float::decode(arch, raw) else {
+                break;
+            };
+            Some(insn)
+        } else {
+            None
+        };
+        #[cfg(not(feature = "cpu-arm-aprofile-vfp"))]
+        let vfp: Option<::core::convert::Infallible> = {
+            let _ = raw;
+            None
+        };
+        // It makes an access, or a call there is no need to make when its
+        // condition fails.
+        let kind = if vfp.is_some() {
+            Kind::Guarded
+        } else if let Some(kind) = classify(arch, thumb, op) {
+            kind
+        } else {
             break;
         };
         let next = pc.wrapping_add(len);
@@ -686,6 +771,7 @@ pub(super) fn lift(
             return Some((l.finish(), count, used));
         }
         let before = (l.r, l.flags);
+        let before_float = (l.d, l.fpscr);
         // What a skipped instruction must not do -- make an access, spend a
         // cycle -- is branched over. Everything else is computed either way
         // and selected below, which costs a block no boundary.
@@ -696,12 +782,17 @@ pub(super) fn lift(
             }
             _ => None,
         };
-        l.instruction(op, visible);
+        match vfp {
+            #[cfg(feature = "cpu-arm-aprofile-vfp")]
+            Some(insn) => l.float(insn, visible),
+            _ => l.instruction(op, visible),
+        }
         if let Some(over) = over {
             l.land(over);
         }
         if let Some(pass) = pass {
             l.predicate(pass, before);
+            l.predicate_float(pass, before_float);
         }
         pc = next;
     }
@@ -716,6 +807,9 @@ struct Lifter {
     b: BlockBuilder,
     r: [Option<Temp>; 15],
     flags: [Option<Temp>; 6],
+    /// `D0`–`D31` and `FPSCR` where a block has written them.
+    d: [Option<Temp>; 32],
+    fpscr: Option<Temp>,
     /// `ITSTATE` where it is no longer the entry's: live from the first `IT`.
     it: Option<ItState>,
     thumb: bool,
@@ -783,6 +877,14 @@ impl Lifter {
             if let Some(t) = t {
                 live.push((slot, t));
             }
+        }
+        for (i, t) in self.d.iter().enumerate() {
+            if let Some(t) = t {
+                live.push((RegSlot(D0 + i as u16), *t));
+            }
+        }
+        if let Some(t) = self.fpscr {
+            live.push((FPSCR, t));
         }
         self.b.insn_start(InsnStart {
             pc: pc.into(),
@@ -1054,6 +1156,25 @@ impl Lifter {
                 let old = prior.unwrap_or_else(|| self.b.get_slot(flag_type(i), FLAG_SLOTS[i]));
                 self.flags[i] = Some(self.select(flag_type(i), pass, now, old));
             }
+        }
+    }
+
+    /// [`Lifter::predicate`] for the floating-point registers and `FPSCR`.
+    fn predicate_float(&mut self, pass: Temp, (d, fpscr): ([Option<Temp>; 32], Option<Temp>)) {
+        for (n, prior) in d.into_iter().enumerate() {
+            if let Some(now) = self.d[n]
+                && Some(now) != prior
+            {
+                let old =
+                    prior.unwrap_or_else(|| self.b.get_slot(Type::I64, RegSlot(D0 + n as u16)));
+                self.d[n] = Some(self.select(Type::I64, pass, now, old));
+            }
+        }
+        if let Some(now) = self.fpscr
+            && Some(now) != fpscr
+        {
+            let old = fpscr.unwrap_or_else(|| self.b.get_slot(Type::I32, FPSCR));
+            self.fpscr = Some(self.select(Type::I32, pass, now, old));
         }
     }
 

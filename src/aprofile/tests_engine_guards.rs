@@ -311,15 +311,25 @@ struct Remapper {
     space: Arc<AddressSpace>,
     stores: [Arc<RamStore>; 2],
     every: u64,
+    /// Which of every `every` stores it is: the last, unless said.
+    at: u64,
     told: AtomicU64,
     mapped: Mutex<MappingId>,
 }
 
 impl Remapper {
     fn attach(m: &Machine, every: u64) -> Arc<Remapper> {
-        let stores = [0x11u8, 0x77].map(|fill| {
-            let ram = Arc::new(RamStore::new(0x1000));
+        Remapper::attach_at(m, every, 0, [12, 12])
+    }
+
+    /// [`Remapper::attach`], moving the map at store `at` of every `every`,
+    /// between two stores whose dirty logs have a bit for `1 << bits`
+    /// bytes each, and are clear.
+    fn attach_at(m: &Machine, every: u64, at: u64, bits: [u32; 2]) -> Arc<Remapper> {
+        let stores = [(0x11u8, bits[0]), (0x77, bits[1])].map(|(fill, bits)| {
+            let ram = Arc::new(RamStore::with_page_bits(0x1000, bits));
             ram.write_at(0, &[fill; 0x1000]).expect("fits");
+            ram.clear_dirty();
             ram
         });
         let mapped = m
@@ -331,6 +341,7 @@ impl Remapper {
             space: Arc::clone(&m.space),
             stores,
             every,
+            at,
             told: AtomicU64::new(0),
             mapped: Mutex::new(mapped),
         });
@@ -348,7 +359,7 @@ impl crate::aprofile::monitor::GlobalMonitor for Remapper {
     }
     fn observe_store(&self, _: rsemu_core::space::RequesterId, _: u64, _: u32) {
         let told = self.told.fetch_add(1, Relaxed) + 1;
-        if !told.is_multiple_of(self.every) {
+        if told % self.every != self.at {
             return;
         }
         let next = &self.stores[(told / self.every % 2) as usize];
@@ -828,5 +839,242 @@ fn an_mmu_that_keeps_no_stamp_gives_generated_code_nothing() {
         compare(&reference, &target, 30_000);
         assert!(frames(&reference) == frames(&target));
         assert_eq!(target.cpu.jit_inlined(), (0, 0));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The dirty log, and the stores generated code makes without looking at it
+// ---------------------------------------------------------------------------
+
+/// [`machine`] over RAM whose dirty log has a bit for every `1 << bits`
+/// bytes, with a second RAM of three pages, its log in units of thirty-two
+/// bytes, mapped eight bytes past a page boundary at `0x0300_0008`: a
+/// mapping whose units do not begin where its pages do.
+fn machine_logging(
+    cfg: Config,
+    image: &[u8],
+    engine: Engine,
+    bits: u32,
+) -> (Machine, [Arc<RamStore>; 2]) {
+    let ram = Arc::new(RamStore::with_page_bits(RAM_SIZE, bits));
+    ram.write_at(0, image).expect("fits");
+    let aside = Arc::new(RamStore::with_page_bits(0x3000, 5));
+    let space = Arc::new(AddressSpace::new("cpu", 32).with_unassigned(UnassignedPolicy::FAULT));
+    space
+        .topology()
+        .map(Region::ram("ram", Arc::clone(&ram)), 0)
+        .expect("maps");
+    space
+        .topology()
+        .map(Region::ram("aside", Arc::clone(&aside)), 0x0300_0008)
+        .expect("maps");
+    let cpu = Arm::new(cfg).with_engine(engine);
+    cpu.attach_space(Arc::clone(&space));
+    (Machine { cpu, space }, [ram, aside])
+}
+
+/// Every store a machine's global monitor is told of, folded in order.
+#[derive(Debug, Default)]
+struct Told(AtomicU64);
+
+impl crate::aprofile::monitor::GlobalMonitor for Told {
+    fn mark(&self, _: rsemu_core::space::RequesterId, _: u64, _: u32) {}
+    fn store_exclusive(&self, _: rsemu_core::space::RequesterId, _: u64, _: u32) -> bool {
+        true
+    }
+    fn observe_store(&self, _: rsemu_core::space::RequesterId, pa: u64, size: u32) {
+        let folded = self.0.load(Relaxed);
+        self.0.store(
+            folded
+                .rotate_left(7)
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                .wrapping_add(pa * 8 + u64::from(size)),
+            Relaxed,
+        );
+    }
+}
+
+/// A store generated code makes is not looked up in the RAM's dirty log
+/// when the one before it, in the same run, marked the unit of the log it
+/// lands in. What the log says afterwards is what the interpreter's says,
+/// unit for unit: whatever size the units are, wherever they begin against
+/// the pages, with the log read and cleared between any two runs — and,
+/// with the MMU on over frames out of order, at the frame each store went
+/// to, which a machine's global monitor is told of.
+#[test]
+fn a_store_in_generated_code_marks_the_unit_of_the_log_it_lands_in() {
+    // Words twelve bytes apart round the second page of the RAM set aside,
+    // so that neighbours fall now in one unit and now in two, and the same
+    // round a page of the other RAM, whose log is laid out differently.
+    let strided = thumb(&[
+        0xf04f, 0x7640, // 00: mov.w   r6, #0x3000000
+        0xf506, 0x5680, // 04: add.w   r6, r6, #0x1000
+        0x2200, // 08: movs    r2, #0
+        0xf44f, 0x3480, // 0a: mov.w   r4, #0x10000
+        0x3501, // 0e: adds    r5, #1
+        0x50b5, // 10: str     r5, [r6, r2]
+        0x50a5, // 12: str     r5, [r4, r2]          @ and in the other RAM
+        0x320c, // 14: adds    r2, #12
+        0x0512, // 16: lsls    r2, r2, #20
+        0x0d12, // 18: lsrs    r2, r2, #20
+        0xe7f8, // 1a: b.n     e
+    ]);
+    let logs = |rams: &[Arc<RamStore>; 2]| [dirty(&rams[0]), dirty(&rams[1])];
+    for cfg in parts() {
+        for bits in [3, 5, 12, 14] {
+            for (n, program) in [strided.clone(), copy_program(), memory_program()]
+                .into_iter()
+                .enumerate()
+            {
+                let bytes = image(&program);
+                for engine in [Engine::Jit, Engine::JitHost] {
+                    let (reference, ours) = machine_logging(cfg, &bytes, Engine::Interp, bits);
+                    let (target, theirs) = machine_logging(cfg, &bytes, engine, bits);
+                    compare_with_memory(&reference, &target, 4096);
+                    for k in 0..400u64 {
+                        for rams in [&ours, &theirs] {
+                            rams[0].clear_dirty();
+                            rams[1].clear_dirty();
+                        }
+                        compare_with_memory(&reference, &target, k * 7 % 61 + 1);
+                        assert_eq!(logs(&ours), logs(&theirs), "{bits} bits, run {k}");
+                    }
+                    compare_with_memory(&reference, &target, 20_000);
+                    assert_eq!(logs(&ours), logs(&theirs), "{bits} bits");
+                    let (_, stores) = target.cpu.jit_inlined();
+                    if NATIVE && engine == Engine::JitHost {
+                        assert!(stores > 1000, "{stores} stores in generated code");
+                        if n == 0 {
+                            assert!(dirty(&theirs[1]).len() > 100);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Translated, through the tables that put the pages of megabyte 1 at
+    // frames out of order, over a log whose units are sixteen pages: a
+    // store's neighbours in the log are not its neighbours in the program.
+    let mut words = PROLOGUE.to_vec();
+    words[0] = 0xe3a0_0903; // mov r0, #0xc000
+    words.extend(
+        &super::paged_program(&[])
+            .chunks(4)
+            .map(word)
+            .collect::<Vec<_>>()[7..],
+    );
+    for (cfg, open, _) in paging_parts() {
+        let bytes = paged_image(&arm(&words), open);
+        for engine in [Engine::Jit, Engine::JitHost] {
+            let build = |engine| {
+                let (m, rams) = machine_logging(cfg, &bytes, engine, 16);
+                let told = Arc::new(Told::default());
+                m.cpu.attach_global_monitor(
+                    Arc::clone(&told) as Arc<dyn crate::aprofile::monitor::GlobalMonitor>
+                );
+                (m, rams, told)
+            };
+            let (reference, ours, seen) = build(Engine::Interp);
+            let (target, theirs, got) = build(engine);
+            for ticks in [4096, 20_000] {
+                compare(&reference, &target, ticks);
+            }
+            for k in 0..300u64 {
+                for rams in [&ours, &theirs] {
+                    rams[0].clear_dirty();
+                }
+                compare(&reference, &target, k * 7 % 61 + 1);
+                assert_eq!(logs(&ours), logs(&theirs), "run {k}");
+                assert_eq!(seen.0.load(Relaxed), got.0.load(Relaxed), "run {k}");
+            }
+            compare(&reference, &target, 30_000);
+            assert_eq!(seen.0.load(Relaxed), got.0.load(Relaxed));
+            assert!(frames(&reference) == frames(&target));
+            assert_eq!(target.cpu.reg(9), 0, "nothing aborts");
+            assert_inlined(&target.cpu, engine);
+        }
+    }
+}
+
+/// A little-endian word of a program.
+fn word(bytes: &[u8]) -> u32 {
+    u32::from_le_bytes(bytes.try_into().expect("four bytes"))
+}
+
+/// What was noted of a store's place in the dirty log is noted of the RAM
+/// that was mapped there, and the address map can move inside a run. Two
+/// pages that share a slot of the table generated code reads are stored to
+/// in turn, so that each store to one takes the other out; the map moves at
+/// the third store of a round, from RAM whose log is in pages to RAM whose
+/// log is in doublewords; and the stores after it in the same block — one
+/// the core makes, which finds the page again, and two generated code makes
+/// through what the core found — are marked in the RAM that is there now,
+/// one unit each. So are the stores of the runs after it, which find the
+/// log laid out as it was not when they last looked.
+#[test]
+fn a_note_of_the_dirty_log_does_not_outlive_the_address_map_it_was_made_under() {
+    let program = thumb(&[
+        0xf04f, 0x7600, // 00: mov.w   r6, #0x2000000
+        0xf04f, 0x7710, // 04: mov.w   r7, #0x2400000
+        0x2200, // 08: movs    r2, #0
+        0x3501, // 0a: adds    r5, #1
+        0x603d, // 0c: str     r5, [r7, #0]          @ takes the page at r6 out
+        0x60b5, // 0e: str     r5, [r6, #8]          @ the core's: finds it
+        0x50b5, // 10: str     r5, [r6, r2]          @ the map may move here
+        0x603d, // 12: str     r5, [r7, #0]
+        0x60b5, // 14: str     r5, [r6, #8]
+        0x50b5, // 16: str     r5, [r6, r2]
+        0xf502, 0x6300, // 18: add.w   r3, r2, #0x800
+        0x50f5, // 1c: str     r5, [r6, r3]
+        0x3208, // 1e: adds    r2, #8
+        0x0552, // 20: lsls    r2, r2, #21
+        0x0d52, // 22: lsrs    r2, r2, #21
+        0xe7f1, // 24: b.n     a
+    ]);
+    for cfg in parts() {
+        let bytes = image(&program);
+        for engine in [Engine::Jit, Engine::JitHost] {
+            let build = |engine| {
+                let m = machine(cfg, &bytes, engine);
+                m.space
+                    .topology()
+                    .map(
+                        Region::ram("beside", Arc::new(RamStore::new(0x1000))),
+                        0x0240_0000,
+                    )
+                    .expect("maps");
+                // Seven stores a round: the third of every twentieth
+                // round, the first time after the block has been compiled
+                // and has stored to the RAM whose log is in pages.
+                let remapper = Remapper::attach_at(&m, 140, 136, [12, 3]);
+                (m, remapper)
+            };
+            let (reference, ours) = build(Engine::Interp);
+            let (target, theirs) = build(engine);
+            // Short of the round in which r2 comes back to where it began,
+            // after which a unit left unmarked would be marked anyway.
+            for k in 0..40 {
+                compare(&reference, &target, k % 5 + 11);
+            }
+            while target.cpu.reg(5) < 200 {
+                compare(&reference, &target, 500);
+            }
+            assert!(target.cpu.reg(5) < 250, "{} rounds", target.cpu.reg(5));
+            assert_eq!(ours.told.load(Relaxed), theirs.told.load(Relaxed));
+            assert!(theirs.told.load(Relaxed) > 9 * 140);
+            for (a, b) in ours.stores.iter().zip(&theirs.stores) {
+                let (mut x, mut y) = ([0u8; 0x1000], [0u8; 0x1000]);
+                a.read_at(0, &mut x).expect("in range");
+                b.read_at(0, &mut y).expect("in range");
+                assert!(x == y, "the bytes");
+                assert_eq!(dirty(a), dirty(b), "the dirty log");
+            }
+            assert!(dirty(&theirs.stores[1]).len() > 20);
+            assert_translated(&target.cpu, engine);
+            let (_, stores) = target.cpu.jit_inlined();
+            if NATIVE && engine == Engine::JitHost {
+                assert!(stores > 200, "{stores} stores in generated code");
+            }
+        }
     }
 }

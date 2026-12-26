@@ -342,11 +342,50 @@ secondary reference for the exception model.
   core the TLB hit to count; an inline store leaves it everything its own
   store does after the bytes: the RAM's dirty log, the space's and the
   machine's exclusive monitors, and the check against the running block
-  and the pages of checked code. A store page is entered only where the
+  and the pages of checked code. The dirty log is the one of those kept
+  from being done again and again: the shadow remembers the last eight
+  units of the log generated code's stores marked (`cp::Shadow::marked`,
+  direct-mapped on the page; `Tlb::mark`, `Tlb::marked`), each as the
+  virtual range that lies in one unit — the unit is the RAM's own
+  (`RamStore::page_size`), found from the mapping the address map had
+  when it was marked, and clamped to the four-kibibyte page — and a store
+  inside one is not marked again. What is remembered is emptied where the
+  shadow is synchronised, which is once at the start of every run, so
+  nothing that reads and clears the log between two runs is missed, and
+  it is only ever filled under the address map the run began under.
+  Splitting the monitors' part from it into a call of its own measured
+  slower than the one inlined body. A store page is entered only where the
   core's own block store would be made (RAM mapped in this space, with no
   other write target). `defers_loads` is not answered: it would charge a
   tick a load here does not cost. Not opted in: the v7-M and A64 hosts,
-  whose `stretch` is more than an addition. Held to the interpreter's saved state by `aprofile/tests_engine.rs`
+  whose `stretch` is more than an addition. **VFP in blocks**
+  (`lift_vfp.rs`, with `cpu-arm-aprofile-vfp`): `D0`-`D31` and `FPSCR`
+  are slots 24-56, copied in at the start of a run and back at its end,
+  and only in a run `Exec::lifts_float` allows — the unit present, both
+  coprocessors granted at the run's privilege, `FPEXC.EN` set and
+  `FPSCR.Len`/`Stride` zero, which are the checks every one of these
+  instructions makes first and which nothing a block does can change. A
+  source lifted with VFP in it is entered only by a run of the kind it
+  was lifted for (`Source::float`), and in any other run the lift stops
+  in front of the first VFP instruction, so a disabled unit traps in the
+  interpreter. The transfers are the interpreter's word accesses in its
+  order with its cycles; the arithmetic, the comparisons and the
+  conversions are pure helpers that call the interpreter's own functions
+  (`vfp.rs`) with `FPSCR` as an argument and answer the `FPSCR` that
+  follows, so there is one implementation of rounding and of the
+  exception bits. The part's own refusals (VFPv3 instructions on VFPv2,
+  `D16` and up on a D16 unit, the UNPREDICTABLE register choices) are
+  made by `lift_vfp::decode`, and what it refuses is the interpreter's.
+  Advanced SIMD is not lifted: `VLD1`/`VST1` are an access an element in
+  the interpreter (`Exec::neon_memory`), in element order, with the
+  alignment a hint asks for checked first, and a block would have to make
+  the same accesses one by one to leave the same counts — the lifter has
+  no Advanced SIMD decoder yet, and the row that measures it (`t2-neon`)
+  is the interpreter's. Not done either: one TLB entry for a
+  whole four-kibibyte small page. The core's TLB keeps kibibytes and
+  charges a walk for each it has not seen; an entry for the page would
+  serve three kibibytes without the walk the interpreter is charged
+  today, so cycle counts would move on every engine. Held to the interpreter's saved state by `aprofile/tests_engine.rs`
   and `tests_engine_t2.rs`: every small budget, interrupts at every phase of
   an `IT` block, random streams of lifted, unlifted and UNPREDICTABLE
   Thumb-2 with loads and stores, indirect branches, table branches,
@@ -377,7 +416,21 @@ secondary reference for the exception model.
   is given no page at all). `PRRR`, `NMRR` and `SCTLR.TRE` change memory
   attributes only, which this core does not model, and `SCTLR.WXN`/`UWXN`
   are not implemented by the parts here; the RAM's dirty log has no
-  switch, so an inline store always marks it. The README has what is and is not translated and the
+  switch, so an inline store always marks it or lands in a unit this run
+  has marked, and the same file holds that to the log itself: a RAM whose
+  log has units of any size, beginning anywhere against the pages, the
+  log read and cleared between any two runs, the MMU on over frames out
+  of order, and the
+  address map moved in the middle of a run to RAM with a log of another
+  unit. `tests_engine_vfp.rs` is the same differential for VFP: random
+  streams of the whole VFP space in both instruction sets on a VFPv2 D16,
+  a VFPv3 D32 and an Armv8 part, under conditions and in `IT` blocks,
+  with NaNs, subnormals and every rounding mode, transfers that fault and
+  that name the PC, interrupts and every small budget, and a program of
+  doubles that must run in blocks until the unit is disabled, a vector
+  length is set, the privilege drops to one without the unit, or one of
+  the two coprocessors is denied — after which every instruction of it
+  must be the interpreter's. The README has what is and is not translated and the
   measurements (`benches/arm32_dispatch`, rows `t2-*`).
 - **The system count can come from outside the core** (`counter.rs`:
   `CounterSource`, `ClockCounter`; `a64::Cpu::attach_counter`,
