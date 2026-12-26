@@ -364,7 +364,20 @@ secondary reference for the exception model.
   the domains and the ASID changed under the program, privileged pages
   met again from User mode, a small page with one forbidden subpage, tiny
   pages in and out of order, and random streams of every access form over
-  RAM, a device beside RAM, a hole and paged memory. The README has what is and is not translated and the
+  RAM, a device beside RAM, a hole and paged memory. `tests_engine_guards.rs`
+  goes through what changes the meaning of an address with a page in
+  generated code's hands: a walk taken back by a watch that refused the
+  access, memory behind a filter region (loads inline, stores never), the
+  address map moved in the middle of a run from a store the run makes, the
+  access flag under `SCTLR.AFE` with each TLB invalidation after it is
+  cleared again, `SCTLR.M` and `SCTLR.AFE` toggled, a table entry
+  rewritten with and without each invalidation, `TTBCR.N` moving a region
+  to `TTBR1`, the FCSE process identifier with the MMU on and off, a
+  snapshot loaded, a reset, and an MMU that keeps no regime stamp (which
+  is given no page at all). `PRRR`, `NMRR` and `SCTLR.TRE` change memory
+  attributes only, which this core does not model, and `SCTLR.WXN`/`UWXN`
+  are not implemented by the parts here; the RAM's dirty log has no
+  switch, so an inline store always marks it. The README has what is and is not translated and the
   measurements (`benches/arm32_dispatch`, rows `t2-*`).
 - **The system count can come from outside the core** (`counter.rs`:
   `CounterSource`, `ClockCounter`; `a64::Cpu::attach_counter`,

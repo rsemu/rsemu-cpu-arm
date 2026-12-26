@@ -764,7 +764,19 @@ impl<'a, 'e> Host<'a, 'e> {
     /// guard, which a write through a host address does not, and makes the
     /// regime one that another core can move under a block. The flag is
     /// asked when a run begins, as `ExclusiveMonitor::is_shared` says to.
+    ///
+    /// None under an MMU that keeps no stamp ([`Mmu::regime_stamp`]): what
+    /// it would say of its regime at the next instruction is not known.
+    ///
+    /// [`Mmu::regime_stamp`]: crate::aprofile::cp::Mmu::regime_stamp
     fn plan(&mut self) -> Option<(MemPlan, MemPlan)> {
+        // The regime the run sampled has to be one that is known to stand:
+        // the core makes no access of a block's under an MMU that keeps no
+        // stamp (`Exec::lifted_address`), and generated code is given
+        // nothing the core would not do itself.
+        if self.regime_moved() {
+            return None;
+        }
         let exec = &mut *self.exec;
         let ctx = exec.shadow_context();
         if exec.space.monitor().is_shared() || !exec.tlb.shadow_holds(ctx.translating) {

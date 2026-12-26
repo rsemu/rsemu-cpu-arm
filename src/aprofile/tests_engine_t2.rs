@@ -2913,3 +2913,7 @@ fn a_store_into_the_running_block_after_one_into_another_page_ends_the_run() {
         }
     }
 }
+
+#[cfg(feature = "std")]
+#[path = "tests_engine_guards.rs"]
+mod guards;
