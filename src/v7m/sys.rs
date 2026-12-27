@@ -408,16 +408,14 @@ pub const CPUID_CORTEX_M4: u32 = 0x410f_c241;
 /// The default `CPUID` value for a Cortex-M7 r1p0: part number `0xC27`.
 pub const CPUID_CORTEX_M7: u32 = 0x411f_c271;
 
-/// The fields of an SC300's `CPUID` that can be stated: implementer `0x41`
-/// (ARM) and architecture `0xF` (ARMv7-M), the two DDI 0403E B4.1.2 fixes for
-/// an ARM-designed ARMv7-M part.
+/// `CPUID` for an SC300 r0p1: implementer `0x41`, variant 0, architecture
+/// `0xF` (ARMv7-M), part number `0xC33`, revision 1.
 ///
-/// Variant, part number and revision read as zero because **they are not
-/// published** (the SC300 TRM is under NDA, and CMSIS `core_sc300.h` names
-/// the fields without giving values), not because they are zero. A board
-/// modelling real SC300 silicon sets the value it reads with
-/// [`Config::cpuid`](super::Config::cpuid) or the `cpuid` property.
-pub const CPUID_SC300: u32 = 0x410f_0000;
+/// The SC300 TRM is under NDA, so this is not from a document: it is the
+/// value the project owner read from `0xE000ED00` on SC300 silicon. Another
+/// revision reads differently, and a board that models one sets the value
+/// with [`Config::cpuid`](super::Config::cpuid) or the `cpuid` property.
+pub const CPUID_SC300: u32 = 0x410f_c331;
 
 /// SysTick control and status. A read clears COUNTFLAG.
 pub(super) const SYST_CSR: u32 = 0xe000_e010;

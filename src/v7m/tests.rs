@@ -1050,10 +1050,8 @@ fn a_cortex_m3_has_no_dsp_extension() {
 fn the_sc300_is_a_cortex_m3_with_its_own_cpuid_and_vtor() {
     let sc = Config::SC300;
     assert_eq!(sc.cpuid, CPUID_SC300);
-    // Implementer ARM, architecture ARMv7-M: the two fields DDI 0403E
-    // B4.1.2 fixes. The rest is not published.
-    assert_eq!(sc.cpuid >> 24, 0x41);
-    assert_eq!((sc.cpuid >> 16) & 0xf, 0xf);
+    // r0p1, part number 0xC33: read from SC300 silicon.
+    assert_eq!(sc.cpuid, 0x410f_c331);
     assert_eq!(sc.arch, Arch::V7m);
     assert!(!sc.is_v6m() && !sc.is_v8m());
     assert_eq!(sc.ext, Extensions::CORTEX_M3);

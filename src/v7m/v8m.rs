@@ -184,8 +184,7 @@ pub const CPUID_CORTEX_M33: u32 = 0x410f_d214;
 /// `Variant` and the minor in `Revision`. The part number is in the
 /// Cortex-M35P TRM (100883), which Arm distributes only on request, and no
 /// permissively licensed source this project may read prints it; the field
-/// reads zero rather than carry a number of unknown provenance, as
-/// [`CPUID_SC300`](super::CPUID_SC300)'s does. A board that knows its
+/// reads zero rather than carry a number of unknown provenance. A board that knows its
 /// silicon's value sets [`Config::cpuid`](super::Config::cpuid) (or the
 /// `cpuid` property).
 pub const CPUID_CORTEX_M35P: u32 = 0x411f_0001;

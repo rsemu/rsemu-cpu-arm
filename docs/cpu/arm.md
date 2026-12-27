@@ -199,8 +199,8 @@ secondary reference for the exception model.
   `Config::SC300` (`part = "sc300"`, no feature beyond `cpu-arm-v7m`) is
   ARMv7-M with no DSP and no FPU, the optional PMSAv7 MPU modelled present
   (`mpu = false` for silicon without it), and two differences from the
-  Cortex-M3 preset: a `CPUID` carrying only the implementer and architecture
-  fields, because the SC300's part number is not published, and `VTOR`
+  Cortex-M3 preset: its `CPUID` (`0x410FC331`, r0p1 with part number `0xC33`, as read
+  from silicon: the TRM is not public), and `VTOR`
   implementing bits `[29:7]`, the layout CMSIS `core_sc300.h` gives it. Its
   anti-tampering features and `SFCR` are not modelled;
   `tests/conformance/ledgers/cpu-arm-v7m.txt` says so.

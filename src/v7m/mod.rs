@@ -1151,10 +1151,10 @@ impl Config {
     /// before r2p1, rather than DDI 0403E's `[31:7]` — so `VTOR` implements
     /// bits `[29:7]` and no table above `0x3FFFFF80` can be selected (the
     /// Cortex-M3 preset here is r2p1 and keeps `[31:7]`). A board whose
-    /// silicon left the MPU out says `mpu = false`. The `CPUID` part number
-    /// is not published; [`CPUID_SC300`] carries only the two fields
-    /// DDI 0403E fixes, and a board that knows its silicon's value sets
-    /// [`Config::cpuid`] (or the `cpuid` property).
+    /// silicon left the MPU out says `mpu = false`. [`CPUID_SC300`] is the
+    /// value read from r0p1 silicon (part number `0xC33`), not a published
+    /// one; a board modelling another revision sets [`Config::cpuid`] (or
+    /// the `cpuid` property).
     pub const SC300: Config = Config {
         ext: Extensions::SC300,
         cpuid: CPUID_SC300,
