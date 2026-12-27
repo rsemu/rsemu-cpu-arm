@@ -10,6 +10,11 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.4.25](https://github.com/rsemu/rsemu-cpu-arm/compare/v0.4.24...v0.4.25) - 2026-12-27
+
+### Fixed
+
+- *(cpu-arm)* give the SC300 the CPUID read from silicon
 ## [0.4.24](https://github.com/rsemu/rsemu-cpu-arm/compare/v0.4.23...v0.4.24) - 2026-12-26
 
 ### Fixed
