@@ -10,6 +10,13 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.4.27](https://github.com/rsemu/rsemu-cpu-arm/compare/v0.4.26...v0.4.27) - 2026-12-30
+
+### Other
+
+- *(v7m)* shorten narrow word accesses and classify fetch width once
+- *(neon)* translate packed integer arithmetic, masks, shifts and VEXT
+- *(arm)* keep Thumb IT groups together across translation windows
 ## [0.4.26](https://github.com/rsemu/rsemu-cpu-arm/compare/v0.4.25...v0.4.26) - 2026-12-30
 
 ### Other
