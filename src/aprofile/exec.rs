@@ -121,7 +121,7 @@ pub(super) mod engine;
 #[cfg_attr(not(feature = "cpu-arm-aprofile-neon"), allow(dead_code))]
 mod fpops;
 #[cfg(feature = "cpu-arm-aprofile-neon")]
-mod neon;
+pub(super) mod neon;
 /// The VFP executor: a child module, so it can reach this one's load/store
 /// path rather than growing a second one.
 #[cfg(feature = "cpu-arm-aprofile-vfp")]

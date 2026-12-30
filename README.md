@@ -101,6 +101,15 @@ coprocessors granted at the run's privilege and `FPSCR.Len`/`Stride`
 zero; in any other run the same instructions are the interpreter's, which
 is where they trap.
 
+With `cpu-arm-aprofile-neon`, A32 and Thumb-2 blocks also handle
+`VLD1` and `VST1` of one through four whole D registers, with byte,
+halfword, word or doubleword elements and all three writeback forms.
+Two word accesses per register suffice on aligned little-endian RAM.
+The cycle count still reflects each element access. The interpreter
+handles unaligned addresses, alignment faults, device memory and
+big-endian mappings. The shared register file stays in the interpreter
+when `CPACR` disables Advanced SIMD on a part that has it.
+
 Still interpreted: page walks, exceptions and returns from them (the `S`
 forms that write the PC, `LDM … ^`), the ALU writing the PC in ARM state
 before ARMv7 and with a register-specified shift, `ADD pc, Rm` in Thumb
@@ -108,7 +117,8 @@ state, `BLX pc`, `STM` of the PC, a block transfer that writes back a base
 it also transfers or has an empty list, the unprivileged and exclusive
 forms, multiplies and divides that name the PC, the halfword and dual
 multiplies, system instructions (`MRS`/`MSR`, `CPS`, `SVC`), coprocessor
-and Advanced SIMD instructions (`VLD1`/`VST1` among them), and of VFP
+and other Advanced SIMD instructions (including single-lane and
+interleaved transfers), and of VFP
 `VMSR`, the other system registers, the fixed-point and half-precision
 conversions, the moves of one word of a double and the Armv8 additions.
 No block runs while an
@@ -133,7 +143,7 @@ load:
 | `t2-copy` (word copy and fill, `LDM`/`STM`) | 851 | 220 |
 | `t2-vfp` (`VLDR`/`VSTR`, double arithmetic, `VCMP`) | 866 | 231 |
 | `t2-fcall` (calls saving `D8`/`D9`, `VPUSH`/`VPOP`) | 918 | 187 |
-| `t2-neon` (copy through `VLD1`/`VST1`, not translated) | 3462 | 3492 |
+| `t2-neon` (copy through `VLD1`/`VST1`) | 3496 | 440 |
 | `call` (ARM, `BL`/`BX lr`, `POP {…, pc}`) | 446 | 86 |
 | `mem` (ARM loads and stores) | 673 | 128 |
 | `a9-alu` (ARM data processing) | 469 | 52 |
@@ -188,10 +198,8 @@ What bounds each row now:
 - `t2-vfp`, `t2-fcall`: the arithmetic itself, which is software floating
   point (`rsemu-float`) at several hundred host instructions an
   operation, and the call that reaches it.
-- `t2-neon`: the interpreter. `VLD1`/`VST1` are not translated, and the
-  interpreter makes each as one access an element, which for the byte
-  elements a C library copies with is thirty-two accesses a register
-  list.
+- `t2-neon`: each four-register transfer uses eight word accesses.
+  Each store still needs the same checks as in `t2-copy`.
 - `t2-sha`, `t2-alu`, `t2-cond`, `t2-mul`, `a9-alu`: the generated code,
   and for short blocks the bookkeeping around each conditional branch
   inside a block.

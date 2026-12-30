@@ -37,7 +37,7 @@
 //! Left to the interpreter: `VMSR` and the other system registers (they
 //! change what a run was lifted for, or are privileged), the fixed-point
 //! and half-precision conversions, the word-of-a-double moves, the Armv8
-//! additions, and everything Advanced SIMD.
+//! additions, and Advanced SIMD apart from whole-register VLD1/VST1.
 
 use super::{D0, FPSCR, Lifter, Opcode, RegSlot, Temp, Type, Width};
 use crate::aprofile::Arch;
@@ -361,6 +361,46 @@ impl Lifter {
                 }
             }
             _ => unreachable!("checked during block selection"),
+        }
+    }
+
+    /// A8.8.320 and the matching store. In little-endian plain memory
+    /// a D register holds two consecutive words whatever the element
+    /// size. The normal word access path refuses devices, watches,
+    /// non-resident translations and unaligned addresses. Only the
+    /// interpreter can split accesses or deliver a Data Abort.
+    #[cfg(feature = "cpu-arm-aprofile-neon")]
+    pub(super) fn whole(&mut self, op: crate::aprofile::exec::neon::Whole, visible: u32) {
+        let base = self.reg(op.rn, visible);
+        let address = if op.alignment > 4 {
+            // Fold a stricter :64/:128/:256 requirement into the word
+            // alignment guard. Bit zero forces a miss in generated code
+            // and refusal in lifted_address *before* translation. The
+            // interpreter sees the original Rn and faults on that address.
+            let low = self.and_k(base, op.alignment - 1);
+            let zero = self.k32(0);
+            let ok = self.b.setcond(rsemu_ir::Cond::Eq, Type::I32, low, zero);
+            let one = self.k32(1);
+            let refused = self.bin(Opcode::OR, base, one);
+            self.select(Type::I32, ok, base, refused)
+        } else {
+            base
+        };
+        self.transfer(op.load, true, op.d, op.regs, address);
+        // transfer already charged two words per register plus one
+        // for a load. Charge the remaining element accesses, matching
+        // Exec::neon_transfer_d (a 64-bit lane is two word accesses).
+        let per = 8u64 >> op.size.min(2);
+        if per > 2 {
+            self.charge(u64::from(op.regs) * (per - 2));
+        }
+        if op.rm != 15 {
+            let delta = if op.rm == 13 {
+                self.k32(u32::from(op.regs) * 8)
+            } else {
+                self.reg(op.rm, visible)
+            };
+            self.r[op.rn as usize] = Some(self.bin(Opcode::ADD, base, delta));
         }
     }
 

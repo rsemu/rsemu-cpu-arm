@@ -1481,6 +1481,51 @@ fn write_vector(v: &mut VfpRegs, reg: u8, regs: u8, x: u128) {
     }
 }
 
+/// DDI 0406C B1.11.1, CheckAdvSIMDEnabled. CP10 and CP11 must
+/// agree. Treat D32DIS without ASEDIS (UNPREDICTABLE) as disabled.
+pub(in crate::aprofile) fn permitted(cpacr: u32, privileged: bool) -> bool {
+    let access = (cpacr >> 20) & 15;
+    (access == 15 || (access == 5 && privileged)) && cpacr >> 30 == 0
+}
+
+/// The part of the interpreter's decode that can run in translated blocks.
+/// All legality checks, including D register limits, belong to `decode`.
+#[cfg(feature = "cpu-arm-aprofile-lift")]
+pub(in crate::aprofile) struct Whole {
+    pub d: u8,
+    pub regs: u8,
+    pub rn: u8,
+    pub rm: u8,
+    pub load: bool,
+    pub alignment: u32,
+    pub size: u32,
+}
+
+#[cfg(feature = "cpu-arm-aprofile-lift")]
+pub(in crate::aprofile) fn whole(word: u32, thumb: bool) -> Option<Whole> {
+    let Vector { d, regs, operation } = decode(word, thumb)?;
+    let Operation::Memory(Memory {
+        load,
+        rn,
+        rm,
+        size,
+        alignment,
+        transfer: Transfer::Multiple,
+    }) = operation
+    else {
+        return None;
+    };
+    Some(Whole {
+        d,
+        regs,
+        rn,
+        rm,
+        load,
+        alignment,
+        size,
+    })
+}
+
 impl Exec<'_> {
     pub(super) fn execute_neon(&mut self, word: u32) -> Ex {
         let Some(Vector { d, regs, operation }) = decode(word, self.flag(psr::T)) else {
@@ -1492,14 +1537,7 @@ impl Exec<'_> {
             self.undefined_instruction();
             return Ok(());
         }
-        // B1.11.1 CheckAdvSIMDEnabled. CP10 and CP11 must agree.
-        // Treat D32DIS without ASEDIS (UNPREDICTABLE) as disabled.
-        let cpacr = self.regime.cp_access;
-        let access = (cpacr >> 20) & 15;
-        if !(access == 15 || (access == 5 && self.privileged()))
-            || cpacr >> 30 != 0
-            || !self.state.vfp.enabled()
-        {
+        if !permitted(self.regime.cp_access, self.privileged()) || !self.state.vfp.enabled() {
             self.fp_access_denied();
             return Ok(());
         }

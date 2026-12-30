@@ -562,3 +562,7 @@ fn a_block_of_doubles_is_not_run_with_one_coprocessor_denied() {
         }
     }
 }
+
+#[cfg(feature = "cpu-arm-aprofile-neon")]
+#[path = "tests_engine_neon.rs"]
+mod neon;
