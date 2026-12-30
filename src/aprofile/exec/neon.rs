@@ -206,14 +206,14 @@ impl Permutation {
     }
 }
 
-enum Immediate {
+pub(in crate::aprofile) enum Immediate {
     Move,
     Or,
     Clear,
 }
 
 #[derive(Clone, Copy)]
-enum Binary {
+pub(in crate::aprofile) enum Logic {
     And,
     Bic,
     Orr,
@@ -222,6 +222,11 @@ enum Binary {
     Bsl,
     Bit,
     Bif,
+}
+
+#[derive(Clone, Copy)]
+enum Binary {
+    Logical(Logic),
     Add,
     Sub,
     Mul,
@@ -279,6 +284,7 @@ impl Binary {
     /// have no 64-bit elements.
     fn decode(a: u32, b: bool, u: bool, size: u32) -> Option<Self> {
         use Binary::*;
+        use Logic::*;
         let small = size < 3;
         Some(match (a, b, u) {
             (0, false, _) if small => Halve {
@@ -292,8 +298,8 @@ impl Binary {
                 round: true,
                 subtract: false,
             },
-            (1, true, false) => [And, Bic, Orr, Orn][size as usize],
-            (1, true, true) => [Eor, Bsl, Bit, Bif][size as usize],
+            (1, true, false) => Logical([And, Bic, Orr, Orn][size as usize]),
+            (1, true, true) => Logical([Eor, Bsl, Bit, Bif][size as usize]),
             (2, false, _) if small => Halve {
                 unsigned: u,
                 round: false,
@@ -337,6 +343,7 @@ impl Binary {
     /// One D register of the result and whether any lane saturated.
     fn apply(&self, size: u32, d: u64, n: u64, m: u64) -> (u64, bool) {
         use Binary::*;
+        use Logic::*;
         let plain = |x| (x, false);
         let lanes = |f: &dyn Fn(u64, u64, u64) -> (u64, bool)| {
             let (mut result, mut saturated) = (0, false);
@@ -350,14 +357,16 @@ impl Binary {
         };
         let simple = |f: fn(u32, u64, u64) -> u64| lanes(&|_, n, m| (f(size, n, m), false));
         match *self {
-            And => plain(n & m),
-            Bic => plain(n & !m),
-            Orr => plain(n | m),
-            Orn => plain(n | !m),
-            Eor => plain(n ^ m),
-            Bsl => plain((n & d) | (m & !d)),
-            Bit => plain((n & m) | (d & !m)),
-            Bif => plain((n & !m) | (d & m)),
+            Logical(op) => plain(match op {
+                And => n & m,
+                Bic => n & !m,
+                Orr => n | m,
+                Orn => n | !m,
+                Eor => n ^ m,
+                Bsl => (n & d) | (m & !d),
+                Bit => (n & m) | (d & !m),
+                Bif => (n & !m) | (d & m),
+            }),
             Add => simple(lane::add),
             Sub => simple(lane::sub),
             Mul => simple(lane::mul),
@@ -1491,39 +1500,92 @@ pub(in crate::aprofile) fn permitted(cpacr: u32, privileged: bool) -> bool {
 /// The part of the interpreter's decode that can run in translated blocks.
 /// All legality checks, including D register limits, belong to `decode`.
 #[cfg(feature = "cpu-arm-aprofile-lift")]
-pub(in crate::aprofile) struct Whole {
+pub(in crate::aprofile) struct Lifted {
     pub d: u8,
     pub regs: u8,
-    pub rn: u8,
-    pub rm: u8,
-    pub load: bool,
-    pub alignment: u32,
-    pub size: u32,
+    pub op: InBlock,
 }
 
 #[cfg(feature = "cpu-arm-aprofile-lift")]
-pub(in crate::aprofile) fn whole(word: u32, thumb: bool) -> Option<Whole> {
+pub(in crate::aprofile) enum InBlock {
+    Whole {
+        rn: u8,
+        rm: u8,
+        load: bool,
+        alignment: u32,
+        size: u32,
+    },
+    Duplicate {
+        rt: u8,
+        size: u32,
+    },
+    Broadcast {
+        m: u8,
+        size: u32,
+        index: u32,
+    },
+    Lane {
+        rt: u8,
+        size: u32,
+        index: u32,
+        to_core: bool,
+        unsigned: bool,
+    },
+    Immediate {
+        op: Immediate,
+        value: u64,
+    },
+    Logical {
+        op: Logic,
+        n: u8,
+        m: u8,
+    },
+}
+
+#[cfg(feature = "cpu-arm-aprofile-lift")]
+pub(in crate::aprofile) fn liftable(word: u32, thumb: bool) -> Option<Lifted> {
     let Vector { d, regs, operation } = decode(word, thumb)?;
-    let Operation::Memory(Memory {
-        load,
-        rn,
-        rm,
-        size,
-        alignment,
-        transfer: Transfer::Multiple,
-    }) = operation
-    else {
-        return None;
+    let op = match operation {
+        Operation::Memory(Memory {
+            load,
+            rn,
+            rm,
+            size,
+            alignment,
+            transfer: Transfer::Multiple,
+        }) => InBlock::Whole {
+            rn,
+            rm,
+            load,
+            alignment,
+            size,
+        },
+        Operation::Duplicate { rt, size } => InBlock::Duplicate { rt, size },
+        Operation::Broadcast { m, size, index } => InBlock::Broadcast { m, size, index },
+        Operation::Scalar {
+            rt,
+            size,
+            index,
+            to_core,
+            unsigned,
+        } => InBlock::Lane {
+            rt,
+            size,
+            index,
+            to_core,
+            unsigned,
+        },
+        Operation::Immediate { op, value } => InBlock::Immediate { op, value },
+        Operation::Register {
+            op: Binary::Logical(op),
+            n,
+            m,
+            scalar: None,
+            ..
+        } => InBlock::Logical { op, n, m },
+        _ => return None,
     };
-    Some(Whole {
-        d,
-        regs,
-        rn,
-        rm,
-        load,
-        alignment,
-        size,
-    })
+    Some(Lifted { d, regs, op })
 }
 
 impl Exec<'_> {

@@ -68,7 +68,7 @@
 //! (the low bits stay in `R15`), `ADD pc, Rm` in Thumb state, a store of the
 //! PC, the user-bank and base-in-list block transfers, the unprivileged and
 //! exclusive accesses, and everything that is not integer code — but for
-//! VFP and whole-register VLD1/VST1, lifted with the unit usable
+//! VFP and the Advanced SIMD subset in `lift_neon.rs`, lifted with the unit usable
 //! (slots 24–56, `D0`–`D31` and `FPSCR`).
 
 use super::Arch;
@@ -590,7 +590,7 @@ enum Unit {
     #[cfg(feature = "cpu-arm-aprofile-vfp")]
     Scalar(super::vfpisa::VfpInsn),
     #[cfg(feature = "cpu-arm-aprofile-neon")]
-    Vector(super::exec::neon::Whole),
+    Vector(super::exec::neon::Lifted),
 }
 
 fn lift_block(
@@ -689,33 +689,37 @@ fn lift_block(
         } else {
             cond
         };
-        // The scalar window takes precedence as in execute_arm. The
-        // structure transfers are in the undefined space in both states.
-        #[cfg(feature = "cpu-arm-aprofile-neon")]
-        let vector = if arch.ext.neon && matches!(op, Insn::Undefined) {
-            super::exec::neon::whole(raw, thumb).map(Unit::Vector)
-        } else {
-            None
-        };
-        #[cfg(not(feature = "cpu-arm-aprofile-neon"))]
-        let vector: Option<Unit> = None;
+        // A7.8 shares the scalar CP11 window. As in execute_vfp,
+        // leave scalar forms to VFP before trying VDUP and narrow
+        // VMOV. Other SIMD operations occupy the undefined space.
         #[cfg(feature = "cpu-arm-aprofile-vfp")]
-        let unit = if arch.ext.vfp.is_some() && super::vfpisa::is_vfp_space(raw) {
-            // The unconditional space is Armv8's and Advanced SIMD's.
-            if raw >> 28 == 0xf {
+        let unit = {
+            let scalar = arch.ext.vfp.is_some() && super::vfpisa::is_vfp_space(raw);
+            if scalar && raw >> 28 == 0xf {
                 break;
             }
-            let Some(insn) = float::decode(arch, raw) else {
-                break;
+            let unit = if scalar {
+                float::decode(arch, raw).map(Unit::Scalar)
+            } else {
+                None
             };
-            Some(Unit::Scalar(insn))
-        } else {
-            vector
+            #[cfg(feature = "cpu-arm-aprofile-neon")]
+            let unit = unit.or_else(|| {
+                if arch.ext.neon && (scalar || matches!(op, Insn::Undefined)) {
+                    super::exec::neon::liftable(raw, thumb).map(Unit::Vector)
+                } else {
+                    None
+                }
+            });
+            if scalar && unit.is_none() {
+                break;
+            }
+            unit
         };
         #[cfg(not(feature = "cpu-arm-aprofile-vfp"))]
-        let unit = {
+        let unit: Option<Unit> = {
             let _ = raw;
-            vector
+            None
         };
         // Remember the refusal too. Enabling the unit can turn this
         // instruction into one the same block can now hold.
@@ -806,7 +810,7 @@ fn lift_block(
             #[cfg(feature = "cpu-arm-aprofile-vfp")]
             Some(Unit::Scalar(insn)) => l.float(insn, visible),
             #[cfg(feature = "cpu-arm-aprofile-neon")]
-            Some(Unit::Vector(insn)) => l.whole(insn, visible),
+            Some(Unit::Vector(insn)) => l.vector(insn, visible),
             None => l.instruction(op, visible),
         }
         if let Some(over) = over {

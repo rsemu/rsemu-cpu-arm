@@ -110,6 +110,13 @@ handles unaligned addresses, alignment faults, device memory and
 big-endian mappings. The shared register file stays in the interpreter
 when `CPACR` disables Advanced SIMD on a part that has it.
 
+Blocks can also duplicate a core register or vector lane with `VDUP`,
+move bytes and halfwords between a core register and a lane, and apply
+`VMOV`, `VMVN`, `VORR` and `VBIC` immediates. The logical register forms
+are `VAND`, `VBIC`, `VORR` (including the `VMOV` alias), `VORN`, `VEOR`,
+`VBSL`, `VBIT` and `VBIF`. Both D and Q widths use the same register
+slots as scalar VFP.
+
 Still interpreted: page walks, exceptions and returns from them (the `S`
 forms that write the PC, `LDM … ^`), the ALU writing the PC in ARM state
 before ARMv7 and with a register-specified shift, `ADD pc, Rm` in Thumb
@@ -143,7 +150,7 @@ load:
 | `t2-copy` (word copy and fill, `LDM`/`STM`) | 851 | 220 |
 | `t2-vfp` (`VLDR`/`VSTR`, double arithmetic, `VCMP`) | 866 | 231 |
 | `t2-fcall` (calls saving `D8`/`D9`, `VPUSH`/`VPOP`) | 918 | 187 |
-| `t2-neon` (copy through `VLD1`/`VST1`) | 3496 | 440 |
+| `t2-neon` (copy through `VLD1`/`VST1`) | 3496 | 367 |
 | `call` (ARM, `BL`/`BX lr`, `POP {…, pc}`) | 446 | 86 |
 | `mem` (ARM loads and stores) | 673 | 128 |
 | `a9-alu` (ARM data processing) | 469 | 52 |

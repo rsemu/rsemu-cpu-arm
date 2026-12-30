@@ -203,3 +203,102 @@ fn a_cached_simd_block_obeys_cpacr_even_when_vfp_is_enabled() {
         }
     }
 }
+
+/// The core-register transfers share VFP's window. The others encode the
+/// A32 U bit at bit 28 of the T32 instruction. Vary the inputs on every
+/// trip around the loop, including the sign bits of narrow lanes.
+fn register_loop(in_thumb: bool) -> Vec<u8> {
+    let ops = [
+        0xeeee_1b90, // vdup.8 q15,r1
+        0xee81_2bb0, // vdup.16 d17,r2
+        0xee83_3b10, // vdup.32 d3,r3
+        0xee6f_3bf0, // vmov.8 d31[7],r3
+        0xee22_4bb0, // vmov.16 d18[2],r4
+        0xeeff_5bf0, // vmov.u8 r5,d31[7]
+        0xee7f_6bf0, // vmov.s8 r6,d31[7]
+        0xeeb2_7bb0, // vmov.u16 r7,d18[2]
+        0xee32_abb0, // vmov.s16 r10,d18[2]
+        0xf3c2_2e55, // vmov.i8 q9,#0xa5
+        0xf382_1e3a, // vmov.i64 d1,#0xff00ff00ff00ff00
+        0xf287_2c1f, // vmov.i32 d2,#0x7fff
+        0xf285_6a35, // vmvn.i16 d6,#0x5500
+        0xf285_6b15, // vorr.i16 d6,#0x5500
+        0xf387_693f, // vbic.i16 d6,#0xff
+        0xf201_0112, // vand d0,d1,d2
+        0xf213_0111, // vbic d0,d3,d1
+        0xf220_2150, // vorr q1,q0,q0
+        0xf231_0112, // vorn d0,d1,d2
+        0xf342_21fe, // veor q9,q9,q15
+        0xf311_0112, // vbsl d0,d1,d2
+        0xf321_0112, // vbit d0,d1,d2
+        0xf331_0112, // vbif d0,d1,d2
+        0xf3bf_0c41, // vdup.8 q0,d1[7]
+        0xf3be_2c42, // vdup.16 q1,d2[3]
+        0xf3bc_4c43, // vdup.32 q2,d3[1]
+    ];
+    let mut program = arm(&UNIT_ON);
+    if in_thumb {
+        let mut halves = alloc::vec![0x3101, 0x3203, 0x3305, 0x3407];
+        for word in ops {
+            let high = match word >> 24 {
+                0xf2 => 0xef00,
+                0xf3 => 0xff00,
+                _ => 0xee00,
+            };
+            halves.extend([high | ((word >> 16) as u16 & 0xff), word as u16]);
+        }
+        halves.extend([
+            0x2900, // cmp r1,#0
+            0xbf0c, // ite eq
+            0xffc0, 0xee50, // vmoveq.i8 q15,#0 (skipped)
+            0xeeee, 0x3b90, // vdupne.8 q15,r3
+        ]);
+        let back = -((halves.len() as i32 + 2) * 2);
+        halves.push(0xe000 | ((back >> 1) as u16 & 0x7ff));
+        program.extend(thumb(&halves));
+    } else {
+        let mut words = alloc::vec![0xe291_1001, 0xe282_2003, 0xe283_3005, 0xe284_4007];
+        words.extend(ops);
+        words.extend([0x0eee_4b90, 0x1eee_3b90]); // vdupeq / vdupne
+        words.push(0xea00_0000 | ((-(words.len() as i32 + 2)) as u32 & 0xff_ffff));
+        program.extend(arm(&words));
+    }
+    let mut bytes = image(&program);
+    with_handlers(&mut bytes);
+    bytes
+}
+
+#[test]
+fn duplicates_lane_moves_and_logical_ops_match_at_every_cut() {
+    for in_thumb in [false, true] {
+        let bytes = register_loop(in_thumb);
+        for engine in [Engine::Jit, Engine::JitHost] {
+            let reference = machine(SIMD, &bytes, Engine::Interp);
+            let target = machine(SIMD, &bytes, engine);
+            for m in [&reference, &target] {
+                seeded(m);
+                for n in 1..=4 {
+                    m.cpu.set_reg(n, 0xa55a_ff80 + u32::from(n));
+                }
+            }
+            compare(&reference, &target, 2048);
+            let before = target.cpu.jit_stats().unwrap();
+            compare(&reference, &target, 10_000);
+            let after = target.cpu.jit_stats().unwrap();
+            assert_eq!(target.cpu.reg(8), 0, "nothing undefined");
+            // A 32-bit Thumb instruction charges two halfword fetches.
+            assert!(
+                after.retired > before.retired + 5000,
+                "{engine:?} thumb={in_thumb} {before:?} {after:?}"
+            );
+            assert!(
+                after.interpreted - before.interpreted < 4,
+                "{engine:?} thumb={in_thumb}: {after:?}"
+            );
+            assert_translated(&target.cpu, engine);
+            for i in 0..200 {
+                compare(&reference, &target, 1 + i % 39);
+            }
+        }
+    }
+}
