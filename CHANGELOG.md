@@ -10,6 +10,12 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.4.26](https://github.com/rsemu/rsemu-cpu-arm/compare/v0.4.25...v0.4.26) - 2026-12-30
+
+### Other
+
+- *(aprofile)* translate NEON broadcasts, lane moves and bitwise operations
+- *(aprofile)* lift whole-register NEON VLD1 and VST1 in ARM and Thumb-2
 ## [0.4.25](https://github.com/rsemu/rsemu-cpu-arm/compare/v0.4.24...v0.4.25) - 2026-12-27
 
 ### Fixed
