@@ -63,6 +63,9 @@ use rsemu_jit::{
 };
 
 const SLOTS: usize = 8192;
+const WAYS: usize = 4;
+const SETS: usize = SLOTS / WAYS;
+const _: () = assert!(SETS.is_power_of_two() && SLOTS == SETS * WAYS);
 const CHAIN: usize = 256;
 const MASK: u32 = (1 << TLB_PAGE_BITS) - 1;
 
@@ -493,11 +496,13 @@ fn unchanged(span: &AccessSpan<'_>, words: &[u32], width: Width) -> bool {
         .all(|(i, &word)| span.read_value(at + i as u64 * bytes, width) == Some(u64::from(word)))
 }
 
-/// Where the source for an entry at `pc` is kept.
+/// First slot of a set. Keep the last admission here so the stamped
+/// fast path in `enter` still probes a single source.
 #[inline]
 fn source_slot(pc: u32, thumb: bool) -> usize {
     let address = (pc >> 1) ^ (pc >> 14) ^ u32::from(thumb);
-    address as usize & (SLOTS - 1)
+    let set = (address ^ (address >> SETS.ilog2())) as usize & (SETS - 1);
+    set * WAYS
 }
 
 impl Front<'_> {
@@ -532,7 +537,21 @@ impl Front<'_> {
                 .map(|x| x as u32)
         };
         self.slot = source_slot(pc, self.thumb);
-        let s = &mut self.sources[self.slot];
+        // A direct-mapped collision used to give each visit a new
+        // key, repeatedly lifting and compiling both sides of a call.
+        // Promote a matching source or reuse the least recently
+        // admitted slot. A key moves with its words. The address,
+        // mapping, floating-point regime and bytes are still checked
+        // below before any translation can be reused.
+        let set = &mut self.sources[self.slot..self.slot + WAYS];
+        if set[0].pc != pc || set[0].thumb != self.thumb {
+            let last = set
+                .iter()
+                .position(|s| s.pc == pc && s.thumb == self.thumb)
+                .unwrap_or(WAYS - 1);
+            set[..=last].rotate_right(1);
+        }
+        let s = &mut set[0];
         if s.pc == pc
             && s.pa == pa
             && s.thumb == self.thumb

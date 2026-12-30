@@ -171,6 +171,14 @@ the Thumb-2 rows, and for `jit-host` 756 (`t2-sha`), 459 (`t2-int`), 348
 (`t2-mul`), 327 (`t2-cond`), 244 (`t2-mem`), 229 (`t2-lz`), 206
 (`t2-switch`) and 204 (`t2-call`).
 
+The AArch32 dispatcher keeps 8,192 source records in 2,048 sets of four.
+Frequently visited functions that map to the same set can keep their
+translation keys across calls. The most recently admitted source stays
+at the front of its set. A later visit still checks the mapping, execution
+mode and source words before reusing a translation. To exercise both
+collisions and a code rewrite, run
+`cargo test --release --all-features colliding_sources`.
+
 A block is entered after its source bytes are compared with the bytes it
 was made from, once for each run rather than once for each entry: an entry
 the run has already checked is taken again without the comparison until

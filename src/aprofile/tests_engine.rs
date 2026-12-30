@@ -134,6 +134,51 @@ fn stores_mmu_walks_and_data_aborts_use_the_interpreter() {
     }
 }
 
+/// Four short functions that would evict each other in a direct-mapped
+/// table. The second layout also exercises promotion within a single set.
+/// Rewriting a displaced entry must still invalidate its translation.
+#[test]
+fn colliding_sources_stay_hot_and_recheck_their_words() {
+    for stride in [0x8004, 0x8014] {
+        let pcs = [0, 1, 2, 3].map(|k| START ^ (stride * k));
+        let mut bytes = image(&[]);
+        for (i, &pc) in pcs.iter().enumerate() {
+            put_word(&mut bytes, pc, 0xe280_0001); // add r0,r0,#1
+            put_word(&mut bytes, pc + 4, 0xe281_1001); // add r1,r1,#1
+            // A32 B, with the architectural PC eight bytes ahead.
+            let offset = pcs[(i + 1) % pcs.len()].wrapping_sub(pc + 16) >> 2;
+            put_word(&mut bytes, pc + 8, 0xea00_0000 | (offset & 0x00ff_ffff));
+        }
+        for engine in [Engine::Jit, Engine::JitHost] {
+            let reference = machine(&bytes, Engine::Interp);
+            let target = machine(&bytes, engine);
+            compare(&reference, &target, 16384);
+            assert_translated(&target.cpu, engine);
+            let warm = target.cpu.jit_stats().unwrap();
+            compare(&reference, &target, 16384);
+            let hot = target.cpu.jit_stats().unwrap();
+            assert!(hot.retired > warm.retired);
+            assert_eq!(
+                hot.translated, warm.translated,
+                "{engine:?} stride {stride:#x}"
+            );
+            for m in [&reference, &target] {
+                m.space
+                    .write(
+                        u64::from(pcs[1] + 4),
+                        Width::U32,
+                        0xe281_1007,
+                        MemAttrs::DEFAULT,
+                    )
+                    .unwrap();
+            }
+            compare(&reference, &target, 8192);
+            assert!(target.cpu.reg(1) > target.cpu.reg(0));
+            assert!(target.cpu.jit_stats().unwrap().translated > hot.translated);
+        }
+    }
+}
+
 #[test]
 fn pending_inputs_and_modified_code_are_seen_before_reentry() {
     let words = [
