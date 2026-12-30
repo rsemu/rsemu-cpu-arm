@@ -6,6 +6,7 @@
 //! Every encoding was assembled with `llvm-mc -triple=thumbv7em
 //! -mattr=+vfp4,+d16` and is named beside it.
 
+use alloc::vec;
 use std::sync::Mutex;
 
 use rsemu_core::device::ResetKind;

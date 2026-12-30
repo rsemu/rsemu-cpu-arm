@@ -65,6 +65,8 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 extern crate alloc;
+#[cfg(all(test, not(feature = "std")))]
+extern crate std;
 
 /// Package version of this crate, for recording the build alongside a snapshot.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

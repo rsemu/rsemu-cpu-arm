@@ -8,6 +8,7 @@
 
 use ::core::sync::atomic::AtomicU32;
 use ::core::sync::atomic::Ordering::Relaxed;
+use alloc::vec;
 use std::sync::Mutex;
 
 use rsemu_core::device::ResetKind;

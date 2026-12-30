@@ -5102,6 +5102,42 @@ fn an_input_a_device_moves_mid_budget_is_seen_by_the_next_instruction_through_ev
     }
 }
 
+/// The narrow positive-offset word forms run a shorter path than
+/// LDR.W and STR.W. Try every low register pair (including Rn == Rt)
+/// and every offset, with both aligned and unaligned data.
+#[test]
+fn immediate_word_accesses_match_the_wide_forms() {
+    let narrow = Harness::m4(&[]);
+    let wide = Harness::m4(&[]);
+    for op in 0x6000u16..=0x6fff {
+        let rt = (op & 7) as u8;
+        let rn = ((op >> 3) & 7) as u8;
+        let offset = ((op >> 6) & 31) * 4;
+        let load = op & 0x0800 != 0;
+        let first = if load { 0xf8d0 } else { 0xf8c0 };
+        put_thumb(&narrow, ENTRY, &[op, 0xe7fe]);
+        put_thumb(
+            &wide,
+            ENTRY,
+            &[first | u16::from(rn), (u16::from(rt) << 12) | offset],
+        );
+        for base in [SRAM, SRAM + 1] {
+            let addr = base + u32::from(offset);
+            for h in [&narrow, &wide] {
+                h.cpu.set_pc(ENTRY);
+                h.cpu.set_reg(rt, 0xface_0000 | u32::from(op));
+                h.cpu.set_reg(rn, base);
+                h.set_word(addr, 0xa55a_8001);
+            }
+            assert_eq!(narrow.cpu.step(), wide.cpu.step(), "{op:#06x}");
+            assert_eq!(narrow.cpu.pc(), ENTRY + 2);
+            assert_eq!(wide.cpu.pc(), ENTRY + 4);
+            assert_eq!(narrow.cpu.reg(rt), wide.cpu.reg(rt), "{op:#06x}");
+            assert_eq!(narrow.word(addr), wide.word(addr), "{op:#06x}");
+        }
+    }
+}
+
 #[test]
 fn a_wide_instruction_is_fetched_across_a_page_and_refused_off_the_end_of_memory() {
     // Both halfwords of a thirty-two-bit encoding normally come out of one
@@ -5800,7 +5836,7 @@ fn privdefena_backs_privileged_code_but_not_with_execute_permission_for_peripher
 fn the_engine_property_never_picks_an_engine_slower_than_the_interpreter() {
     let engine = |name: &str| {
         let props = Props::new()
-            .with("part", Value::from("cortex-m4f"))
+            .with("part", Value::from("cortex-m4"))
             .with("engine", Value::from(name));
         ArmV7m::from_props(&props).unwrap().engine()
     };
@@ -5835,7 +5871,7 @@ fn the_engine_property_never_picks_an_engine_slower_than_the_interpreter() {
     );
     // And the Rust API takes what it is given, which the differential
     // harnesses and the benchmarks rely on.
-    let cpu = ArmV7m::from_props(&Props::new().with("part", Value::from("cortex-m4f")))
+    let cpu = ArmV7m::from_props(&Props::new().with("part", Value::from("cortex-m4")))
         .unwrap()
         .with_engine(Engine::Jit);
     assert_eq!(cpu.engine(), Engine::Jit);

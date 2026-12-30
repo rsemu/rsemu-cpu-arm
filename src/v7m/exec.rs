@@ -3419,8 +3419,8 @@ impl<'a> Exec<'a> {
     /// those the span the fetch cache answered with is kept
     /// (`Exec::fetch_span`) and both halfwords come out of it as one
     /// four-byte read — the same bytes the two halfword reads return, split
-    /// in the region's byte order — with the second half dropped when the
-    /// first says the instruction is sixteen bits. Reading the two bytes
+    /// in the region's byte order. The caller discards the second half
+    /// when the instruction is sixteen bits. Reading the two bytes
     /// after a sixteen-bit instruction has no effect anyone can see: a span
     /// is plain memory, and the cycle a fetch costs is charged by the
     /// instruction, not by the read. The last halfword of a page, a change
@@ -3440,7 +3440,7 @@ impl<'a> Exec<'a> {
                 Endian::Little => (word as u16, (word >> 16) as u16),
                 Endian::Big => ((word >> 16) as u16, word as u16),
             };
-            return Ok((first, if is_32bit(first) { second } else { 0 }));
+            return Ok((first, second));
         }
         self.fetch_insn_paged(pc)
     }
@@ -4337,6 +4337,7 @@ impl<'a> Exec<'a> {
         };
         let wide = is_32bit(first);
         let width = if wide { 4 } else { 2 };
+        let second = if wide { second } else { 0 };
         // The PC reads as the instruction's address plus four in both widths.
         self.state.r[15] = pc.wrapping_add(4);
 
@@ -4502,6 +4503,27 @@ impl<'a> Exec<'a> {
                     self.publish_position();
                 }
                 Ok(true)
+            }
+            // LDR/STR (immediate) T1. Both registers are low, the
+            // offset is unsigned and there is no writeback. Keep the
+            // normal alignment, access, fault and observer paths.
+            Insn::LoadStore {
+                rn,
+                rt,
+                load,
+                offset: MemOffset::Imm(offset),
+                ..
+            } if first & 0xf000 == 0x6000 => {
+                let addr = self.reg(rn).wrapping_add(offset);
+                let privileged = self.state.privileged();
+                self.check_alignment(addr, 4, false)?;
+                if load {
+                    let value = self.load_mem(addr, 4, privileged)?;
+                    self.set_reg(rt, value);
+                } else {
+                    self.store_mem(addr, 4, self.reg(rt), privileged)?;
+                }
+                Ok(!in_ppb(addr))
             }
             Insn::LoadStore { .. } => self.load_store(insn),
             _ => self.execute_other(insn).map(|()| {

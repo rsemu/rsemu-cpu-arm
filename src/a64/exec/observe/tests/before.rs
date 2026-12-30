@@ -6,6 +6,7 @@
 //! Every encoding below was assembled with `llvm-mc -triple=aarch64
 //! -mattr=+lse` and is named in the comment beside it.
 
+use alloc::vec;
 use std::sync::Mutex;
 
 use rsemu_core::exec::observe::PendingAccess;

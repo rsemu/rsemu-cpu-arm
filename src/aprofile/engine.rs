@@ -1335,7 +1335,7 @@ impl FastMem for Host<'_, '_> {
 }
 
 /// What a test arranges before asking a host for its jump key.
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::aprofile) enum JumpProbe {
     /// Nothing: a boundary in the middle of a run.
@@ -1356,7 +1356,7 @@ pub(in crate::aprofile) enum JumpProbe {
     NextEpoch,
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 impl Exec<'_> {
     /// The jump key a host gives at a boundary under `probe`, with `between`
     /// run after the host is made: what `Host::jump_key`'s guards are held

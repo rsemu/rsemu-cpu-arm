@@ -1860,7 +1860,7 @@ impl Arm {
     }
 
     /// The jump key the translating engine's host gives under `probe`.
-    #[cfg(all(test, feature = "cpu-arm-aprofile-lift"))]
+    #[cfg(all(test, feature = "std", feature = "cpu-arm-aprofile-lift"))]
     fn jump_key_probe(
         &self,
         probe: exec::engine::JumpProbe,
