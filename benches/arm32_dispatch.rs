@@ -89,14 +89,15 @@
 //!   reduced modulo a constant with `MUL`, `UDIV`/`MLS`, `UMULL`, `MLA`
 //!   and `SDIV`.
 //!
-//! * **`t2-copy`**, **`t2-neon`**, **`t2-vfp`** and **`t2-fcall`** (the same
+//! * **`t2-copy`**, **`t2-neon`**, **`t2-lanes`**, **`t2-vfp`** and **`t2-fcall`** (the same
 //!   part) -- what a hard-float userland spends its time in beside integer
 //!   code: a word copy and fill through `LDM`/`STM` with writeback; the same
 //!   through `VLD1`/`VST1` of four doubleword registers, as an armhf C
-//!   library copies; double-precision arithmetic over two arrays with
+//!   library copies; packed integer arithmetic, masks, shifts and byte
+//!   extraction on Q registers; double-precision arithmetic over two arrays with
 //!   `VLDR`/`VSTR`, `VMUL`, `VADD`, `VCMP` with `VMRS` and a conditional
 //!   `VMOV`; and calls between functions that save `D8`/`D9` with
-//!   `VPUSH`/`VPOP` beside `PUSH`/`POP {.., pc}`. The last three end on a
+//!   `VPUSH`/`VPOP` beside `PUSH`/`POP {.., pc}`. The last four end on a
 //!   fingerprint that takes in the floating-point registers and `FPSCR`.
 //!
 //! ```text
@@ -1075,6 +1076,30 @@ fn workloads() -> Vec<Workload> {
             0xd1fb, // 48: bne     0x42
             0xe7e8, // 4a: b       0x1e
         ]);
+        // Shift and combine packed data across Q register boundaries.
+        let t2_lanes = thumb(&[
+            0xee11, 0x0f50, // mrc p15, #0, r0, c1, c0, #2
+            0xf440, 0x0070, // orr r0, r0, #0xf00000
+            0xee01, 0x0f50, // mcr p15, #0, r0, c1, c0, #2
+            0xf04f, 0x4080, // mov.w r0, #0x40000000
+            0xeee8, 0x0a10, // vmsr fpexc, r0
+            0x2701, // movs r7, #1
+            0xeee0, 0x7b10, // vdup.8 q0, r7
+            0xff87, 0x2e5f, // vmov.i8 q1, #0xff
+            0xff80, 0x4850, // vmov.i16 q2, #0x80
+            0xef00, 0x0842, // vadd.i8 q0, q0, q1
+            0xff12, 0x2844, // vsub.i16 q1, q1, q2
+            0xef24, 0x4840, // vadd.i32 q2, q2, q0
+            0xefb0, 0x2542, // vext.8 q1, q0, q1, #5
+            0xff9c, 0x6052, // vshr.u16 q3, q1, #4
+            0xef8b, 0x8554, // vshl.i8 q4, q2, #3
+            0xef00, 0xa856, // vtst.8 q5, q0, q3
+            0xff18, 0xc85a, // vceq.i16 q6, q4, q5
+            0xff1c, 0xa152, // vbsl q5, q6, q1
+            0xefba, 0x0b44, // vext.8 q0, q5, q2, #11
+            0xff34, 0x4840, // vsub.i64 q2, q2, q0
+            0xe7e8, // b back to vadd
+        ]);
         // t2-vfp: double-precision code under the hard-float ABI -- a scaled
         // sum over two arrays with `VLDR`/`VSTR`, `VMUL`/`VADD`, a running
         // maximum through `VCMP`, `VMRS` and a conditional `VMOV`, and a
@@ -1201,6 +1226,7 @@ fn workloads() -> Vec<Workload> {
         all.extend(
             [
                 ("t2-neon", t2_neon),
+                ("t2-lanes", t2_lanes),
                 ("t2-vfp", t2_vfp),
                 ("t2-fcall", t2_fcall),
             ]

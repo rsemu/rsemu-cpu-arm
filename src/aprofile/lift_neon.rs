@@ -2,7 +2,7 @@
 //! selects these forms and checks all register limits. The block uses
 //! VFP's D slots and shares its entry checks and predication.
 use super::{Lifter, Opcode, Temp, Type};
-use crate::aprofile::exec::neon::{Immediate, InBlock, Lifted, Logic};
+use crate::aprofile::exec::neon::{Immediate, InBlock, Lifted, Logic, Packed, PackedShift};
 use crate::lift32::IntegerIr;
 
 impl Lifter {
@@ -111,6 +111,51 @@ impl Lifter {
                     self.set_fp(true, i, value);
                 }
             }
+            InBlock::Integer { op, n, m, size } => {
+                for i in 0..regs {
+                    let a = self.double(n + i);
+                    let b = self.double(m + i);
+                    let result = self.integer_lanes(op, 8 << size, a, b);
+                    self.set_fp(true, d + i, result);
+                }
+            }
+            InBlock::Extract { n, m, offset } => {
+                // VEXT can read both source halves for either output.
+                // Capture both results before writing an overlapping Qd.
+                let word = |i| if i < regs { n + i } else { m + (i - regs) };
+                let mut read = |i| {
+                    let at = (offset / 8) as u8 + i;
+                    let lo = self.double(word(at));
+                    let shift = (offset % 8) * 8;
+                    if shift == 0 {
+                        return lo;
+                    }
+                    let hi = self.double(word(at + 1));
+                    let right = self.k64(u64::from(shift));
+                    let left = self.k64(u64::from(64 - shift));
+                    let lo = self.b.binary(Opcode::SHR, Type::I64, lo, right);
+                    let hi = self.b.binary(Opcode::SHL, Type::I64, hi, left);
+                    self.b.binary(Opcode::OR, Type::I64, lo, hi)
+                };
+                let low = read(0);
+                let high = (regs == 2).then(|| read(1));
+                self.set_fp(true, d, low);
+                if let Some(high) = high {
+                    self.set_fp(true, d + 1, high);
+                }
+            }
+            InBlock::Shift {
+                op,
+                m,
+                size,
+                amount,
+            } => {
+                for i in 0..regs {
+                    let src = self.double(m + i);
+                    let value = self.shift_lanes(op, 8 << size, amount, d + i, src);
+                    self.set_fp(true, d + i, value);
+                }
+            }
             InBlock::Logical { op, n, m } => {
                 for i in 0..regs {
                     let a = self.double(n + i);
@@ -138,6 +183,110 @@ impl Lifter {
                 }
             }
         }
+    }
+
+    /// Keep packed integers in one I64 slot, even on hosts without SIMD.
+    fn integer_lanes(&mut self, op: Packed, bits: u32, a: Temp, b: Temp) -> Temp {
+        use Packed::*;
+        if bits == 64 {
+            let ir = match op {
+                Add => Opcode::ADD,
+                Sub => Opcode::SUB,
+                Eq | Test => unreachable!("no 64-bit VCEQ or VTST"),
+            };
+            return self.b.binary(ir, Type::I64, a, b);
+        }
+        let lane = u64::MAX >> (64 - bits);
+        let top = self.k64((u64::MAX / lane) << (bits - 1));
+        match op {
+            Add | Sub => {
+                // Reserve the top bit for carry (or set it for borrow).
+                // Restore the two inputs' top-bit contribution with XOR.
+                let sub = matches!(op, Sub);
+                let low_a = self.b.binary(
+                    if sub { Opcode::OR } else { Opcode::ANDC },
+                    Type::I64,
+                    a,
+                    top,
+                );
+                let low_b = self.b.binary(Opcode::ANDC, Type::I64, b, top);
+                let ir = if sub { Opcode::SUB } else { Opcode::ADD };
+                let result = self.b.binary(ir, Type::I64, low_a, low_b);
+                let high = self.b.binary(Opcode::XOR, Type::I64, a, b);
+                let high = if sub {
+                    self.b.binary(Opcode::ANDC, Type::I64, top, high)
+                } else {
+                    self.b.binary(Opcode::AND, Type::I64, top, high)
+                };
+                self.b.binary(Opcode::XOR, Type::I64, result, high)
+            }
+            Eq | Test => {
+                // Any nonzero low bits carry into the top bit on adding
+                // 0x7f (or 0x7fff, ...). Include the original top bit,
+                // then expand one bit per lane into an all-ones mask.
+                let eq = matches!(op, Eq);
+                let ir = if eq { Opcode::XOR } else { Opcode::AND };
+                let x = self.b.binary(ir, Type::I64, a, b);
+                let low = self.b.binary(Opcode::ANDC, Type::I64, x, top);
+                let bias = self.b.unary(Opcode::NOT, Type::I64, top);
+                let sum = self.b.binary(Opcode::ADD, Type::I64, low, bias);
+                let any = self.b.binary(Opcode::OR, Type::I64, sum, x);
+                let ir = if eq { Opcode::ANDC } else { Opcode::AND };
+                let high = self.b.binary(ir, Type::I64, top, any);
+                let count = self.k64(u64::from(bits - 1));
+                let ones = self.b.binary(Opcode::SHR, Type::I64, high, count);
+                let mask = self.k64(lane);
+                self.b.binary(Opcode::MUL, Type::I64, ones, mask)
+            }
+        }
+    }
+
+    fn shift_lanes(&mut self, op: PackedShift, bits: u32, amount: u32, d: u8, src: Temp) -> Temp {
+        use PackedShift::*;
+        // The decoder gives left counts in 0..bits and right counts in
+        // 1..=bits. A full-width right shift must not wrap back to zero.
+        let left = matches!(op, Left | InsertLeft);
+        let lane = u64::MAX >> (64 - bits);
+        let ones = u64::MAX / lane;
+        let keep = if left {
+            (lane << amount) & lane
+        } else {
+            lane.checked_shr(amount).unwrap_or(0)
+        };
+        let mask = self.k64(keep * ones);
+        let moved = if keep == 0 {
+            self.k64(0)
+        } else {
+            let by = self.k64(u64::from(amount));
+            let ir = if left { Opcode::SHL } else { Opcode::SHR };
+            self.b.binary(ir, Type::I64, src, by)
+        };
+        if matches!(op, InsertLeft | InsertRight) {
+            let old = self.double(d);
+            return self.merge_bits(mask, moved, old);
+        }
+        let mut result = self.b.binary(Opcode::AND, Type::I64, moved, mask);
+        if let Right {
+            unsigned,
+            accumulate,
+        } = op
+        {
+            if !unsigned {
+                // Replicate the original sign bit into the vacated positions.
+                let by = self.k64(u64::from(bits - 1));
+                let signs = self.b.binary(Opcode::SHR, Type::I64, src, by);
+                let lsb = self.k64(ones);
+                let signs = self.b.binary(Opcode::AND, Type::I64, signs, lsb);
+                let fill = self.k64(lane ^ keep);
+                let signs = self.b.binary(Opcode::MUL, Type::I64, signs, fill);
+                result = self.b.binary(Opcode::OR, Type::I64, result, signs);
+            }
+            if accumulate {
+                let old = self.double(d);
+                result = self.integer_lanes(Packed::Add, bits, old, result);
+            }
+        }
+        result
     }
 
     fn merge_bits(&mut self, mask: Temp, yes: Temp, no: Temp) -> Temp {

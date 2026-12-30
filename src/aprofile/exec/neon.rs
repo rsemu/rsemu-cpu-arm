@@ -225,16 +225,21 @@ pub(in crate::aprofile) enum Logic {
 }
 
 #[derive(Clone, Copy)]
-enum Binary {
-    Logical(Logic),
+pub(in crate::aprofile) enum Packed {
     Add,
     Sub,
+    Eq,
+    Test,
+}
+
+#[derive(Clone, Copy)]
+enum Binary {
+    Logical(Logic),
+    Integer(Packed),
     Mul,
     Mla,
     Mls,
     PolyMul,
-    Eq,
-    Test,
     Sge,
     Sgt,
     Uge,
@@ -311,8 +316,8 @@ impl Binary {
                 round: a == 5,
                 saturate: b,
             },
-            (8, false, false) => Add,
-            (8, false, true) => Sub,
+            (8, false, false) => Integer(Packed::Add),
+            (8, false, true) => Integer(Packed::Sub),
             _ if !small => return None,
             (3, false, false) => Sgt,
             (3, false, true) => Ugt,
@@ -324,8 +329,8 @@ impl Binary {
             (6, true, true) => Umin,
             (7, false, _) => Abd { unsigned: u },
             (7, true, _) => Aba { unsigned: u },
-            (8, true, false) => Test,
-            (8, true, true) => Eq,
+            (8, true, false) => Integer(Packed::Test),
+            (8, true, true) => Integer(Packed::Eq),
             (9, false, false) => Mla,
             (9, false, true) => Mls,
             (9, true, false) => Mul,
@@ -367,14 +372,14 @@ impl Binary {
                 Bit => (n & m) | (d & !m),
                 Bif => (n & !m) | (d & m),
             }),
-            Add => simple(lane::add),
-            Sub => simple(lane::sub),
+            Integer(Packed::Add) => simple(lane::add),
+            Integer(Packed::Sub) => simple(lane::sub),
             Mul => simple(lane::mul),
             Mla => lanes(&|d, n, m| (lane::add(size, d, lane::mul(size, n, m)), false)),
             Mls => lanes(&|d, n, m| (lane::sub(size, d, lane::mul(size, n, m)), false)),
             PolyMul => lanes(&|_, n, m| (poly_mul(n, m) & 0xff, false)),
-            Eq => simple(lane::cmeq),
-            Test => simple(lane::cmtst),
+            Integer(Packed::Eq) => simple(lane::cmeq),
+            Integer(Packed::Test) => simple(lane::cmtst),
             Sge => simple(lane::cmge),
             Sgt => simple(lane::cmgt),
             Uge => simple(lane::cmhs),
@@ -1507,6 +1512,15 @@ pub(in crate::aprofile) struct Lifted {
 }
 
 #[cfg(feature = "cpu-arm-aprofile-lift")]
+#[derive(Clone, Copy)]
+pub(in crate::aprofile) enum PackedShift {
+    Left,
+    Right { unsigned: bool, accumulate: bool },
+    InsertLeft,
+    InsertRight,
+}
+
+#[cfg(feature = "cpu-arm-aprofile-lift")]
 pub(in crate::aprofile) enum InBlock {
     Whole {
         rn: u8,
@@ -1534,6 +1548,23 @@ pub(in crate::aprofile) enum InBlock {
     Immediate {
         op: Immediate,
         value: u64,
+    },
+    Integer {
+        op: Packed,
+        n: u8,
+        m: u8,
+        size: u32,
+    },
+    Extract {
+        n: u8,
+        m: u8,
+        offset: u32,
+    },
+    Shift {
+        op: PackedShift,
+        m: u8,
+        size: u32,
+        amount: u32,
     },
     Logical {
         op: Logic,
@@ -1576,6 +1607,41 @@ pub(in crate::aprofile) fn liftable(word: u32, thumb: bool) -> Option<Lifted> {
             unsigned,
         },
         Operation::Immediate { op, value } => InBlock::Immediate { op, value },
+        Operation::Register {
+            op: Binary::Integer(op),
+            n,
+            m,
+            size,
+            scalar: None,
+        } => InBlock::Integer { op, n, m, size },
+        Operation::Extract { n, m, offset } => InBlock::Extract { n, m, offset },
+        Operation::Shift {
+            op,
+            m,
+            size,
+            amount,
+        } => {
+            let op = match op {
+                Shift::Left => PackedShift::Left,
+                Shift::Right {
+                    unsigned,
+                    round: false,
+                    accumulate,
+                } => PackedShift::Right {
+                    unsigned,
+                    accumulate,
+                },
+                Shift::InsertRight => PackedShift::InsertRight,
+                Shift::InsertLeft => PackedShift::InsertLeft,
+                _ => return None,
+            };
+            InBlock::Shift {
+                op,
+                m,
+                size,
+                amount,
+            }
+        }
         Operation::Register {
             op: Binary::Logical(op),
             n,

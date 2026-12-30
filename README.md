@@ -117,6 +117,13 @@ are `VAND`, `VBIC`, `VORR` (including the `VMOV` alias), `VORN`, `VEOR`,
 `VBSL`, `VBIT` and `VBIF`. Both D and Q widths use the same register
 slots as scalar VFP.
 
+Integer blocks also support wrapping `VADD` and `VSUB`, register
+`VCEQ` and `VTST`, byte extraction across two vectors with `VEXT`,
+and immediate shifts `VSHL`, `VSHR`, `VSRA`, `VSLI` and `VSRI`.
+Arithmetic and shifts handle lanes from 8 to 64 bits. The comparisons
+handle 8, 16 and 32 bits. Rounding and saturating forms still use
+the interpreter.
+
 Still interpreted: page walks, exceptions and returns from them (the `S`
 forms that write the PC, `LDM … ^`), the ALU writing the PC in ARM state
 before ARMv7 and with a register-specified shift, `ADD pc, Rm` in Thumb
@@ -151,6 +158,7 @@ load:
 | `t2-vfp` (`VLDR`/`VSTR`, double arithmetic, `VCMP`) | 866 | 231 |
 | `t2-fcall` (calls saving `D8`/`D9`, `VPUSH`/`VPOP`) | 918 | 187 |
 | `t2-neon` (copy through `VLD1`/`VST1`) | 3496 | 367 |
+| `t2-lanes` (Q register arithmetic, shifts, masks, `VEXT`) | 1347 | 33 |
 | `call` (ARM, `BL`/`BX lr`, `POP {…, pc}`) | 446 | 86 |
 | `mem` (ARM loads and stores) | 673 | 128 |
 | `a9-alu` (ARM data processing) | 469 | 52 |
@@ -207,7 +215,7 @@ What bounds each row now:
   operation, and the call that reaches it.
 - `t2-neon`: each four-register transfer uses eight word accesses.
   Each store still needs the same checks as in `t2-copy`.
-- `t2-sha`, `t2-alu`, `t2-cond`, `t2-mul`, `a9-alu`: the generated code,
+- `t2-lanes`, `t2-sha`, `t2-alu`, `t2-cond`, `t2-mul`, `a9-alu`: the generated code,
   and for short blocks the bookkeeping around each conditional branch
   inside a block.
 - The `mmu` rows (one access near the start of each page): the core's TLB

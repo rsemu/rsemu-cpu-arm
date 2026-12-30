@@ -236,10 +236,14 @@ fn register_loop(in_thumb: bool) -> Vec<u8> {
         0xf3be_2c42, // vdup.16 q1,d2[3]
         0xf3bc_4c43, // vdup.32 q2,d3[1]
     ];
+    register_program(in_thumb, &ops)
+}
+
+fn register_program(in_thumb: bool, ops: &[u32]) -> Vec<u8> {
     let mut program = arm(&UNIT_ON);
     if in_thumb {
         let mut halves = alloc::vec![0x3101, 0x3203, 0x3305, 0x3407];
-        for word in ops {
+        for &word in ops {
             let high = match word >> 24 {
                 0xf2 => 0xef00,
                 0xf3 => 0xff00,
@@ -258,7 +262,7 @@ fn register_loop(in_thumb: bool) -> Vec<u8> {
         program.extend(thumb(&halves));
     } else {
         let mut words = alloc::vec![0xe291_1001, 0xe282_2003, 0xe283_3005, 0xe284_4007];
-        words.extend(ops);
+        words.extend_from_slice(ops);
         words.extend([0x0eee_4b90, 0x1eee_3b90]); // vdupeq / vdupne
         words.push(0xea00_0000 | ((-(words.len() as i32 + 2)) as u32 & 0xff_ffff));
         program.extend(arm(&words));
@@ -298,6 +302,90 @@ fn duplicates_lane_moves_and_logical_ops_match_at_every_cut() {
             assert_translated(&target.cpu, engine);
             for i in 0..200 {
                 compare(&reference, &target, 1 + i % 39);
+            }
+        }
+    }
+}
+
+#[test]
+fn packed_arithmetic_shifts_and_extract_match_at_every_cut() {
+    for size in 0..4 {
+        let bits = 8 << size;
+        let mut ops = Vec::new();
+        for q in [0, 64] {
+            // D0/D2 or Q0/Q1. Mix independent and overlapping destinations.
+            let fields = size << 20 | q | 2;
+            ops.push(0xf200_0800 | fields); // vadd d0,d0,d2
+            ops.push(0xf300_2800 | fields); // vsub d2,d0,d2
+            if size < 3 {
+                ops.push(0xf300_4810 | fields); // vceq d4,d0,d2
+                ops.push(0xf200_6810 | fields); // vtst d6,d0,d2
+            }
+            // Exercise insert and accumulate with nonzero old lanes.
+            for count in [0, 1, bits / 2, bits - 1] {
+                let imm = bits + count;
+                let fields = ((imm & 63) << 16) | ((imm & 64) << 1) | q | 2;
+                for op in [
+                    0xf280_8510, // vshl
+                    0xf380_a510, // vsli
+                    0xf380_c410, // vsri
+                    0xf280_e010, // vshr.s
+                    0xf380_4010, // vshr.u
+                    0xf280_6110, // vsra.s
+                    0xf380_8110, // vsra.u
+                ] {
+                    ops.push(op | fields);
+                }
+            }
+            // Destructive VEXT, including passing from the upper D of
+            // Qn into the low D of Qm in the middle of a result word.
+            for offset in 0..if q == 0 { 8 } else { 16 } {
+                let fields = offset << 8 | q | 2;
+                ops.push(0xf2b0_2000 | fields); // d == m
+                ops.push(0xf2b0_0000 | fields); // d == n
+            }
+        }
+        for in_thumb in [false, true] {
+            let bytes = register_program(in_thumb, &ops);
+            for engine in [Engine::Jit, Engine::JitHost] {
+                let reference = machine(SIMD, &bytes, Engine::Interp);
+                let target = machine(SIMD, &bytes, engine);
+                // JitHost steps the first 16 visits to each PC. Warm
+                // even the longest Thumb loop before varying inputs.
+                compare(&reference, &target, 16_384);
+                let mut seed = 20261230u64;
+                for i in 0..8 {
+                    let mut v = reference.cpu.vfp().unwrap();
+                    for d in &mut v.d {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 7;
+                        seed ^= seed << 17;
+                        *d = seed;
+                    }
+                    if i == 0 {
+                        v.d[..4].copy_from_slice(&[
+                            0xff00_0180_807f_ff00,
+                            0,
+                            0xff00_ff80_0101_0101,
+                            u64::MAX,
+                        ]);
+                    }
+                    for m in [&reference, &target] {
+                        m.cpu.set_vfp(v);
+                    }
+                    for budget in 1..=30 {
+                        compare(&reference, &target, budget);
+                    }
+                }
+                let before = target.cpu.jit_stats().unwrap();
+                compare(&reference, &target, 5000);
+                let after = target.cpu.jit_stats().unwrap();
+                assert_eq!(target.cpu.reg(8), 0, "nothing undefined");
+                assert_translated(&target.cpu, engine);
+                assert!(
+                    after.interpreted - before.interpreted < 4,
+                    "{engine:?} thumb={in_thumb} size={size}: {after:?}"
+                );
             }
         }
     }
