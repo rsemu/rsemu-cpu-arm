@@ -115,6 +115,42 @@ fn thumb2_blocks_match_the_interpreter_at_every_cut() {
     }
 }
 
+/// Entry to a translated block requires an empty ITSTATE. Leave room
+/// for both narrow and wide arms, even near the source window's end.
+#[test]
+fn an_it_sequence_across_the_translation_window_stays_in_blocks() {
+    for at in 27..32 {
+        let mut halves = alloc::vec![0x3101; at - 1]; // adds r1,#1
+        halves.extend([
+            0x07ca, // lsls r2,r1,#31
+            0xbf4b, // itete mi
+            0x3401, // addmi r4,#1
+            0x3501, // addpl r5,#1
+            0xea84, 0x0405, // eormi.w r4,r4,r5
+            0x4265, // negpl r5,r4
+            0x3601, // adds r6,#1
+        ]);
+        halves.push(0xe000 | ((-(halves.len() as i32 + 2)) as u16 & 0x7ff));
+        let bytes = image(&thumb(&halves));
+        for engine in [Engine::Jit, Engine::JitHost] {
+            let reference = machine(Config::CORTEX_A9, &bytes, Engine::Interp);
+            let target = machine(Config::CORTEX_A9, &bytes, engine);
+            compare(&reference, &target, 2048);
+            let before = target.cpu.jit_stats().unwrap();
+            compare(&reference, &target, 8192);
+            let after = target.cpu.jit_stats().unwrap();
+            assert_translated(&target.cpu, engine);
+            assert!(
+                after.interpreted - before.interpreted < 4,
+                "{engine:?} IT at {at}: {before:?} -> {after:?}"
+            );
+            for ticks in 1..=80 {
+                compare(&reference, &target, ticks);
+            }
+        }
+    }
+}
+
 /// An interrupt taken between two instructions of an `IT` block saves the
 /// block's state in `SPSR`, and the return resumes the block where it was.
 #[test]

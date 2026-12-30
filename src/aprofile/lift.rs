@@ -593,6 +593,22 @@ enum Unit {
     Vector(super::exec::neon::Lifted),
 }
 
+/// Does the fetch window include every arm of this IT, including the
+/// second half of any wide instruction? The window starts after IT.
+fn it_fits(mut it: ItState, words: &[u32]) -> bool {
+    let mut words = words.iter();
+    while it.in_block() {
+        let Some(&first) = words.next() else {
+            return false;
+        };
+        if thumb2::is_32bit(first as u16) && words.next().is_none() {
+            return false;
+        }
+        it = it.advance();
+    }
+    true
+}
+
 fn lift_block(
     arch: &Arch,
     start: u32,
@@ -640,12 +656,20 @@ fn lift_block(
             match thumb::decode_for(arch, word as u16) {
                 // `IT` inside an `IT` block is UNPREDICTABLE.
                 Thumb::It { firstcond, mask } if !in_it => {
+                    // Entry requires an empty ITSTATE. If a full window
+                    // would split the group, restart at IT so its arms
+                    // can run together. A page cut cannot be extended.
+                    let next = ItState::from_it(firstcond, mask);
+                    // IT plus at most four pairs of halfwords.
+                    if words.len() == MAX && used + 9 > MAX && !it_fits(next, &words[used + 1..]) {
+                        break;
+                    }
                     l.boundary(pc, pc.wrapping_add(2), None);
                     l.charge(1);
                     count += 1;
                     used += 1;
                     pc = pc.wrapping_add(2);
-                    it = ItState::from_it(firstcond, mask);
+                    it = next;
                     l.it = Some(it);
                     continue;
                 }
