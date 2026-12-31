@@ -759,6 +759,51 @@ fn an_interrupt_between_instructions_of_a_block_resumes_it() {
 }
 
 #[test]
+fn aborting_single_transfers_leave_the_destination_and_base_untouched() {
+    for code in [
+        &[0x6810][..],     // ldr r0, [r2]
+        &[0x6010],         // str r0, [r2]
+        &[0xf852, 0x0b04], // ldr.w r0, [r2], #4
+        &[0xf842, 0x0b04], // str.w r0, [r2], #4
+        &[0xf812, 0x0f01], // ldrb.w r0, [r2, #1]!
+        &[0xf802, 0x0f01], // strb.w r0, [r2, #1]!
+    ] {
+        let m = Rig::a9();
+        m.thumb(code);
+        m.set(0, 0x1234_5678);
+        m.set(2, RAM as u32);
+        m.cpu.step();
+        assert_eq!(m.cpu.mode(), Mode::ABORT, "{code:x?}");
+        assert_eq!(m.r(0), 0x1234_5678);
+        assert_eq!(m.r(2), RAM as u32);
+        assert_eq!(m.r(14), CODE + 8);
+    }
+}
+
+#[test]
+fn a_second_word_abort_undoes_a_narrow_load_multiple_or_pop() {
+    let base = RAM as u32 - 4;
+    for (code, rn) in [
+        (0xca03, 2),  // ldmia r2!, {r0, r1}
+        (0xbc03, 13), // pop {r0, r1}
+    ] {
+        let m = Rig::a9();
+        m.thumb(&[code]);
+        m.poke(base, 0xdead_beef);
+        m.set(0, 11);
+        m.set(1, 22);
+        m.set(rn, base);
+        m.cpu.step();
+        assert_eq!(m.cpu.mode(), Mode::ABORT);
+        assert_eq!(m.r(14), CODE + 8);
+        assert_eq!((m.r(0), m.r(1)), (11, 22));
+        // R13 is banked. Look at the interrupted mode's copy.
+        m.cpu.set_cpsr(m.spsr());
+        assert_eq!(m.r(rn), base);
+    }
+}
+
+#[test]
 fn a_data_abort_inside_a_block_saves_the_unadvanced_state() {
     let m = Rig::a9();
     m.thumb(IT_ABORT);

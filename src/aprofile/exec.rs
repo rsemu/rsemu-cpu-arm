@@ -2000,17 +2000,12 @@ impl<'a> Exec<'a> {
     /// an aborted instruction had already written are architecturally
     /// UNPREDICTABLE anyway, and "unchanged" is the reproducible answer.
     ///
-    /// That takes a copy of the sixteen registers in front of the
-    /// instruction, and the two commonest kinds of instruction cannot use
-    /// it: a data-processing operation and a branch touch no memory, so
-    /// neither can abort — [`data_proc`](Exec::data_proc) and
-    /// [`branch`](Exec::branch) return nothing to say otherwise. They are
-    /// dispatched from here, before the copy; everything else is copied for
-    /// and goes through [`execute_arm`](Exec::execute_arm) as it always did.
-    /// Neither kind is ever an encoding the VFP executor claims first there
-    /// (those have bits 27..25 of `110` or 27..24 of `1110`, which decode to
-    /// the coprocessor instructions), so going round that test is not a
-    /// second answer to it.
+    /// Data processing and branches cannot abort. A word or byte
+    /// transfer through [`load_store`](Exec::load_store) can abort, but
+    /// it commits both writeback and the destination after the access.
+    /// Dispatch these before copying the sixteen registers. None can
+    /// overlap the VFP encodings that [`execute_arm`](Exec::execute_arm)
+    /// tests first (bits 27..25 of `110` or 27..24 of `1110`).
     ///
     /// `inline(always)` for [`fetch`](Exec::fetch)'s reason: two callers.
     #[inline(always)]
@@ -2028,6 +2023,25 @@ impl<'a> Exec<'a> {
             }
             Insn::Branch { link, offset } => {
                 self.branch(link, offset);
+                true
+            }
+            // A mode 2 transfer cannot overlap the coprocessor encodings.
+            // Both load and store defer register writes until the access
+            // succeeds. Only the faulting PC needs restoring on abort.
+            Insn::LoadStore {
+                load,
+                byte,
+                up,
+                index,
+                rn,
+                rd,
+                offset,
+            } => {
+                if let Err(abort) = self.load_store(load, byte, up, index, rn, rd, offset) {
+                    self.state.regs.r[15] = pc;
+                    self.take_abort(abort);
+                    return false;
+                }
                 true
             }
             _ => {
@@ -3300,16 +3314,10 @@ impl<'a> Exec<'a> {
             let passes = !it.in_block()
                 || matches!(insn, Thumb::Bkpt { .. })
                 || self.it_condition_passes(it.cond());
-            if passes {
-                // The copy `execute_or_abort` explains, for every 16-bit
-                // instruction: they share one executor.
-                let saved = self.state.regs.r;
-                if let Err(abort) = self.execute_thumb(insn, it.in_block()) {
-                    self.state.regs.r = saved;
-                    self.state.regs.r[15] = pc;
-                    self.take_abort(abort);
-                    return;
-                }
+            if passes && let Err(abort) = self.execute_thumb(insn, it.in_block()) {
+                self.state.regs.r[15] = pc;
+                self.take_abort(abort);
+                return;
             }
             2
         };
@@ -3321,6 +3329,19 @@ impl<'a> Exec<'a> {
         if !self.branched {
             self.state.regs.r[15] = pc.wrapping_add(len);
         }
+    }
+
+    /// Save the general registers where a 16-bit instruction can make a
+    /// partial update before an abort (see `execute_or_abort`). A single
+    /// load commits after the access, and a single store writes no register.
+    /// Keep the common ARM executor covered regardless of the encoding.
+    fn thumb_restartable(&mut self, execute: impl FnOnce(&mut Self) -> Ex) -> Ex {
+        let saved = self.state.regs.r;
+        let result = execute(self);
+        if result.is_err() {
+            self.state.regs.r = saved;
+        }
+        result
     }
 
     /// Execute one 16-bit Thumb instruction whose condition has passed.
@@ -3484,11 +3505,13 @@ impl<'a> Exec<'a> {
                     full |= if load { 0x8000 } else { 0x4000 };
                 }
                 // PUSH is STMDB sp!, POP is LDMIA sp!.
-                self.block_transfer(load, !load, load, false, true, 13, full)
+                self.thumb_restartable(|cpu| {
+                    cpu.block_transfer(load, !load, load, false, true, 13, full)
+                })
             }
-            Thumb::BlockTransfer { load, rn, list } => {
-                self.block_transfer(load, false, true, false, true, rn, u16::from(list))
-            }
+            Thumb::BlockTransfer { load, rn, list } => self.thumb_restartable(|cpu| {
+                cpu.block_transfer(load, false, true, false, true, rn, u16::from(list))
+            }),
             Thumb::BranchCond { cond, offset } => {
                 if cond.passes(self.state.regs.cpsr) {
                     let target = self.state.regs.r[15].wrapping_add(offset as u32);
@@ -3563,10 +3586,12 @@ impl<'a> Exec<'a> {
                 self.it_done = true;
                 Ok(())
             }
-            Thumb::Common(insn) => self.execute_insn(Decoded {
-                raw: 0,
-                cond: Cond::AL,
-                insn,
+            Thumb::Common(insn) => self.thumb_restartable(|cpu| {
+                cpu.execute_insn(Decoded {
+                    raw: 0,
+                    cond: Cond::AL,
+                    insn,
+                })
             }),
         }
     }
