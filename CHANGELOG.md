@@ -10,6 +10,15 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.4.30](https://github.com/rsemu/rsemu-cpu-arm/compare/v0.4.29...v0.4.30) - 2026-12-31
+
+### Added
+
+- *(arm)* retain preloads and nonblocking hints in translated blocks
+
+### Other
+
+- *(arm)* skip register backups for single transfers and narrow Thumb ALU
 ## [0.4.29](https://github.com/rsemu/rsemu-cpu-arm/compare/v0.4.28...v0.4.29) - 2026-12-31
 
 ### Other
