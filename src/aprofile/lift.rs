@@ -407,6 +407,8 @@ fn addressable(index: Index, rn: u8, offset: Offset) -> bool {
 /// How an instruction sits in a block.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
+    /// Fetch and advance ITSTATE, with no other effect in this core.
+    Hint,
     /// Registers and flags only, for the cycle its fetch costs: under a
     /// condition it is computed and selected.
     Plain,
@@ -422,6 +424,15 @@ enum Kind {
 /// or is UNPREDICTABLE.
 fn classify(arch: &Arch, thumb: bool, op: Insn) -> Option<Kind> {
     let kind = match op {
+        // ARM ARM DDI 0406C A8.8, NOP, YIELD, DBG, PLD(W) and PLI.
+        // As in Exec::hint, WFE/WFI and SEV must still reach the
+        // interpreter to interact with the event register and scheduler.
+        Insn::Hint {
+            op: isa::HintOp::Nop | isa::HintOp::Yield | isa::HintOp::Dbg(_) | isa::HintOp::Other(_),
+        }
+        | Insn::Pld { .. }
+        | Insn::Pldw { .. }
+        | Insn::Pli { .. } => Kind::Hint,
         Insn::DataProc {
             rd, op, operand, ..
         } if !op.writes_result() || rd != 15 => {
@@ -776,6 +787,12 @@ fn lift_block(
         if in_it {
             it = it.advance();
             l.it = Some(it);
+        }
+        // The effects above are identical whether the condition
+        // passes or fails. A preload hint does not access memory.
+        if kind == Kind::Hint {
+            pc = next;
+            continue;
         }
         let pass = l.cond_holds(cond.0);
         if let Insn::Branch { link, offset } = op {

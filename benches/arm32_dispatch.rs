@@ -83,6 +83,8 @@
 //!   doubleword loads and stores around a `PUSH`/`POP` frame; the literal and
 //!   match loops of a byte-wise decompressor; and the SHA-256 round, rotates
 //!   through shifted operands with one load and one store a round.
+//! * **`t2-hints`** -- a running sum over a word array, prefetching
+//!   ahead of the cursor, with a narrow alignment NOP before the load.
 //! * **`t2-call`**, **`t2-switch`**, **`t2-cond`** and **`t2-mul`** (the same
 //!   part) -- what compiled code has between its hot loops: calls with a
 //!   frame returning through `POP {.., pc}`, leaves returning with `BX lr`
@@ -837,6 +839,18 @@ fn workloads() -> Vec<Workload> {
             0xf3c5, 0x0509, // 48: ubfx    r5, r5, #0, #10
             0xe7de, // 4c: b.n     c
         ]);
+        let t2_hints = thumb(&[
+            0xf44f, 0x3780, // 00: mov.w   r7, #65536
+            0x2500, // 04: movs    r5, #0
+            0xeb07, 0x0485, // 06: add.w   r4, r7, r5, lsl #2
+            0xf894, 0xf040, // 0a: pld     [r4, #64]
+            0xbf00, // 0e: nop
+            0x6820, // 10: ldr     r0, [r4]
+            0x1836, // 12: adds    r6, r6, r0
+            0x3501, // 14: adds    r5, #1
+            0xf3c5, 0x0509, // 16: ubfx    r5, r5, #0, #10
+            0xe7f4, // 1a: b.n     6
+        ]);
         // t2-lz: the inner loops of a byte-wise decompressor -- read a token, copy
         // literals a byte at a time, then copy a match from earlier in the output.
         let t2_lz = thumb(&[
@@ -1233,6 +1247,7 @@ fn workloads() -> Vec<Workload> {
             [
                 ("t2-int", t2_int),
                 ("t2-mem", t2_mem),
+                ("t2-hints", t2_hints),
                 ("t2-lz", t2_lz),
                 ("t2-sha", t2_sha),
                 ("t2-call", t2_call),

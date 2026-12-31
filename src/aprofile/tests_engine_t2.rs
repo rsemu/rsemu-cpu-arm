@@ -2948,3 +2948,78 @@ mod guards;
 #[cfg(all(feature = "std", feature = "cpu-arm-aprofile-vfp"))]
 #[path = "tests_engine_vfp.rs"]
 mod float;
+
+#[test]
+fn hints_inside_and_outside_it_keep_their_boundaries_without_leaving_the_block() {
+    let bytes = image(&thumb(&[
+        0x3101, // 00: adds r1, #1
+        0x07ca, // 02: lsls r2, r1, #31
+        0xbf4c, // 04: ite mi
+        0xbf00, // 06: nopmi
+        0x3001, // 08: addpl r0, #1
+        0xf892, 0xf040, // 0a: pld [r2, #64] (alternates mapped and unmapped)
+        0xf992, 0xf080, // 0e: pli [r2, #128]
+        0xf3af, 0x8000, // 12: nop.w
+        0xbf10, // 16: yield
+        0xe7f2, // 18: b 0
+    ]));
+    for cfg in parts() {
+        for engine in [Engine::Jit, Engine::JitHost] {
+            let reference = machine(cfg, &bytes, Engine::Interp);
+            let target = machine(cfg, &bytes, engine);
+            compare(&reference, &target, 8192);
+            let before = target.cpu.jit_stats().unwrap();
+            compare(&reference, &target, 8192);
+            let after = target.cpu.jit_stats().unwrap();
+            assert_translated(&target.cpu, engine);
+            assert!(
+                after.interpreted - before.interpreted < 4,
+                "{engine:?}: {before:?} -> {after:?}"
+            );
+            for ticks in 1..=80 {
+                compare(&reference, &target, ticks);
+            }
+        }
+    }
+}
+
+#[test]
+fn arm_preloads_stay_in_blocks_but_waits_still_reach_the_event_register() {
+    let bytes = image(&arm(&[
+        0xe3a0_1000, // 00: mov r1, #0
+        0xe281_1001, // 04: add r1, r1, #1
+        0xe320_f000, // 08: nop
+        0xf5d2_f040, // 0c: pld [r2, #64]
+        0xf4d2_f080, // 10: pli [r2, #128]
+        0xe320_f001, // 14: yield
+        0xe320_f0f2, // 18: dbg #2
+        0xe351_0c01, // 1c: cmp r1, #256
+        0x1aff_fff7, // 20: bne 4
+        0xe320_f004, // 24: sev
+        0xe320_f002, // 28: wfe
+        0xe320_f002, // 2c: wfe
+        0xe320_f003, // 30: wfi
+        0xe3a0_3001, // 34: mov r3, #1
+        0xeaff_fffe, // 38: b .
+    ]));
+    for cfg in parts() {
+        for engine in [Engine::Jit, Engine::JitHost] {
+            let reference = machine(cfg, &bytes, Engine::Interp);
+            let target = machine(cfg, &bytes, engine);
+            compare(&reference, &target, 4096);
+            let stats = target.cpu.jit_stats().unwrap();
+            assert!(stats.retired > 1500, "{engine:?}: {stats:?}");
+            assert!(target.cpu.is_halted());
+            assert_eq!(target.cpu.pc(), START + 0x30, "only the second WFE sleeps");
+            reference.cpu.send_event();
+            target.cpu.send_event();
+            compare(&reference, &target, 50);
+            assert!(target.cpu.is_halted());
+            assert_eq!(target.cpu.pc(), START + 0x34, "WFI sleeps");
+            reference.cpu.set_irq(true);
+            target.cpu.set_irq(true);
+            compare(&reference, &target, 50);
+            assert_eq!(target.cpu.reg(3), 1);
+        }
+    }
+}

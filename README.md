@@ -65,6 +65,12 @@ arithmetic, `SSAT`/`USAT`, `B`, `B<cond>`, `BL` and `CBZ`/`CBNZ`. `ITSTATE`
 is exact at every instruction boundary, so a budget or an interrupt that
 lands inside an `IT` block leaves what the interpreter leaves.
 
+The translator keeps `NOP`, `YIELD`, `DBG` and the memory hints `PLD`,
+`PLDW` and `PLI` inside ARM and Thumb blocks. Each instruction retains
+its fetch cost and instruction boundary, including its slot in an `IT`
+block. A preload issues no data access in this model. `WFI`, `WFE` and
+`SEV` return to the interpreter to handle waiting and event delivery.
+
 Loads and stores are translated in both instruction sets, conditional
 ones and those in an `IT` block included: `LDR`/`STR` of words, halfwords
 and bytes with every addressing mode and writeback, the signed loads,
@@ -235,6 +241,8 @@ cargo bench --bench arm32_dispatch --features cpu-arm-aprofile-lift,cpu-arm-apro
 cargo bench --bench arm32_dispatch --features cpu-arm-aprofile-lift,cpu-arm-aprofile-neon,jit-x86 -- --engine jit-host
 ```
 
+Use `--only t2-hints --stats` to measure a running sum over a word
+array with a prefetch and an alignment NOP in each iteration.
 Add `--only mmu-v7 --stats` to show TLB hits and misses, block counts,
 interpreter steps, jump table entries and direct loads and stores for
 the first repetition. Counters are printed to stderr after timing.
