@@ -10,6 +10,11 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.4.32](https://github.com/rsemu/rsemu-cpu-arm/compare/v0.4.31...v0.4.32) - 2026-12-31
+
+### Other
+
+- *(arm)* specialize translated instruction checks for A32 and Thumb
 ## [0.4.31](https://github.com/rsemu/rsemu-cpu-arm/compare/v0.4.30...v0.4.31) - 2026-12-31
 
 ### Fixed
