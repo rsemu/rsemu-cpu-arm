@@ -2094,7 +2094,7 @@ fn a_jump_key_is_refused_wherever_a_step_would_not_go_straight_on() {
 }
 
 // ---------------------------------------------------------------------------
-// Loads and stores generated code makes itself (rsemu-jit's `Tlb`, shadowing
+// Loads and stores generated code makes itself (rsemu-jit's `SubpageTlb`, shadowing
 // the core's)
 // ---------------------------------------------------------------------------
 
@@ -2206,11 +2206,10 @@ fn a_store_made_in_generated_code_owes_what_the_cores_own_does() {
     }
 }
 
-/// A page that is a device for part of its four kibibytes and RAM for the
-/// rest is the core's throughout: generated code is given whole pages of
-/// plain RAM and nothing else.
+/// Each device access must reach the recorder even when generated
+/// code reads and writes the next kibibyte directly.
 #[test]
-fn a_page_that_is_not_ram_throughout_is_not_generated_codes() {
+fn a_device_beside_an_inlined_subpage_still_observes_every_access() {
     #[derive(Debug)]
     struct Recorder(sync::Mutex<Vec<(u64, bool, u32)>>);
     impl MemOps for Recorder {
@@ -2281,7 +2280,7 @@ fn a_page_that_is_not_ram_throughout_is_not_generated_codes() {
             }
             assert_ne!(target.word(0x0200_0408), 0);
             assert_translated(&target.cpu, engine);
-            assert_eq!(target.cpu.jit_inlined(), (0, 0));
+            assert_inlined(&target.cpu, engine);
         }
     }
 }
@@ -2310,6 +2309,7 @@ fn nothing_is_made_in_generated_code_while_the_monitor_is_shared() {
             }
             compare_with_memory(&reference, &target, 20_000);
             assert_eq!(target.cpu.jit_inlined(), before);
+            assert!(!target.cpu.session.lock().tlb.has_shadow());
             assert_translated(&target.cpu, engine);
             drop(siblings);
         }
@@ -2632,37 +2632,28 @@ fn a_page_given_to_privileged_code_is_not_user_codes() {
     }
 }
 
-/// VMSAv5 gives each kibibyte of a small page its own permission. A page
-/// one kibibyte of which may not be touched is never whole in the TLB, so
-/// it is never generated code's, and the access that aborts does.
+/// VMSAv5 gives each kibibyte its own permissions. Inline the first
+/// three while continuing to take every fault on the fourth.
 #[test]
-fn a_page_one_kibibyte_of_which_is_forbidden_is_the_cores() {
-    // The fourth subpage: no access.
+fn a_forbidden_subpage_aborts_beside_three_inlined_subpages() {
     let bytes = paged_image(&paged_program(&[]), 0x3f2);
-    paged(Config::ARM926EJS_MMU, &bytes, |target, _| {
+    paged(Config::ARM926EJS_MMU, &bytes, |target, engine| {
         assert!(target.cpu.reg(9) > 100, "the fourth kibibyte aborts");
-        assert_eq!(target.cpu.jit_inlined(), (0, 0));
+        assert_inlined(&target.cpu, engine);
     });
 }
 
-/// VMSAv5's tiny pages map each kibibyte where they like. Four of them
-/// that make up a frame in order are a page generated code can have; four
-/// that land in one frame in another order are not, though every one of
-/// them is in the TLB.
+/// Swap the middle two translations in every frame. A probe that
+/// assumes 4 KiB contiguity would read and write the wrong location.
 #[test]
-fn four_tiny_pages_are_generated_codes_only_where_they_make_a_frame_in_order() {
+fn tiny_pages_in_a_different_physical_order_are_inlined_independently() {
     let mut bytes = paged_image(&paged_program(&[]), 0xff2);
-    // Megabyte 1 through a fine table: page `p` of four kibibytes at frame
-    // `37 p mod 256`, its two middle kibibytes exchanged where `p` is odd.
+    // Megabyte 1 through a fine table. Permute both frames and subpages.
     put_word(&mut bytes, 0x4004, 0xa000 | (1 << 5) | 0b11);
     for n in 0..1024u32 {
         let (page, k) = (n >> 2, n & 3);
         let frame = 0x10_0000 + ((page * 37) & 0xff) * 0x1000;
-        let k = if page & 1 == 1 {
-            [0, 2, 1, 3][k as usize]
-        } else {
-            k
-        };
+        let k = [0, 2, 1, 3][k as usize];
         put_word(
             &mut bytes,
             0xa000 + n * 4,

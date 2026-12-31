@@ -58,8 +58,8 @@ use rsemu_core::space::{AccessSpan, AddressSpace, EntryKind, FlatTarget, MemResu
 use rsemu_core::sync::{AtomicBool, AtomicU64};
 use rsemu_ir::{InsnStart, IrHost, MemOp, RegSlot, Stretch};
 use rsemu_jit::{
-    BlockCache, Dispatcher, Entry, Epoch, FastMem, Frontend, MemPlan, SlotPlan, SlotStorePlan,
-    Stop, StoreLog, TickPlan, Translation,
+    BlockCache, Dispatcher, Entry, Epoch, FastMem, Frontend, SlotPlan, SlotStorePlan, Stop,
+    StoreLog, SubpagePlan, TickPlan, Translation,
 };
 
 const SLOTS: usize = 8192;
@@ -101,9 +101,6 @@ pub(in crate::aprofile) struct Runtime {
     /// What a source is stamped with when the guard passes it: a new value
     /// each run, and each time a run stores into guarded code.
     stamp: u64,
-    /// Whether blocks are run as native code, which is what reads a
-    /// block's loads and stores through the TLB's shadow.
-    native: bool,
 }
 
 #[derive(Debug, Default)]
@@ -204,7 +201,7 @@ impl Runtime {
             )
         ))]
         let disp = match (engine == Engine::JitHost)
-            .then(|| rsemu_jit::host::Engine::with_capacity(32 << 20))
+            .then(|| rsemu_jit::host::Engine::with_subpage_capacity(32 << 20))
             .flatten()
         {
             Some(native) => disp.with_backend(native),
@@ -221,25 +218,25 @@ impl Runtime {
             interpreted: 0,
             refused: None,
             stamp: 0,
-            native: engine == Engine::JitHost
-                && cfg!(any(
-                    all(
-                        feature = "jit-x86",
-                        target_os = "linux",
-                        target_arch = "x86_64"
-                    ),
-                    all(
-                        feature = "jit-arm64",
-                        any(target_os = "linux", target_os = "macos"),
-                        target_arch = "aarch64"
-                    )
-                )),
         }))
     }
 
-    /// Whether blocks are run as native code.
-    pub(in crate::aprofile) fn native(&self) -> bool {
-        self.native
+    /// The actual backend decides whether to keep the shadow. A host
+    /// request can still fall back to IR if code allocation failed.
+    pub(in crate::aprofile) fn inlined(&self) -> Option<(u64, u64)> {
+        #[cfg(any(
+            all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
+            all(
+                feature = "jit-arm64",
+                any(target_os = "linux", target_os = "macos"),
+                target_arch = "aarch64"
+            )
+        ))]
+        if let Some(backend) = self.disp.backend() {
+            let stats = backend.stats();
+            return Some((stats.fast_loads, stats.fast_stores));
+        }
+        None
     }
 
     pub(in crate::aprofile) fn stats(&self) -> JitStats {
@@ -254,7 +251,6 @@ impl Runtime {
     }
 
     /// How many blocks were entered through the backend's jump table.
-    #[cfg(test)]
     pub(in crate::aprofile) fn jumped(&self) -> u64 {
         self.disp.jumped()
     }
@@ -448,7 +444,7 @@ fn granules(space: &AddressSpace, pa: u32) -> Option<crate::aprofile::cp::Granul
 
 /// Whether a block's own access of `kind` at `pa` is one the core makes
 /// for it (`Exec::lifted_load`, `Exec::lifted_store`) over the whole of the
-/// four-kibibyte page: the condition on top of `rsemu-jit`'s own under
+/// one-kibibyte page: the condition on top of `rsemu-jit`'s own under
 /// which generated code is given the page (`cp::Shadow`).
 ///
 /// A store is: into RAM mapped here, writable, with no other write target.
@@ -456,10 +452,9 @@ fn granules(space: &AddressSpace, pa: u32) -> Option<crate::aprofile::cp::Granul
 pub(in crate::aprofile) fn serves(space: &AddressSpace, kind: AccessKind, pa: u32) -> bool {
     match kind {
         AccessKind::Write => {
-            let page = pa & !(rsemu_jit::PAGE_MASK as u32);
-            writable_ram(space, page).is_some_and(|(_, from, to)| {
-                from <= page && page.wrapping_add(rsemu_jit::PAGE_MASK as u32) < to
-            })
+            let page = pa & !MASK;
+            writable_ram(space, page)
+                .is_some_and(|(_, from, to)| from <= page && page.wrapping_add(MASK) < to)
         }
         _ => true,
     }
@@ -678,16 +673,6 @@ impl<'h, 'e> Frontend<Host<'h, 'e>> for Front<'_> {
     }
 }
 
-/// A plan that names no table, for a host's field to hold while it has
-/// none to publish; never handed out.
-const NO_PLAN: MemPlan = MemPlan {
-    set: rsemu_jit::FastSet {
-        base: ::core::ptr::null(),
-        mask: 0,
-    },
-    tag: 0,
-};
-
 struct Host<'a, 'e> {
     exec: &'a mut Exec<'e>,
     slots: [u64; lift::SLOT_COUNT],
@@ -723,9 +708,7 @@ struct Host<'a, 'e> {
     topology: u64,
     /// Where generated code may make a block's loads and stores itself
     /// ([`Host::plan`]), decided once for the run.
-    plans: (MemPlan, MemPlan),
-    /// Whether `plans` is that, rather than two plans that name nothing.
-    planned: bool,
+    plans: (SubpagePlan, SubpagePlan),
     /// The stamp that moves when another core changes the translation
     /// regime, and what it stood at when the run sampled the regime:
     /// `Exec::regime_may_have_moved`, kept where a block boundary asks it
@@ -785,8 +768,7 @@ impl<'a, 'e> Host<'a, 'e> {
             wrote_code: false,
             epoch: 0,
             topology,
-            plans: (NO_PLAN, NO_PLAN),
-            planned: false,
+            plans: (SubpagePlan::EMPTY, SubpagePlan::EMPTY),
             regime,
             ram: (0, 0, 0),
             float,
@@ -814,7 +796,6 @@ impl<'a, 'e> Host<'a, 'e> {
         host.slots[lift::T.0 as usize] = u64::from(regs.cpsr & psr::T != 0);
         if let Some(plans) = host.plan() {
             host.plans = plans;
-            host.planned = true;
         }
         host.enter(code);
         // A block lies within one small page of the TLB, so within one page.
@@ -831,7 +812,7 @@ impl<'a, 'e> Host<'a, 'e> {
     /// `code` is the block about to run.
     #[inline]
     fn enter(&mut self, code: Code) {
-        self.code = if self.planned {
+        self.code = if !self.plans.0.is_empty() {
             code
         } else {
             code.without_accesses()
@@ -860,7 +841,7 @@ impl<'a, 'e> Host<'a, 'e> {
     /// it would say of its regime at the next instruction is not known.
     ///
     /// [`Mmu::regime_stamp`]: crate::aprofile::cp::Mmu::regime_stamp
-    fn plan(&mut self) -> Option<(MemPlan, MemPlan)> {
+    fn plan(&mut self) -> Option<(SubpagePlan, SubpagePlan)> {
         // The regime the run sampled has to be one that is known to stand:
         // the core makes no access of a block's under an MMU that keeps no
         // stamp (`Exec::lifted_address`), and generated code is given
@@ -870,11 +851,20 @@ impl<'a, 'e> Host<'a, 'e> {
         }
         let exec = &mut *self.exec;
         let ctx = exec.shadow_context();
-        if exec.space.monitor().is_shared() || !exec.tlb.shadow_holds(ctx.translating) {
+        if exec.space.monitor().is_shared() {
+            // Shared operation is permanent for this space. Drop the
+            // tables here, before this run borrows their addresses, so
+            // subsequent walks stop filling entries no block may use.
+            if exec.tlb.has_shadow() {
+                exec.tlb.set_shadow(None);
+            }
+            return None;
+        }
+        if !exec.tlb.shadow_holds(ctx.translating) {
             return None;
         }
         let shadow = exec.tlb.shadow(ctx.translating, self.topology)?;
-        Some(shadow.plans(ctx))
+        Some(shadow.subpage_plans(ctx))
     }
 
     /// What a store of `bytes` bytes at physical `pa` owes this run once
@@ -1217,17 +1207,11 @@ impl StoreLog for Host<'_, '_> {
     fn drain_dirty(&mut self, _sink: &mut dyn FnMut(u64)) {}
 }
 impl FastMem for Host<'_, '_> {
-    fn load_plan(&mut self) -> Option<MemPlan> {
-        self.mem_plans().0
-    }
-    fn store_plan(&mut self) -> Option<MemPlan> {
-        self.mem_plans().1
-    }
     /// The run's tables for a block that has an access to make, and none
     /// for one that has not: asked at every block entry, where a block with
     /// nothing to read through them should pay nothing for them.
     #[inline]
-    fn mem_plans(&mut self) -> (Option<MemPlan>, Option<MemPlan>) {
+    fn subpage_plans(&mut self) -> (Option<SubpagePlan>, Option<SubpagePlan>) {
         if self.code.accesses() {
             (Some(self.plans.0), Some(self.plans.1))
         } else {
@@ -1240,20 +1224,12 @@ impl FastMem for Host<'_, '_> {
     /// charge a tick a load of this core's does not cost.)
     #[inline]
     fn note_fast_load(&mut self) {
-        #[cfg(test)]
-        {
-            self.exec.tlb.inlined.0 += 1;
-        }
         if self.exec.regime.translating {
             self.exec.tlb.count_hit();
         }
     }
     /// A store generated code made: all of `IrHost::store` but the bytes.
     fn note_fast_store(&mut self, addr: u64, bytes: u64) {
-        #[cfg(test)]
-        {
-            self.exec.tlb.inlined.1 += 1;
-        }
         let Some(pa) = self
             .exec
             .fast_stored(addr as u32, bytes as u32, self.topology)

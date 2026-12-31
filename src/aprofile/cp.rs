@@ -940,14 +940,10 @@ pub struct Tlb {
     /// What generated code reads in this table's place ([`Shadow`]).
     #[cfg(feature = "cpu-arm-aprofile-lift")]
     shadow: Option<alloc::boxed::Box<Shadow>>,
-    /// How many loads and stores generated code made through the shadow,
-    /// for the tests that say which path an access took.
-    #[cfg(all(test, feature = "cpu-arm-aprofile-lift"))]
-    pub(super) inlined: (u64, u64),
 }
 
 /// The pages a block's loads and stores may be served from by generated
-/// code, with no call into the core: two [`rsemu_jit::Tlb`]s, which is the
+/// code, with no call into the core: two [`rsemu_jit::SubpageTlb`]s, which is the
 /// table shape `rsemu-jit`'s back ends inline a probe of.
 ///
 /// An entry of either is a promise that the core's own access to that page
@@ -961,22 +957,11 @@ pub struct Tlb {
 ///
 /// **Translation on** (`paged`): the access must also *hit this TLB*,
 /// because a miss is a walk, and a walk is charged its descriptor reads and
-/// may abort — the interpreter's to make. This TLB's pages are one kibibyte
-/// ([`TLB_PAGE_BITS`]) and `rsemu-jit`'s are four, and a walk fills the one
-/// kibibyte it was made for whatever the size of the guest's page. So a
-/// four-kibibyte page is entered only while **all four** of its kibibytes
-/// are resident here, for the same kind of access at the same privilege,
-/// and map to one four-kibibyte frame in order ([`Tlb::uniform`]); a page
-/// the guest has touched one corner of is not, and its accesses stay the
-/// core's.
-///
-/// It is kept true by construction rather than by search. The table has a
-/// quarter as many entries as this one ([`TLB_ENTRIES`]` / 4`) and both are
-/// direct-mapped on the page number, so the four kibibytes of a page are
-/// four neighbouring slots here and the one slot `index / 4` there: whatever
-/// replaces any of the four ([`Tlb::insert`], [`Tlb::put_back`]) takes the
-/// page out of that one slot, for that kind of access. And every other invalidation moves this table's epoch,
-/// which rides in the other's tags (`rsemu_jit::Epoch::translation`): the
+/// may abort — the interpreter's to make. Both tables use 1 KiB
+/// entries, so each successful walk can admit exactly its own subpage.
+/// Both are direct-mapped with the same number of entries per access
+/// kind. Replacing or rolling back a translation removes just that slot
+/// from the shadow. The epoch handles wider invalidations including the
 /// MMU's generation — a TTBR, domain, ASID or control write, a TLB
 /// maintenance operation, another core's broadcast — and the topology.
 ///
@@ -984,8 +969,8 @@ pub struct Tlb {
 #[cfg(feature = "cpu-arm-aprofile-lift")]
 #[derive(Debug)]
 struct Shadow {
-    paged: rsemu_jit::Tlb,
-    flat: rsemu_jit::Tlb,
+    paged: rsemu_jit::SubpageTlb,
+    flat: rsemu_jit::SubpageTlb,
     /// The epoch of the TLB in which `paged` was last given a page, or zero
     /// for never: while it is not the current one the table holds nothing,
     /// and a probe of it could only miss ([`Tlb::shadow_holds`]).
@@ -1071,11 +1056,7 @@ impl Granules {
 /// How many pages the translation-off shadow holds: four megabytes of RAM
 /// in reach, direct-mapped.
 #[cfg(feature = "cpu-arm-aprofile-lift")]
-const FLAT_SHADOW_ENTRIES: u64 = 1024;
-
-// Four kibibytes of this table to one page of `rsemu-jit`'s.
-#[cfg(feature = "cpu-arm-aprofile-lift")]
-const _: () = assert!(rsemu_jit::PAGE_SIZE == 4 << TLB_PAGE_BITS && TLB_ENTRIES.is_multiple_of(4));
+const FLAT_SHADOW_ENTRIES: u64 = 4096;
 
 impl Default for Tlb {
     fn default() -> Tlb {
@@ -1096,8 +1077,6 @@ impl Tlb {
             misses: 0,
             #[cfg(feature = "cpu-arm-aprofile-lift")]
             shadow: None,
-            #[cfg(all(test, feature = "cpu-arm-aprofile-lift"))]
-            inlined: (0, 0),
         }
     }
 
@@ -1191,11 +1170,12 @@ impl Tlb {
         space: Option<alloc::sync::Arc<rsemu_core::space::AddressSpace>>,
     ) {
         self.shadow = space.map(|space| {
-            let paged = rsemu_jit::Tlb::with_entries(space.clone(), TLB_ENTRIES as u64 / 4);
-            assert_eq!(paged.entries(), TLB_ENTRIES as u64 / 4);
+            let paged = rsemu_jit::Tlb::with_subpages(space.clone(), TLB_ENTRIES as u64);
+            assert_eq!(paged.entries(), TLB_ENTRIES as u64);
+            assert_eq!(paged.page_size(), 1 << TLB_PAGE_BITS);
             alloc::boxed::Box::new(Shadow {
                 paged,
-                flat: rsemu_jit::Tlb::with_entries(space, FLAT_SHADOW_ENTRIES),
+                flat: rsemu_jit::Tlb::with_subpages(space, FLAT_SHADOW_ENTRIES),
                 paged_at: 0,
                 marked: [Marked::NONE; MARKED],
                 granules: Granules::NONE,
@@ -1224,7 +1204,7 @@ impl Tlb {
         &mut self,
         translating: bool,
         topology: u64,
-    ) -> Option<&mut rsemu_jit::Tlb> {
+    ) -> Option<&mut rsemu_jit::SubpageTlb> {
         let shadow = self.shadow.as_deref_mut()?;
         // Whatever this empties or fills, a stretch noted from what was
         // there is not said of it; and a run's first call here is where the
@@ -1247,7 +1227,7 @@ impl Tlb {
 
     /// Whether the shadow for the MMU's state can hold a page at all. With
     /// translation on it holds one only once every kibibyte of some
-    /// four-kibibyte page has been walked since the last invalidation; a
+    /// one-kibibyte page has been walked since the last invalidation; a
     /// guest that has not done that yet is spared the probe that would
     /// miss ahead of every access.
     #[cfg(feature = "cpu-arm-aprofile-lift")]
@@ -1262,7 +1242,10 @@ impl Tlb {
     /// bookkeeping of a store generated code has just made through it.
     #[cfg(feature = "cpu-arm-aprofile-lift")]
     #[inline]
-    pub(super) fn shadow_in_use(&mut self, translating: bool) -> Option<&mut rsemu_jit::Tlb> {
+    pub(super) fn shadow_in_use(
+        &mut self,
+        translating: bool,
+    ) -> Option<&mut rsemu_jit::SubpageTlb> {
         let shadow = self.shadow.as_deref_mut()?;
         Some(if translating {
             &mut shadow.paged
@@ -1278,7 +1261,7 @@ impl Tlb {
     #[inline]
     pub(super) fn marked(&self, va: u32, bytes: u32) -> Option<u32> {
         let shadow = self.shadow.as_deref()?;
-        let slot = &shadow.marked[(va >> 12) as usize % MARKED];
+        let slot = &shadow.marked[(va >> TLB_PAGE_BITS) as usize % MARKED];
         // One comparison for both ends: an address below the stretch wraps
         // to more than any room there is.
         let at = va.wrapping_sub(slot.lo);
@@ -1292,7 +1275,7 @@ impl Tlb {
     /// generation, which the caller has seen to be the one the shadow entry
     /// was filled under.
     ///
-    /// The stretch kept is that unit, cut to the four-kibibyte page the
+    /// The stretch kept is that unit, cut to the one-kibibyte page the
     /// shadow entry answers for.
     #[cfg(feature = "cpu-arm-aprofile-lift")]
     pub(super) fn mark(
@@ -1323,12 +1306,13 @@ impl Tlb {
         // The unit of the log the store begins in, as physical addresses
         // (it may begin below the first of them).
         let start = pa - ((ram.base.wrapping_add((pa - from) as u64)) & (unit as u64 - 1)) as i64;
-        let page = pa & !0xfff;
+        let size = 1i64 << TLB_PAGE_BITS;
+        let page = pa & !(size - 1);
         // Cut to the page the shadow entry answers for, which lies within
         // the mapping (`engine::serves`).
         let lo = start.max(page);
-        let hi = (start + unit).min(page + 0x1000);
-        shadow.marked[(va >> 12) as usize % MARKED] = Marked {
+        let hi = (start + unit).min(page + size);
+        shadow.marked[(va >> TLB_PAGE_BITS) as usize % MARKED] = Marked {
             lo: va.wrapping_sub((pa - lo) as u32),
             room: (hi - lo) as u32,
             pa: lo as u32,
@@ -1340,23 +1324,6 @@ impl Tlb {
     #[inline]
     pub(super) fn count_hit(&mut self) {
         self.hits += 1;
-    }
-
-    /// Whether the four kibibytes of the four-kibibyte page holding `va`
-    /// are all resident for `kind` at this privilege, and map in order to
-    /// the four-kibibyte frame holding `pa`: what an entry of the paged
-    /// shadow says of its page ([`Shadow`]).
-    #[cfg(feature = "cpu-arm-aprofile-lift")]
-    pub(super) fn uniform(&self, kind: AccessKind, va: Va, privileged: bool, pa: Pa) -> bool {
-        let first = (va.0 >> TLB_PAGE_BITS) & !3;
-        let frame = pa.0 & !0xfff;
-        (0..4).all(|k| {
-            let page = first + k;
-            let slot = &self.slots[kind.slot()][(page as usize) & (TLB_ENTRIES - 1)];
-            slot.valid
-                && slot.tag == self.tag(page, privileged)
-                && slot.base == frame + (k << TLB_PAGE_BITS)
-        })
     }
 
     /// Note, in the shadow, that the page holding `va` is one generated
@@ -1387,10 +1354,8 @@ impl Tlb {
         let va64 = u64::from(va.0);
         let pa64 = u64::from(pa.0);
         if ctx.translating {
-            // Asked where a kibibyte has just become resident, its slot in
-            // the shadow emptied by the insert: the page is entered if that
-            // made it whole, and left empty otherwise.
-            if !self.uniform(kind, va, ctx.level != 0, pa) || !served() {
+            // The walk admitted just this slot for this access kind.
+            if !served() {
                 return;
             }
             let epoch = self.epoch;
@@ -1414,11 +1379,8 @@ impl Tlb {
         }
     }
 
-    /// Take from the paged shadow the page a kibibyte belongs to — the one
-    /// in slot `index` of the set numbered `kind` ([`AccessKind::slot`]) —
-    /// because that kibibyte is being replaced. For accesses of that kind
-    /// only: what the page is to the other kind stands on that kind's own
-    /// four kibibytes, which this leaves alone.
+    /// Discard just the translation that is being replaced or undone.
+    /// The opposite access direction has an independent set of entries.
     #[cfg(feature = "cpu-arm-aprofile-lift")]
     #[inline]
     fn unshadow(&mut self, kind: usize, index: usize) {
@@ -1439,7 +1401,7 @@ impl Tlb {
             };
             shadow
                 .paged
-                .refuse(set, ((index >> 2) as u64) << 12, nobody);
+                .refuse(set, (index as u64) << TLB_PAGE_BITS, nobody);
         }
     }
 

@@ -1364,8 +1364,18 @@ impl Session {
     /// them to be over, and take them away otherwise. New ones are empty,
     /// which is what a change of either asks for.
     fn refresh_shadow(&mut self) {
-        let native = self.derived.jit.as_ref().is_some_and(|jit| jit.native());
-        self.tlb.set_shadow(self.space.clone().filter(|_| native));
+        let native = self
+            .derived
+            .jit
+            .as_ref()
+            .and_then(|jit| jit.inlined())
+            .is_some();
+        self.tlb.set_shadow(
+            self.space
+                .as_ref()
+                .filter(|s| native && !s.monitor().is_shared())
+                .cloned(),
+        );
     }
 }
 
@@ -1844,19 +1854,29 @@ impl Arm {
         self.session.lock().derived.jit.as_ref().map(|j| j.stats())
     }
 
-    /// How many blocks the translating engine entered through its backend's
-    /// jump table.
-    #[cfg(all(test, feature = "cpu-arm-aprofile-lift"))]
-    fn jit_jumped(&self) -> u64 {
+    /// Blocks entered through the native backend's jump table, or zero
+    /// for a core without a native backend. Like [`Arm::jit_stats`], this
+    /// is a host diagnostic and is excluded from snapshots.
+    #[cfg(feature = "cpu-arm-aprofile-lift")]
+    #[must_use]
+    pub fn jit_jumped(&self) -> u64 {
         let session = self.session.lock();
         session.derived.jit.as_ref().map_or(0, |j| j.jumped())
     }
 
-    /// How many loads and how many stores generated code made itself,
-    /// through the TLB's shadow.
-    #[cfg(all(test, feature = "cpu-arm-aprofile-lift"))]
-    fn jit_inlined(&self) -> (u64, u64) {
-        self.session.lock().tlb.inlined
+    /// Loads and stores served directly by generated code, in that
+    /// order. Does not count accesses handed back to the core. A core
+    /// without a native backend reports zero for both.
+    #[cfg(feature = "cpu-arm-aprofile-lift")]
+    #[must_use]
+    pub fn jit_inlined(&self) -> (u64, u64) {
+        let session = self.session.lock();
+        session
+            .derived
+            .jit
+            .as_ref()
+            .and_then(|j| j.inlined())
+            .unwrap_or_default()
     }
 
     /// The jump key the translating engine's host gives under `probe`.

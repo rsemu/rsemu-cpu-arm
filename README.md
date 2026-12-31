@@ -190,22 +190,20 @@ store into checked code, an open `IT` block, a regime another core moved);
 and the ticks a stretch of a block charges are added to the count by the
 block's own code.
 
-A load or a store of plain RAM is made by generated code itself, through a
-table of pages that shadows the core's TLB, when the whole four-kibibyte
-page is plain RAM. With the MMU on that also needs all four kibibytes of
-the page to be in the core's TLB, for that kind of access at that
-privilege, as one frame in order: the core's TLB keeps kibibytes (ARMv5's
-tiny pages, and the four subpage permissions of a small page), and a walk
-it has not made is charged when it is made. A page the guest has touched
-only a corner of therefore stays with the core, which is why the `mmu`
-rows of the benchmark (one access near the start of each page) did not
-move. Nothing is made this way while a second core shares the space's
-exclusive monitor. A store made this way marks the RAM's dirty log, tells
-the exclusive monitors and is checked against translated code exactly as
-the core's own is. The dirty log is marked once for each of its units a
-run stores into, not once a store: the core remembers the last few units
-generated code marked, for as long as nothing has run that could have
-cleared the log, and a later store inside one of them leaves it alone.
+Native A-profile code can read or write an aligned operand directly
+when the entire 1 KiB region is plain RAM with suitable permissions.
+With the MMU on, each subpage must already be resident in the core TLB
+at the current privilege for that access direction. A walk admits only
+the translation it checked. Adjacent subpages may map to another frame,
+require different permissions or reach a device. Their first accesses
+still take the same walks and charge the same cycles as the interpreter.
+
+When another core shares the exclusive monitor, the space permanently
+switches to guarded writes. Native code then uses callbacks and the core
+releases the unused translation tables. Direct stores to unshared RAM
+still mark the dirty log, notify exclusive monitors and check for writes
+to translated code. The core can reuse a dirty mark within a run only
+inside the same logging unit and subpage.
 
 What bounds each row now:
 
@@ -226,12 +224,9 @@ What bounds each row now:
 - `t2-lanes`, `t2-sha`, `t2-alu`, `t2-cond`, `t2-mul`, `a9-alu`: the generated code,
   and for short blocks the bookkeeping around each conditional branch
   inside a block.
-- The `mmu` rows (one access near the start of each page): the core's TLB
-  keeps kibibytes, so a four-kibibyte page is given to generated code only
-  once all four of its kibibytes have been walked. Keeping one entry for a
-  whole small page would change that, and would also change which accesses
-  are charged a walk — the cycle counts of every engine — so it is not
-  done here.
+- `mmu-v5` and `mmu-v7` touch only the first kibibyte of each of 64
+  pages. Once those translations are resident the native engine can
+  serve the loop directly. The initial walks are included in the timing.
 
 Compare the engines on the same instruction stream and final state with
 
@@ -239,6 +234,13 @@ Compare the engines on the same instruction stream and final state with
 cargo bench --bench arm32_dispatch --features cpu-arm-aprofile-lift,cpu-arm-aprofile-neon,jit-x86 -- --engine interp
 cargo bench --bench arm32_dispatch --features cpu-arm-aprofile-lift,cpu-arm-aprofile-neon,jit-x86 -- --engine jit-host
 ```
+
+Add `--only mmu-v7 --stats` to show TLB hits and misses, block counts,
+interpreter steps, jump table entries and direct loads and stores for
+the first repetition. Counters are printed to stderr after timing.
+Embedders can read the same counters with `Arm::tlb_stats()` and, with
+`cpu-arm-aprofile-lift`, `Arm::jit_stats()`, `Arm::jit_jumped()` and
+`Arm::jit_inlined()`. These diagnostics are excluded from checkpoints.
 
 ### Cortex-A53 in AArch32
 

@@ -2,6 +2,8 @@
 //!
 //! Build with `cpu-arm-aprofile-lift,jit-x86` (or `jit-arm64`) and pass
 //! `--engine jit-host` to exercise native code. The default is `interp`.
+//! Add `--stats` for TLB and engine counters from the first measured run.
+//! Counters go to stderr after timing, leaving the table on stdout intact.
 //! The same interpreter calibration and final fingerprint check apply to
 //! every backend.
 //!
@@ -152,13 +154,15 @@ fn main() {
         "{:<10} {:>10} {:>10} {:>10} {:>12} {:>9}",
         "", "MIPS", "MIPS", "MIPS", "", ""
     );
+    let mut matched = false;
     for w in workloads() {
         if args.only.as_deref().is_some_and(|only| only != w.name) {
             continue;
         }
+        matched = true;
         let plan = calibrate(&w, args.insns);
         let mut mips: Vec<f64> = (0..args.reps)
-            .map(|_| timed(&w, &plan, args.engine))
+            .map(|n| timed(&w, &plan, args.engine, n == 0 && args.stats))
             .collect();
         mips.sort_by(f64::total_cmp);
         println!(
@@ -172,6 +176,7 @@ fn main() {
             plan.fingerprint,
         );
     }
+    assert!(matched, "unknown or disabled workload: {:?}", args.only);
 }
 
 // ---------------------------------------------------------------------------
@@ -226,7 +231,7 @@ fn calibrate(w: &Workload, insns: u64) -> Plan {
 
 /// Replay `plan` through `Arm::run_budget` on a fresh machine and report
 /// millions of guest instructions per second.
-fn timed(w: &Workload, plan: &Plan, engine: Engine) -> f64 {
+fn timed(w: &Workload, plan: &Plan, engine: Engine, stats: bool) -> f64 {
     let m = Machine::new(w, engine);
     let start = Instant::now();
     for _ in 0..plan.quanta {
@@ -243,6 +248,24 @@ fn timed(w: &Workload, plan: &Plan, engine: Engine) -> f64 {
         "{}: run_budget and step disagree about where the machine ends up",
         w.name
     );
+    if stats {
+        let (hits, walks) = m.cpu.tlb_stats();
+        eprintln!("{}: tlb_hits={hits} tlb_misses={walks}", w.name);
+        #[cfg(feature = "cpu-arm-aprofile-lift")]
+        if let Some(jit) = m.cpu.jit_stats() {
+            let (loads, stores) = m.cpu.jit_inlined();
+            eprintln!(
+                "{}: blocks={} compiled={} translated={} jumped={} retired={} interpreted={} inline_loads={loads} inline_stores={stores}",
+                w.name,
+                jit.blocks,
+                jit.compiled,
+                jit.translated,
+                m.cpu.jit_jumped(),
+                jit.retired,
+                jit.interpreted
+            );
+        }
+    }
     plan.insns as f64 / elapsed.as_secs_f64() / 1e6
 }
 
@@ -1249,6 +1272,7 @@ struct Args {
     insns: u64,
     reps: usize,
     only: Option<String>,
+    stats: bool,
 }
 
 impl Args {
@@ -1258,6 +1282,7 @@ impl Args {
             insns: 20_000_000,
             reps: 5,
             only: None,
+            stats: false,
         };
         while let Some(arg) = argv.next() {
             match arg.as_str() {
@@ -1284,6 +1309,7 @@ impl Args {
                         .filter(|n| *n > 0)
                         .expect("--reps <n>");
                 }
+                "--stats" => args.stats = true,
                 "--only" => args.only = Some(argv.next().expect("--only <workload>")),
                 // What a test run of the bench target wants: prove every
                 // workload runs and agrees with itself, quickly.
