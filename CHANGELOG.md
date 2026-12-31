@@ -10,6 +10,11 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.4.29](https://github.com/rsemu/rsemu-cpu-arm/compare/v0.4.28...v0.4.29) - 2026-12-31
+
+### Other
+
+- *(arm)* inline independent 1 KiB A-profile translations in native blocks
 ## [0.4.28](https://github.com/rsemu/rsemu-cpu-arm/compare/v0.4.27...v0.4.28) - 2026-12-30
 
 ### Other
