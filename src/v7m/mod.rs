@@ -1794,6 +1794,8 @@ pub const IRQ_LINES: u32 = (Exception::COUNT - 16) as u32;
 /// The device owns them; the wire refers to them.
 #[derive(Debug, Default)]
 struct Pins {
+    /// Pending pulse to reinstate after the machine replays wire levels.
+    restored_reset: Option<bool>,
     interrupts: Vec<Arc<InterruptPin>>,
     nmi: Option<Arc<NmiPin>>,
     reset: Option<Arc<ResetPin>>,
@@ -4871,8 +4873,21 @@ impl Device for ArmV7m {
             let deep = state.asleep && state.sys.scr & SCR_SLEEPDEEP != 0;
             self.outs.deep.store(deep, Ordering::Relaxed);
         }
+        self.pins.lock().restored_reset = Some(reset);
         self.outs.flush();
         Ok(())
+    }
+
+    fn after_load(&self) {
+        // Re-announcing a high RESET or RXEV is not a new pulse. RXEV
+        // is already folded into the saved event register. RESET has
+        // its own saved latch, separate from the execution state.
+        let saved = self.pins.lock().restored_reset.take();
+        if let Some(reset) = saved {
+            self.lines.take_rxev();
+            self.lines.take_reset();
+            self.lines.set_reset(reset);
+        }
     }
 
     fn is_runnable(&self) -> bool {

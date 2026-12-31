@@ -3000,6 +3000,9 @@ fn a_reset_latched_on_the_pin_and_not_yet_taken_survives_a_snapshot() {
             .load("cpu", CLASS.name, CLASS.version, &migrations)
             .unwrap();
         Device::load(cpu, &mut chunk.reader()).unwrap();
+        // A wire held high can be announced a second time at restore.
+        cpu.lines.set_reset(true);
+        cpu.after_load();
     };
     let h = Harness::m4(&[0x2042, 0x2043]);
     h.cpu.step();
@@ -5884,3 +5887,40 @@ mod observe;
 
 mod before;
 mod watch;
+
+#[test]
+fn checkpoint_wire_replay_does_not_manufacture_an_event() {
+    use rsemu_core::wire::{Level, WireId};
+    for pending in [false, true] {
+        let h = Harness::m4(&[0xbf20, 0x2043]); // WFE; MOVS r0, #0x43
+        assert_eq!(h.cpu.pc(), ENTRY);
+        if pending {
+            h.cpu.signal_event();
+        }
+        let mut shape = MachineShape::new();
+        shape.add_device("cpu", CLASS.name).unwrap();
+        let mut writer = StateWriter::new(shape);
+        {
+            let mut chunk = writer.chunk("cpu", CLASS.name, CLASS.version).unwrap();
+            h.cpu.save(&mut chunk).unwrap();
+        }
+        let bytes = writer.to_vec().unwrap();
+        let reader = StateReader::new(&bytes).unwrap();
+        let chunk = reader
+            .load("cpu", CLASS.name, CLASS.version, &Migrations::new())
+            .unwrap();
+        let other = Harness::m4(&[0xbf20, 0x2043]);
+        let id = WireId(1);
+        let rxev = other.cpu.sink("rxev", &[id]).unwrap();
+        other.cpu.load(&mut chunk.reader()).unwrap();
+        rxev.sink.set_level(id, rxev.line, Level::High);
+        other.cpu.after_load();
+        other.cpu.step();
+        assert_eq!(other.cpu.is_asleep(), !pending);
+        rxev.sink.set_level(id, rxev.line, Level::Low);
+        rxev.sink.set_level(id, rxev.line, Level::High);
+        other.cpu.after_load();
+        other.cpu.step();
+        assert!(!other.cpu.is_asleep());
+    }
+}

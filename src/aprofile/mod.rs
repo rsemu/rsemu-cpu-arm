@@ -1440,6 +1440,9 @@ enum SystemCp {
 /// The pins [`Device::sink`] has built, kept alive by the core that owns them.
 #[derive(Debug, Default)]
 struct Pins {
+    /// The saved reset is already in the processor state. Wire replay
+    /// must not latch another request.
+    restoring: bool,
     irq: Option<Arc<InterruptPin>>,
     fiq: Option<Arc<InterruptPin>>,
     reset: Option<Arc<ResetPin>>,
@@ -3286,9 +3289,20 @@ impl Device for Arm {
             // Whatever the TLB held describes the machine we are replacing.
             session.tlb.flush();
         }
+        self.lines.take_reset_request();
         self.lines.restore((irq, fiq));
+        self.pins.lock().restoring = true;
         self.publish_timer();
         Ok(())
+    }
+
+    fn after_load(&self) {
+        // RESET announced high or a transient release of HOLD while
+        // restoring the nets can both request a second reset. Keep the
+        // final levels. The saved pulse is in State::reset_pending.
+        if ::core::mem::take(&mut self.pins.lock().restoring) {
+            self.lines.take_reset_request();
+        }
     }
 
     fn connect(&self, port: &str, source: WireSource) -> Result<()> {

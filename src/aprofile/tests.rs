@@ -3243,3 +3243,49 @@ fn a_vfp_part_without_the_feature_is_refused_by_name() {
     h.step();
     assert_eq!(h.cpu.mode(), Mode::UNDEFINED);
 }
+
+#[test]
+fn checkpoint_wire_replay_does_not_restart_the_restored_core() {
+    for pending in [false, true] {
+        let h = running(&[0xe3a0_0042, 0xe3a0_0043]); // MOV r0, #0x42; MOV r0, #0x43
+        let (reset, line) = net(&h.cpu, "reset");
+        let (hold, supply) = net(&h.cpu, "hold");
+        h.step();
+        if pending {
+            reset.set(line, Level::High);
+            reset.set(line, Level::Low);
+        }
+        let mut shape = MachineShape::new();
+        shape.add_device("cpu", CLASS.name).unwrap();
+        let mut writer = StateWriter::new(shape);
+        {
+            let mut chunk = writer.chunk("cpu", CLASS.name, CLASS.version).unwrap();
+            h.cpu.save(&mut chunk).unwrap();
+        }
+        let bytes = writer.to_vec().unwrap();
+        let reader = StateReader::new(&bytes).unwrap();
+        let chunk = reader
+            .load("cpu", CLASS.name, CLASS.version, &Migrations::new())
+            .unwrap();
+        // This pulse belongs to the later run we are about to discard.
+        reset.set(line, Level::High);
+        reset.set(line, Level::Low);
+        h.cpu.load(&mut chunk.reader()).unwrap();
+        assert!(!h.cpu.lines.take_reset_request());
+        assert_eq!(h.cpu.reset_pending(), pending);
+        // A transient release of HOLD as wires settle also latches RESET.
+        hold.set(supply, Level::High);
+        hold.set(supply, Level::Low);
+        h.cpu.after_load();
+        h.step();
+        if pending {
+            assert_eq!(h.cpu.pc(), 0, "the saved reset ran");
+        } else {
+            assert_eq!(h.cpu.reg(0), 0x43, "execution continued");
+        }
+        reset.set(line, Level::High);
+        h.cpu.after_load();
+        h.step();
+        assert_eq!(h.cpu.pc(), 0, "a new reset still reaches the CPU");
+    }
+}

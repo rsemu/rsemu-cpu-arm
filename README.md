@@ -384,6 +384,16 @@ register a guest reads.
 | `cortex-a53-a32-simd` | yes | yes | no | `0x00010000` |
 | `cortex-a53-a32-crypto` | yes | yes | yes | `0x00011120` |
 
+## Restoring input wires
+
+When loading devices individually, call `Device::after_load` once the saved
+wire levels have reached all inputs. `Machine::load` does this automatically.
+A-profile cores keep any reset saved at the checkpoint, discarding reset
+requests from the later run and transient hold releases during restore.
+Cortex-M cores using `ArmV7m` keep the saved reset and event state even
+when an already high `reset` or `rxev` input is announced again. These
+checks leave the snapshot layout unchanged.
+
 ## Developing
 
 Clone [rsemu-dev](https://github.com/rsemu/rsemu-dev) and run these commands
