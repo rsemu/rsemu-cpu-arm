@@ -241,6 +241,20 @@ cargo bench --bench arm32_dispatch --features cpu-arm-aprofile-lift,cpu-arm-apro
 cargo bench --bench arm32_dispatch --features cpu-arm-aprofile-lift,cpu-arm-aprofile-neon,jit-x86 -- --engine jit-host
 ```
 
+Add `--quantum 28` to exercise short scheduling intervals. The default
+is 10,000 ticks. The `irq` workload keeps its fixed 250-tick interrupt
+period. Both the reference run and the selected engine use the same
+interval, so compare fingerprints at matching settings.
+
+Short runs spend more time verifying that a translated block still
+matches guest memory. The engine now compares full groups of four Thumb
+halfwords or two ARM words and checks any remaining Thumb pair together.
+On x86-64 with `--engine jit-host --insns 1200000 --reps 1`, Callgrind
+counted 3.2–6.1% fewer host instructions inside `run_budget` at 28 ticks
+across `t2-int`, `t2-cond`, `t2-lz`, `t2-mem`, `mmu-v5` and `mmu-v7`.
+At 10,000 ticks the reduction was 0.08–0.69%. These are instruction
+counts for the six loops, with interpreter calibration excluded.
+
 Use `--only t2-hints --stats` to measure a running sum over a word
 array with a prefetch and an alignment NOP in each iteration.
 Add `--only mmu-v7 --stats` to show TLB hits and misses, block counts,

@@ -3,6 +3,8 @@
 //! Build with `cpu-arm-aprofile-lift,jit-x86` (or `jit-arm64`) and pass
 //! `--engine jit-host` to exercise native code. The default is `interp`.
 //! Add `--stats` for TLB and engine counters from the first measured run.
+//! Use `--quantum <ticks>` to vary how often a scheduler hands control to
+//! the core. The `irq` workload always uses its own interrupt period.
 //! Counters go to stderr after timing, leaving the table on stdout intact.
 //! The same interpreter calibration and final fingerprint check apply to
 //! every backend.
@@ -145,8 +147,8 @@ const IRQ_QUANTUM: u64 = 250;
 fn main() {
     let args = Args::parse(std::env::args().skip(1));
     println!(
-        "rsemu arm32 {:?} benchmark — at least {} guest instructions per run, {} runs\n",
-        args.engine, args.insns, args.reps
+        "rsemu arm32 {:?} benchmark — at least {} guest instructions per run, {} runs, quantum {} ticks (irq: {IRQ_QUANTUM})\n",
+        args.engine, args.insns, args.reps, args.quantum
     );
     println!(
         "{:<10} {:>10} {:>10} {:>10} {:>12} {:>9}  fingerprint",
@@ -157,11 +159,14 @@ fn main() {
         "", "MIPS", "MIPS", "MIPS", "", ""
     );
     let mut matched = false;
-    for w in workloads() {
+    for mut w in workloads() {
         if args.only.as_deref().is_some_and(|only| only != w.name) {
             continue;
         }
         matched = true;
+        if !w.interrupts {
+            w.quantum = args.quantum;
+        }
         let plan = calibrate(&w, args.insns);
         let mut mips: Vec<f64> = (0..args.reps)
             .map(|n| timed(&w, &plan, args.engine, n == 0 && args.stats))
@@ -1284,6 +1289,7 @@ fn workloads() -> Vec<Workload> {
 
 struct Args {
     engine: Engine,
+    quantum: u64,
     insns: u64,
     reps: usize,
     only: Option<String>,
@@ -1294,6 +1300,7 @@ impl Args {
     fn parse(mut argv: impl Iterator<Item = String>) -> Args {
         let mut args = Args {
             engine: Engine::Interp,
+            quantum: QUANTUM,
             insns: 20_000_000,
             reps: 5,
             only: None,
@@ -1310,6 +1317,13 @@ impl Args {
                         Some("jit-host") => Engine::JitHost,
                         _ => panic!("unknown or disabled engine"),
                     };
+                }
+                "--quantum" => {
+                    args.quantum = argv
+                        .next()
+                        .and_then(|v| v.parse().ok())
+                        .filter(|n| *n > 0)
+                        .expect("--quantum <positive ticks>");
                 }
                 "--insns" => {
                     args.insns = argv

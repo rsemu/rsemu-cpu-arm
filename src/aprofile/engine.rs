@@ -460,35 +460,49 @@ pub(in crate::aprofile) fn serves(space: &AddressSpace, kind: AccessKind, pa: u3
     }
 }
 
-/// The source guard: whether `span` still starts with `words`.
+/// Whether the stored instructions still match the start of `span`.
 ///
-/// Asked on every dispatch, so the words are compared eight bytes at a read
-/// where the region is little-endian — the same bytes, in fewer reads — and
-/// one at a time otherwise and for what is left over. (Masking a last
-/// eight-byte read to the words left over measured slower than reading them
-/// singly.)
+/// Compare the exact source bytes. A little-endian span lets us check
+/// full eight-byte groups and a remaining Thumb pair with one read each.
+/// Keep instruction-sized reads for other byte orders.
 fn unchanged(span: &AccessSpan<'_>, words: &[u32], width: Width) -> bool {
-    let bytes = width.bytes();
-    let group = (8 / bytes) as usize;
-    let mut at = 0u64;
-    let mut rest = words;
-    if span.endian() == Endian::Little {
-        while rest.len() >= group {
-            let (head, tail) = rest.split_at(group);
-            let want = head
-                .iter()
-                .rev()
-                .fold(0u64, |acc, &word| (acc << (8 * bytes)) | u64::from(word));
+    if span.endian() != Endian::Little {
+        return words.iter().enumerate().all(|(i, &word)| {
+            span.read_value(i as u64 * width.bytes(), width) == Some(u64::from(word))
+        });
+    }
+
+    let mut at = 0;
+    if width == Width::U16 {
+        let (groups, mut rest) = words.as_chunks::<4>();
+        for &[a, b, c, d] in groups {
+            let want = u64::from(a | b << 16) | (u64::from(c | d << 16) << 32);
             if span.read_value(at, Width::U64) != Some(want) {
                 return false;
             }
             at += 8;
+        }
+        if let Some((&[a, b], tail)) = rest.split_first_chunk() {
+            if span.read_value(at, Width::U32) != Some(u64::from(a | b << 16)) {
+                return false;
+            }
+            at += 4;
             rest = tail;
         }
+        rest.first()
+            .is_none_or(|&last| span.read_value(at, Width::U16) == Some(u64::from(last)))
+    } else {
+        let (groups, rest) = words.as_chunks::<2>();
+        for &[a, b] in groups {
+            let want = u64::from(a) | (u64::from(b) << 32);
+            if span.read_value(at, Width::U64) != Some(want) {
+                return false;
+            }
+            at += 8;
+        }
+        rest.first()
+            .is_none_or(|&last| span.read_value(at, Width::U32) == Some(u64::from(last)))
     }
-    rest.iter()
-        .enumerate()
-        .all(|(i, &word)| span.read_value(at + i as u64 * bytes, width) == Some(u64::from(word)))
 }
 
 /// First slot of a set. Keep the last admission here so the stamped
@@ -1405,5 +1419,46 @@ impl Exec<'_> {
         );
         assert_eq!(host.headroom() == Some(0), host.stop || host.used >= 100);
         key
+    }
+}
+
+#[test]
+fn source_guard_checks_each_byte_up_to_the_end_of_the_span() {
+    use alloc::sync::Arc;
+    use rsemu_core::space::{AccessCache, RamStore, Region};
+
+    for endian in [Endian::Little, Endian::Big] {
+        let space = AddressSpace::new("code", 32);
+        let ram = Arc::new(RamStore::new(4096));
+        let bytes = core::array::from_fn::<_, 64, _>(|i| (i as u8).wrapping_mul(97));
+        ram.write_at(4096 - 64, &bytes).unwrap();
+        let region = Region::ram("code", Arc::clone(&ram)).with_endian(endian);
+        space.topology().map(region, 0).unwrap();
+
+        for width in [Width::U16, Width::U32] {
+            // Include misaligned eight-byte reads, each possible tail and
+            // an inaccessible byte immediately after the block.
+            for n in 1..=12 {
+                let size = n * width.bytes();
+                let start = 4096 - size;
+                let mut fetch = AccessCache::new();
+                let span = fetch.fetch_span(&space, start).unwrap();
+                let mut words: Vec<_> = (0..n)
+                    .map(|i| span.read_value(i * width.bytes(), width).unwrap() as u32)
+                    .collect();
+                assert!(unchanged(&span, &words, width));
+                for i in 0..size {
+                    let byte = bytes[(64 - size + i) as usize];
+                    ram.write_at(start + i, &[byte ^ 0x80]).unwrap();
+                    assert!(
+                        !unchanged(&span, &words, width),
+                        "{endian:?} {width:?} {n} {i}"
+                    );
+                    ram.write_at(start + i, &[byte]).unwrap();
+                }
+                words.push(0);
+                assert!(!unchanged(&span, &words, width));
+            }
+        }
     }
 }
