@@ -10,6 +10,25 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.4.33](https://github.com/rsemu/rsemu-cpu-arm/compare/v0.4.32...v0.4.33) - 2027-01-01
+
+### Added
+
+- translate NEON integer comparisons and min/max across packed lanes
+- expose ARM translation and memory statistics to device monitors
+- *(arm)* translate VMOV word lanes and consecutive single-register pairs
+- *(arm)* configure A-profile TLB capacity per CPU and benchmark page conflicts
+
+### Fixed
+
+- *(arm)* order data barriers across host threads and translate A32 and Thumb barriers
+- *(arm)* discard stale translations and exclusive state when reattaching memory
+
+### Other
+
+- defer cold ARM process blocks and retry short translations sooner
+- *(arm)* resume native RAM accesses when the last peer leaves
+- *(arm)* keep unaligned scalar loads and stores in translated blocks
 ## [0.4.32](https://github.com/rsemu/rsemu-cpu-arm/compare/v0.4.31...v0.4.32) - 2026-12-31
 
 ### Other
