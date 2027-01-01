@@ -163,7 +163,7 @@
 //! # Running it
 //!
 //! ```text
-//! scripts/fetch-testdata.sh a64-tests
+//! bash ../.github/scripts/fetch-testdata.sh a64-tests
 //! RSEMU_A64_TESTS=testdata/a64-tests cargo test --all-features a64_conformance -- --nocapture
 //! ```
 //!
@@ -176,12 +176,10 @@
 //!
 //! Each guest ends at `BRK #0` with `x0` zero for success or a 1-based case
 //! number, `x1` what it produced, `x2` what it should have produced, and `x3`
-//! a tag naming the subtest. The core is run with [`ExitMask::BREAKPOINT`],
-//! [`ExitMask::FAULT`] and [`ExitMask::SYSCALL`] armed, so a guest that takes
-//! an unexpected `UNDEFINED` or data abort **leaves the core** with the
-//! faulting PC and `ESR` in hand rather than vectoring into a `VBAR_EL1` it
-//! never set up. That is worth more than a vector table: the diagnosis is "an
-//! instruction at 0x40000abc raised EC 0x00" rather than a hang.
+//! a tag naming the subtest. All guests exit on breakpoints and system
+//! calls. For guests without an exception table, a fault also exits with
+//! the faulting PC and syndrome. The timer guest installs its own vectors
+//! and checks the traps taken through them.
 //!
 //! # Sources
 //!
@@ -287,7 +285,7 @@ enum Outcome {
 /// mistake this directory has already made once: a ratio on its own cannot
 /// tell a clean run from a run that measured nothing, and a guest whose body
 /// was optimised away reports success just as loudly as one that ran.
-fn run_one(path: &Path, cfg: Config) -> (Outcome, u64) {
+fn run_one(path: &Path, name: &str, cfg: Config) -> (Outcome, u64) {
     let bytes = match std::fs::read(path) {
         Ok(b) => b,
         Err(e) => return (Outcome::Skipped(format!("unreadable: {e}")), 0),
@@ -329,14 +327,18 @@ fn run_one(path: &Path, cfg: Config) -> (Outcome, u64) {
 
     let cpu = Cpu::new(cfg.with_reset_vector(elf.entry));
     cpu.attach_space(Arc::new(space));
-    // Everything the guest can raise leaves the core, so a fault is a
-    // diagnosis rather than a jump into an unmapped vector table.
-    cpu.set_exit_mask(
-        ExitMask::NONE
-            .with(ExitReason::BREAKPOINT)
-            .with(ExitReason::FAULT)
-            .with(ExitReason::SYSCALL),
-    );
+    // FAULT hands synchronous exceptions to a host kernel. The timer
+    // test is itself the kernel. It needs the EL0 CNTVCT_EL0 trap at its
+    // EL1 vector to check EC, ISS and the effect of CNTKCTL_EL1. Its
+    // unexpected vectors report case 90 through the usual BRK protocol.
+    let exits = ExitMask::NONE
+        .with(ExitReason::BREAKPOINT)
+        .with(ExitReason::SYSCALL);
+    cpu.set_exit_mask(if name == "timer" {
+        exits
+    } else {
+        exits.with(ExitReason::FAULT)
+    });
 
     let mut used = 0u64;
     while used < ACCESS_LIMIT {
@@ -453,7 +455,7 @@ fn a64_conformance() {
         {
             continue;
         }
-        let (outcome, accesses) = run_one(path, cfg);
+        let (outcome, accesses) = run_one(path, &name, cfg);
         if let Outcome::Skipped(why) = &outcome {
             skipped += 1;
             println!("skipped {name}: {why}");
@@ -483,10 +485,11 @@ fn a64_conformance() {
         "no guest binaries under {} — did the build script run?",
         dir.display()
     );
-    // A guest that reported success without executing anything is the failure
-    // mode a pass count cannot see.
+    // The suite-wide floor is larger than the entire timer test.
+    // A filtered run still has to execute a matching guest.
+    let minimum = if only.is_some() { 0 } else { 100_000 };
     assert!(
-        charged > 100_000 || !failures.is_empty(),
+        charged > minimum || !failures.is_empty(),
         "the suite passed having charged only {charged} bus accesses, \
          which is too few to have run anything"
     );

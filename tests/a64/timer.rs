@@ -140,7 +140,7 @@ core::arch::global_asm!(
     ".balign 128", "mov x0, #90", "mov x3, #0x580", "brk #0",
 
     // -----------------------------------------------------------------
-    // Drop to EL0, read the counter there, and come back through `SVC`.
+    // Drop to EL0, read the counter there, and come back through the IRQ.
     // -----------------------------------------------------------------
     ".section .text.el0probe,\"ax\"",
     ".balign 4",

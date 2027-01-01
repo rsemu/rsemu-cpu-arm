@@ -354,8 +354,11 @@ fn run() -> Report {
     if fp != advsimd {
         return (1, advsimd, fp, 0);
     }
-    if fp != 0 {
-        return (2, fp, 0, 0);
+    // The conformance runner selects Neoverse N1, which implements
+    // FEAT_FP16. Both fields must therefore be 1 (Armv8.2 with half
+    // precision). The base Armv8.0 value 0 would describe a different CPU.
+    if fp != 1 {
+        return (2, fp, 1, 0);
     }
 
     // The one `black_box`: it makes the arrays run-time inputs, which is what
