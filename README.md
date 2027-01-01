@@ -261,6 +261,16 @@ across `t2-int`, `t2-cond`, `t2-lz`, `t2-mem`, `mmu-v5` and `mmu-v7`.
 At 10,000 ticks the reduction was 0.08–0.69%. These are instruction
 counts for the six loops, with interpreter calibration excluded.
 
+The software TLB defaults to 256 entries each for instruction fetches,
+reads and writes. For a larger working set, try `tlb-entries = 4096` on
+`cpu.arm`, `Arm::with_tlb_entries(4096)?` in Rust or `--tlb-entries 4096`
+in this benchmark. The `mmu-wide` workload visits 256 pages over a
+megabyte. Use `--only mmu-wide --stats` to see the effect on page walks.
+Powers of two from 256 through 4096 are accepted.
+Each slot still covers exactly one KiB. More slots consume memory and
+can reduce the guest cycles spent walking page tables. Keep this setting
+the same when comparing engines or replaying a recording.
+
 Use `--only t2-hints --stats` to measure a running sum over a word
 array with a prefetch and an alignment NOP in each iteration.
 Add `--only mmu-v7 --stats` to show TLB hits and misses, block counts,

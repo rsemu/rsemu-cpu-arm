@@ -2643,6 +2643,37 @@ fn paging_parts() -> [(Config, u32, u32); 2] {
     ]
 }
 
+/// Toggle bit 18 of the data base after each pass. The two sets of
+/// pages alias at 256 entries but fit in the larger tables.
+#[test]
+fn a_larger_tlb_keeps_both_sets_of_pages_warm() {
+    let bytes = paged_image(&paged_program(&[0xe22a_a701]), 0x032); // eor r10, r10, #0x40000
+    for entries in [256, 512, 4096] {
+        for engine in [Engine::Jit, Engine::JitHost] {
+            let build = |engine| {
+                let mut m = Machine::new(Config::CORTEX_A9, &bytes, true);
+                m.cpu = m.cpu.with_engine(engine).with_tlb_entries(entries).unwrap();
+                m
+            };
+            let reference = build(Engine::Interp);
+            let target = build(engine);
+            compare(&reference, &target, 40_000);
+            let misses = target.cpu.tlb_stats().1;
+            for ticks in [1, 23, 4096, 20_000] {
+                compare(&reference, &target, ticks);
+            }
+            assert!(frames(&reference) == frames(&target));
+            assert_eq!(reference.cpu.tlb_stats().1, target.cpu.tlb_stats().1);
+            if entries == 256 {
+                assert!(target.cpu.tlb_stats().1 > misses);
+            } else {
+                assert_eq!(target.cpu.tlb_stats().1, misses);
+                assert_inlined(&target.cpu, engine);
+            }
+        }
+    }
+}
+
 /// The core starts translating with a peer present. Walks during
 /// that time must still be useful once the peer detaches.
 #[test]

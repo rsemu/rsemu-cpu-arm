@@ -137,6 +137,31 @@ fn the_tlb_answers_what_it_was_told_and_only_that() {
 }
 
 #[test]
+fn tlb_size_controls_collisions_and_rollback_in_each_set() {
+    assert_eq!(Tlb::new().entries(), TLB_ENTRIES);
+    for n in [0, 1, 128, 257, 4095, 8192, usize::MAX] {
+        assert!(Tlb::with_entries(n).is_none());
+    }
+    for n in [256, 512, 1024, 2048, 4096] {
+        let mut tlb = Tlb::with_entries(n).unwrap();
+        let high = Va(((n - 1) << TLB_PAGE_BITS) as u32);
+        let alias = Va(high.0 + ((n << TLB_PAGE_BITS) as u32));
+        for kind in [AccessKind::Read, AccessKind::Write, AccessKind::Fetch] {
+            tlb.insert(kind, high, false, Pa(0x4000));
+            tlb.insert(kind, Va(0), false, Pa(0x8000));
+            let old = tlb.replaced_by(kind, alias);
+            tlb.insert(kind, alias, true, Pa(0x9000));
+            assert_eq!(tlb.lookup(kind, high, false), None);
+            assert_eq!(tlb.lookup(kind, alias, true), Some(Pa(0x9000)));
+            tlb.put_back(old);
+            assert_eq!(tlb.lookup(kind, high, false), Some(Pa(0x4000)));
+            assert_eq!(tlb.lookup(kind, alias, true), None);
+            assert_eq!(tlb.lookup(kind, Va(0), false), Some(Pa(0x8000)));
+        }
+    }
+}
+
+#[test]
 fn a_tiny_page_does_not_answer_for_its_neighbours() {
     // The bug this granularity exists to prevent: with a 4 KiB key, the
     // second kibibyte of a 4 KiB region would hit the first one's entry.

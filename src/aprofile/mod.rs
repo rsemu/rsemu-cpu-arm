@@ -1732,6 +1732,7 @@ impl Arm {
         let big_endian = r.or("big-endian", false)?;
         let high_vectors = r.or("high-vectors", false)?;
         let alignment_faults = r.or("alignment-faults", false)?;
+        let entries = r.or_range("tlb-entries", cp::TLB_ENTRIES as u64, 256..=4096)?;
         let store_pc_offset = r.or_range("store-pc-offset", 8u64, 8..=12)?;
         let part = r.or_enum("cpu", "arm926ejs", PARTS)?;
         // A Cortex-A9 or an ARM1176 without its CP15 is not a part anyone
@@ -1811,6 +1812,7 @@ impl Arm {
             cluster_id: cluster_id as u8,
             periphbase,
         })?;
+        let core = core.with_tlb_entries(entries as usize)?;
         let core = core.with_crypto(part == "cortex-a53-a32-crypto")?;
         let mut core = if held { core.held() } else { core };
         if let Some((hz, div)) = counter {
@@ -1832,6 +1834,35 @@ impl Arm {
         }
         core.monitor_link = monitor_link;
         Ok(core.with_engine(engine))
+    }
+
+    /// Set the number of software TLB entries per access kind. The default
+    /// is [256](cp::TLB_ENTRIES). Larger tables can reduce the number of
+    /// page walks and thus guest cycles. Use the same setting when replaying
+    /// a recording. Changing the size discards existing translations and
+    /// resets the hit and miss counters.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error unless `entries` is a power of two from 256 to 4096.
+    pub fn with_tlb_entries(self, entries: usize) -> Result<Arm> {
+        {
+            let mut session = self.session.lock();
+            if session.tlb.entries() != entries {
+                session.tlb = Tlb::with_entries(entries).ok_or_else(|| {
+                    Error::Property("tlb-entries must be a power of two from 256 to 4096".into())
+                })?;
+                #[cfg(feature = "cpu-arm-aprofile-lift")]
+                session.refresh_shadow();
+            }
+        }
+        Ok(self)
+    }
+
+    /// Number of software TLB entries per access kind.
+    #[must_use]
+    pub fn tlb_entries(&self) -> usize {
+        self.session.lock().tlb.entries()
     }
 
     /// Select a backend. Single stepping always uses the interpreter.
@@ -2942,6 +2973,12 @@ pub static CLASS: DeviceClass = DeviceClass {
             kind: ValueKind::Str,
             required: false,
             summary: "which part's architecture: `arm926ejs` (ARMv5TE), `cortex-a9` (ARMv7-A), `arm1176jzf-s` (ARMv6KZ), `cortex-a53-a32`, or with cpu-arm-aprofile-neon `cortex-a53-a32-simd` (Advanced SIMD) or `cortex-a53-a32-crypto` (and the Cryptographic Extension)",
+        },
+        PropertySpec {
+            name: "tlb-entries",
+            kind: ValueKind::Uint,
+            required: false,
+            summary: "software TLB entries per access kind (a power of two from 256 to 4096, default 256)",
         },
         PropertySpec {
             name: "store-pc-offset",

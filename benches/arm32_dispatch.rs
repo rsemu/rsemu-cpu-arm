@@ -61,6 +61,8 @@
 //!   a load/store loop striding across 64 small pages mapped through a coarse
 //!   table to shuffled frames, so every data access is a different page and
 //!   the data and fetch TLBs both work.
+//! * **`mmu-wide`** visits 256 pages at 4 KiB intervals. Compare
+//!   `--tlb-entries 256` and `--tlb-entries 1024` with `--stats`.
 //! * **`mmu-v7`** — the same loop on the Cortex-A9's VMSAv7 short-descriptor
 //!   tables.
 //! * **`irq`** — a three-instruction loop interrupted every 250 ticks: the
@@ -122,7 +124,7 @@ use rsemu_core::space::{
     AddressSpace, MemAttrs, MemOps, MemResult, RamStore, Region, UnassignedPolicy,
 };
 use rsemu_core::value::{Endian, Width};
-use rsemu_cpu_arm::aprofile::{Arm, Config, Engine, Regs};
+use rsemu_cpu_arm::aprofile::{Arm, Config, Engine, Regs, cp::TLB_ENTRIES};
 
 /// RAM is mapped at zero, where the vectors are.
 const RAM_SIZE: u64 = 2 << 20;
@@ -168,6 +170,7 @@ fn main() {
         if !w.interrupts {
             w.quantum = args.quantum;
         }
+        w.tlb_entries = args.tlb_entries;
         let plan = calibrate(&w, args.insns);
         let mut mips: Vec<f64> = (0..args.reps)
             .map(|n| timed(&w, &plan, args.engine, n == 0 && args.stats))
@@ -371,7 +374,10 @@ impl Machine {
             )
             .expect("ack maps");
         }
-        let cpu = Arm::new(w.config).with_engine(engine);
+        let cpu = Arm::new(w.config)
+            .with_tlb_entries(w.tlb_entries)
+            .expect("invalid TLB size")
+            .with_engine(engine);
         let cpu = match w.counter {
             Some((frequency, divisor)) => cpu
                 .with_counter(frequency, divisor)
@@ -492,6 +498,7 @@ impl Tables {
 struct Workload {
     name: &'static str,
     config: Config,
+    tlb_entries: usize,
     program: Vec<u8>,
     /// Ends in Thumb state.
     thumb: bool,
@@ -514,6 +521,7 @@ impl Workload {
         Workload {
             name,
             config,
+            tlb_entries: TLB_ENTRIES,
             program,
             thumb: false,
             tables: None,
@@ -649,28 +657,30 @@ fn workloads() -> Vec<Workload> {
         0xebff_fffb, //    bl    2b
         0xe8bd_8010, //    pop   {r4, pc}
     ]);
-    let mmu = arm(&[
-        0xe3a0_0901, //    mov   r0, #0x4000
-        0xee02_0f10, //    mcr   p15, 0, r0, c2, c0, 0   @ TTBR0
-        0xe3a0_0001, //    mov   r0, #1
-        0xee03_0f10, //    mcr   p15, 0, r0, c3, c0, 0   @ domain 0: client
-        0xee11_0f10, //    mrc   p15, 0, r0, c1, c0, 0
-        0xe380_0001, //    orr   r0, r0, #1
-        0xee01_0f10, //    mcr   p15, 0, r0, c1, c0, 0   @ M
-        0xe1a0_0000, //    nop
-        0xe1a0_0000, //    nop
-        0xe3a0_a601, //    mov   r10, #0x100000
-        0xe3a0_1000, //    mov   r1, #0
-        0xe08a_3601, // 1: add   r3, r10, r1, lsl #12
-        0xe593_4010, //    ldr   r4, [r3, #0x10]
-        0xe084_4001, //    add   r4, r4, r1
-        0xe583_4020, //    str   r4, [r3, #0x20]
-        0xe5d3_5031, //    ldrb  r5, [r3, #0x31]
-        0xe086_6005, //    add   r6, r6, r5
-        0xe281_1001, //    add   r1, r1, #1
-        0xe201_103f, //    and   r1, r1, #63
-        0xeaff_fff6, //    b     1b
-    ]);
+    let mmu = |mask: u32| {
+        arm(&[
+            0xe3a0_0901,        //    mov   r0, #0x4000
+            0xee02_0f10,        //    mcr   p15, 0, r0, c2, c0, 0   @ TTBR0
+            0xe3a0_0001,        //    mov   r0, #1
+            0xee03_0f10,        //    mcr   p15, 0, r0, c3, c0, 0   @ domain 0: client
+            0xee11_0f10,        //    mrc   p15, 0, r0, c1, c0, 0
+            0xe380_0001,        //    orr   r0, r0, #1
+            0xee01_0f10,        //    mcr   p15, 0, r0, c1, c0, 0   @ M
+            0xe1a0_0000,        //    nop
+            0xe1a0_0000,        //    nop
+            0xe3a0_a601,        //    mov   r10, #0x100000
+            0xe3a0_1000,        //    mov   r1, #0
+            0xe08a_3601,        // 1: add   r3, r10, r1, lsl #12
+            0xe593_4010,        //    ldr   r4, [r3, #0x10]
+            0xe084_4001,        //    add   r4, r4, r1
+            0xe583_4020,        //    str   r4, [r3, #0x20]
+            0xe5d3_5031,        //    ldrb  r5, [r3, #0x31]
+            0xe086_6005,        //    add   r6, r6, r5
+            0xe281_1001,        //    add   r1, r1, #1
+            0xe201_1000 | mask, //    and   r1, r1, #mask
+            0xeaff_fff6,        //    b     1b
+        ])
+    };
     let mut irq = arm(&[
         0xe3a0_d802, //    mov   sp, #0x20000
         0xe321_f0d2, //    msr   cpsr_c, #0xd2           @ IRQ mode, masked
@@ -747,11 +757,15 @@ fn workloads() -> Vec<Workload> {
         Workload::new("call", Config::ARM926EJS_MMU, call),
         Workload {
             tables: Some(Tables::V5),
-            ..Workload::new("mmu-v5", Config::ARM926EJS_MMU, mmu.clone())
+            ..Workload::new("mmu-v5", Config::ARM926EJS_MMU, mmu(63))
         },
         Workload {
             tables: Some(Tables::V7),
-            ..Workload::new("mmu-v7", Config::CORTEX_A9, mmu)
+            ..Workload::new("mmu-v7", Config::CORTEX_A9, mmu(63))
+        },
+        Workload {
+            tables: Some(Tables::V7),
+            ..Workload::new("mmu-wide", Config::CORTEX_A9, mmu(255))
         },
         Workload {
             interrupts: true,
@@ -1302,6 +1316,7 @@ fn workloads() -> Vec<Workload> {
 
 struct Args {
     engine: Engine,
+    tlb_entries: usize,
     quantum: u64,
     insns: u64,
     reps: usize,
@@ -1313,6 +1328,7 @@ impl Args {
     fn parse(mut argv: impl Iterator<Item = String>) -> Args {
         let mut args = Args {
             engine: Engine::Interp,
+            tlb_entries: TLB_ENTRIES,
             quantum: QUANTUM,
             insns: 20_000_000,
             reps: 5,
@@ -1330,6 +1346,12 @@ impl Args {
                         Some("jit-host") => Engine::JitHost,
                         _ => panic!("unknown or disabled engine"),
                     };
+                }
+                "--tlb-entries" => {
+                    args.tlb_entries = argv
+                        .next()
+                        .and_then(|v| v.parse().ok())
+                        .expect("--tlb-entries <count>");
                 }
                 "--quantum" => {
                     args.quantum = argv

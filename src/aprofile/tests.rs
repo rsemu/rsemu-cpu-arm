@@ -1837,6 +1837,16 @@ fn a_warm_reset_keeps_the_registers_and_the_input_levels() {
 }
 
 #[test]
+fn tlb_capacity_is_checked_at_construction() {
+    let make = |n: u64| Arm::from_props(&rsemu_core::props::Props::new().with("tlb-entries", n));
+    assert_eq!(Arm::new(Config::CORTEX_A9).tlb_entries(), 256);
+    assert_eq!(make(4096).unwrap().tlb_entries(), 4096);
+    for n in [128, 1023, 4097, u64::MAX] {
+        assert!(make(n).is_err());
+    }
+}
+
+#[test]
 fn properties_build_a_configured_core() {
     let props = rsemu_core::props::Props::new()
         .with("big-endian", true)

@@ -859,7 +859,7 @@ impl Mmu for Cp15Stub {
 // The software TLB
 // ---------------------------------------------------------------------------
 
-/// How many entries each of the three halves of the TLB holds.
+/// Default entry count per access kind in the software TLB.
 ///
 /// Direct-mapped and a power of two, so a lookup is a mask, a compare and an
 /// add. `ROADMAP.md` §9 calls that the fast path's shape; this is the
@@ -926,7 +926,7 @@ pub(super) struct Replaced {
 /// `u32` counted there, so it cannot wrap in any run that finishes.
 #[derive(Debug)]
 pub struct Tlb {
-    slots: [[Entry; TLB_ENTRIES]; 3],
+    slots: [alloc::boxed::Box<[Entry]>; 3],
     /// What the last [`sync`](Tlb::sync) saw, so a change can be detected.
     seen: (u32, u64),
     /// Bumped on every change; mixed into every tag.
@@ -1065,11 +1065,26 @@ impl Default for Tlb {
 }
 
 impl Tlb {
-    /// An empty TLB.
+    /// An empty TLB with [the default capacity](TLB_ENTRIES).
     #[must_use]
     pub fn new() -> Tlb {
-        Tlb {
-            slots: [[Entry::default(); TLB_ENTRIES]; 3],
+        Self::with_entries(TLB_ENTRIES).expect("valid default TLB size")
+    }
+
+    /// An empty TLB with `entries` slots each for fetch, read and write.
+    ///
+    /// The count must be a power of two from 256 to 4096. Each slot
+    /// covers one KiB. Increasing the count can reduce descriptor walks
+    /// and their guest cycle charges. Keep the setting fixed for replay.
+    #[must_use]
+    pub fn with_entries(entries: usize) -> Option<Tlb> {
+        if !entries.is_power_of_two() || !(256..=4096).contains(&entries) {
+            return None;
+        }
+        Some(Tlb {
+            slots: ::core::array::from_fn(|_| {
+                alloc::vec![Entry::default(); entries].into_boxed_slice()
+            }),
             seen: (0, 0),
             epoch: 1,
             salt: Tlb::salt_of(1),
@@ -1077,7 +1092,14 @@ impl Tlb {
             misses: 0,
             #[cfg(feature = "cpu-arm-aprofile-lift")]
             shadow: None,
-        }
+        })
+    }
+
+    /// The number of translations this TLB can hold per access kind.
+    #[inline]
+    #[must_use]
+    pub fn entries(&self) -> usize {
+        self.slots[0].len()
     }
 
     /// Throw everything away, unconditionally.
@@ -1138,7 +1160,8 @@ impl Tlb {
     #[inline]
     pub fn lookup(&mut self, kind: AccessKind, va: Va, privileged: bool) -> Option<Pa> {
         let page = va.0 >> TLB_PAGE_BITS;
-        let slot = &self.slots[kind.slot()][(page as usize) & (TLB_ENTRIES - 1)];
+        let set = &self.slots[kind.slot()];
+        let slot = &set[(page as usize) & (set.len() - 1)];
         if slot.valid && slot.tag == self.tag(page, privileged) {
             let base = slot.base;
             self.hits += 1;
@@ -1169,9 +1192,10 @@ impl Tlb {
         &mut self,
         space: Option<alloc::sync::Arc<rsemu_core::space::AddressSpace>>,
     ) {
+        let entries = self.entries() as u64;
         self.shadow = space.map(|space| {
-            let paged = rsemu_jit::Tlb::with_subpages(space.clone(), TLB_ENTRIES as u64);
-            assert_eq!(paged.entries(), TLB_ENTRIES as u64);
+            let paged = rsemu_jit::Tlb::with_subpages(space.clone(), entries);
+            assert_eq!(paged.entries(), entries);
             assert_eq!(paged.page_size(), 1 << TLB_PAGE_BITS);
             alloc::boxed::Box::new(Shadow {
                 paged,
@@ -1408,7 +1432,7 @@ impl Tlb {
     /// What [`insert`](Tlb::insert) for this page is about to overwrite.
     pub(super) fn replaced_by(&self, kind: AccessKind, va: Va) -> Replaced {
         let page = va.0 >> TLB_PAGE_BITS;
-        let (kind, index) = (kind.slot(), (page as usize) & (TLB_ENTRIES - 1));
+        let (kind, index) = (kind.slot(), (page as usize) & (self.entries() - 1));
         Replaced {
             kind,
             index,
@@ -1433,9 +1457,10 @@ impl Tlb {
         let tag = self.tag(page, privileged);
         // Whatever the shadow said of the page this slot was part of, or of
         // the page it becomes part of, was said of other contents.
+        let index = (page as usize) & (self.entries() - 1);
         #[cfg(feature = "cpu-arm-aprofile-lift")]
-        self.unshadow(kind.slot(), (page as usize) & (TLB_ENTRIES - 1));
-        self.slots[kind.slot()][(page as usize) & (TLB_ENTRIES - 1)] = Entry {
+        self.unshadow(kind.slot(), index);
+        self.slots[kind.slot()][index] = Entry {
             tag,
             base: pa.0 & !((1 << TLB_PAGE_BITS) - 1),
             valid: true,
