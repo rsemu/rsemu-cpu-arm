@@ -77,7 +77,7 @@ fn vfp_word(random: &mut impl FnMut() -> u32, thumb2: bool) -> u32 {
     loop {
         let r = random();
         let base = [10, 11, 13][(random() % 3) as usize] << 16;
-        let word = match random() % 16 {
+        let word = match random() % 17 {
             // The data-processing space, all of it.
             0..=3 => 0xee00_0a00 | (r & 0x00ff_f1ef),
             // The conversions to and from an integer, in the rounding
@@ -149,6 +149,8 @@ fn vfp_word(random: &mut impl FnMut() -> u32, thumb2: bool) -> u32 {
                 };
                 0xec40_0a10 | (r & 0x0017_712f) | pc
             }
+            // A word of a double, including the high bank on D32.
+            15 => 0xee00_0b10 | (r & 0x003f_7080),
             // And the unconditional space, which is not VFP's own.
             _ => 0xfe00_0a00 | (r & 0x00ff_f1ef),
         };
@@ -396,6 +398,87 @@ fn seeded(m: &Machine) {
         *d = (1.5 + n as f64 * 0.25).to_bits();
     }
     m.cpu.set_vfp(regs);
+}
+
+/// A word at the top of the D bank, and two singles spanning D0 and
+/// D1. Read back both the written and untouched lanes at every cut.
+#[test]
+fn word_and_single_pair_moves_run_in_arm_and_thumb_blocks() {
+    let ops = [
+        0xee0f_1b90, // vmov.32 d31[0], r1
+        0xee2f_2b90, // vmov.32 d31[1], r2
+        0xee1f_3b90, // vmov.32 r3, d31[0]
+        0xee3f_4b90, // vmov.32 r4, d31[1]
+        0xec44_3a30, // vmov s1, s2, r3, r4
+        0xec56_5a30, // vmov r5, r6, s1, s2
+        0xec46_5a1f, // vmov s30, s31, r5, r6
+        0xec52_1a1f, // vmov r1, r2, s30, s31
+    ];
+    for cfg in parts() {
+        for in_thumb in [false, true] {
+            let mut program = arm(&UNIT_ON);
+            if in_thumb {
+                let mut halves = alloc::vec![0x3101, 0x3203]; // adds r1,#1 and adds r2,#3
+                for word in ops {
+                    halves.extend([(word >> 16) as u16, word as u16]);
+                }
+                halves.push(0xe7ec); // b 0
+                program.extend(thumb(&halves));
+            } else {
+                program.extend(arm(&[0xe281_1001, 0xe282_2003]));
+                program.extend(arm(&ops));
+                program.extend(arm(&[0xeaff_fff4])); // b 0
+            }
+            let mut bytes = image(&program);
+            with_handlers(&mut bytes);
+            for engine in [Engine::Jit, Engine::JitHost] {
+                let reference = machine(cfg, &bytes, Engine::Interp);
+                let target = machine(cfg, &bytes, engine);
+                seeded(&reference);
+                seeded(&target);
+                compare(&reference, &target, 8192);
+                let before = target.cpu.jit_stats().unwrap();
+                compare(&reference, &target, 8192);
+                let after = target.cpu.jit_stats().unwrap();
+                assert!(
+                    after.interpreted - before.interpreted < 4,
+                    "{engine:?}: {after:?}"
+                );
+                assert_eq!(target.cpu.reg(8), 0);
+                assert_translated(&target.cpu, engine);
+                for ticks in 1..=64 {
+                    compare(&reference, &target, ticks);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn invalid_word_and_single_pair_moves_still_trap() {
+    for cfg in units() {
+        for word in [
+            0xee00_fb10, // vmov.32 d0[0], pc
+            0xee10_fb10, // vmov.32 pc, d0[0]
+            0xec42_1a3f, // pair starts at s31
+            0xec52_1a3f,
+            0xec51_1a10, // same target twice
+            0xec42_fa10, // PC as source
+            0xec5f_1a10, // PC as destination
+        ] {
+            let (block, _) = crate::aprofile::lift::lift(&cfg.arch, START, false, true, 0, &[word]);
+            assert!(block.is_none(), "{word:#x}");
+        }
+    }
+    let (block, _) = crate::aprofile::lift::lift(
+        &Config::ARM1176JZFS.arch,
+        START,
+        false,
+        true,
+        0,
+        &[0xee1f_3b90],
+    );
+    assert!(block.is_none(), "D31 on a 16-register unit");
 }
 
 /// Double-precision code runs in blocks, to the interpreter's result at

@@ -36,7 +36,7 @@
 //!
 //! Left to the interpreter: `VMSR` and the other system registers (they
 //! change what a run was lifted for, or are privileged), the fixed-point
-//! and half-precision conversions, the word-of-a-double moves, the Armv8
+//! and half-precision conversions, the Armv8
 //! additions, and Advanced SIMD apart from whole-register VLD1/VST1,
 //! moves, duplicates and bitwise operations (`lift_neon.rs`).
 
@@ -97,11 +97,15 @@ pub(super) fn decode(arch: &Arch, raw: u32) -> Option<VfpInsn> {
         | VfpInsn::CvtToInt { .. }
         | VfpInsn::CvtFromInt { .. }
         | VfpInsn::Mem { .. } => true,
-        VfpInsn::MovCore { rt, .. } => rt != 15,
-        // The interpreter's refusals, and the pair of singles.
+        VfpInsn::MovCore { rt, .. } | VfpInsn::MovScalar { rt, .. } => rt != 15,
+        // As in run_vfp, a pair cannot extend past S31.
         VfpInsn::MovCore2 {
-            to_fp, dp, rt, rt2, ..
-        } => dp && rt != 15 && rt2 != 15 && (to_fp || rt != rt2),
+            to_fp,
+            dp,
+            rt,
+            rt2,
+            m,
+        } => rt != 15 && rt2 != 15 && (to_fp || rt != rt2) && (dp || m != 31),
         // `VMRS` of `FPSCR`: to a register, or — fifteen — to the flags.
         VfpInsn::Sys { to_core, reg, .. } => to_core && reg == sysreg::FPSCR,
         // Not on the PC with writeback, which is refused; nor on it at
@@ -126,7 +130,8 @@ impl Lifter {
         self.d[n as usize].unwrap_or_else(|| self.b.get_slot(Type::I64, d_slot(n as usize)))
     }
 
-    /// `Sn`: a half of `D[n / 2]`.
+    /// Word n of the D bank. Only the first 32 words have names as
+    /// S registers. VMOV.32 can also address either half of D16–D31.
     fn single(&mut self, n: u8) -> Temp {
         let whole = self.double(n >> 1);
         let half = if n & 1 == 0 {
@@ -297,15 +302,47 @@ impl Lifter {
                     self.r[rt as usize] = Some(self.single(n));
                 }
             }
-            VfpInsn::MovCore2 {
-                to_fp, rt, rt2, m, ..
+            VfpInsn::MovScalar {
+                to_fp,
+                rt,
+                d,
+                index,
             } => {
+                let word = 2 * d + index;
+                if to_fp {
+                    let value = self.reg(rt, visible);
+                    self.set_single(word, value);
+                } else {
+                    self.r[rt as usize] = Some(self.single(word));
+                }
+            }
+            VfpInsn::MovCore2 {
+                to_fp,
+                dp,
+                rt,
+                rt2,
+                m,
+            } => {
+                // An even single pair is exactly one D slot. An odd
+                // pair straddles two slots and must preserve both
+                // neighbouring words.
+                let d = if dp { m } else { m >> 1 };
+                let straddles = !dp && m & 1 != 0;
                 if to_fp {
                     let (low, high) = (self.reg(rt, visible), self.reg(rt2, visible));
-                    self.d[m as usize] = Some(self.join(low, high));
+                    if straddles {
+                        self.set_single(m, low);
+                        self.set_single(m + 1, high);
+                    } else {
+                        self.d[d as usize] = Some(self.join(low, high));
+                    }
                 } else {
-                    let whole = self.double(m);
-                    let (low, high) = self.split(whole);
+                    let (low, high) = if straddles {
+                        (self.single(m), self.single(m + 1))
+                    } else {
+                        let whole = self.double(d);
+                        self.split(whole)
+                    };
                     self.r[rt as usize] = Some(low);
                     self.r[rt2 as usize] = Some(high);
                 }

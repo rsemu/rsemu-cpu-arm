@@ -103,7 +103,8 @@ translated too.
 
 With `cpu-arm-aprofile-vfp`, VFP is translated in both instruction sets and
 both precisions: `VLDR`/`VSTR`, `VLDM`/`VSTM`/`VPUSH`/`VPOP`, `VMOV`
-between registers, of an immediate and to and from core registers,
+between registers, of an immediate and to and from core registers
+(including either word of a double or a pair of consecutive singles),
 `VABS`/`VNEG`, `VADD`/`VSUB`/`VMUL`/`VNMUL`/`VDIV`, the multiply
 accumulates, `VSQRT`, `VCMP`/`VCMPE`, the conversions between the
 precisions and to and from integers, and `VMRS` of `FPSCR` (to the flags
