@@ -89,6 +89,9 @@ pub(in crate::aprofile) struct Runtime {
     // Dispatch hints only. A collision can move the next translation
     // attempt earlier or later, never select which code will execute.
     cold: Option<Vec<u8>>,
+    /// Host system call handling at first dispatch. Process loader
+    /// warm-up and short retries belong to this policy only.
+    process: bool,
     serial: u64,
     retired: u64,
     interpreted: u64,
@@ -226,6 +229,7 @@ impl Runtime {
             disp,
             sources,
             cold: (engine == Engine::JitHost).then(Vec::new),
+            process: false,
             serial: 0,
             retired: 0,
             interpreted: 0,
@@ -291,7 +295,7 @@ impl Runtime {
         let float = exec.lifts_float();
         self.stamp = self.stamp.wrapping_add(1);
         let mut front = Front {
-            cold: self.cold.as_deref(),
+            cold: self.cold.as_deref().filter(|_| self.process),
             arch: exec.cfg.arch,
             space: exec.space,
             sources: &mut self.sources,
@@ -354,7 +358,8 @@ impl Exec<'_> {
             if cold.is_empty() {
                 // The host can install the exit mask after selecting the
                 // engine. Sample it once, on the first dispatch attempt.
-                let warmup = if self.exits.contains(rsemu_core::exec::ExitReason::SYSCALL) {
+                active.process = self.exits.contains(rsemu_core::exec::ExitReason::SYSCALL);
+                let warmup = if active.process {
                     PROCESS_WARMUP
                 } else {
                     MACHINE_WARMUP
@@ -376,11 +381,11 @@ impl Exec<'_> {
         if let Some(cold) = &mut jit.cold
             && (used.is_none() || (remaining >= 16 && jit.retired.wrapping_sub(before) < 6))
         {
-            // A short run or a refused access (often just a translation
-            // miss) can become profitable as soon as its successor or
-            // data page warms up. Keep the long delay for code that
-            // could not be admitted at all.
-            cold[index] = if used.is_some() || jit.refused.is_some() {
+            // Process mappings can warm up after a single refused
+            // access. Whole machines repeatedly encounter short IRQ
+            // handlers and MMIO at the same PC. Retrying those every
+            // 32 visits costs more than interpreting the fragment.
+            cold[index] = if jit.process && (used.is_some() || jit.refused.is_some()) {
                 SHORT_RETRY
             } else {
                 u8::MAX

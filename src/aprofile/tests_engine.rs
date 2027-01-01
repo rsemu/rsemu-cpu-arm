@@ -399,3 +399,31 @@ fn execution_diagnostics_are_read_only_and_match_the_running_backend() {
         }
     }
 }
+
+/// An interpreter-only system register access splits this hot loop
+/// into tiny pieces, as happens in interrupt handlers. A whole machine
+/// should spend fewer dispatches retrying them than a process where a
+/// short run may just be waiting for a data mapping.
+#[test]
+fn short_fragments_back_off_longer_in_a_whole_machine() {
+    let bytes = image(&arm(&[
+        0xe281_1001, // add r1,r1,#1
+        0xee10_2f10, // mrc p15,0,r2,c0,c0,0 (MIDR)
+        0xeaff_fffc, // b start
+    ]));
+    let dispatches = |mask| {
+        let reference = machine(&bytes, Engine::Interp);
+        let target = machine(&bytes, Engine::JitHost);
+        for cpu in [&reference.cpu, &target.cpu] {
+            cpu.set_exit_mask(mask);
+        }
+        compare(&reference, &target, 8192);
+        assert!(target.cpu.regs().r[1] > 500);
+        let stats = target.cpu.jit_stats().unwrap();
+        assert!(stats.retired > 0, "{stats:?}");
+        stats.blocks
+    };
+    let whole = dispatches(ExitMask::NONE);
+    let process = dispatches(ExitMask::NONE.with(ExitReason::SYSCALL));
+    assert!(whole < process, "whole {whole}, process {process}");
+}

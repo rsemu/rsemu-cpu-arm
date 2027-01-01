@@ -61,9 +61,11 @@ run on. `engine = "jit"` selects portable IR explicitly.
 The AArch32 host engine samples the system call exit mask when it first
 tries to translate. A process with system call exits enabled gets a longer
 warm-up so short-lived programs spend less time compiling their loader.
-Loops can still chain into a successor after a few visits. If a block
-stops early on a data access, the engine retries it sooner than a block it
-could not translate. These hints do not affect guest cycles or snapshots.
+Loops can still chain into a successor after a few visits. A process
+retries a short block quickly when a data page may have warmed up.
+Whole machines back off longer between retries of short fragments such
+as interrupt handlers that touch MMIO. These hints do not affect guest
+cycles or snapshots.
 
 In Thumb-2 a block holds 16-bit and 32-bit instructions and whole `IT`
 blocks: data processing with every operand form, `MOVW`/`MOVT`, `ADR`, the
