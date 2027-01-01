@@ -390,3 +390,79 @@ fn packed_arithmetic_shifts_and_extract_match_at_every_cut() {
         }
     }
 }
+
+/// The interpreter operates one lane at a time. The IR compares an
+/// entire D register at once. Check that a borrow in a low lane never
+/// changes a higher one, including across the D halves of Q registers.
+#[test]
+fn packed_ordering_keeps_signed_unsigned_and_equal_lanes_separate() {
+    for size in 0..3 {
+        let mut ops = Vec::new();
+        for q in [0, 64] {
+            // D0 and D2 (or Q0 and Q1), output to D4 through D18.
+            for (i, op) in [
+                0xf200_0300, // vcgt.s
+                0xf300_0300, // vcgt.u
+                0xf200_0310, // vcge.s
+                0xf300_0310, // vcge.u
+                0xf200_0600, // vmax.s
+                0xf300_0600, // vmax.u
+                0xf200_0610, // vmin.s
+                0xf300_0610, // vmin.u
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let d = 4 + 2 * i as u32;
+                ops.push(op | size << 20 | (d & 16) << 18 | (d & 15) << 12 | q | 2);
+            }
+            ops.push(0xf300_2602 | size << 20 | q); // vmax.u d2,d0,d2
+            ops.push(0xf200_0312 | size << 20 | q); // vcge.s d0,d0,d2
+        }
+        for in_thumb in [false, true] {
+            let bytes = register_program(in_thumb, &ops);
+            for engine in [Engine::Jit, Engine::JitHost] {
+                let reference = machine(SIMD, &bytes, Engine::Interp);
+                let target = machine(SIMD, &bytes, engine);
+                compare(&reference, &target, 4096);
+                let mut seed = 0x7bad_f00d_5eed_1111u64;
+                for round in 0..24 {
+                    let mut v = reference.cpu.vfp().unwrap();
+                    for d in &mut v.d {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 7;
+                        seed ^= seed << 17;
+                        *d = seed;
+                    }
+                    if round == 0 {
+                        v.d[..4].copy_from_slice(&[
+                            0xff00_7f80_8000_0000,
+                            0,
+                            0x00ff_8080_7fff_ffff,
+                            u64::MAX,
+                        ]);
+                    } else if round == 1 {
+                        v.d.copy_within(0..2, 2);
+                    }
+                    reference.cpu.set_vfp(v);
+                    target.cpu.set_vfp(v);
+                    for _ in 0..32 {
+                        compare(&reference, &target, 1);
+                    }
+                }
+                // One-tick cuts inside the Thumb IT group require
+                // interpreter re-entry. Measure coverage separately,
+                // in a continuous run after the randomized cuts.
+                let before = target.cpu.jit_stats().unwrap();
+                compare(&reference, &target, 8192);
+                let after = target.cpu.jit_stats().unwrap();
+                assert_eq!(target.cpu.reg(8), 0, "nothing undefined");
+                assert_translated(&target.cpu, engine);
+                assert!(
+                    after.interpreted - before.interpreted < 4,
+                    "{engine:?} thumb={in_thumb} size={size}: {before:?} -> {after:?}"
+                );
+            }
+        }
+    }
+}

@@ -192,7 +192,7 @@ impl Lifter {
             let ir = match op {
                 Add => Opcode::ADD,
                 Sub => Opcode::SUB,
-                Eq | Test => unreachable!("no 64-bit VCEQ or VTST"),
+                _ => unreachable!("only VADD and VSUB admit 64-bit integer lanes"),
             };
             return self.b.binary(ir, Type::I64, a, b);
         }
@@ -233,12 +233,41 @@ impl Lifter {
                 let any = self.b.binary(Opcode::OR, Type::I64, sum, x);
                 let ir = if eq { Opcode::ANDC } else { Opcode::AND };
                 let high = self.b.binary(ir, Type::I64, top, any);
-                let count = self.k64(u64::from(bits - 1));
-                let ones = self.b.binary(Opcode::SHR, Type::I64, high, count);
-                let mask = self.k64(lane);
-                self.b.binary(Opcode::MUL, Type::I64, ones, mask)
+                self.expand_lane_bits(high, bits)
+            }
+            Sge | Uge | Sgt | Ugt | Smax | Umax | Smin | Umin => {
+                // (a | top) - (b & !top) never borrows across lanes.
+                // Its top bits compare the low bits in each lane. If the
+                // high bits differ, the larger operand has its high bit
+                // set for unsigned lanes and clear for signed lanes.
+                // a > b is !(b >= a), including when a == b.
+                let strict = matches!(op, Sgt | Ugt);
+                let (lhs, rhs) = if strict { (b, a) } else { (a, b) };
+                let lhs_low = self.b.binary(Opcode::OR, Type::I64, lhs, top);
+                let rhs_low = self.b.binary(Opcode::ANDC, Type::I64, rhs, top);
+                let diff = self.b.binary(Opcode::SUB, Type::I64, lhs_low, rhs_low);
+                let different = self.b.binary(Opcode::XOR, Type::I64, lhs, rhs);
+                let unsigned = matches!(op, Uge | Ugt | Umax | Umin);
+                let ge = self.merge_bits(different, if unsigned { lhs } else { rhs }, diff);
+                let ir = if strict { Opcode::ANDC } else { Opcode::AND };
+                let high = self.b.binary(ir, Type::I64, top, ge);
+                let mask = self.expand_lane_bits(high, bits);
+                match op {
+                    Smax | Umax => self.merge_bits(mask, a, b),
+                    Smin | Umin => self.merge_bits(mask, b, a),
+                    _ => mask,
+                }
             }
         }
+    }
+
+    /// Each input lane is zero or its top bit. Map the latter to all
+    /// ones without carrying into the next lane.
+    fn expand_lane_bits(&mut self, high: Temp, bits: u32) -> Temp {
+        let count = self.k64(u64::from(bits - 1));
+        let ones = self.b.binary(Opcode::SHR, Type::I64, high, count);
+        let mask = self.k64(u64::MAX >> (64 - bits));
+        self.b.binary(Opcode::MUL, Type::I64, ones, mask)
     }
 
     fn shift_lanes(&mut self, op: PackedShift, bits: u32, amount: u32, d: u8, src: Temp) -> Temp {

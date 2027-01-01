@@ -140,7 +140,8 @@ are `VAND`, `VBIC`, `VORR` (including the `VMOV` alias), `VORN`, `VEOR`,
 slots as scalar VFP.
 
 Integer blocks also support wrapping `VADD` and `VSUB`, register
-`VCEQ` and `VTST`, byte extraction across two vectors with `VEXT`,
+`VCEQ` and `VTST`, signed and unsigned `VCGE`, `VCGT`, `VMIN` and `VMAX`,
+byte extraction across two vectors with `VEXT`,
 and immediate shifts `VSHL`, `VSHR`, `VSRA`, `VSLI` and `VSRI`.
 Arithmetic and shifts handle lanes from 8 to 64 bits. The comparisons
 handle 8, 16 and 32 bits. Rounding and saturating forms still use
@@ -283,6 +284,8 @@ Each slot still covers exactly one KiB. More slots consume memory and
 can reduce the guest cycles spent walking page tables. Keep this setting
 the same when comparing engines or replaying a recording.
 
+Use `--only t2-order --stats` to exercise signed and unsigned lane
+comparisons and min/max selection with both D halves of a Q register.
 Use `--only t2-hints --stats` to measure a running sum over a word
 array with a prefetch and an alignment NOP in each iteration.
 Add `--only mmu-v7 --stats` to show TLB hits and misses, block counts,
