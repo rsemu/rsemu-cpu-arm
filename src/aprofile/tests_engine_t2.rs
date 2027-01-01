@@ -715,9 +715,104 @@ fn thumb2_loads_and_stores_match_the_interpreter_at_every_cut() {
     }
 }
 
-/// What a block may not do for itself goes to the interpreter with nothing
-/// done: an unaligned access (which an ARMv7 part splits into bytes), one to a
-/// hole (a Data Abort), a load of the PC.
+/// A word or halfword at an odd address costs one tick per byte. A
+/// budget may end in that instruction, including on a native back edge.
+#[test]
+fn ordinary_unaligned_transfers_stay_in_the_block_and_charge_each_byte() {
+    let bytes = image(&thumb(&[
+        0xf44f, 0x3780, // 00: mov.w r7, #65536
+        0x3501, // 04: adds r5, #1
+        0xf8d7, 0x0001, // 06: ldr.w r0, [r7, #1]
+        0x1940, // 0a: adds r0, r0, r5
+        0xf8c7, 0x0103, // 0c: str.w r0, [r7, #259]
+        0xf8b7, 0x1105, // 10: ldrh.w r1, [r7, #261]
+        0xf8a7, 0x1003, // 14: strh.w r1, [r7, #3]
+        0xf9b7, 0x2003, // 18: ldrsh.w r2, [r7, #3]
+        0xe7f2, // 1c: b.n 4
+    ]));
+    for cfg in parts() {
+        for engine in [Engine::Jit, Engine::JitHost] {
+            let reference = machine(cfg, &bytes, Engine::Interp);
+            let target = machine(cfg, &bytes, engine);
+            compare_with_memory(&reference, &target, 30_000);
+            let stats = target.cpu.jit_stats().unwrap();
+            // Allow for the native engine's initial visits in the
+            // interpreter. Once warm all five transfers should stay in IR.
+            assert!(stats.retired > 20 * stats.interpreted, "{stats:?}");
+            for ticks in (1..=37).cycle().take(150) {
+                compare_with_memory(&reference, &target, ticks);
+            }
+        }
+    }
+}
+
+/// A split transfer cannot borrow its first byte's physical address for a
+/// second page. Page 1 maps to frame 37, or faults after the first byte.
+/// Warm the last kibibyte on both sides of the read/write TLB first.
+#[test]
+fn an_unaligned_store_can_fault_after_writing_the_first_byte() {
+    let mut program = paged_program(&[]);
+    program.truncate(8 * 4); // enable translation, r10 = 0x100000
+    program.extend(arm(&[
+        0xe3a0_20d7, // mov r2, #0xd7
+        0xe59a_1ff0, // ldr r1, [r10, #0xff0]
+        0xe58a_1ff0, // str r1, [r10, #0xff0]
+        0xe58a_2fff, // str r2, [r10, #0xfff]
+        0xe59a_3fff, // ldr r3, [r10, #0xfff]
+        0xeaff_fffa, // b   back to the warmup load
+    ]));
+    for fault in [false, true] {
+        let mut bytes = paged_image(&program, 0x032);
+        if fault {
+            put_word(&mut bytes, 0x8004, 0);
+        }
+        let cfg = Config::CORTEX_A9;
+        for engine in [Engine::Jit, Engine::JitHost] {
+            let reference = machine(cfg, &bytes, Engine::Interp);
+            let target = machine(cfg, &bytes, engine);
+            for ticks in [1024, 1, 6, 7, 9, 253, 2000] {
+                compare(&reference, &target, ticks);
+                for at in [0x100ffc, 0x101000, 0x125000] {
+                    assert_eq!(reference.word(at), target.word(at), "at {at:#x}");
+                }
+            }
+            assert_eq!(target.word(0x100ffc) >> 24, 0xd7);
+            assert_eq!(target.cpu.reg(9) != 0, fault);
+            if !fault {
+                assert_eq!(target.cpu.reg(3), 0xd7);
+            }
+        }
+    }
+}
+
+/// Strict alignment and the older rotate-on-load rule are still the
+/// interpreter's, even with an ordinary RAM address and a warm block.
+#[test]
+fn unaligned_words_respect_alignment_faults_and_legacy_rotation() {
+    let mut bytes = image(&arm(&[
+        0xe3a0_a801, // mov r10, #0x10000
+        0xe59a_0001, // ldr r0, [r10, #1]
+        0xe58a_0023, // str r0, [r10, #0x23]
+        0xeaff_fffc, // b   back to the load
+    ]));
+    put_word(&mut bytes, 0x10000, 0x12345678);
+    with_abort_handler(&mut bytes);
+    for (cfg, value, aborts) in [
+        (Config::ARM926EJS, 0x78123456, false),
+        (Config::CORTEX_A9.with_alignment_faults(true), 0, true),
+    ] {
+        for engine in [Engine::Jit, Engine::JitHost] {
+            let reference = machine(cfg, &bytes, Engine::Interp);
+            let target = machine(cfg, &bytes, engine);
+            compare_with_memory(&reference, &target, 4096);
+            assert_eq!(target.cpu.reg(0), value);
+            assert_eq!(target.cpu.reg(9) != 0, aborts);
+        }
+    }
+}
+
+/// An access to a hole still goes to the interpreter at the original
+/// boundary after a run of unaligned transfers.
 #[test]
 fn an_access_a_block_cannot_serve_is_the_interpreters() {
     let mut bytes = image(&thumb(&[

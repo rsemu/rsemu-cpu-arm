@@ -75,13 +75,17 @@ Loads and stores are translated in both instruction sets, conditional
 ones and those in an `IT` block included: `LDR`/`STR` of words, halfwords
 and bytes with every addressing mode and writeback, the signed loads,
 `LDRD`/`STRD`, PC-relative literals, and `LDM`/`STM`/`PUSH`/`POP`. A block
-makes an access itself only when it is naturally aligned, translated by an
-entry already in the TLB (or the MMU is off) and lands in plain RAM, or
-ROM for a load. Every other access (a TLB miss, an abort, an unaligned
-access, a device) is left to the interpreter with nothing done, so faults,
-walks and device accesses happen exactly as they do under `interp`. A
-store into the code of the running block ends the run at the next
-instruction.
+can serve an access within a single resident 1 KiB translation (or with
+the MMU off) and a single plain memory span. Stores require writable RAM.
+A store into the running block ends the run at the next instruction.
+
+An ordinary unaligned word or halfword load or store can also stay in the
+block under ARMv7 or ARMv6 with `SCTLR.U` when alignment checking is off.
+The engine counts a cycle per byte. Use `--only t2-unaligned --stats` to
+measure this path. The interpreter still handles page crossings, strict
+alignment, legacy rotation, devices and unaligned transfers under a shared
+or external monitor. A fault on the second page can leave the first bytes
+of a store written.
 
 What writes the PC ends a block and is part of it: `BX`, `BLX`, `LDR pc`,
 `POP {…, pc}` and `LDM` with the PC, `TBB`/`TBH`, and `MOV pc, Rm` (in ARM

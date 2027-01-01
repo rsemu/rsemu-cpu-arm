@@ -83,7 +83,8 @@ use crate::t32::ItState;
 use alloc::vec::Vec;
 use rsemu_core::value::Width;
 use rsemu_ir::{
-    Block, BlockBuilder, Cond as IrCond, Const, InsnStart, MemOp, Opcode, RegSlot, Temp, Type,
+    Align, Block, BlockBuilder, Cond as IrCond, Const, InsnStart, MemOp, Opcode, RegSlot, Temp,
+    Type,
 };
 
 #[path = "lift_media.rs"]
@@ -1377,7 +1378,7 @@ impl Lifter {
                 let width = if byte { Width::U8 } else { Width::U32 };
                 let (address, adjusted) = self.address(rn, up, index, offset, visible);
                 if load {
-                    let value = self.load(address, width);
+                    let value = self.load_with(address, width, Align::None);
                     self.charge(2);
                     // Writeback first, so a load into the base register wins.
                     if index.writes_base() {
@@ -1386,7 +1387,7 @@ impl Lifter {
                     self.r[rd as usize] = Some(value);
                 } else {
                     let value = self.reg(rd, visible);
-                    self.store(address, value, width);
+                    self.store_with(address, value, width, Align::None);
                     self.charge(1);
                     if index.writes_base() {
                         self.r[rn as usize] = Some(adjusted);
@@ -1407,11 +1408,11 @@ impl Lifter {
                 match op {
                     ExtraOp::Strh => {
                         let value = self.reg(rd, visible);
-                        self.store(address, value, Width::U16);
+                        self.store_with(address, value, Width::U16, Align::None);
                         self.charge(1);
                     }
                     ExtraOp::Ldrh => {
-                        loaded[0] = Some(self.load(address, Width::U16));
+                        loaded[0] = Some(self.load_with(address, Width::U16, Align::None));
                         self.charge(2);
                     }
                     ExtraOp::Ldrsb => {
@@ -1420,7 +1421,7 @@ impl Lifter {
                         self.charge(2);
                     }
                     ExtraOp::Ldrsh => {
-                        let value = self.load(address, Width::U16);
+                        let value = self.load_with(address, Width::U16, Align::None);
                         loaded[0] = Some(self.sign_extend(value, 16));
                         self.charge(2);
                     }
@@ -1631,7 +1632,15 @@ impl Lifter {
     /// One access. Volatile: it spends a cycle and can be refused, and
     /// neither may be removed because the value is unused.
     fn load(&mut self, address: Temp, width: Width) -> Temp {
+        self.load_with(address, width, Align::Fault)
+    }
+
+    // Only ordinary single-register transfers opt into the byte split
+    // (DDI 0406C A3.2.1). Pairs, lists and vector accesses have their own
+    // alignment rules and must still leave the block on a misalignment.
+    fn load_with(&mut self, address: Temp, width: Width, align: Align) -> Temp {
         let mem = MemOp {
+            align,
             volatile: true,
             ..MemOp::load(width)
         };
@@ -1639,7 +1648,12 @@ impl Lifter {
     }
 
     fn store(&mut self, address: Temp, value: Temp, width: Width) {
+        self.store_with(address, value, width, Align::Fault);
+    }
+
+    fn store_with(&mut self, address: Temp, value: Temp, width: Width, align: Align) {
         let mem = MemOp {
+            align,
             volatile: true,
             ..MemOp::store(width)
         };

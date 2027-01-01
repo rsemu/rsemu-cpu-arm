@@ -31,14 +31,12 @@
 //!
 //! # Loads and stores
 //!
-//! A block's access is served here only when it is the interpreter's plainest
-//! case: naturally aligned, translated by an entry already in the TLB (or
-//! with translation off), and landing in plain memory. Then a load is the
-//! read the interpreter makes and a store is what the interpreter's
-//! `Exec::store_at` does once the address is known: the write, and the
-//! global monitor told of it. Every other access — a TLB miss, a permission or
-//! alignment fault, an unaligned access that the part splits into bytes, a
-//! device, a hole — is refused before anything has happened: the block stops
+//! A block serves accesses within a single resident translation (or with
+//! translation off) and one plain memory span. An ordinary unaligned word or
+//! halfword can also be served where the interpreter would split it, counting
+//! every byte's cycle and translation hit. The native alignment check sends
+//! such an access here. A TLB miss, a permission or alignment fault, a
+//! device or a hole is refused before the access. The block stops
 //! at the boundary in front of the instruction, with what that instruction
 //! had been charged taken back, and the interpreter executes it whole, walk,
 //! abort and all. An instruction that makes several accesses may have made
@@ -56,7 +54,7 @@ use alloc::vec::Vec;
 use rsemu_core::error::{BusError, Result};
 use rsemu_core::space::{AccessSpan, AddressSpace, EntryKind, FlatTarget, MemResult, Perms};
 use rsemu_core::sync::{AtomicBool, AtomicU64};
-use rsemu_ir::{InsnStart, IrHost, MemOp, RegSlot, Stretch};
+use rsemu_ir::{Align, InsnStart, IrHost, MemOp, RegSlot, Stretch};
 use rsemu_jit::{
     BlockCache, Dispatcher, Entry, Epoch, FastMem, Frontend, SlotPlan, SlotStorePlan, Stop,
     StoreLog, SubpagePlan, TickPlan, Translation,
@@ -150,7 +148,7 @@ impl Code {
         self.0 as u32
     }
 
-    /// Whether a store of `bytes` bytes at `pa`, aligned to its width, went
+    /// Whether a store of `bytes` bytes at `pa` went
     /// into the block.
     #[inline]
     fn holds(self, pa: u32, bytes: u32) -> bool {
@@ -885,7 +883,7 @@ impl<'a, 'e> Host<'a, 'e> {
     /// the bytes are in RAM, whichever way they got there.
     #[inline]
     fn stored(&mut self, pa: u32, bytes: u32) {
-        // An aligned store lies within one page. The page of the block
+        // Every admitted store lies within one page. The page of the block
         // that is running is always in the set — it was put there when the
         // block was admitted, and is put back below — so one test of the
         // set answers for the block as well, and nearly every store stops
@@ -996,14 +994,13 @@ impl Exec<'_> {
         false
     }
 
-    /// Where an access a block makes lands, if it is one a block may make:
-    /// naturally aligned and translated without a walk.
+    /// Where an access a block makes lands, without a walk.
     #[inline]
-    fn lifted_address(&mut self, va: u32, width: Width, kind: AccessKind) -> Option<u32> {
+    fn lifted_address(&mut self, va: u32, kind: AccessKind) -> Option<u32> {
         // The interpreter settles the regime before every instruction; a
         // block does at its entry, so an access made after another core has
         // moved it is not one to make from here.
-        if !width.is_aligned(u64::from(va)) || self.regime_may_have_moved() {
+        if self.regime_may_have_moved() {
             return None;
         }
         if self.regime.translating {
@@ -1024,7 +1021,7 @@ impl Exec<'_> {
     /// A block's load: the interpreter's `load` where that is one read of
     /// plain memory, and `None` — with nothing done — where it is not.
     fn lifted_load(&mut self, va: u32, width: Width) -> Option<u32> {
-        let pa = self.lifted_address(va, width, AccessKind::Read)?;
+        let pa = self.lifted_address(va, AccessKind::Read)?;
         // Plain memory, to the end of the operand: a device is the
         // interpreter's, with the cycle count where the device expects it.
         // The span's read is the space's own for memory it covers.
@@ -1054,7 +1051,7 @@ impl Exec<'_> {
         value: u32,
         ram: &mut (u64, u32, u32),
     ) -> Option<u32> {
-        let pa = self.lifted_address(va, width, AccessKind::Write)?;
+        let pa = self.lifted_address(va, AccessKind::Write)?;
         let generation = self.space.generation();
         let last = pa.wrapping_add(width.bytes() as u32 - 1);
         if ram.0 != generation || pa < ram.1 || last >= ram.2 || last < pa {
@@ -1063,7 +1060,7 @@ impl Exec<'_> {
                 return None;
             }
         }
-        // `Exec::store_at` from the write on: the address is aligned and
+        // `Exec::store_at` from the write on: the address is checked and
         // translated, the block charges the cycle, and a block runs
         // little-endian with no watch attached.
         let attrs = self.base_attrs().with_privileged(self.privileged());
@@ -1158,6 +1155,46 @@ impl Exec<'_> {
     }
 }
 
+impl Host<'_, '_> {
+    /// A3.2.1 of DDI 0406C. The first byte supplies a translation for
+    /// the others only inside one 1 KiB page. Leave crossings (including
+    /// address wrap) to the interpreter for the exact fault address and
+    /// partial stores. The memory helpers also check the entire physical
+    /// span before access. Keep individual byte notifications and ordering
+    /// whenever a monitor could observe the difference.
+    #[inline]
+    fn split_cycles(&self, mem: &MemOp, va: u32) -> MemResult<u64> {
+        if mem.size.is_aligned(u64::from(va)) {
+            return Ok(0);
+        }
+        let extra = mem.size.bytes() - 1;
+        if mem.align != Align::None
+            || self.exec.regime.alignment_faults
+            || !self.exec.unaligned_mode()
+            || (va & MASK) + extra as u32 > MASK
+            || self.exec.space.monitor().is_shared()
+            || self.exec.global.is_some()
+        {
+            return Err(BusError::BadAccess);
+        }
+        Ok(extra)
+    }
+
+    /// The block already charges one data cycle. Charge the remaining
+    /// bytes only on success, before the next instruction boundary.
+    #[inline]
+    fn charge_split(&mut self, extra: u64) {
+        if extra != 0 {
+            self.used += extra;
+            if self.exec.regime.translating {
+                for _ in 0..extra {
+                    self.exec.tlb.count_hit();
+                }
+            }
+        }
+    }
+}
+
 impl IrHost for Host<'_, '_> {
     fn read_slot(&mut self, slot: RegSlot) -> u128 {
         self.slots[slot.0 as usize].into()
@@ -1166,16 +1203,23 @@ impl IrHost for Host<'_, '_> {
         self.slots[slot.0 as usize] = value as u64;
     }
     fn load(&mut self, mem: &MemOp, addr: u64) -> MemResult<u64> {
-        self.exec
-            .lifted_load(addr as u32, mem.size)
-            .map(u64::from)
-            .ok_or(BusError::BadAccess)
+        let va = addr as u32;
+        let extra = self.split_cycles(mem, va)?;
+        let value = self
+            .exec
+            .lifted_load(va, mem.size)
+            .ok_or(BusError::BadAccess)?;
+        self.charge_split(extra);
+        Ok(u64::from(value))
     }
     fn store(&mut self, mem: &MemOp, addr: u64, value: u64) -> MemResult {
+        let va = addr as u32;
+        let extra = self.split_cycles(mem, va)?;
         let pa = self
             .exec
-            .lifted_store(addr as u32, mem.size, value as u32, &mut self.ram)
+            .lifted_store(va, mem.size, value as u32, &mut self.ram)
             .ok_or(BusError::BadAccess)?;
+        self.charge_split(extra);
         self.stored(pa, mem.size.bytes() as u32);
         Ok(())
     }

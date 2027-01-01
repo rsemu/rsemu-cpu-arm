@@ -85,6 +85,7 @@
 //!   doubleword loads and stores around a `PUSH`/`POP` frame; the literal and
 //!   match loops of a byte-wise decompressor; and the SHA-256 round, rotates
 //!   through shifted operands with one load and one store a round.
+//! * **`t2-unaligned`** copies and updates words and halfwords at odd addresses.
 //! * **`t2-hints`** -- a running sum over a word array, prefetching
 //!   ahead of the cursor, with a narrow alignment NOP before the load.
 //! * **`t2-call`**, **`t2-switch`**, **`t2-cond`** and **`t2-mul`** (the same
@@ -844,6 +845,17 @@ fn workloads() -> Vec<Workload> {
             0xf3c5, 0x0509, // 48: ubfx    r5, r5, #0, #10
             0xe7de, // 4c: b.n     c
         ]);
+        let t2_unaligned = thumb(&[
+            0xf44f, 0x3780, // 00: mov.w r7, #65536
+            0x3501, // 04: adds r5, #1
+            0xf8d7, 0x0001, // 06: ldr.w r0, [r7, #1]
+            0x1940, // 0a: adds r0, r0, r5
+            0xf8c7, 0x0103, // 0c: str.w r0, [r7, #259]
+            0xf8b7, 0x1105, // 10: ldrh.w r1, [r7, #261]
+            0xf8a7, 0x1003, // 14: strh.w r1, [r7, #3]
+            0xf9b7, 0x2003, // 18: ldrsh.w r2, [r7, #3]
+            0xe7f2, // 1c: b.n 4
+        ]);
         let t2_hints = thumb(&[
             0xf44f, 0x3780, // 00: mov.w   r7, #65536
             0x2500, // 04: movs    r5, #0
@@ -1252,6 +1264,7 @@ fn workloads() -> Vec<Workload> {
             [
                 ("t2-int", t2_int),
                 ("t2-mem", t2_mem),
+                ("t2-unaligned", t2_unaligned),
                 ("t2-hints", t2_hints),
                 ("t2-lz", t2_lz),
                 ("t2-sha", t2_sha),
