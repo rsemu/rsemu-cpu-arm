@@ -2806,6 +2806,40 @@ fn pin_mask(port: &str) -> Option<u64> {
 }
 
 impl Device for Cpu {
+    fn diagnostics(&self) -> Vec<rsemu_core::Diagnostic> {
+        use rsemu_core::Diagnostic;
+        let session = self.session.lock();
+        let (hits, misses) = session.tlb.stats();
+        let fields = alloc::vec![
+            Diagnostic::new("cycles", session.state.cycles),
+            Diagnostic::new("cycle_debt", session.state.debt),
+            Diagnostic::new("wfi", session.state.wfi),
+            Diagnostic::new("tlb_hits", hits),
+            Diagnostic::new("tlb_misses", misses),
+        ];
+        #[cfg(all(feature = "cpu-arm-a64-lift", feature = "jit"))]
+        if let Some(jit) = session.jit.as_ref() {
+            let mut fields = fields;
+            let stats = jit.stats();
+            fields.extend([
+                Diagnostic::new("jit_blocks", stats.blocks),
+                Diagnostic::new("jit_compiled", stats.compiled),
+                Diagnostic::new("jit_translated", stats.translated),
+                Diagnostic::new("jit_retired", stats.retired),
+                Diagnostic::new("jit_interpreted", stats.interpreted),
+            ]);
+            fields.extend([
+                Diagnostic::new("jit_chained", stats.chained),
+                Diagnostic::new("jit_smc", stats.smc),
+                Diagnostic::new("jit_smc_interpreted", stats.smc_interpreted),
+                Diagnostic::new("jit_fast_loads", stats.fast_loads),
+                Diagnostic::new("jit_fast_stores", stats.fast_stores),
+            ]);
+            return fields;
+        }
+        fields
+    }
+
     fn class(&self) -> &'static DeviceClass {
         &CLASS
     }

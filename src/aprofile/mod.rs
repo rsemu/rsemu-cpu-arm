@@ -3079,6 +3079,40 @@ pub fn register(reg: &mut Registry) -> Result<()> {
 }
 
 impl Device for Arm {
+    fn diagnostics(&self) -> Vec<rsemu_core::Diagnostic> {
+        use rsemu_core::Diagnostic;
+        let session = self.session.lock();
+        let (hits, misses) = session.tlb.stats();
+        let fields = alloc::vec![
+            Diagnostic::new("cycles", session.state.cycles),
+            Diagnostic::new("cycle_debt", session.state.debt),
+            Diagnostic::new("halted", session.state.halted),
+            Diagnostic::new("tlb_entries", session.tlb.entries()),
+            Diagnostic::new("tlb_hits", hits),
+            Diagnostic::new("tlb_misses", misses),
+        ];
+        #[cfg(feature = "cpu-arm-aprofile-lift")]
+        if let Some(jit) = session.derived.jit.as_ref() {
+            let mut fields = fields;
+            let stats = jit.stats();
+            fields.extend([
+                Diagnostic::new("jit_blocks", stats.blocks),
+                Diagnostic::new("jit_compiled", stats.compiled),
+                Diagnostic::new("jit_translated", stats.translated),
+                Diagnostic::new("jit_retired", stats.retired),
+                Diagnostic::new("jit_interpreted", stats.interpreted),
+            ]);
+            let (loads, stores) = jit.inlined().unwrap_or_default();
+            fields.extend([
+                Diagnostic::new("jit_jumped", jit.jumped()),
+                Diagnostic::new("jit_fast_loads", loads),
+                Diagnostic::new("jit_fast_stores", stores),
+            ]);
+            return fields;
+        }
+        fields
+    }
+
     fn class(&self) -> &'static DeviceClass {
         &CLASS
     }

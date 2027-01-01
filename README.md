@@ -292,6 +292,18 @@ Embedders can read the same counters with `Arm::tlb_stats()` and, with
 `cpu-arm-aprofile-lift`, `Arm::jit_stats()`, `Arm::jit_jumped()` and
 `Arm::jit_inlined()`. These diagnostics are excluded from checkpoints.
 
+### Device diagnostics
+
+`Machine::diagnostics()` includes `cycles`, `cycle_debt`, `tlb_hits` and
+`tlb_misses` on AArch32 and AArch64. AArch32 also reports the configured
+`tlb_entries` per access kind. When a translated engine is active, compare
+`jit_retired` and `jit_interpreted` for the split of guest instructions.
+`jit_blocks` counts entries and `jit_compiled` counts entries executed as
+host code. The direct access counters `jit_fast_loads` and
+`jit_fast_stores` omit accesses handed back to the core. Take deltas
+over one continuous run. TLB and JIT statistics are host observations
+and do not rewind with a guest checkpoint.
+
 ### Cortex-A53 in AArch32
 
 With `cpu-arm-aprofile-vfp`, select `cpu = "cortex-a53-a32"` on

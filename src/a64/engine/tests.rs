@@ -286,6 +286,18 @@ fn a_translated_core_and_an_interpreted_one_agree_on_every_column() {
     let (interp, jit) = agree(&LOOP, 4096, 8);
     assert!(interp.cycles() > 100, "the loop ran");
     let stats = jit.jit_stats().expect("a jit core");
+    let fields = rsemu_core::Device::diagnostics(&jit);
+    assert_eq!(fields, rsemu_core::Device::diagnostics(&jit));
+    assert!(fields.contains(&rsemu_core::Diagnostic::new("jit_retired", stats.retired)));
+    assert!(fields.contains(&rsemu_core::Diagnostic::new(
+        "tlb_misses",
+        jit.tlb_stats().1
+    )));
+    assert!(
+        rsemu_core::Device::diagnostics(&interp)
+            .iter()
+            .all(|f| !f.name.starts_with("jit_"))
+    );
     assert!(
         stats.blocks > 0,
         "no block ran, so this compared two interpreters"

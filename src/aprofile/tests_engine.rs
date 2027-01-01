@@ -376,3 +376,26 @@ fn process_loops_warm_up_without_compiling_the_cold_exit() {
     compare(&reference, &target, 8192);
     assert!(target.cpu.jit_stats().unwrap().translated > stats.translated);
 }
+
+#[test]
+fn execution_diagnostics_are_read_only_and_match_the_running_backend() {
+    use rsemu_core::{Device, Diagnostic};
+    let bytes = image(&mixed_program());
+    for engine in [Engine::Interp, Engine::Jit, Engine::JitHost] {
+        let m = machine(&bytes, engine);
+        m.cpu.run_budget(8192);
+        let before = snapshot(&m.cpu);
+        let fields = m.cpu.diagnostics();
+        assert_eq!(fields, m.cpu.diagnostics());
+        assert_eq!(snapshot(&m.cpu), before);
+        assert!(fields.contains(&Diagnostic::new("cycles", m.cpu.cycles())));
+        assert!(fields.contains(&Diagnostic::new("tlb_entries", m.cpu.tlb_entries())));
+        assert!(fields.contains(&Diagnostic::new("tlb_hits", m.cpu.tlb_stats().0)));
+        if let Some(stats) = m.cpu.jit_stats() {
+            assert!(fields.contains(&Diagnostic::new("jit_translated", stats.translated)));
+            assert!(fields.contains(&Diagnostic::new("jit_fast_stores", m.cpu.jit_inlined().1)));
+        } else {
+            assert!(fields.iter().all(|field| !field.name.starts_with("jit_")));
+        }
+    }
+}
