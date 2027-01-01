@@ -184,6 +184,21 @@ fn page_bit(pa: u32) -> (usize, u64) {
     (bit / 64, 1 << (bit % 64))
 }
 
+// Short-lived processes spend a disproportionate amount of time
+// compiling their loader. Wait longer for the first entry to a block
+// when the host is handling system calls. A loop's successors need
+// only a few visits, enough to keep one-off fallthroughs out of the
+// compiler. Whole machines still translate short polling loops early.
+const MACHINE_WARMUP: u8 = 16;
+const PROCESS_WARMUP: u8 = 128;
+const CHAIN_WARMUP: u8 = 8;
+const SHORT_RETRY: u8 = 32;
+
+#[inline]
+fn cold_index(pc: u32) -> usize {
+    (((pc >> 1) ^ (pc >> 17)) & 0xffff) as usize
+}
+
 impl Runtime {
     pub(in crate::aprofile) fn new(engine: Engine) -> Option<Box<Self>> {
         if engine == Engine::Interp {
@@ -210,7 +225,7 @@ impl Runtime {
         Some(Box::new(Self {
             disp,
             sources,
-            cold: (engine == Engine::JitHost).then(|| alloc::vec![16; 65536]),
+            cold: (engine == Engine::JitHost).then(Vec::new),
             serial: 0,
             retired: 0,
             interpreted: 0,
@@ -276,6 +291,7 @@ impl Runtime {
         let float = exec.lifts_float();
         self.stamp = self.stamp.wrapping_add(1);
         let mut front = Front {
+            cold: self.cold.as_deref(),
             arch: exec.cfg.arch,
             space: exec.space,
             sources: &mut self.sources,
@@ -333,13 +349,23 @@ impl Exec<'_> {
             active.interpreted = active.interpreted.wrapping_add(1);
             return None;
         }
-        let index = (((pc >> 1) ^ (pc >> 17)) & 0xffff) as usize;
-        if let Some(cold) = &mut active.cold
-            && cold[index] != 0
-        {
-            cold[index] -= 1;
-            active.interpreted = active.interpreted.wrapping_add(1);
-            return None;
+        let index = cold_index(pc);
+        if let Some(cold) = &mut active.cold {
+            if cold.is_empty() {
+                // The host can install the exit mask after selecting the
+                // engine. Sample it once, on the first dispatch attempt.
+                let warmup = if self.exits.contains(rsemu_core::exec::ExitReason::SYSCALL) {
+                    PROCESS_WARMUP
+                } else {
+                    MACHINE_WARMUP
+                };
+                cold.resize(65536, warmup);
+            }
+            if cold[index] != 0 {
+                cold[index] -= 1;
+                active.interpreted = active.interpreted.wrapping_add(1);
+                return None;
+            }
         }
         let mut jit = self.derived.jit.take()?;
         let before = jit.retired;
@@ -350,7 +376,15 @@ impl Exec<'_> {
         if let Some(cold) = &mut jit.cold
             && (used.is_none() || (remaining >= 16 && jit.retired.wrapping_sub(before) < 6))
         {
-            cold[index] = 255;
+            // A short run or a refused access (often just a translation
+            // miss) can become profitable as soon as its successor or
+            // data page warms up. Keep the long delay for code that
+            // could not be admitted at all.
+            cold[index] = if used.is_some() || jit.refused.is_some() {
+                SHORT_RETRY
+            } else {
+                u8::MAX
+            };
         }
         if used.is_none() {
             jit.interpreted = jit.interpreted.wrapping_add(1);
@@ -369,6 +403,7 @@ fn pending(lines: &Lines, cpsr: u32) -> bool {
 }
 
 struct Front<'a> {
+    cold: Option<&'a [u8]>,
     arch: crate::aprofile::Arch,
     space: &'a AddressSpace,
     sources: &'a mut [Source],
@@ -641,6 +676,15 @@ impl<'h, 'e> Frontend<Host<'h, 'e>> for Front<'_> {
             self.thumb = thumb;
             host.enter(self.code());
             return Ok(Entry::Ready);
+        }
+        // Let the interpreter take the first few visits to a cold
+        // successor. A previously compiled source can skip this delay
+        // but must still pass the ordinary guards below.
+        if let Some(cold) = self.cold
+            && cold[cold_index(at)] > PROCESS_WARMUP - CHAIN_WARMUP
+            && !(s.pc == at && s.thumb == thumb && s.ready)
+        {
+            return Ok(Entry::Leave);
         }
         // A block that ended inside an `IT` block leaves the rest of it
         // to the interpreter: every block is lifted for an entry outside

@@ -58,6 +58,13 @@ native code. Without a native backend the same IR runs portably, which is
 slower than the interpreter and is there to be compared with, not to be
 run on. `engine = "jit"` selects portable IR explicitly.
 
+The AArch32 host engine samples the system call exit mask when it first
+tries to translate. A process with system call exits enabled gets a longer
+warm-up so short-lived programs spend less time compiling their loader.
+Loops can still chain into a successor after a few visits. If a block
+stops early on a data access, the engine retries it sooner than a block it
+could not translate. These hints do not affect guest cycles or snapshots.
+
 In Thumb-2 a block holds 16-bit and 32-bit instructions and whole `IT`
 blocks: data processing with every operand form, `MOVW`/`MOVT`, `ADR`, the
 bit-field instructions, extends, `CLZ`, the byte reversals, packed

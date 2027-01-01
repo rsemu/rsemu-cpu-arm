@@ -340,3 +340,39 @@ fn random_predicates_barrel_shifts_and_carry_chains_match_at_ir_exits() {
 
 #[path = "tests_engine_t2.rs"]
 mod thumb2;
+
+/// A process can spend most of its life in the dynamic loader. Delay
+/// dispatch while the loop is cold, then translate it without compiling
+/// its one-off exit to the next part of the program.
+#[test]
+fn process_loops_warm_up_without_compiling_the_cold_exit() {
+    let bytes = image(&arm(&[
+        0xe281_1001, // add r1,r1,#1
+        0xe351_00c0, // cmp r1,#192
+        0x1aff_fffc, // bne start
+        0xe282_2001, // add r2,r2,#1
+        0xeaff_fffd, // b .-4
+    ]));
+    let reference = machine(&bytes, Engine::Interp);
+    let target = machine(&bytes, Engine::JitHost);
+    for cpu in [&reference.cpu, &target.cpu] {
+        cpu.set_exit_mask(ExitMask::USER);
+        cpu.enter_user_mode();
+        let mut regs = cpu.regs();
+        regs.r[15] = START;
+        cpu.set_regs(regs);
+    }
+    compare(&reference, &target, 256);
+    assert_eq!(target.cpu.jit_stats().unwrap().translated, 0);
+    // Each iteration costs five ticks. The final untaken branch
+    // saves two ticks, enough to see the first increment of r2.
+    // Use one budget so the dispatcher always starts at the loop
+    // head once warm, with no re-entry in the middle of the block.
+    compare(&reference, &target, 192 * 5 - 256);
+    assert_eq!(target.cpu.regs().r[2], 1);
+    let stats = target.cpu.jit_stats().unwrap();
+    assert_eq!(stats.translated, 1, "{stats:?}");
+    assert!(stats.retired > 100, "{stats:?}");
+    compare(&reference, &target, 8192);
+    assert!(target.cpu.jit_stats().unwrap().translated > stats.translated);
+}
