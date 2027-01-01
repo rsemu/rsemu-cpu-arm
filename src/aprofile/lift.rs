@@ -433,7 +433,12 @@ fn classify(arch: &Arch, thumb: bool, op: Insn) -> Option<Kind> {
         }
         | Insn::Pld { .. }
         | Insn::Pldw { .. }
-        | Insn::Pli { .. } => Kind::Hint,
+        | Insn::Pli { .. }
+        // ISB orders the instruction stream. A block changes no
+        // system register and already stops on writes to its own code.
+        | Insn::Barrier { kind: isa::BarrierKind::Isb, .. } => Kind::Hint,
+        // DSB and DMB must be skipped when their IT predicate fails.
+        Insn::Barrier { .. } => Kind::Guarded,
         Insn::DataProc {
             rd, op, operand, ..
         } if !op.writes_result() || rd != 15 => {
@@ -1255,6 +1260,10 @@ impl Lifter {
 
     fn instruction(&mut self, insn: Insn, visible: u32) {
         let (rd, result) = match insn {
+            Insn::Barrier { .. } => {
+                self.b.emit_void(Opcode::FENCE, Type::I64, &[]);
+                return;
+            }
             Insn::DataProc {
                 op,
                 s,

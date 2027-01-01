@@ -18,7 +18,7 @@ use rsemu_core::space::MonitorSlot;
 use rsemu_core::value::{Endian, Width};
 
 use super::super::cp::{AccessKind, Fault};
-use super::super::isa::{BitfieldOp, Decoded, ExSize, HintOp, Index, Insn};
+use super::super::isa::{BarrierKind, BitfieldOp, Decoded, ExSize, HintOp, Index, Insn};
 use super::super::media;
 use super::super::{Mode, psr};
 use super::{Abort, Ex, ExclusiveRead, Exec};
@@ -317,11 +317,18 @@ impl Exec<'_> {
             } => return self.load_store_dual(load, rt, rt2, rn, up, index, imm),
             Insn::Clrex => self.state.monitor.clear(),
             Insn::Hint { op } => self.hint(op),
-            // Barriers order memory against other observers and against the
-            // instruction stream. This interpreter performs every access in
-            // program order and fetches every instruction afresh, so both
-            // orderings already hold; there is nothing to wait for.
-            Insn::Barrier { .. } => {}
+            // DDI 0406C A3.8. Another host thread can observe guest
+            // RAM. As on A64, conservatively implement every data
+            // barrier scope as a full fence, including store-to-load
+            // ordering. ISB needs no data fence. The interpreter
+            // fetches the next instruction afresh.
+            Insn::Barrier { kind, .. } => match kind {
+                BarrierKind::Dmb | BarrierKind::Dsb => {
+                    use rsemu_core::sync::{Ordering, fence};
+                    fence(Ordering::SeqCst);
+                }
+                BarrierKind::Isb => {}
+            },
             // Preload hints with no architectural effect, like `PLD`.
             Insn::Pli { .. } | Insn::Pldw { .. } => {}
             // Monitor mode is not modelled (there is no Secure Monitor to

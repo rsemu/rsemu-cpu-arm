@@ -31,7 +31,7 @@
 //! | c1 | `SCTLR`: `M`, `A`, `V`, `TE`, `EE`, `AFE` live; `C`, `I`, `Z`, `SW`, `RR`, `TRE` stored. `ACTLR`, `CPACR` (reported to the core), `SCR`/`SDER`/`NSACR` stored |
 //! | c2, c3 | `TTBR0`, `TTBR1`, `TTBCR` and `DACR`: live |
 //! | c5, c6 | `DFSR`/`IFSR`/`DFAR`/`IFAR` latched on every abort; `ADFSR`/`AIFSR` stored |
-//! | c7 | `PAR` and the `ATS1C**` VA-to-PA operations: live. Cache, branch-predictor and barrier operations: accepted, no-ops |
+//! | c7 | `PAR` and the `ATS1C**` VA-to-PA operations: live. Data barriers issue host fences. Cache and branch-predictor operations are accepted as no-ops |
 //! | c8 | every TLB operation invalidates the core's whole TLB; the inner-shareable forms invalidate the peers' too |
 //! | c9 | the performance monitor: registers stored, **nothing counts** |
 //! | c10 | `PRRR`, `NMRR`, TLB lockdown: stored |
@@ -1001,9 +1001,10 @@ enum Special {
     Cpacr,
     /// A write that invalidates the TLB, into register `.0` masked by `.1`.
     TableBase(usize, u32),
-    /// A c7 operation with no architectural effect here: cache, branch
-    /// predictor, barrier. Write-only.
+    /// Cache, branch predictor or instruction barrier. Write-only.
     Maintenance,
+    /// CP15DSB or CP15DMB. Write-only.
+    DataBarrier,
     /// One of the `ATS1C**` VA-to-PA operations. Write-only.
     Translate {
         write: bool,
@@ -1126,6 +1127,7 @@ impl Cp15v7 {
             (0, 6, 0, 2) => Stored(reg::IFAR, u32::MAX),
 
             // ---- c7: cache maintenance, address translation, barriers ----
+            (0, 7, 10, 4 | 5) => Target::Special(S::DataBarrier),
             (0, 7, 4, 0) => Stored(reg::PAR, u32::MAX),
             (0, 7, 8, opc2) => Target::Special(S::Translate {
                 write: opc2 & 1 != 0,
@@ -1144,8 +1146,8 @@ impl Cp15v7 {
             | (0, 7, 5, 0 | 1 | 4 | 6 | 7)
             // DCIMVAC, DCISW
             | (0, 7, 6, 1 | 2)
-            // DCCMVAC, DCCSW, CP15DSB, CP15DMB
-            | (0, 7, 10, 1 | 2 | 4 | 5)
+            // DCCMVAC, DCCSW
+            | (0, 7, 10, 1 | 2)
             // DCCMVAU
             | (0, 7, 11, 1)
             // DCCIMVAC, DCCISW
@@ -1289,16 +1291,17 @@ impl Cp15v7 {
                 write: opc2 & 1 != 0,
                 user: opc2 & 2 != 0,
             }),
+            (0, 7, 10, 4 | 5) => Target::Special(S::DataBarrier),
             // No cache, so nothing is ever dirty.
             (0, 7, 10, 6) => Const(0),
             // Invalidate I (all, by MVA, by index), flush the prefetch buffer,
             // flush the branch target cache (all, by MVA); invalidate D (all,
             // by MVA, by index); invalidate both; clean D (all, by MVA, by
-            // index), DSB, DMB; prefetch an I line; clean and invalidate D.
+            // index), prefetch an I line, clean and invalidate D.
             (0, 7, 5, 0 | 1 | 2 | 4 | 6 | 7)
             | (0, 7, 6, 0..=2)
             | (0, 7, 7, 0)
-            | (0, 7, 10, 0 | 1 | 2 | 4 | 5)
+            | (0, 7, 10, 0..=2)
             | (0, 7, 13, 1)
             | (0, 7, 14, 0..=2)
             // The architecture's unified-cache operations, which a Harvard
@@ -1737,6 +1740,7 @@ impl Coprocessor for Cp15v7 {
                 // Write-only operations: reading one is Undefined.
                 Special::Wfi
                 | Special::Maintenance
+                | Special::DataBarrier
                 | Special::Translate { .. }
                 | Special::Tlb { .. }
                 | Special::PmSwinc => return Err(CpFault::Undefined),
@@ -1802,6 +1806,7 @@ impl Coprocessor for Cp15v7 {
                     self.invalidate();
                 }
                 Special::Maintenance => {}
+                Special::DataBarrier => sync::fence(Ordering::SeqCst),
                 Special::Translate { write, user } => {
                     self.address_translate(mem, value, write, user);
                 }

@@ -628,7 +628,7 @@ fn mov_pc_interworks_on_v7_but_not_on_v5() {
 }
 
 #[test]
-fn barriers_and_preloads_are_no_ops() {
+fn barriers_and_preloads_advance_without_trapping() {
     let m = V7::a9();
     m.run(&[
         0xf57f_f05f,

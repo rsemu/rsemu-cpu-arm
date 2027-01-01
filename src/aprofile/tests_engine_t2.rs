@@ -3107,6 +3107,61 @@ mod guards;
 #[path = "tests_engine_vfp.rs"]
 mod float;
 
+/// DSB and DMB each order host memory, ISB needs no host data fence.
+/// Check the emitted IR as well as the guest-visible steps. Single-thread
+/// execution alone would not detect a missing fence.
+#[test]
+fn arm_and_thumb_barriers_and_clz_stay_in_blocks() {
+    use rsemu_ir::Opcode;
+    let a32 = [
+        0xe281_1001, // add r1, r1, #1
+        0xf57f_f05b, // dmb ish
+        0xe16f_2f11, // clz r2, r1
+        0xf57f_f04f, // dsb sy
+        0xf57f_f06f, // isb
+        0xeaff_fff9, // b 0
+    ];
+    let t32 = [
+        0x3101, // adds r1, #1
+        0xf3bf, 0x8f5b, // dmb ish
+        0xfab1, 0xf281, // clz r2, r1
+        0xf3bf, 0x8f4f, // dsb sy
+        0xf3bf, 0x8f6f, // isb
+        0xe7f5, // b 0
+    ];
+    for cfg in parts() {
+        for (in_thumb, words, bytes) in [
+            (false, a32.to_vec(), image(&arm(&a32))),
+            (true, t32.map(u32::from).to_vec(), image(&thumb(&t32))),
+        ] {
+            let (block, count, used) =
+                crate::aprofile::lift::lift(&cfg.arch, START, in_thumb, false, 0, &words)
+                    .0
+                    .unwrap();
+            assert_eq!((count, used), (6, words.len()));
+            let occurrences = |op| block.insts().iter().filter(|i| i.op == op).count();
+            assert_eq!(occurrences(Opcode::FENCE), 2);
+            assert_eq!(occurrences(Opcode::CLZ), 1);
+            for engine in [Engine::Jit, Engine::JitHost] {
+                let reference = machine(cfg, &bytes, Engine::Interp);
+                let target = machine(cfg, &bytes, engine);
+                compare(&reference, &target, 8192);
+                let before = target.cpu.jit_stats().unwrap();
+                compare(&reference, &target, 8192);
+                let after = target.cpu.jit_stats().unwrap();
+                assert!(
+                    after.interpreted - before.interpreted < 4,
+                    "{engine:?}: {after:?}"
+                );
+                assert_translated(&target.cpu, engine);
+                for ticks in 1..=48 {
+                    compare(&reference, &target, ticks);
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn hints_inside_and_outside_it_keep_their_boundaries_without_leaving_the_block() {
     let bytes = image(&thumb(&[

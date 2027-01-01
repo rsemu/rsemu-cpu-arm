@@ -68,7 +68,11 @@ lands inside an `IT` block leaves what the interpreter leaves.
 The translator keeps `NOP`, `YIELD`, `DBG` and the memory hints `PLD`,
 `PLDW` and `PLI` inside ARM and Thumb blocks. Each instruction retains
 its fetch cost and instruction boundary, including its slot in an `IT`
-block. A preload issues no data access in this model. `WFI`, `WFE` and
+block. A preload issues no data access in this model. ARM and Thumb
+blocks also handle `DSB`, `DMB` and `ISB`. Both data barriers issue a
+full host fence in the interpreter and translated code, including the
+older CP15 data barrier operations in the interpreter. `ISB` orders
+instruction fetch and needs no data fence. `WFI`, `WFE` and
 `SEV` return to the interpreter to handle waiting and event delivery.
 
 Loads and stores are translated in both instruction sets, conditional
