@@ -96,9 +96,11 @@ An ordinary unaligned word or halfword load or store can also stay in the
 block under ARMv7 or ARMv6 with `SCTLR.U` when alignment checking is off.
 The engine counts a cycle per byte. Use `--only t2-unaligned --stats` to
 measure this path. The interpreter still handles page crossings, strict
-alignment, legacy rotation, devices and unaligned transfers under a shared
-or external monitor. A fault on the second page can leave the first bytes
-of a store written.
+alignment, legacy rotation, devices and unaligned transfers on a shared
+address space. On a solo core, an external exclusive monitor still gets
+each byte of an unaligned store in order. Ordinary loads can stay in the
+block with that monitor attached. A fault on the second page can leave
+the first bytes of a store written.
 
 What writes the PC ends a block and is part of it: `BX`, `BLX`, `LDR pc`,
 `POP {…, pc}` and `LDM` with the PC, `TBB`/`TBH`, and `MOV pc, Rm` (in ARM

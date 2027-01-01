@@ -1205,8 +1205,9 @@ impl Host<'_, '_> {
     /// the others only inside one 1 KiB page. Leave crossings (including
     /// address wrap) to the interpreter for the exact fault address and
     /// partial stores. The memory helpers also check the entire physical
-    /// span before access. Keep individual byte notifications and ordering
-    /// whenever a monitor could observe the difference.
+    /// span before access. Shared memory requires individual byte accesses.
+    /// A solo core's external monitor observes stores but never ordinary
+    /// loads. Keep the byte notifications in order for stores.
     #[inline]
     fn split_cycles(&self, mem: &MemOp, va: u32) -> MemResult<u64> {
         if mem.size.is_aligned(u64::from(va)) {
@@ -1218,7 +1219,7 @@ impl Host<'_, '_> {
             || !self.exec.unaligned_mode()
             || (va & MASK) + extra as u32 > MASK
             || !self.solo
-            || self.exec.global.is_some()
+            || (mem.kind == rsemu_ir::AccessKind::Store && self.exec.global.is_some())
         {
             return Err(BusError::BadAccess);
         }

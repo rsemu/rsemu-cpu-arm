@@ -606,6 +606,10 @@ fn random_thumb2_streams_match_at_ir_exits() {
 
 /// A function body of loads and stores of every width around a frame.
 fn memory_program() -> Vec<u8> {
+    memory_program_with_store(260)
+}
+
+fn memory_program_with_store(offset: u16) -> Vec<u8> {
     thumb(&[
         0xf44f, 0x4000, // 00: mov.w   r0, #32768
         0x4685, // 04: mov     sp, r0
@@ -626,7 +630,7 @@ fn memory_program() -> Vec<u8> {
         0xf857, 0x1023, // 26: ldr.w   r1, [r7, r3, lsl #2]
         0x9801, // 2a: ldr     r0, [sp, #4]
         0x4048, // 2c: eors    r0, r1
-        0xf8c4, 0x0104, // 2e: str.w   r0, [r4, #260]
+        0xf8c4, offset, // 2e: str.w   r0, [r4, #offset]
         0xf994, 0x1015, // 32: ldrsb.w r1, [r4, #21]
         0x75e1, // 36: strb    r1, [r4, #23]
         0xe9d4, 0x0106, // 38: ldrd    r0, r1, [r4, #24]
@@ -740,6 +744,40 @@ fn ordinary_unaligned_transfers_stay_in_the_block_and_charge_each_byte() {
             // interpreter. Once warm all five transfers should stay in IR.
             assert!(stats.retired > 20 * stats.interpreted, "{stats:?}");
             for ticks in (1..=37).cycle().take(150) {
+                compare_with_memory(&reference, &target, ticks);
+            }
+        }
+    }
+}
+
+/// User-mode hosts can attach an exclusive monitor even on a solo core.
+/// Ordinary loads never notify it. The aligned store makes the values
+/// observable and keeps the loop dependent on both unaligned reads.
+#[test]
+fn unaligned_loads_stay_translated_with_an_external_monitor() {
+    use crate::aprofile::monitor::SharedMonitor;
+
+    let bytes = image(&thumb(&[
+        0xf44f, 0x3780, // 00: mov.w r7, #65536
+        0xf8d7, 0x0001, // 04: ldr.w r0, [r7, #1]
+        0xf9b7, 0x1003, // 08: ldrsh.w r1, [r7, #3]
+        0x1840, // 0c: adds r0, r0, r1
+        0x6038, // 0e: str r0, [r7]
+        0xe7f8, // 10: b.n 4
+    ]));
+    for cfg in parts() {
+        for engine in [Engine::Jit, Engine::JitHost] {
+            let build = |engine| {
+                let m = machine(cfg, &bytes, engine);
+                m.cpu.attach_global_monitor(Arc::new(SharedMonitor::new(1)));
+                m
+            };
+            let reference = build(Engine::Interp);
+            let target = build(engine);
+            compare_with_memory(&reference, &target, 30_000);
+            let stats = target.cpu.jit_stats().unwrap();
+            assert!(stats.retired > 20 * stats.interpreted, "{stats:?}");
+            for ticks in 1..=37 {
                 compare_with_memory(&reference, &target, ticks);
             }
         }
@@ -2266,8 +2304,14 @@ fn a_store_made_in_generated_code_owes_what_the_cores_own_does() {
         }
     }
     let told = |t: &Told| (t.0.load(Ordering::Relaxed), t.1.load(Ordering::Relaxed));
+    // Make the STR.W at 0x2e unaligned. Its four callbacks must stay
+    // interleaved with the other stores just as in the interpreter.
     for cfg in parts() {
-        for program in [memory_program(), copy_program()] {
+        for program in [
+            memory_program(),
+            copy_program(),
+            memory_program_with_store(261),
+        ] {
             let bytes = image(&program);
             for engine in [Engine::Jit, Engine::JitHost] {
                 let build = |engine| {
