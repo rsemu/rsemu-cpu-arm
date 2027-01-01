@@ -37,10 +37,8 @@
 //!
 //! ```text
 //! git clone --depth 1 https://github.com/SingleStepTests/ARM7TDMI /tmp/arm7tdmi
-//! # the upstream files are gzipped; there is no decompressor in this crate's
-//! # dependency budget, so unpack them first
-//! gunzip -r /tmp/arm7tdmi
-//! RSEMU_ARM7TDMI_DIR=/tmp/arm7tdmi/v1 cargo test --features cpu-arm-aprofile conformance -- --nocapture
+//! (cd /tmp/arm7tdmi/v1 && python3 -c 'from transcode_json import decode_file; decode_file("arm_bx.json.bin", "arm_bx.json")')
+//! RSEMU_ARM7TDMI_DIR=/tmp/arm7tdmi/v1 cargo test --release --features cpu-arm-aprofile single_step_tests -- --nocapture
 //! ```
 //!
 //! Without the variable the test prints why it did nothing and passes, so
@@ -49,7 +47,8 @@
 //! The upstream files are a packed binary format; `v1/transcode_json.py` in
 //! the corpus turns each `.json.bin` into the `.json` this reads. They are
 //! bulky — about 120 MB per file — so transcode what you need rather than all
-//! forty-five at once. `RSEMU_ARM7TDMI_FILES` restricts the run to a
+//! forty-five at once. Run `python3 transcode_json.py` in `v1` to decode
+//! the whole corpus. `RSEMU_ARM7TDMI_FILES` restricts the run to a
 //! comma-separated list of file stems, and `RSEMU_ARM7TDMI_TRACE=<index>`
 //! prints every access this core made for one vector, which is how you
 //! diagnose a disagreement rather than guessing at it.
@@ -1026,6 +1025,7 @@ fn single_step_tests() {
             .arr()
             .unwrap_or_else(|| panic!("{}: the file is not an array of vectors", path.display()));
 
+        assert!(!vectors.is_empty(), "no vectors in {}", path.display());
         ran_files += 1;
         let mut failures = Vec::new();
         let mut excused: BTreeMap<&'static str, usize> = BTreeMap::new();
@@ -1101,6 +1101,11 @@ fn single_step_tests() {
             total - excused
         );
     }
+    assert!(
+        ran_vectors > 0,
+        "no usable vectors under {} for RSEMU_ARM7TDMI_FILES={only:?}",
+        dir.display()
+    );
     assert!(failing_files.is_empty(), "failing files: {failing_files:?}");
 }
 
