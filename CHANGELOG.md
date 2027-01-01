@@ -10,6 +10,13 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.4.34](https://github.com/rsemu/rsemu-cpu-arm/compare/v0.4.33...v0.4.34) - 2027-01-01
+
+### Other
+
+- avoid repeatedly dispatching tiny system-mode ARM blocks
+- reject empty ARM7TDMI selections and document the binary transcoder
+- run all nine A64 guests with N1 feature values and guest timer traps
 ## [0.4.33](https://github.com/rsemu/rsemu-cpu-arm/compare/v0.4.32...v0.4.33) - 2027-01-01
 
 ### Added
