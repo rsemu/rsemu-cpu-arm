@@ -1277,13 +1277,26 @@ fn the_monitor_and_event_survive_a_snapshot() {
     m.steps(2);
     let bytes = snapshot(&m.cpu);
 
+    // Load the actual instructions too. A CPU chunk does not contain
+    // RAM. Leave a reservation at a different address in this machine.
     let other = V7::a9();
+    other.run(&[0xe191_0f9f, 0xe320_f004, 0xe181_2f90]);
+    other.set(1, 0x5000);
+    other.steps(1);
+    let space = other.cpu.space().unwrap();
+    assert_eq!(space.monitor().outstanding(), 1);
     restore(&other.cpu, &bytes, &Migrations::new());
+    assert_eq!(space.monitor().outstanding(), 0);
     assert_eq!(other.cpu.exclusive_tag(), Some(0x4000));
     assert!(other.cpu.event_pending());
     assert_eq!(snapshot(&other.cpu), bytes, "save, load, save is stable");
     other.cpu.step();
-    assert_eq!(other.r(2), 0, "the STREX after the restore still succeeds");
+    // The tag survives but the derived expected value and the bus
+    // reservation do not. An interrupted pair must be retried.
+    assert_eq!(other.r(2), 1, "the STREX after restore must retry");
+    other.cpu.set_pc(CODE);
+    other.steps(3);
+    assert_eq!(other.r(2), 0, "a fresh pair succeeds");
 }
 
 /// A `cpu.arm` v3 chunk of a Cortex-A9-architecture core, written by the
@@ -1394,4 +1407,55 @@ fn the_instructions_after_the_mmu_comes_on_run_from_where_they_were_fetched() {
     assert_eq!(m.r(3), 0x43, "and the branch target was translated");
     assert_eq!(m.cpu.pc(), 0xc000_0000 + CODE + 24);
     assert!(!m.cpu.state_flat_fetch(), "the window closed at the branch");
+}
+
+#[test]
+fn abandoning_an_exclusive_pair_drops_the_space_reservation() {
+    // CLREX and exception entry both abandon an LDREX.
+    for ender in [0xf57f_f01f, 0xef00_0000] {
+        let m = V7::a9();
+        m.run(&[0xe191_0f9f, ender]);
+        m.set(1, 0x4000);
+        let space = m.cpu.space().unwrap();
+        m.steps(1);
+        assert_eq!(space.monitor().outstanding(), 1);
+        m.steps(1);
+        assert_eq!(m.cpu.exclusive_tag(), None);
+        assert_eq!(space.monitor().outstanding(), 0, "{ender:#x}");
+    }
+    for kind in [ResetKind::Cold, ResetKind::Warm] {
+        let m = V7::a9();
+        m.run(&[0xe191_0f9f]);
+        m.set(1, 0x4000);
+        let space = m.cpu.space().unwrap();
+        m.steps(1);
+        assert_eq!(space.monitor().outstanding(), 1);
+        m.cpu.reset(kind);
+        assert_eq!(m.cpu.exclusive_tag(), None);
+        assert_eq!(space.monitor().outstanding(), 0);
+    }
+}
+
+#[test]
+fn a_host_can_abandon_a_pair_without_executing_a_guest_instruction() {
+    let m = V7::a9();
+    m.run(&[0xe191_0f9f, 0xe280_0001, 0xe181_2f90]);
+    m.set(1, 0x4000);
+    m.poke(0x4000, 42);
+    m.steps(2);
+    let space = m.cpu.space().unwrap();
+    assert_eq!(space.monitor().outstanding(), 1);
+    let before = (m.cpu.pc(), m.cpu.cycles());
+    m.cpu.clear_exclusive();
+    m.cpu.clear_exclusive();
+    assert_eq!((m.cpu.pc(), m.cpu.cycles()), before);
+    assert_eq!(m.cpu.exclusive_tag(), None);
+    assert_eq!(space.monitor().outstanding(), 0);
+    m.steps(1);
+    assert_eq!(m.r(2), 1);
+    assert_eq!(m.peek(0x4000), 42);
+    m.cpu.set_pc(CODE);
+    m.steps(3);
+    assert_eq!(m.r(2), 0);
+    assert_eq!(m.peek(0x4000), 43);
 }

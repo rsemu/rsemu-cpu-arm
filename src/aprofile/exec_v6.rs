@@ -315,7 +315,7 @@ impl Exec<'_> {
                 index,
                 imm,
             } => return self.load_store_dual(load, rt, rt2, rn, up, index, imm),
-            Insn::Clrex => self.state.monitor.clear(),
+            Insn::Clrex => self.state.clear_exclusive(self.slot),
             Insn::Hint { op } => self.hint(op),
             // DDI 0406C A3.8. Another host thread can observe guest
             // RAM. As on A64, conservatively implement every data
@@ -472,7 +472,7 @@ impl Exec<'_> {
     /// handler already did the work it was about to wait for returns at
     /// once instead of sleeping on an event that has been and gone.
     pub(super) fn exception_returned(&mut self) {
-        self.state.monitor.clear();
+        self.state.clear_exclusive(self.slot);
         self.state.event = true;
     }
 

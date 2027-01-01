@@ -309,6 +309,21 @@ Embedders can read the same counters with `Arm::tlb_stats()` and, with
 `cpu-arm-aprofile-lift`, `Arm::jit_stats()`, `Arm::jit_jumped()` and
 `Arm::jit_inlined()`. These diagnostics are excluded from checkpoints.
 
+### Returning to guest user mode
+
+A host that handles a system call or switches tasks outside the guest
+can issue the equivalent of `CLREX` through `aprofile::Arm::clear_exclusive()`
+or `a64::Cpu::clear_exclusive()`. Call it on the stopped CPU when the
+kernel would discard that task's reservation. The next store-exclusive
+needs a fresh load-exclusive to succeed. The call leaves the PC, guest
+clock and other cores alone. Hosts that only need this operation can
+use the address space's built-in monitor without installing a separate
+global monitor for every store.
+
+On AArch32 a snapshot preserves the local monitor tag. The address
+space reservation and the bytes against which a store must compare
+are transient. After restore, an interrupted exclusive pair retries.
+
 ### Device diagnostics
 
 `Machine::diagnostics()` includes `cycles`, `cycle_debt`, `tlb_hits` and

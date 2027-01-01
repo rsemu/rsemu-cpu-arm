@@ -1227,6 +1227,10 @@ struct Session {
 }
 
 impl Session {
+    fn clear_exclusive(&mut self) {
+        self.state.clear_exclusive(self.slot.as_ref());
+    }
+
     /// Whether an access pass is armed (`ExitingCore::access_pass`).
     fn access_pass(&self) -> bool {
         self.observe
@@ -1961,8 +1965,7 @@ impl Arm {
         // Give up both halves of the exclusive pair. Release the old
         // slot first, even on a reattach to the same space. Overlapping
         // registrations would put a single CPU into shared mode.
-        session.state.monitor.clear();
-        session.state.exclusive_read = None;
+        session.clear_exclusive();
         drop(session.slot.take());
         session.slot = MonitorSlot::new(Arc::clone(&space), GRANULE_SHIFT);
         session.space = Some(space);
@@ -2062,6 +2065,16 @@ impl Arm {
     #[must_use]
     pub fn event_pending(&self) -> bool {
         self.lines.event.load(Ordering::Acquire) || self.session.lock().state.event
+    }
+
+    /// Abandon this core's exclusive reservation, as `CLREX` would.
+    ///
+    /// A user-mode host can call this on a context switch or return from
+    /// a host-handled system call. It clears the local mark, the expected
+    /// bytes and the address space's reservation for this core. No guest
+    /// instruction executes, and the clock and other cores are unaffected.
+    pub fn clear_exclusive(&self) {
+        self.session.lock().clear_exclusive();
     }
 
     /// The granule the local exclusive monitor has marked, if any.
@@ -3171,6 +3184,7 @@ impl Device for Arm {
             session.tlb.flush();
             // A pass armed for an instruction the reset has overtaken.
             session.set_access_pass(false);
+            session.clear_exclusive();
             if kind.is_power_on() {
                 session.state = State::new();
                 session.state.timer = self.timers.as_ref().map(timer::Outputs::initial);
@@ -3356,6 +3370,9 @@ impl Device for Arm {
         self.lines.take_event();
         {
             let mut session = self.session.lock();
+            // Discard the old space reservation before restoring the saved
+            // local tag. The expected bytes are derived and cannot be reused.
+            session.clear_exclusive();
             session.state = state;
             // Never saved, and not owed to the machine that was restored.
             session.set_access_pass(false);

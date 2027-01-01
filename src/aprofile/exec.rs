@@ -288,9 +288,8 @@ pub(super) struct State {
     /// What the last load-exclusive read, for its store-exclusive to compare
     /// memory against (`Exec::commit_exclusive`).
     ///
-    /// Not architectural and not saved: a restored core has `None` here and
-    /// its next store-exclusive, if the monitor still passes it, is the plain
-    /// store it always was.
+    /// Derived state. A restored core has `None` here and needs a fresh
+    /// load-exclusive before a store-exclusive can succeed.
     pub exclusive_read: Option<ExclusiveRead>,
     /// The event register `SEV` sets and `WFE` consumes (ARMv6K; DDI 0406C
     /// B1.8, "Wait For Event and Send Event").
@@ -305,6 +304,18 @@ pub(super) struct State {
 }
 
 impl State {
+    /// Abandon a pair without committing a store. The address space checks
+    /// every write while a reservation is live, even after CLREX.
+    pub(super) fn clear_exclusive(&mut self, slot: Option<&MonitorSlot>) {
+        if self.monitor.tag().is_some()
+            && let Some(slot) = slot
+        {
+            slot.clear();
+        }
+        self.monitor.clear();
+        self.exclusive_read = None;
+    }
+
     /// Power-on state, before the reset sequence has run.
     pub(super) const fn new() -> State {
         State {
@@ -1143,7 +1154,7 @@ impl<'a> Exec<'a> {
             }
             self.state.regs.cpsr = cpsr;
             // See `monitor`: an interrupted exclusive pair retries.
-            self.state.monitor.clear();
+            self.state.clear_exclusive(self.slot);
         } else {
             // Exceptions are always entered in ARM state before ARMv6.
             self.state.regs.cpsr &= !psr::T;

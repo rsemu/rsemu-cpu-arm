@@ -2020,6 +2020,22 @@ impl Cpu {
         session.tlb.flush();
     }
 
+    /// Abandon this core's exclusive reservation, as `CLREX` would.
+    ///
+    /// A user-mode host can call this on a context switch or return from
+    /// a host-handled system call. It clears the local mark, the expected
+    /// bytes and the address space's reservation for this core. No guest
+    /// instruction executes, and the clock and other cores are unaffected.
+    pub fn clear_exclusive(&self) {
+        let mut session = self.session.lock();
+        if session.state.exclusive.is_some()
+            && let Some(slot) = &session.monitor
+        {
+            slot.clear();
+        }
+        session.state.clear_local_reservation();
+    }
+
     /// Drive one of the interrupt inputs directly.
     ///
     /// `mask` is [`Lines::IRQ`] or [`Lines::FIQ`]. This is the method a test

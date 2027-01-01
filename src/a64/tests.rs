@@ -7350,3 +7350,31 @@ mod simd_arithmetic;
 mod sp_tbi;
 mod user_exits;
 mod zva;
+
+#[test]
+fn a_host_can_abandon_a_pair_without_executing_a_guest_instruction() {
+    let h = Harness::a53(&[
+        movz(1, 0, 0x8000, 0),
+        ldxr_x(1, 0),
+        stxr_x(2, 1, 0),
+        ldxr_x(1, 0),
+        stxr_x(2, 1, 0),
+    ]);
+    h.steps(2);
+    h.cpu.set_x(1, 123);
+    let space = h.cpu.space().unwrap();
+    assert_eq!(space.monitor().outstanding(), 1);
+    let before = (h.cpu.pc(), h.cpu.cycles());
+    h.cpu.clear_exclusive();
+    h.cpu.clear_exclusive();
+    assert_eq!((h.cpu.pc(), h.cpu.cycles()), before);
+    assert_eq!(space.monitor().outstanding(), 0);
+    h.steps(1);
+    assert_eq!(h.cpu.x(2), 1);
+    assert_eq!(h.read64(0x8000), 0);
+    h.steps(1);
+    h.cpu.set_x(1, 456);
+    h.steps(1);
+    assert_eq!(h.cpu.x(2), 0);
+    assert_eq!(h.read64(0x8000), 456);
+}
