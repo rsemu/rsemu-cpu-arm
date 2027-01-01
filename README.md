@@ -208,10 +208,12 @@ the translation it checked. Adjacent subpages may map to another frame,
 require different permissions or reach a device. Their first accesses
 still take the same walks and charge the same cycles as the interpreter.
 
-When another core shares the exclusive monitor, the space permanently
-switches to guarded writes. Native code then uses callbacks and the core
-releases the unused translation tables. Direct stores to unshared RAM
-still mark the dirty log, notify exclusive monitors and check for writes
+Schedule CPU attachment and detachment between runs. While a second
+CPU is registered, A-profile and A64 native code use memory callbacks.
+Once the last peer leaves, the remaining CPU can resume direct accesses
+on its next run, even for translations cached during shared execution.
+Ordinary writes retain their monitor guards. Direct stores still mark
+the dirty log, notify exclusive monitors and check for writes
 to translated code. The core can reuse a dirty mark within a run only
 inside the same logging unit and subpage.
 

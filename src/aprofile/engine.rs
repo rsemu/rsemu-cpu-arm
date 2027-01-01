@@ -718,6 +718,9 @@ struct Host<'a, 'e> {
     /// The topology the run began under, which is the dispatcher's
     /// [`Epoch`] for it.
     topology: u64,
+    /// No other CPU is registered for this run. Both direct accesses
+    /// and combining the bytes of an unaligned access require this.
+    solo: bool,
     /// Where generated code may make a block's loads and stores itself
     /// ([`Host::plan`]), decided once for the run.
     plans: (SubpagePlan, SubpagePlan),
@@ -767,6 +770,7 @@ impl<'a, 'e> Host<'a, 'e> {
             _ => (&UNSTAMPED, 1),
         };
         let mut host = Host {
+            solo: crate::solo_cpu(exec.space, exec.slot),
             exec,
             slots: [0; lift::SLOT_COUNT],
             used: 0,
@@ -846,8 +850,9 @@ impl<'a, 'e> Host<'a, 'e> {
     /// None while the space's exclusive monitor is shared: a second core
     /// on the space makes every RAM store one that takes the monitor's
     /// guard, which a write through a host address does not, and makes the
-    /// regime one that another core can move under a block. The flag is
-    /// asked when a run begins, as `ExclusiveMonitor::is_shared` says to.
+    /// regime one that another core can move under a block. Recheck the
+    /// registrations on each run so a departing or returning peer takes
+    /// effect without changing the guest's translations.
     ///
     /// None under an MMU that keeps no stamp ([`Mmu::regime_stamp`]): what
     /// it would say of its regime at the next instruction is not known.
@@ -858,20 +863,11 @@ impl<'a, 'e> Host<'a, 'e> {
         // the core makes no access of a block's under an MMU that keeps no
         // stamp (`Exec::lifted_address`), and generated code is given
         // nothing the core would not do itself.
-        if self.regime_moved() {
+        if !self.solo || self.regime_moved() {
             return None;
         }
         let exec = &mut *self.exec;
         let ctx = exec.shadow_context();
-        if exec.space.monitor().is_shared() {
-            // Shared operation is permanent for this space. Drop the
-            // tables here, before this run borrows their addresses, so
-            // subsequent walks stop filling entries no block may use.
-            if exec.tlb.has_shadow() {
-                exec.tlb.set_shadow(None);
-            }
-            return None;
-        }
         if !exec.tlb.shadow_holds(ctx.translating) {
             return None;
         }
@@ -1172,7 +1168,7 @@ impl Host<'_, '_> {
             || self.exec.regime.alignment_faults
             || !self.exec.unaligned_mode()
             || (va & MASK) + extra as u32 > MASK
-            || self.exec.space.monitor().is_shared()
+            || !self.solo
             || self.exec.global.is_some()
         {
             return Err(BusError::BadAccess);

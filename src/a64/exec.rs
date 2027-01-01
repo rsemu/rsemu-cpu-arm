@@ -1363,10 +1363,11 @@ impl<'a> Exec<'a> {
     /// paired-write sequence checks on loads. A raw host pointer bypasses
     /// both. Withhold the plans at each block entry because a cached page
     /// can outlive the transition. Native code still runs and calls the
-    /// ordinary memory helpers for each access.
+    /// ordinary memory helpers for each access. Recheck even after
+    /// sharing ends because a later peer can join the same space.
     #[cfg(all(feature = "cpu-arm-a64-lift", feature = "jit"))]
     pub(super) fn mem_plan(&mut self, kind: Access) -> Option<rsemu_jit::MemPlan> {
-        if self.space.monitor().is_shared() {
+        if !crate::solo_cpu(self.space, self.monitor) {
             return None;
         }
         let set = match kind {
@@ -1394,7 +1395,7 @@ impl<'a> Exec<'a> {
     /// second `sync` was always the no-op.
     #[cfg(all(feature = "cpu-arm-a64-lift", feature = "jit"))]
     pub(super) fn mem_plans(&mut self) -> Option<(rsemu_jit::MemPlan, rsemu_jit::MemPlan)> {
-        if self.space.monitor().is_shared() {
+        if !crate::solo_cpu(self.space, self.monitor) {
             return None;
         }
         let ctx = rsemu_jit::Context {

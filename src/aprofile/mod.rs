@@ -1370,12 +1370,10 @@ impl Session {
             .as_ref()
             .and_then(|jit| jit.inlined())
             .is_some();
-        self.tlb.set_shadow(
-            self.space
-                .as_ref()
-                .filter(|s| native && !s.monitor().is_shared())
-                .cloned(),
-        );
+        // Keep recording walks while a peer is present. The main TLB
+        // can stay warm long after it leaves, with no further fills.
+        self.tlb
+            .set_shadow(self.space.as_ref().filter(|_| native).cloned());
     }
 }
 

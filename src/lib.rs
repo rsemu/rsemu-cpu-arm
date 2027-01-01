@@ -127,6 +127,21 @@ mod generic_timer;
 )]
 pub mod counter;
 
+/// A native run can bypass the ordinary RAM guards while this CPU
+/// is alone. Registration changes must be synchronized with runs.
+/// The space keeps guarding ordinary writes even after a peer exits.
+#[cfg(any(
+    feature = "cpu-arm-aprofile-lift",
+    all(feature = "cpu-arm-a64-lift", feature = "jit")
+))]
+#[inline]
+fn solo_cpu(
+    space: &rsemu_core::space::AddressSpace,
+    slot: Option<&rsemu_core::space::MonitorSlot>,
+) -> bool {
+    slot.is_some_and(|slot| !space.monitor().is_shared() || slot.is_sole_registration())
+}
+
 /// Register every Arm core this build has with a
 /// [`Catalog`](rsemu_core::machine::Catalog), under the family key `cpu-arm`: its
 /// classes, bindings, schemas and snapshot migrations (`docs/split/design.md`

@@ -2404,9 +2404,18 @@ fn nothing_is_made_in_generated_code_while_the_monitor_is_shared() {
             }
             compare_with_memory(&reference, &target, 20_000);
             assert_eq!(target.cpu.jit_inlined(), before);
-            assert!(!target.cpu.session.lock().tlb.has_shadow());
             assert_translated(&target.cpu, engine);
             drop(siblings);
+            compare_with_memory(&reference, &target, 20_000);
+            let after = target.cpu.jit_inlined();
+            if NATIVE && engine == Engine::JitHost {
+                assert!(after.0 > before.0 && after.1 > before.1);
+            }
+            let peer = MonitorSlot::new(Arc::clone(&target.space), 4).unwrap();
+            peer.reserve(0x7ff0); // the push at the top of the loop
+            compare_with_memory(&reference, &target, 4096);
+            assert!(!peer.holds());
+            assert_eq!(target.cpu.jit_inlined(), after);
         }
     }
 }
@@ -2632,6 +2641,29 @@ fn paging_parts() -> [(Config, u32, u32); 2] {
         (Config::ARM926EJS_MMU, 0xff2, 0x552),
         (Config::CORTEX_A9, 0x032, 0x012),
     ]
+}
+
+/// The core starts translating with a peer present. Walks during
+/// that time must still be useful once the peer detaches.
+#[test]
+fn paged_direct_access_resumes_without_a_new_walk_when_a_sibling_leaves() {
+    use rsemu_core::space::MonitorSlot;
+
+    for (cfg, open, _) in paging_parts() {
+        let bytes = paged_image(&paged_program(&[]), open);
+        let reference = Machine::new(cfg, &bytes, true);
+        let mut target = Machine::new(cfg, &bytes, true);
+        let peer = MonitorSlot::new(Arc::clone(&target.space), 4).unwrap();
+        target.cpu = target.cpu.with_engine(Engine::JitHost);
+        compare(&reference, &target, 30_000);
+        assert_eq!(target.cpu.jit_inlined(), (0, 0));
+        let walks = target.cpu.tlb_stats().1;
+        drop(peer);
+        compare(&reference, &target, 30_000);
+        assert_eq!(target.cpu.tlb_stats().1, walks);
+        assert!(frames(&reference) == frames(&target));
+        assert_inlined(&target.cpu, Engine::JitHost);
+    }
 }
 
 /// With the MMU on, a page all four kibibytes of which are in the core's

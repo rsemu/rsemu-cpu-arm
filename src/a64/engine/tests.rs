@@ -1866,12 +1866,21 @@ fn both_plans_at_once_are_the_two_plans_asked_one_at_a_time() {
                     let space = cpu.space().expect("the core has a space");
                     let cfg = cpu.config();
                     let lines = Lines::default();
-                    let world = |tlb: &mut Tlb| {
+                    // Move the CPU's registration into the test harness.
+                    let slot = cpu.session.lock().monitor.take().unwrap();
+                    let world = |tlb: &mut Tlb, monitor: Option<&MonitorSlot>| {
                         let mut state = State::new(&cfg);
                         state.sys = cpu.sysregs();
                         state.sys.el = el;
-                        let mut exec =
-                            Exec::new(&mut state, tlb, &space, &cfg, &lines, ExitMask::NONE, None);
+                        let mut exec = Exec::new(
+                            &mut state,
+                            tlb,
+                            &space,
+                            &cfg,
+                            &lines,
+                            ExitMask::NONE,
+                            monitor,
+                        );
                         // One access each way, so the shadow has been
                         // synchronised once and holds something.
                         let _ = exec.load(0x1000, 8);
@@ -1890,9 +1899,12 @@ fn both_plans_at_once_are_the_two_plans_asked_one_at_a_time() {
                     };
                     // Two tables, so that neither question is answered
                     // from a shadow the other has already synchronised.
-                    let ((loads, stores), _, _) = world(&mut fresh());
+                    let (pair, load, store) = world(&mut fresh(), None);
+                    assert!(matches!(pair, (None, None)));
+                    assert!(load.is_none() && store.is_none());
+                    let ((loads, stores), _, _) = world(&mut fresh(), Some(&slot));
                     let mut apart = fresh();
-                    let (_, load, store) = world(&mut apart);
+                    let (_, load, store) = world(&mut apart, Some(&slot));
                     let what = format!("shadow {shadow}, paged {paged}, {el:?}, bump {bump}");
                     assert_eq!(loads.is_some(), shadow, "{what}");
                     assert_eq!(stores.is_some(), shadow, "{what}");
@@ -1912,7 +1924,7 @@ fn both_plans_at_once_are_the_two_plans_asked_one_at_a_time() {
                         &cfg,
                         &lines,
                         ExitMask::NONE,
-                        None,
+                        Some(&slot),
                     );
                     let mut host = Host::new(&mut exec, 0, 1000, 0);
                     let (loads, stores) = host.mem_plans();
@@ -1927,13 +1939,16 @@ fn both_plans_at_once_are_the_two_plans_asked_one_at_a_time() {
                             "{what}: one set was published as both"
                         );
 
-                        // The same warm shadow must stay private even after
-                        // the second registration is released.
+                        // Both interfaces withhold the warm shadow for
+                        // the lifetime of any other registration.
                         let sibling = MonitorSlot::new(Arc::clone(&space), 4).unwrap();
-                        drop(sibling);
                         assert!(host.load_plan().is_none());
                         assert!(host.store_plan().is_none());
                         assert!(matches!(host.mem_plans(), (None, None)));
+                        drop(sibling);
+                        let (load, store) = host.mem_plans();
+                        assert!(same_plan(load, Some(l)));
+                        assert!(same_plan(store, Some(s)));
                     }
                 }
             }
@@ -2051,6 +2066,27 @@ fn a_warm_block_switches_to_shared_ram_accesses_when_a_sibling_joins() {
         }
         assert_eq!(after.fast_loads, before.fast_loads);
         assert_eq!(after.fast_stores, before.fast_stores);
+
+        drop(sibling);
+        assert!(
+            space.monitor().is_shared(),
+            "ordinary stores remain guarded"
+        );
+        assert_eq!(cpu.run_budget(4096), interp.run_budget(4096));
+        let solo = cpu.jit_stats().unwrap();
+        if native {
+            assert!(solo.fast_loads > after.fast_loads);
+            assert!(solo.fast_stores > after.fast_stores);
+        }
+        let next = MonitorSlot::new(Arc::clone(&space), 4).unwrap();
+        next.reserve(0x1000);
+        assert_eq!(cpu.run_budget(4096), interp.run_budget(4096));
+        assert!(!next.holds());
+        assert_eq!(cpu.pc(), interp.pc());
+        assert_eq!(cpu.x(6), interp.x(6));
+        let shared = cpu.jit_stats().unwrap();
+        assert_eq!(shared.fast_loads, solo.fast_loads);
+        assert_eq!(shared.fast_stores, solo.fast_stores);
     }
 }
 
