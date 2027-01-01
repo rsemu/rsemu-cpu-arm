@@ -10,6 +10,16 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.4.35](https://github.com/rsemu/rsemu-cpu-arm/compare/v0.4.34...v0.4.35) - 2027-01-01
+
+### Added
+
+- expose host CLREX on both profiles and drop abandoned A32 address space reservations
+- resolve host-mapped ARM data TLB misses inside translated blocks
+
+### Other
+
+- keep unaligned ARM loads translated with an external exclusive monitor
 ## [0.4.34](https://github.com/rsemu/rsemu-cpu-arm/compare/v0.4.33...v0.4.34) - 2027-01-01
 
 ### Other
