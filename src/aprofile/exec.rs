@@ -1322,22 +1322,7 @@ impl<'a> Exec<'a> {
                 if self.observe.is_some() {
                     self.derived.walked.push(self.tlb.replaced_by(kind, va));
                 }
-                self.tlb.insert(kind, va, privileged, pa);
-                // The walk may have completed a page generated code can
-                // serve: `cp::Shadow`. Asked here, where a kibibyte becomes
-                // resident, and nowhere on the path of a hit.
-                #[cfg(feature = "cpu-arm-aprofile-lift")]
-                if self.tlb.has_shadow() {
-                    let ctx = rsemu_jit::Context {
-                        level: u8::from(privileged),
-                        translating: true,
-                    };
-                    let space = self.space;
-                    self.tlb
-                        .shadow_fill(kind, va, pa, ctx, space.generation(), || {
-                            engine::serves(space, kind, pa.0)
-                        });
-                }
+                self.cache_translation(va, kind, privileged, pa);
                 Ok(pa.0)
             }
             Err(fault) => Err(Abort {
@@ -1345,6 +1330,25 @@ impl<'a> Exec<'a> {
                 va: va.0,
                 fault,
             }),
+        }
+    }
+
+    fn cache_translation(&mut self, va: Va, kind: AccessKind, privileged: bool, pa: Pa) {
+        self.tlb.insert(kind, va, privileged, pa);
+        // The walk may have completed a page generated code can
+        // serve: `cp::Shadow`. Asked here, where a kibibyte becomes
+        // resident, and nowhere on the path of a hit.
+        #[cfg(feature = "cpu-arm-aprofile-lift")]
+        if self.tlb.has_shadow() {
+            let ctx = rsemu_jit::Context {
+                level: u8::from(privileged),
+                translating: true,
+            };
+            let space = self.space;
+            self.tlb
+                .shadow_fill(kind, va, pa, ctx, space.generation(), || {
+                    engine::serves(space, kind, pa.0)
+                });
         }
     }
 

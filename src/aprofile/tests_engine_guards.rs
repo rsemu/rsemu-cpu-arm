@@ -1078,3 +1078,99 @@ fn a_note_of_the_dirty_log_does_not_outlive_the_address_map_it_was_made_under() 
         }
     }
 }
+
+/// A process MMU that resolves a miss without descriptor reads. Alternate
+/// two virtual subpages that evict each other at the default TLB size.
+#[test]
+fn direct_data_translations_match_walks_across_remaps_and_denials() {
+    use crate::aprofile::cp::{AccessKind, Fault, Mmu, Pa, PhysMem, Regime, Va};
+    use rsemu_core::sync::AtomicU64;
+
+    #[derive(Debug, Default)]
+    struct Tables {
+        stamp: AtomicU64,
+        reads: AtomicU64,
+        writes: AtomicU64,
+    }
+
+    impl Tables {
+        fn resolve(&self, va: Va, kind: AccessKind) -> ::core::result::Result<Pa, Fault> {
+            let generation = self.stamp.load(Relaxed);
+            if va.0 < 0x10000 {
+                return Ok(Pa(va.0));
+            }
+            if generation == 2 && kind == AccessKind::Write && va.0 >= 0x50000 {
+                return Err(Fault::PERMISSION_PAGE);
+            }
+            Ok(Pa(va.0 ^ ((generation as u32 & 1) << 13)))
+        }
+    }
+
+    impl Mmu for Tables {
+        fn regime(&self) -> Regime {
+            Regime {
+                generation: self.stamp.load(Relaxed) as u32,
+                translating: true,
+                ..Regime::FLAT
+            }
+        }
+        fn regime_stamp(&self) -> Option<&AtomicU64> {
+            Some(&self.stamp)
+        }
+        fn translate(
+            &self,
+            _: &dyn PhysMem,
+            va: Va,
+            kind: AccessKind,
+            _: bool,
+        ) -> ::core::result::Result<Pa, Fault> {
+            self.resolve(va, kind)
+        }
+        fn translate_direct(&self, va: Va, kind: AccessKind, privileged: bool) -> Option<Pa> {
+            assert!(privileged);
+            match kind {
+                AccessKind::Fetch => panic!("a fetch used the data path"),
+                AccessKind::Read => self.reads.fetch_add(1, Relaxed),
+                AccessKind::Write => self.writes.fetch_add(1, Relaxed),
+            };
+            self.resolve(va, kind).ok()
+        }
+    }
+
+    let mut bytes = image(&arm(&[
+        0xe3a0_7801, // mov r7, #0x10000
+        0xe597_0000, // ldr r0, [r7]
+        0xe280_0001, // add r0, r0, #1
+        0xe587_0000, // str r0, [r7]
+        0xe227_7701, // eor r7, r7, #0x40000
+        0xeaff_fffa, // b 4
+    ]));
+    with_abort_handler(&mut bytes);
+    for engine in [Engine::Jit, Engine::JitHost] {
+        let build = |engine| {
+            let m = machine(Config::CORTEX_A9, &bytes, engine);
+            let tables = Arc::new(Tables::default());
+            m.cpu.attach_mmu(tables.clone());
+            (m, tables)
+        };
+        let (reference, slow) = build(Engine::Interp);
+        let (target, fast) = build(engine);
+        for generation in 0..4 {
+            for t in [&slow, &fast] {
+                t.stamp.store(generation, Relaxed);
+            }
+            let faults = target.cpu.reg(9);
+            for ticks in [20_000, 1, 3, 9, 1024, 7, 2, 17] {
+                compare(&reference, &target, ticks);
+                for pa in [0x10000, 0x12000, 0x50000, 0x52000] {
+                    assert_eq!(reference.word(pa), target.word(pa));
+                }
+                assert_eq!(reference.cpu.tlb_stats().1, target.cpu.tlb_stats().1);
+            }
+            assert_eq!(target.cpu.reg(9) > faults, generation == 2);
+        }
+        assert!(fast.reads.load(Relaxed) > 1000);
+        assert!(fast.writes.load(Relaxed) > 1000);
+        assert_eq!(slow.reads.load(Relaxed) + slow.writes.load(Relaxed), 0);
+    }
+}

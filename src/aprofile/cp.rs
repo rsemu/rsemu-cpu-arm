@@ -561,10 +561,10 @@ impl Fault {
 /// Virtual-to-physical translation, and the two system properties that go with
 /// it.
 ///
-/// Implemented by whatever models CP15. The core calls [`Mmu::translate`] on
-/// every fetch and every data access, so an implementation that walks page
-/// tables should cache — the core deliberately does not cache on its behalf,
-/// because only the MMU knows when to invalidate.
+/// The core caches successful translations in its [`Tlb`]. An MMU must
+/// advance [`Regime::generation`] whenever a cached translation or its
+/// permissions may have changed. Ordinary misses use [`Mmu::translate`].
+/// A host with a separate page map may also implement [`Mmu::translate_direct`].
 pub trait Mmu: Send + Sync + fmt::Debug {
     /// The control bits the core reads, sampled once per instruction.
     ///
@@ -637,6 +637,22 @@ pub trait Mmu: Send + Sync + fmt::Debug {
         kind: AccessKind,
         privileged: bool,
     ) -> Result<Pa, Fault>;
+
+    /// Resolve a data TLB miss without guest bus traffic or side effects.
+    ///
+    /// A user-mode host with its own page map can opt in to keeping the
+    /// current translated block running on a miss. Return `Some(pa)` only
+    /// when [`Mmu::translate`] would succeed for this exact access and
+    /// privilege, return that address and charge no descriptor reads.
+    /// The same 1 KiB translation, permission and invalidation rules apply.
+    /// On a fault, or when any work must be done by the interpreter, return
+    /// `None`. The normal walk then handles the access and any abort.
+    ///
+    /// The default declines every miss. The engine only calls this with a
+    /// stable [`Mmu::regime_stamp`] and never for an instruction fetch.
+    fn translate_direct(&self, _va: Va, _kind: AccessKind, _privileged: bool) -> Option<Pa> {
+        None
+    }
 
     /// Resolve one address for a debugger, with no side effects at all.
     ///
@@ -956,8 +972,8 @@ pub struct Tlb {
 /// is emptied when the topology generation moves and needs nothing more.
 ///
 /// **Translation on** (`paged`): the access must also *hit this TLB*,
-/// because a miss is a walk, and a walk is charged its descriptor reads and
-/// may abort — the interpreter's to make. Both tables use 1 KiB
+/// because generated code cannot walk page tables. A miss returns to the
+/// core, which can ask [`Mmu::translate_direct`] or let the interpreter walk. Both tables use 1 KiB
 /// entries, so each successful walk can admit exactly its own subpage.
 /// Both are direct-mapped with the same number of entries per access
 /// kind. Replacing or rolling back a translation removes just that slot
@@ -1185,6 +1201,12 @@ impl Tlb {
         found
     }
 
+    /// A translated data access filled a miss without interpreter replay.
+    #[cfg(feature = "cpu-arm-aprofile-lift")]
+    pub(super) fn count_miss(&mut self) {
+        self.misses += 1;
+    }
+
     /// Give this TLB the tables generated code reads ([`Shadow`]), over
     /// `space`, or take them away. A new pair is empty.
     #[cfg(feature = "cpu-arm-aprofile-lift")]
@@ -1218,10 +1240,9 @@ impl Tlb {
     /// `topology` first: what a fill is made into and a plan is taken from.
     ///
     /// A flush empties the table where it stands, so generated code that
-    /// holds its address reads nothing stale: with translation on this is
-    /// reached only from a walk, which no block makes, and with it off from
-    /// an access a block brings to the core, where a moved address map
-    /// costs the rest of that block its hits.
+    /// holds its address reads nothing stale. A block can bring a miss
+    /// here with translation off or through [`Mmu::translate_direct`].
+    /// Either way, a changed address map invalidates the old entries.
     #[cfg(feature = "cpu-arm-aprofile-lift")]
     #[inline]
     pub(super) fn shadow(
@@ -1250,8 +1271,8 @@ impl Tlb {
     }
 
     /// Whether the shadow for the MMU's state can hold a page at all. With
-    /// translation on it holds one only once every kibibyte of some
-    /// one-kibibyte page has been walked since the last invalidation; a
+    /// translation on it holds one only after the first eligible data
+    /// translation since the last invalidation. A
     /// guest that has not done that yet is spared the probe that would
     /// miss ahead of every access.
     #[cfg(feature = "cpu-arm-aprofile-lift")]

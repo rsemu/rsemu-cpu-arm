@@ -35,8 +35,9 @@
 //! translation off) and one plain memory span. An ordinary unaligned word or
 //! halfword can also be served where the interpreter would split it, counting
 //! every byte's cycle and translation hit. The native alignment check sends
-//! such an access here. A TLB miss, a permission or alignment fault, a
-//! device or a hole is refused before the access. The block stops
+//! such an access here. A data TLB miss can be resolved by a host MMU
+//! without guest bus cycles. A descriptor walk, permission or alignment
+//! fault, device or hole is left to the interpreter. The block stops
 //! at the boundary in front of the instruction, with what that instruction
 //! had been charged taken back, and the interpreter executes it whole, walk,
 //! abort and all. An instruction that makes several accesses may have made
@@ -1050,7 +1051,20 @@ impl Exec<'_> {
         }
         if self.regime.translating {
             let privileged = self.privileged();
-            Some(self.tlb.resident(kind, Va(va), privileged)?.0)
+            let va = Va(va);
+            if let Some(pa) = self.tlb.resident(kind, va, privileged) {
+                return Some(pa.0);
+            }
+            // The interpreter will count a declined miss on replay. A
+            // successful resolution replaces exactly the same TLB slot
+            // and shadow entry as a walk. No access watch is active.
+            let pa = self.mmu.translate_direct(va, kind, privileged)?;
+            if self.regime_may_have_moved() {
+                return None;
+            }
+            self.tlb.count_miss();
+            self.cache_translation(va, kind, privileged, pa);
+            Some(pa.0)
         } else {
             // Translation off: an access that comes here is one generated
             // code did not make, so its page is offered to the tables that
@@ -1392,9 +1406,9 @@ impl FastMem for Host<'_, '_> {
     ///
     /// Nothing else a block is keyed on can differ between two boundaries
     /// of one run. A block changes no mode, no mask, no `CPSR.E` and no
-    /// system register, makes no walk and reaches no device, so the
-    /// privilege, the ASID, the tables and the TLB's contents are what they
-    /// were when the run began; a table does not outlive the run.
+    /// system register, makes no guest page walk and reaches no device.
+    /// A host MMU may fill a data translation directly. The separate
+    /// instruction TLB and the regime used by these jumps stay unchanged.
     fn jump_key(&mut self, _pc: u64) -> Option<u64> {
         if self.wrote_code
             || self.slots[lift::IT.0 as usize] != 0

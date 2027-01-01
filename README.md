@@ -225,6 +225,16 @@ the translation it checked. Adjacent subpages may map to another frame,
 require different permissions or reach a device. Their first accesses
 still take the same walks and charge the same cycles as the interpreter.
 
+A user-mode embedder that already resolves data addresses in its own
+page map can implement `Mmu::translate_direct` alongside `regime_stamp`.
+This lets a translated block continue through a data TLB miss. Return
+`Some(pa)` only for an exact, permission-checked translation that costs
+no guest bus reads and has no guest-visible side effects. Return `None`
+for faults, descriptor walks or any other case that needs the normal
+interpreter path. Keep the same 1 KiB mapping granularity and advance
+the regime generation and stamp when the mapping changes. The built-in
+CP15 models still charge descriptor reads in the interpreter.
+
 Schedule CPU attachment and detachment between runs. While a second
 CPU is registered, A-profile and A64 native code use memory callbacks.
 Once the last peer leaves, the remaining CPU can resume direct accesses
