@@ -508,6 +508,63 @@ fn attaching_another_space_forgets_what_was_resolved_against_the_first() {
     assert_eq!(cpu.reg(1), 0x2222_2222, "and so did the load");
 }
 
+/// Two address spaces can have equal generations and different page
+/// tables. Switching spaces does not change the core's CP15 registers.
+#[test]
+fn reattaching_discards_translations_from_the_previous_space() {
+    let build = |frame: u32| {
+        let mut bytes = image(&arm(&[
+            0xe3a0_0901, // mov r0, #0x4000
+            0xee02_0f10, // mcr p15, 0, r0, c2, c0, 0   @ TTBR0
+            0xe3a0_0001, // mov r0, #1
+            0xee03_0f10, // mcr p15, 0, r0, c3, c0, 0   @ domain 0 client
+            0xee11_0f10, // mrc p15, 0, r0, c1, c0, 0
+            0xe380_0001, // orr r0, r0, #1
+            0xee01_0f10, // mcr p15, 0, r0, c1, c0, 0   @ enable MMU
+            0xe3a0_a601, // mov r10, #0x100000
+            0xe59a_0000, // ldr r0, [r10]
+            SPIN,
+        ]));
+        tables(&mut bytes, 0x32);
+        put_word(&mut bytes, 0x8000, frame | 0x32);
+        put_word(&mut bytes, 0x100000, 11);
+        put_word(&mut bytes, 0x101000, 22);
+        let space = Arc::new(AddressSpace::new("cpu", 32));
+        space
+            .topology()
+            .map(Region::ram("ram", ram_holding(&bytes)), 0)
+            .unwrap();
+        space
+    };
+    let first = build(0x100000);
+    let second = build(0x101000);
+    assert_eq!(first.generation(), second.generation());
+    let cpu = Arm::new(Config::CORTEX_A9);
+    cpu.attach_space(first);
+    assert_eq!(settle(&cpu), 11);
+    cpu.attach_space(second);
+    cpu.set_pc(START + 8 * 4);
+    assert_eq!(settle(&cpu), 22);
+}
+
+#[test]
+fn reattaching_one_cpu_clears_its_exclusive_pair_without_registering_a_peer() {
+    let bytes = image(&arm(&[
+        0xe3a0_1801, // mov r1, #0x10000
+        0xe191_0f9f, // ldrex r0, [r1]
+        SPIN,
+    ]));
+    let m = Machine::new(Config::CORTEX_A9, &bytes, true);
+    settle(&m.cpu);
+    assert_eq!(m.cpu.exclusive_tag(), Some(0x10000));
+    assert_eq!(m.space.monitor().outstanding(), 1);
+    m.cpu.attach_space(Arc::clone(&m.space));
+    assert!(!m.space.monitor().is_shared());
+    assert_eq!(m.cpu.exclusive_tag(), None);
+    assert_eq!(m.space.monitor().outstanding(), 0);
+    assert!(m.space.monitor().has_registrations());
+}
+
 #[test]
 fn memory_mapped_without_execute_refuses_a_fetch_and_still_answers_a_load() {
     // The fetch cache asks for execute permission and the data cache for

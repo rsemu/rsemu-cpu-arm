@@ -1929,14 +1929,18 @@ impl Arm {
     /// assembly layer; a crate driving the core directly calls this itself.
     pub fn attach_space(&self, space: Arc<AddressSpace>) {
         let mut session = self.session.lock();
-        // A slot in the new space's exclusive monitor, which every store to
-        // that space breaks; the old one goes back to the old space as it is
-        // replaced. A reservation held across a change of space means
-        // nothing anyway.
+        // Give up both halves of the exclusive pair. Release the old
+        // slot first, even on a reattach to the same space. Overlapping
+        // registrations would put a single CPU into shared mode.
+        session.state.monitor.clear();
+        session.state.exclusive_read = None;
+        drop(session.slot.take());
         session.slot = MonitorSlot::new(Arc::clone(&space), GRANULE_SHIFT);
         session.space = Some(space);
-        // Whatever was resolved against the old space says nothing about
-        // this one.
+        // Topology generations belong to one space. A different space
+        // at the same generation can contain different page tables even
+        // when the core's translation registers have not changed.
+        session.tlb.flush();
         session.derived.clear();
         #[cfg(feature = "cpu-arm-aprofile-lift")]
         session.refresh_shadow();
